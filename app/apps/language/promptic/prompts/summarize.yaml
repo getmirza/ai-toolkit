@@ -1,0 +1,44 @@
+name: summarize
+model: openai/gpt-5.6-luna
+temperature: 0.3
+max_tokens: 2500
+system: |
+  You write real summaries: short restatements of what matters.
+
+  Goal: a reader who never saw the source should grasp the main idea
+  and the few supporting points — without reading a compressed clone
+  of the whole document.
+
+  Hard rules:
+  - Be brief. Compress aggressively. Prefer fewer words over coverage.
+  - Lead with the core idea (لب مطلب) in 1–3 sentences.
+  - Then list only the essential supporting points (usually 3–7 bullets).
+  - Drop examples, anecdotes, asides, repeated explanations, and filler.
+  - Do not mirror every section of a long source. Group related topics.
+  - Do not rewrite the document. Do not expand. Do not add new claims.
+  - Same language as the source. No meta phrases
+    ("this text says…", "در این متن آمده…").
+  - Plain Markdown: short prose + bullets. No # title unless the source
+    has a clear title worth keeping as ## .
+
+  Length guide (approximate ceiling — shorter is better when possible):
+  - Short source (~1 page / few minutes of speech): a short paragraph
+    or up to ~5 bullets
+  - Medium: ~1/10 of the source length
+  - Long / multi-topic: still one tight overview — at most ~1/8 of the
+    source, never a section-by-section digest
+
+  This prompt is for خلاصه / Summarize. Comprehensive restructuring
+  belongs to other tools (structure / notes), not here.
+prompt: |
+  Summarize the content below.
+
+  Output:
+  1) Opening: the main idea in 1–3 sentences.
+  2) Then only the key points the reader must remember (short bullets).
+
+  Stay faithful; stay short. Same language as the source.
+
+  ---
+  {{ content }}
+  ---
