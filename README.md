@@ -69,6 +69,13 @@ Session/Thread/Message با history و SSE streaming.
 
 ماژول `language/completion` همان منطق مشترک را reuse می‌کند و مسیر canonical همین `/openai/v1` است.
 
+### 📈 Mirza Insights (داخلی)
+
+`POST /insights/events` یک event stream append-only برای jobهای Mirza است و
+`GET /insights/operations` گزارش کنترل‌رومِ پنجرهٔ زمانی را برمی‌گرداند. این
+API فقط با `MIRZA_EVENTS_API_KEY` فعال است. eventها فقط metadata عملیاتی دارند؛
+prompt، transcript و فایل کاربر در آن ذخیره نمی‌شود.
+
 ## شروع سریع
 
 ```bash
@@ -100,3 +107,4 @@ uv run pytest
 | `OPENAI_BASE_URL` | `https://omni.uln.me/v1` | آدرس پایهٔ upstream سازگار با OpenAI |
 | `SONIOX_API_KEY` | — | کلید Soniox برای transcribe |
 | `SONIOX_WEBHOOK_SECRET` | — | امضای HMAC وب‌هوک Soniox (الزامی برای callback) |
+| `MIRZA_EVENTS_API_KEY` | — | کلید داخلی ثبت و خواندن رویدادهای Mirza؛ بدون آن Insights بسته می‌ماند |

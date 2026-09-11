@@ -10,6 +10,7 @@ from apps.artifacts.routes import router as artifacts_router
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
 from apps.imagination.routes import router as imagination_router
+from apps.insights.routes import router as insights_router
 from apps.language.chat.routes import router as chat_router
 from apps.language.promptic.routes import router as promptic_router
 from apps.language.prompts.routes import router as prompts_router
@@ -59,6 +60,7 @@ for router in [
     chat_router,
     convert_router,
     imagination_router,
+    insights_router,
     openai_router,
     ocr_router,
     texttospeech_router,

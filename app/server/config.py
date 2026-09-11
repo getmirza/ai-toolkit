@@ -35,6 +35,10 @@ class Settings(config.Settings):
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")
     media_base_url: str | None = os.getenv("MEDIA_BASE_URL")
+    # Shared secret for internal event producers (mirza-bot and support-bot).
+    # Leave unset to keep the Insights API closed rather than accepting events
+    # anonymously in a partially configured deployment.
+    mirza_events_api_key: str | None = os.getenv("MIRZA_EVENTS_API_KEY")
 
     youtube_transcript_api_key: str | None = os.getenv("YOUTUBE_TRANSCRIPT_API_KEY")
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
