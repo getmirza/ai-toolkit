@@ -74,7 +74,9 @@ Session/Thread/Message با history و SSE streaming.
 `POST /insights/events` یک event stream append-only برای jobهای Mirza است و
 `GET /insights/operations` گزارش کنترل‌رومِ پنجرهٔ زمانی را برمی‌گرداند. این
 API فقط با `MIRZA_EVENTS_API_KEY` فعال است. eventها فقط metadata عملیاتی دارند؛
-prompt، transcript و فایل کاربر در آن ذخیره نمی‌شود.
+prompt، transcript و فایل کاربر در آن ذخیره نمی‌شود. برای control room داخلی،
+snapshot شمارهٔ تلفنِ verified، Telegram ID (اگر کانال Telegram باشد) و نام
+workspace هم ثبت می‌شود؛ این API داخلی است و نباید public شود.
 
 ## شروع سریع
 

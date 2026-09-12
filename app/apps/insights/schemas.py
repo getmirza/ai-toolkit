@@ -33,6 +33,11 @@ class InsightEventCreate(BaseModel):
     user_id: str
     tenant_id: str
     workspace_id: str | None = None
+    # Readable identity snapshot for the internal control room. Canonical ids
+    # remain for joins and authorization; these fields make operations usable.
+    phone_number: str | None = None
+    telegram_user_id: str | None = None
+    workspace_name: str | None = None
     job_id: str | None = None
     source_type: str | None = None
     channel: str | None = None
