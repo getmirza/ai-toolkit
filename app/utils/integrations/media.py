@@ -38,7 +38,7 @@ async def get_media_client() -> AsyncGenerator[httpx.AsyncClient]:
         Configured httpx.AsyncClient for media API calls.
     """
     async with httpx.AsyncClient(
-        base_url=Settings.media_base_url or "https://media.uln.me/api/media/v1/",
+        base_url=Settings.media_base_url or "https://getmirza.ir/api/media/v1/",
         headers={"x-api-key": Settings.media_api_key or ""},
     ) as client:
         yield client
@@ -51,7 +51,7 @@ def media_storage_uri(file_uid: str) -> str:
 
 def media_https_url(file_uid: str, filename: str | None = None) -> str:
     """Build a Media-service HTTPS URL (never raw S3/RFS)."""
-    base = (Settings.media_base_url or "https://media.uln.me/api/media/v1/").rstrip(
+    base = (Settings.media_base_url or "https://getmirza.ir/api/media/v1/").rstrip(
         "/"
     )
     if filename:
@@ -124,6 +124,8 @@ async def upload_file(
     *,
     user_id: str,
     workspace_id: str | None = None,
+    filename: str | None = None,
+    content_type: str | None = None,
 ) -> str:
     """
     Upload a private, owned file and return its Media HTTPS URL.
@@ -132,12 +134,20 @@ async def upload_file(
         file: BytesIO object containing file data.
         user_id: USSO owner identifier attributed by Media service.
         workspace_id: Optional owning Workspace identifier.
+        filename: Optional client filename sent to Media.
+        content_type: Optional MIME type sent to Media.
 
     Returns:
         A Media-service URL suitable for embedding in Markdown / clients.
         Does not expose raw S3/RFS Location headers.
     """
-    file_id = await _upload_raw(file, user_id=user_id, workspace_id=workspace_id)
+    file_id = await _upload_raw(
+        file,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        filename=filename,
+        content_type=content_type,
+    )
     return media_https_url(file_id)
 
 

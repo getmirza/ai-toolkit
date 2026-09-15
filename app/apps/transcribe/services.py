@@ -6,6 +6,7 @@ import math
 import mimetypes
 import tempfile
 from collections.abc import Sequence
+from io import BytesIO
 from pathlib import Path
 
 from beanie.exceptions import CollectionWasNotInitialized
@@ -25,11 +26,14 @@ from utils import conditions, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
+from utils.integrations.media import upload_file
 
 from . import chunker_ffmpeg as chunker
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
+from .x_media import XMediaDownloadError, download_x_audio
+from .x_url import is_social_video_url
 
 CHUNK_STORAGE_ROOT = Path(Settings.storage_path) / "transcribe-chunks"
 _soniox_client: SonioxClient | None = None
@@ -102,6 +106,21 @@ def _task_provider(task: TranscribeTask) -> str:
     return provider if isinstance(provider, str) else "soniox"
 
 
+async def _prepare_x_video(task: TranscribeTask) -> None:
+    """Resolve an X URL and replace it with an owned Media URL."""
+    audio = await download_x_audio(
+        task.file_url,
+        cobalt_url=Settings.cobalt_api_url,
+    )
+    task.file_url = await upload_file(
+        BytesIO(audio.content),
+        user_id=task.user_id,
+        workspace_id=task.workspace_id,
+        filename=audio.filename,
+        content_type="audio/mpeg",
+    )
+
+
 async def process_transcribe(
     task: TranscribeTask,
     *,
@@ -115,15 +134,20 @@ async def process_transcribe(
     Chunk audio and submit to transcription service.
     """
     logging.info("Starting processing for task %s", task.uid)
+    is_social_video = isinstance(task.file_url, str) and is_social_video_url(
+        task.file_url
+    )
     provider = _task_provider(task)
     if provider != "soniox":
         return await save_error(
             task,
             f"Unsupported transcribe provider: {provider}",
         )
-
+    estimated_minutes = task.audio_duration / 60
+    if is_social_video and estimated_minutes <= 0:
+        estimated_minutes = 1
     estimated_cost = finance.estimate_transcribe_cost(
-        minutes=task.audio_duration / 60,
+        minutes=estimated_minutes,
         provider=provider,
     )
     quota = await finance.check_quota(
@@ -134,6 +158,21 @@ async def process_transcribe(
     )
     if quota < estimated_cost:
         return await save_error(task, "insufficient_quota")
+    if is_social_video:
+        try:
+            await _prepare_x_video(task)
+        except XMediaDownloadError as exc:
+            if exc.plan is not None:
+                task.provider_meta = {
+                    "recovery": {
+                        "status": "exhausted",
+                        "plan": {
+                            "providers": list(exc.plan.providers),
+                            "reason": exc.plan.reason,
+                        },
+                    }
+                }
+            return await save_error(task, f"x_video_unavailable:{exc}")
 
     if Settings.transcribe_enable_chunking:
         logging.info("Chunked transcription enabled for task %s", task.uid)

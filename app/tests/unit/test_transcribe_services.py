@@ -12,6 +12,7 @@ from apps.transcribe.schemas import (
 )
 from apps.transcribe.services import (
     _combine_chunk_texts,
+    _prepare_x_video,
     save_error,
     save_result,
 )
@@ -67,6 +68,51 @@ class TestTranscribeAudioDuration:
         task = _transcribe_task()
 
         assert task.audio_duration == pytest.approx(0.0)
+
+
+@pytest.mark.unit
+class TestXVideoPreparation:
+    async def test_resolves_x_url_before_soniox(self) -> None:
+        from apps.transcribe.x_media import XAudio
+
+        task = _transcribe_task(
+            file_url="https://x.com/example/status/123456789",
+            user_id="user-1",
+            workspace_id="workspace-1",
+        )
+        audio = XAudio(content=b"ID3 audio", filename="x_video.mp3")
+
+        with (
+            patch(
+                "apps.transcribe.services.download_x_audio",
+                new=AsyncMock(return_value=audio),
+            ),
+            patch(
+                "apps.transcribe.services.upload_file",
+                new=AsyncMock(return_value="https://media.test/f/audio-1"),
+            ) as upload,
+        ):
+            await _prepare_x_video(task)
+
+        assert task.file_url == "https://media.test/f/audio-1"
+        upload.assert_awaited_once()
+
+
+@pytest.mark.unit
+class TestRecoveryPlan:
+    def test_agent_plan_is_limited_to_known_providers(self) -> None:
+        from apps.transcribe.recovery import _parse_plan
+
+        plan = _parse_plan({
+            "choices": [{
+                "message": {
+                    "content": '{"providers":["unknown","yt-dlp"],"reason":"retry"}'
+                }
+            }]
+        })
+
+        assert plan.providers == ("yt-dlp",)
+        assert plan.reason == "retry"
 
 
 @pytest.mark.unit

@@ -241,7 +241,7 @@ async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
         Configured httpx.AsyncClient for uFaaS API calls.
     """
     async with httpx.AsyncClient(
-        base_url=Settings.finance_base_url or "https://saas.uln.me/api/saas/v1/",
+        base_url=Settings.finance_base_url or "https://getmirza.ir/api/saas/v1/",
         headers={"x-api-key": Settings.finance_api_key or ""},
     ) as client:
         yield client

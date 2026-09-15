@@ -33,12 +33,11 @@ from . import config
 _settings = config.get_settings()
 app = app_factory.create_app(
     settings=_settings,
-    # Custom CORS so https://*.uln.me works via regex (panel, portal, …).
     origins=[],
     init_functions=[resume_stuck_ocr_tasks],
 )
 
-_cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://.*\.uln\.me").strip() or None
+_cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = _settings.cors_origins or ["http://localhost:8000"]
 app.add_middleware(
     CORSMiddleware,

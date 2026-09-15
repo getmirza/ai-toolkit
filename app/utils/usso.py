@@ -21,7 +21,7 @@ def get_usso(raise_exception: bool = False) -> USSOAuthentication:
         A callable USSOAuthentication instance usable as FastAPI
         ``Depends``.
     """
-    usso_base_url = os.getenv("USSO_BASE_URL") or "https://usso.uln.me"
+    usso_base_url = os.getenv("USSO_BASE_URL") or "https://sso.getmirza.ir"
     return USSOAuthentication(
         jwt_config=AuthConfig(
             jwks_url=f"{usso_base_url}/.well-known/jwks.json",

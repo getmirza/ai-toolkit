@@ -1,0 +1,129 @@
+"""Resolve public social-media videos to audio for transcription."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+from anyio.to_thread import run_sync
+from yt_dlp.utils import DownloadError
+
+from .recovery import RecoveryPlan, create_recovery_plan
+from .x_url import is_social_video_url
+
+logger = logging.getLogger(__name__)
+
+
+class XMediaDownloadError(RuntimeError):
+    """Raised when a public social video cannot be resolved to audio."""
+
+    def __init__(self, message: str, *, plan: RecoveryPlan | None = None) -> None:
+        """Keep the executed recovery plan available to the task boundary."""
+        super().__init__(message)
+        self.plan = plan
+
+
+@dataclass(frozen=True, slots=True)
+class XAudio:
+    """Downloaded audio and its safe filename."""
+
+    content: bytes
+    filename: str
+
+
+def _extract_media_url(payload: dict[str, object]) -> str | None:
+    status = payload.get("status")
+    if status in {"tunnel", "redirect"}:
+        value = payload.get("url")
+        return value if isinstance(value, str) and value else None
+    if status == "picker":
+        picker = payload.get("picker")
+        if isinstance(picker, list):
+            for item in picker:
+                if isinstance(item, dict) and item.get("type") in {"video", "gif"}:
+                    value = item.get("url")
+                    if isinstance(value, str) and value:
+                        return value
+    return None
+
+
+def _download_with_yt_dlp(url: str) -> bytes:
+    from yt_dlp import YoutubeDL
+
+    with TemporaryDirectory(prefix="toolkit-x-") as directory:
+        options = {
+            "format": "bestaudio/best",
+            "outtmpl": str(Path(directory) / "audio.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "128",
+                }
+            ],
+        }
+        with YoutubeDL(options) as downloader:
+            downloader.download([url])
+        return (Path(directory) / "audio.mp3").read_bytes()
+
+
+async def _download_from_cobalt(url: str, cobalt_url: str) -> XAudio:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10, read=300, write=30, pool=10),
+        follow_redirects=True,
+    ) as client:
+        response = await client.post(
+            cobalt_url.rstrip("/"),
+            headers={"Accept": "application/json"},
+            json={
+                "url": url,
+                "downloadMode": "audio",
+                "audioFormat": "mp3",
+                "disableMetadata": True,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise XMediaDownloadError("invalid_resolver_response")
+        media_url = _extract_media_url(payload)
+        if media_url is None:
+            error = payload.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            raise XMediaDownloadError(str(code or "media_not_found"))
+        media_response = await client.get(media_url)
+        media_response.raise_for_status()
+        return XAudio(content=media_response.content, filename="social_video.mp3")
+
+
+async def download_x_audio(url: str, *, cobalt_url: str) -> XAudio:
+    """Download public social audio through Cobalt or yt-dlp."""
+    if not is_social_video_url(url):
+        raise XMediaDownloadError("unsupported_url")
+
+    cobalt_error = "cobalt_disabled"
+    if cobalt_url:
+        try:
+            return await _download_from_cobalt(url, cobalt_url)
+        except (httpx.HTTPError, XMediaDownloadError) as exc:
+            cobalt_error = str(exc)
+            logger.warning("Cobalt could not resolve social video: %s", exc)
+
+    plan = await create_recovery_plan(url, cobalt_error)
+    logger.info("Social media recovery plan created: providers=%s", plan.providers)
+    for provider in plan.providers:
+        if provider != "yt-dlp":
+            continue
+        try:
+            content = await run_sync(_download_with_yt_dlp, url)
+        except (DownloadError, OSError, RuntimeError) as exc:
+            logger.warning("yt-dlp recovery provider failed: %s", exc)
+            continue
+        return XAudio(content=content, filename="social_video.mp3")
+    raise XMediaDownloadError("recovery_exhausted", plan=plan)

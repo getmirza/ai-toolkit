@@ -11,12 +11,17 @@ Transcribe converts audio/video input to text.
 - Chunk long audio with ffmpeg when enabled.
 - Process provider webhooks.
 - Store transcript, provider metadata, and per-minute finance usage.
+- Resolve public X/Twitter status URLs through the internal Cobalt instance,
+  upload the audio to Media, and continue through this same task lifecycle.
+- Resolve public Instagram Reel/Post URLs through the same social-media path.
+- Use a constrained recovery agent to select registered fallback providers when
+  media acquisition fails; store exhausted plans in task metadata.
 
 ## Notes
 
 Video handling belongs inside this app: video inputs should be normalized to audio
-before sending to a transcription provider. Generic download helpers live under
-`utils/downloaders` for future sources like Google Drive.
+before sending to a transcription provider. Public X URLs follow the same rule;
+the bot submits the URL to Toolkit and never calls Cobalt or Media directly.
 
 ## API
 

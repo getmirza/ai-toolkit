@@ -14,7 +14,7 @@ from utils.integrations.media import MEDIA_URI_PREFIX, media_storage_uri
 _MEDIA_PATH_UID_RE = re.compile(r"/f/([A-Za-z0-9_-]+)")
 
 # Known production Media host; always allowed alongside Settings.media_base_url.
-_DEFAULT_MEDIA_HOST = "media.uln.me"
+_DEFAULT_MEDIA_HOST = "getmirza.ir"
 
 
 def _allowed_media_hosts() -> frozenset[str]:
