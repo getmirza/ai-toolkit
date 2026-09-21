@@ -182,6 +182,24 @@ class TestYamlSchemaToJsonSchema:
 class TestPromptEngine:
     """Tests for PromptEngine class."""
 
+    def test_summarize_prompt_renders_source_content(self) -> None:
+        prompt_file = (
+            Path(__file__).parents[2]
+            / "apps"
+            / "language"
+            / "promptic"
+            / "prompts"
+            / "summarize.yaml"
+        )
+        engine = PromptEngine(base_dir=prompt_file.parent)
+
+        system, user, _ = engine.generate(
+            prompt_file,
+            {"content": "SOURCE_SENTINEL_123", "language": "auto"},
+        )
+
+        assert "SOURCE_SENTINEL_123" in system or "SOURCE_SENTINEL_123" in user
+
     def test_generates_system_and_user_prompts(self, tmp_path: Path) -> None:
         """PromptEngine.generate should return system and user prompts."""
         prompt_file = tmp_path / "test_prompt.yaml"
