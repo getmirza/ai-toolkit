@@ -296,6 +296,9 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
         "quality",
     ]
     assert body["data"][0]["transports"] == ["rest", "websocket"]
+    assert body["data"][0]["websocket_path"] == "/openai/v1/ws"
+    assert body["data"][0]["websocket_protocols"] == ["request.create"]
+    assert body["data"][0]["websocket_modes"] == ["request_response"]
     assert body["has_more"] is False
 
 

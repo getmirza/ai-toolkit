@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from apps.openai_compat import routes
 from apps.openai_compat import websocket as websocket_api
@@ -173,6 +174,38 @@ def test_openai_compat_websocket_route_authenticates_and_handles_requests():
         "type": "response.completed",
         "response": {"created": 1, "data": [{"b64_json": "aW1hZ2U="}]},
     }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_websocket_sends_one_completion_event_per_request():
+    envelope = {
+        "type": "request.create",
+        "path": "/images/generations",
+        "body": {"model": "openai/gpt-image-2", "prompt": "small icon"},
+    }
+    socket = AsyncMock()
+    socket.client_state = WebSocketState.CONNECTED
+    socket.receive_json = AsyncMock(
+        side_effect=[envelope, WebSocketDisconnect(code=1000)]
+    )
+    response = JSONResponse({"created": 1, "data": []})
+    with (
+        patch.object(
+            websocket_api, "authenticate_websocket", return_value=SimpleNamespace()
+        ),
+        patch.object(websocket_api, "require_user_id", return_value="u1"),
+        patch.object(
+            websocket_api.images_api,
+            "create_generation",
+            AsyncMock(return_value=response),
+        ),
+    ):
+        await websocket_api.handle_openai_compat_websocket(socket)
+
+    assert [call.args[0]["type"] for call in socket.send_json.await_args_list] == [
+        "response.completed"
+    ]
 
 
 @pytest.mark.unit

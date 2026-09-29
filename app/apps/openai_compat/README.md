@@ -7,8 +7,10 @@ that providers expose are cached for 15 minutes. A temporary catalog outage
 uses the last successful result for that provider.
 
 The model list includes `name`, `owned_by`, `capabilities`, input/output
-modalities, request fields, supported REST paths, WebSocket transports, and
-WebSocket protocol names. When the upstream catalog provides them, each model
+modalities, request fields, supported REST paths, `websocket_path`, the
+WebSocket request/response mode, and protocol names. Every listed media model
+supports both its listed REST endpoint and `/openai/v1/ws` with the same
+namespaced model ID. When the upstream catalog provides them, each model
 also includes its description, price, supported parameters, defaults, voices,
 languages, limits, and streaming support. Filter with `capability`, `provider`,
 `transport`, or `search`; `limit` and `after` provide cursor pagination. For
@@ -55,10 +57,12 @@ their OpenAI response in `response.completed`; speech returns audio chunks in
 use the OpenAI `{ "type": "error", "error": ... }` shape. Authenticate the
 WebSocket handshake with a Bearer token or `x-api-key`.
 
-For WebSocket transcription, `/openai/v1/realtime?model=<model-id>` implements
-the OpenAI Realtime transcription event protocol. It buffers audio until
+`/openai/v1/realtime?model=<model-id>` implements the OpenAI Realtime
+transcription event protocol. It buffers audio until
 `input_audio_buffer.commit`, then calls the selected model's transcription
-adapter and returns transcript events. Send `session.update` with
+adapter and returns transcript events. This endpoint currently provides
+request/response transcription over a persistent WebSocket; it does not expose
+upstream partial recognition while audio arrives. Send `session.update` with
 `session.type: "transcription"` and a catalog model ID, append base64 audio
 using `input_audio_buffer.append`, then send `input_audio_buffer.commit`. PCM16
 is the default input (`audio/pcm`, 24 kHz, mono); WAV, MP3, OGG, FLAC, WebM, and

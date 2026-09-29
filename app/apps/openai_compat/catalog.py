@@ -101,10 +101,12 @@ def _model(
     }.get(capability, [])
     transports = ["rest"]
     websocket_protocols: list[str] = []
+    websocket_modes: list[str] = []
     request_fields = list(_REQUEST_FIELDS.get(capability, []))
     if capability in {"transcription", "speech", "image"}:
         transports.append("websocket")
         websocket_protocols.append("request.create")
+        websocket_modes.append("request_response")
     if editable:
         endpoints.append("/openai/v1/images/edits")
         request_fields = [*request_fields, "image", "mask"]
@@ -121,6 +123,9 @@ def _model(
         "endpoints": endpoints,
         "transports": transports,
         "websocket_protocols": websocket_protocols,
+        "websocket_modes": websocket_modes,
+        "websocket_path": "/openai/v1/ws" if websocket_modes else None,
+        "realtime_protocols": [],
     }
 
 
@@ -177,6 +182,9 @@ def _chat_model(model_id: str) -> Model:
         "endpoints": ["/openai/v1/chat/completions"],
         "transports": ["rest"],
         "websocket_protocols": [],
+        "websocket_modes": [],
+        "websocket_path": None,
+        "realtime_protocols": [],
     }
 
 
