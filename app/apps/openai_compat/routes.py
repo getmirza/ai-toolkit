@@ -17,6 +17,11 @@ from . import audio as audio_api
 from . import catalog as catalog_api
 from . import images as images_api
 from . import services
+from .websocket import (
+    _MAX_FILE_BYTES,
+    handle_openai_compat_websocket,
+    handle_openai_realtime_websocket,
+)
 
 
 def _optional_str(value: object) -> str | None:
@@ -26,6 +31,40 @@ def _optional_str(value: object) -> str | None:
 
 router = APIRouter(prefix="/openai/v1", tags=["OpenAI Compatible"])
 auth = get_usso(raise_exception=True)
+
+router.add_api_websocket_route("/ws", handle_openai_compat_websocket)
+router.add_api_websocket_route("/realtime", handle_openai_realtime_websocket)
+
+
+@router.get("/capabilities")
+async def _compat_capabilities(user: UserData = Depends(auth)) -> dict[str, object]:
+    return {
+        "object": "openai_compat_capabilities",
+        "models": "/openai/v1/models",
+        "rest": [
+            "POST /openai/v1/audio/transcriptions",
+            "POST /openai/v1/audio/speech",
+            "POST /openai/v1/images/generations",
+            "POST /openai/v1/images/edits",
+        ],
+        "websocket": {
+            "path": "/openai/v1/ws",
+            "realtime_transcription_path": "/openai/v1/realtime?model=<model-id>",
+            "request_type": "request.create",
+            "request_fields": ["path", "body"],
+            "response_types": [
+                "response.completed",
+                "response.created",
+                "response.output_audio.delta",
+                "response.output_audio.done",
+                "response.done",
+                "error",
+            ],
+            "file_encoding": "base64",
+            "max_file_bytes": _MAX_FILE_BYTES,
+        },
+    }
+
 
 AVAILABLE_MODELS = [
     {

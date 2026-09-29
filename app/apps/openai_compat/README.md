@@ -15,6 +15,43 @@ The media endpoints dispatch by the ID prefix:
 | `POST /openai/v1/images/generations` | OpenAI, OpenRouter, Gemini, xAI, Replicate, fal |
 | `POST /openai/v1/images/edits` | Models advertised with the `image_edit` capability |
 
+`GET /openai/v1/capabilities` lists all paths. REST uses the OpenAI request
+schemas in the table above. TTS and image generation do not have an OpenAI
+WebSocket protocol, so `/openai/v1/ws` provides a WebSocket transport for the
+same REST request bodies and namespaced model IDs. Its URL is
+`wss://<host>/api/ai/v1/openai/v1/ws`. Send one JSON message per request:
+
+```json
+{
+  "type": "request.create",
+  "path": "/audio/speech",
+  "body": {
+    "model": "openai/tts-1",
+    "input": "Hello",
+    "voice": "alloy",
+    "response_format": "mp3"
+  }
+}
+```
+
+For transcriptions, `body.file` is `{ "filename": "clip.wav", "data": "<base64>" }`.
+For image edits, `body.image` and optional `body.mask` use the same file object.
+Each WebSocket file is limited to 10 MiB. Transcription and image requests return
+their OpenAI response in `response.completed`; speech returns audio chunks in
+`response.output_audio.delta` events and finishes with `response.done`. Errors
+use the OpenAI `{ "type": "error", "error": ... }` shape. Authenticate the
+WebSocket handshake with a Bearer token or `x-api-key`.
+
+For streaming transcription, `/openai/v1/realtime?model=<model-id>` implements
+the OpenAI Realtime transcription event protocol. Send `session.update` with
+`session.type: "transcription"` and a catalog model ID, append base64 audio
+using `input_audio_buffer.append`, then send `input_audio_buffer.commit`. PCM16
+is the default input (`audio/pcm`, 24 kHz, mono); WAV, MP3, OGG, FLAC, WebM, and
+AAC can be selected with `session.audio.input.format.type`. The selected model
+routes to the same provider adapter as REST. This endpoint accepts complete
+audio buffers and returns transcript delta/completed events after commit; it
+does not stream partial recognition while audio is arriving.
+
 OpenAI-compatible proxy credentials remain separate from direct OpenAI
 credentials. Use `OPENAI_API_KEY` with `OPENAI_BASE_URL` for the proxy and
 `OPENAI_DIRECT_API_KEY` for OpenAI's API. Other credentials use their provider
