@@ -6,6 +6,15 @@ one of `transcription`, `speech`, `image`, or `image_edit`. Model catalogs
 that providers expose are cached for 15 minutes. A temporary catalog outage
 uses the last successful result for that provider.
 
+The model list includes `name`, `owned_by`, `capabilities`, input/output
+modalities, supported REST paths, WebSocket transports, and WebSocket protocol
+names. Filter it with `capability`, `provider`, or `search`; `limit` and `after`
+provide cursor pagination. For example:
+
+```text
+GET /openai/v1/models?capability=image&provider=openrouter&search=flux&limit=50
+```
+
 The media endpoints dispatch by the ID prefix:
 
 | Endpoint | Providers |

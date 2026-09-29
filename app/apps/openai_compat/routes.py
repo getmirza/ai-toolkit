@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 from usso import UserData
 
@@ -91,9 +91,39 @@ if MODELS_CONFIG_RAW:
 
 
 @router.get("/models")
-async def list_models(user: UserData = Depends(auth)) -> dict[str, object]:
-    """Return credential-backed provider models in OpenAI format."""
-    return await catalog_api.list_models()
+async def list_models(
+    capability: str | None = Query(default=None, max_length=40),
+    provider: str | None = Query(default=None, max_length=80),
+    search: str | None = Query(default=None, max_length=200),
+    after: str | None = Query(default=None, max_length=300),
+    limit: int = Query(default=100, ge=1, le=1000),
+    user: UserData = Depends(auth),
+) -> dict[str, object]:
+    """List configured models with capability, provider, and cursor filters."""
+    supported_capabilities = {"chat", "transcription", "speech", "image", "image_edit"}
+    if capability is not None and capability not in supported_capabilities:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "Unsupported capability. Choose one of: "
+            f"{', '.join(sorted(supported_capabilities))}",
+        )
+    if provider is not None and (not provider.strip() or "/" in provider):
+        raise services.openai_error(
+            400, "invalid_request_error", "provider must be a provider ID"
+        )
+    response = await catalog_api.list_models()
+    rows = response.get("data", [])
+    if not isinstance(rows, list):
+        rows = []
+    return catalog_api.filter_models(
+        rows,
+        capability=capability,
+        provider=provider.strip().lower() if provider is not None else None,
+        search=search.strip() if search is not None else None,
+        after=after,
+        limit=limit,
+    )
 
 
 @router.post("/chat/completions")

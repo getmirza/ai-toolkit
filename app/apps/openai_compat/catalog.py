@@ -69,6 +69,25 @@ def _model(
     capabilities = [capability]
     if editable:
         capabilities.append("image_edit")
+    modality = {
+        "transcription": ("audio", "text"),
+        "speech": ("text", "audio"),
+        "image": ("text", "image"),
+    }.get(capability, ("text", "text"))
+    endpoints = {
+        "transcription": ["/openai/v1/audio/transcriptions"],
+        "speech": ["/openai/v1/audio/speech"],
+        "image": ["/openai/v1/images/generations"],
+    }.get(capability, [])
+    transports = ["rest"]
+    websocket_protocols: list[str] = []
+    if capability in {"transcription", "speech", "image"}:
+        transports.append("websocket")
+        websocket_protocols.append("request.create")
+    if capability == "transcription":
+        websocket_protocols.append("openai_realtime_transcription")
+    if editable:
+        endpoints.append("/openai/v1/images/edits")
     return {
         "id": f"{provider}/{source_id}",
         "object": "model",
@@ -76,6 +95,27 @@ def _model(
         "owned_by": provider,
         "name": name or source_id,
         "capabilities": capabilities,
+        "input_modalities": ["text", "image"] if editable else [modality[0]],
+        "output_modalities": [modality[1]],
+        "endpoints": endpoints,
+        "transports": transports,
+        "websocket_protocols": websocket_protocols,
+    }
+
+
+def _chat_model(model_id: str) -> Model:
+    return {
+        "id": model_id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "openrouter",
+        "name": model_id,
+        "capabilities": ["chat"],
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["/openai/v1/chat/completions"],
+        "transports": ["rest"],
+        "websocket_protocols": [],
     }
 
 
@@ -333,23 +373,54 @@ async def list_models() -> dict[str, object]:
             model = _model("speechmatics", model_id, "transcription")
             models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
-        model: Model = {
-            "id": model_id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "openrouter",
-            "capabilities": ["chat"],
-        }
-        models.setdefault(model_id, model)
+        models.setdefault(model_id, _chat_model(model_id))
     default = Settings.default_model
-    models.setdefault(
-        default,
-        {
-            "id": default,
-            "object": "model",
-            "created": 0,
-            "owned_by": "openrouter",
-            "capabilities": ["chat"],
-        },
-    )
+    models.setdefault(default, _chat_model(default))
     return {"object": "list", "data": list(models.values())}
+
+
+def _has_capability(model: Model, capability: str) -> bool:
+    capabilities = model.get("capabilities")
+    return isinstance(capabilities, list) and capability in capabilities
+
+
+def filter_models(
+    models: list[Model],
+    *,
+    capability: str | None = None,
+    provider: str | None = None,
+    search: str | None = None,
+    after: str | None = None,
+    limit: int = 100,
+) -> dict[str, object]:
+    """Filter and paginate model rows using stable OpenAI-compatible IDs."""
+    rows = models
+    if capability is not None:
+        rows = [
+            row
+            for row in rows
+            if _has_capability(row, capability)
+        ]
+    if provider is not None:
+        rows = [row for row in rows if row.get("owned_by") == provider]
+    if search is not None:
+        needle = search.casefold()
+        rows = [
+            row
+            for row in rows
+            if needle
+            in " ".join(
+                str(row.get(key, "")) for key in ("id", "name", "owned_by")
+            ).casefold()
+        ]
+    if after is not None:
+        ids = [row.get("id") for row in rows]
+        rows = [] if after not in ids else rows[ids.index(after) + 1 :]
+    page = rows[:limit]
+    return {
+        "object": "list",
+        "data": page,
+        "has_more": len(rows) > len(page),
+        "first_id": page[0].get("id") if page else None,
+        "last_id": page[-1].get("id") if page else None,
+    }

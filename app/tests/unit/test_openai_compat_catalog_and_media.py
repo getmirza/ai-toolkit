@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import io
 import wave
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from apps.openai_compat import audio, catalog
+from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
 
 
@@ -74,6 +78,87 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert rows["openai/whisper-1"]["capabilities"] == ["transcription"]
     assert rows["openrouter/openai/tts-1"]["capabilities"] == ["speech"]
     assert rows["openai/gpt-5.6-luna"]["capabilities"] == ["chat"]
+    assert rows["openrouter/openai/whisper-1"]["input_modalities"] == ["audio"]
+    assert rows["openrouter/openai/whisper-1"]["output_modalities"] == ["text"]
+    assert rows["openrouter/openai/whisper-1"]["transports"] == ["rest", "websocket"]
+    assert rows["openrouter/openai/whisper-1"]["websocket_protocols"] == [
+        "request.create",
+        "openai_realtime_transcription",
+    ]
+    assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
+        "/openai/v1/chat/completions"
+    ]
+
+
+@pytest.mark.unit
+def test_filter_models_by_capability_provider_search_and_cursor():
+    models = [
+        catalog._model("openai", "whisper-1", "transcription"),
+        catalog._model("openrouter", "openai/whisper-1", "transcription"),
+        catalog._model("elevenlabs", "eleven_turbo_v2_5", "speech"),
+        catalog._model("fal", "fal-ai/flux", "image", editable=True),
+    ]
+
+    speech_page = catalog.filter_models(
+        models, capability="speech", provider="elevenlabs"
+    )
+    assert [row["id"] for row in speech_page["data"]] == [
+        "elevenlabs/eleven_turbo_v2_5"
+    ]
+    assert speech_page["has_more"] is False
+
+    image_page = catalog.filter_models(
+        models, capability="image_edit", search="flux", limit=1
+    )
+    assert [row["id"] for row in image_page["data"]] == ["fal/fal-ai/flux"]
+    assert image_page["data"][0]["input_modalities"] == ["text", "image"]
+
+    transcription_page = catalog.filter_models(
+        models, capability="transcription", limit=1
+    )
+    next_page = catalog.filter_models(
+        models,
+        capability="transcription",
+        after=transcription_page["last_id"],
+        limit=1,
+    )
+    assert transcription_page["has_more"] is True
+    assert [row["id"] for row in next_page["data"]] == [
+        "openrouter/openai/whisper-1"
+    ]
+
+
+@pytest.mark.unit
+def test_models_endpoint_filters_models_and_returns_component_metadata():
+    app = FastAPI()
+    app.include_router(openai_routes.router)
+    app.dependency_overrides[openai_routes.auth] = lambda: SimpleNamespace(
+        user_id="user-1"
+    )
+    rows = [
+        catalog._model("openrouter", "openai/tts-1", "speech"),
+        catalog._model("openrouter", "black-forest-labs/flux", "image"),
+    ]
+    with (
+        patch.object(
+            openai_routes.catalog_api,
+            "list_models",
+            AsyncMock(return_value={"object": "list", "data": rows}),
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.get(
+            "/openai/v1/models?capability=image&provider=openrouter&search=flux"
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [row["id"] for row in body["data"]] == [
+        "openrouter/black-forest-labs/flux"
+    ]
+    assert body["data"][0]["endpoints"] == ["/openai/v1/images/generations"]
+    assert body["data"][0]["transports"] == ["rest", "websocket"]
+    assert body["has_more"] is False
 
 
 @pytest.mark.unit
