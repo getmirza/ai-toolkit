@@ -84,8 +84,6 @@ def _model(
     if capability in {"transcription", "speech", "image"}:
         transports.append("websocket")
         websocket_protocols.append("request.create")
-    if capability == "transcription":
-        websocket_protocols.append("openai_realtime_transcription")
     if editable:
         endpoints.append("/openai/v1/images/edits")
     return {

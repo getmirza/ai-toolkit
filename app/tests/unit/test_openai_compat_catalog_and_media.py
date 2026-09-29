@@ -83,8 +83,10 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert rows["openrouter/openai/whisper-1"]["transports"] == ["rest", "websocket"]
     assert rows["openrouter/openai/whisper-1"]["websocket_protocols"] == [
         "request.create",
-        "openai_realtime_transcription",
     ]
+    assert catalog._model("openai", "whisper-1", "transcription")[
+        "websocket_protocols"
+    ] == ["request.create"]
     assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
         "/openai/v1/chat/completions"
     ]

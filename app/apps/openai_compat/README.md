@@ -51,15 +51,16 @@ their OpenAI response in `response.completed`; speech returns audio chunks in
 use the OpenAI `{ "type": "error", "error": ... }` shape. Authenticate the
 WebSocket handshake with a Bearer token or `x-api-key`.
 
-For streaming transcription, `/openai/v1/realtime?model=<model-id>` implements
-the OpenAI Realtime transcription event protocol. Send `session.update` with
+For WebSocket transcription, `/openai/v1/realtime?model=<model-id>` implements
+the OpenAI Realtime transcription event protocol. It buffers audio until
+`input_audio_buffer.commit`, then calls the selected model's transcription
+adapter and returns transcript events. Send `session.update` with
 `session.type: "transcription"` and a catalog model ID, append base64 audio
 using `input_audio_buffer.append`, then send `input_audio_buffer.commit`. PCM16
 is the default input (`audio/pcm`, 24 kHz, mono); WAV, MP3, OGG, FLAC, WebM, and
 AAC can be selected with `session.audio.input.format.type`. The selected model
-routes to the same provider adapter as REST. This endpoint accepts complete
-audio buffers and returns transcript delta/completed events after commit; it
-does not stream partial recognition while audio is arriving.
+routes to the same provider adapter as REST. This is a WebSocket request flow;
+it does not provide upstream partial recognition while audio is arriving.
 
 OpenAI-compatible proxy credentials remain separate from direct OpenAI
 credentials. Use `OPENAI_API_KEY` with `OPENAI_BASE_URL` for the proxy and
