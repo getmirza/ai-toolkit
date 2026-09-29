@@ -330,6 +330,10 @@ async def _gemini_models() -> list[Model]:
         model_id = name.removeprefix("models/")
         for capability, markers in categories:
             if _matches(model_id, markers):
+                if capability == "image" and model_id not in _ids(
+                    Settings.gemini_image_models
+                ):
+                    continue
                 output.append(
                     _apply_source_metadata(
                         _model(

@@ -489,6 +489,40 @@ async def test_gemini_catalog_sends_api_key_in_header(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "gemini_api_key", "private-key")
+    monkeypatch.setattr(catalog.Settings, "gemini_image_models", "")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            return_value=[
+                {"name": "models/gemini-3.1-flash-image"},
+                {"name": "models/gemini-3.1-flash-tts-preview"},
+                {"name": "models/gemini-3.5-transcribe"},
+            ]
+        ),
+    )
+
+    hidden_rows = await catalog._gemini_models()
+    assert "gemini/gemini-3.1-flash-image" not in {
+        row["id"] for row in hidden_rows
+    }
+
+    monkeypatch.setattr(
+        catalog.Settings, "gemini_image_models", "gemini-3.1-flash-image"
+    )
+    rows = await catalog._gemini_models()
+
+    assert {row["id"] for row in rows} == {
+        "gemini/gemini-3.1-flash-image",
+        "gemini/gemini-3.1-flash-tts-preview",
+        "gemini/gemini-3.5-transcribe",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(

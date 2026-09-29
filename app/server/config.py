@@ -53,6 +53,7 @@ class Settings(config.Settings):
     gemini_api_key: str | None = os.getenv("GEMINI_API_KEY") or os.getenv(
         "GEMINI_PROJECT_KEY"
     )
+    gemini_image_models: str = os.getenv("GEMINI_IMAGE_MODELS", "")
     elevenlabs_api_key: str | None = os.getenv("ELEVENLABS_API_KEY")
     speechmatics_api_key: str | None = os.getenv("SPEECHMATICS_API_KEY")
     speechmatics_base_url: str = os.getenv(

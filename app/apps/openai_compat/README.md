@@ -75,7 +75,9 @@ credentials. Use `OPENAI_API_KEY` with `OPENAI_BASE_URL` for the proxy and
 `OPENAI_DIRECT_API_KEY` for OpenAI's API. Other credentials use their provider
 names in `sample.env`. Replicate and fal image models also require explicit
 IDs in `OPENAI_COMPAT_REPLICATE_IMAGE_MODELS` and
-`OPENAI_COMPAT_FAL_IMAGE_MODELS`.
+`OPENAI_COMPAT_FAL_IMAGE_MODELS`. Direct Gemini image IDs are opt-in through
+`GEMINI_IMAGE_MODELS`; add only IDs for which the Google project has image
+generation quota. OpenRouter's Google image models remain listed independently.
 
 Quota estimates use the existing finance configuration. Transcription pricing
 can be set by provider and model under `transcribe.providers`; TTS pricing can
