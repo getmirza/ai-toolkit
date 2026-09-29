@@ -51,15 +51,23 @@ async def _response_bytes(response: httpx.Response) -> bytes:
     return response.content
 
 
+# Media storage is eventually consistent after an upload: GET can 404 while
+# the object propagates. Production evidence (2026-09-29) showed an object
+# still 404ing ~8s after upload, past the previous 1+2+4 = 7s window, so the
+# schedule now spans ~91s: nine retries, sleeps 1..16 then capped at 15s.
+_404_RETRY_ATTEMPTS = 9
+_404_RETRY_MAX_SLEEP_SECONDS = 15.0
+
+
 async def _fetch_with_404_retries(
     fetch: Callable[[str], Awaitable[httpx.Response]],
     target: str,
 ) -> httpx.Response:
     response = await fetch(target)
-    for attempt in range(3):
+    for attempt in range(_404_RETRY_ATTEMPTS):
         if response.status_code != 404:
             break
-        await asyncio.sleep(2**attempt)
+        await asyncio.sleep(min(2**attempt, _404_RETRY_MAX_SLEEP_SECONDS))
         response = await fetch(target)
     return response
 
