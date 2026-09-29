@@ -35,7 +35,7 @@ async def create_generation(
     if not prompt or not isinstance(prompt, str):
         raise openai_error(400, "invalid_request_error", "prompt is required")
 
-    model = body.get("model", "openai/gpt-5-image-mini")
+    model = body.get("model", "openai/gpt-image-2")
     if not isinstance(model, str) or "/" not in model:
         raise openai_error(
             400, "invalid_request_error", "model must use provider/model-id"
@@ -48,7 +48,9 @@ async def create_generation(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = body.get("size", "1024x1024")
-    quality = body.get("quality", "standard")
+    quality = body.get("quality") or (
+        "low" if source_model.startswith("gpt-image-") else "standard"
+    )
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)

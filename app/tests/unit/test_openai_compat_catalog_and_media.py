@@ -119,6 +119,32 @@ async def test_groq_catalog_exposes_benchmark_transcription_models(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            return_value=[
+                {"id": "whisper-1"},
+                {"id": "gpt-realtime-whisper"},
+                {"id": "gpt-live-transcribe"},
+                {"id": "gpt-image-2"},
+                {"id": "chatgpt-image-latest"},
+            ]
+        ),
+    )
+
+    rows = await catalog._openai_models()
+
+    assert [(row["id"], row["capabilities"]) for row in rows] == [
+        ("openai/whisper-1", ["transcription"]),
+        ("openai/gpt-image-2", ["image", "image_edit"]),
+    ]
+
+
+@pytest.mark.unit
 def test_transcription_cost_uses_model_override(monkeypatch):
     monkeypatch.setattr(
         finance,

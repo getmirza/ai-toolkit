@@ -28,7 +28,7 @@ async def test_generation_uses_unified_image_api() -> None:
             AsyncMock(
                 return_value={
                     "data": [
-                        {"id": "openai/gpt-5-image-mini", "capabilities": ["image"]}
+                        {"id": "openai/gpt-image-2", "capabilities": ["image"]}
                     ]
                 }
             ),
@@ -41,11 +41,11 @@ async def test_generation_uses_unified_image_api() -> None:
     client.post.assert_awaited_once_with(
         "https://api.openai.com/v1/images/generations",
         json={
-            "model": "gpt-5-image-mini",
+            "model": "gpt-image-2",
             "prompt": "cat",
             "n": 2,
             "size": "1024x1024",
-            "quality": "standard",
+            "quality": "low",
         },
         headers={"Authorization": "Bearer key"},
     )

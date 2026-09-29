@@ -152,18 +152,19 @@ async def _openai_models() -> list[Model]:
     categories = (
         ("transcription", ("transcribe", "whisper")),
         ("speech", ("tts", "text-to-speech")),
-        ("image", ("image", "dall-e")),
     )
     for row in rows:
         model_id = row.get("id")
         if not isinstance(model_id, str):
             continue
+        if _matches(model_id, ("realtime", "live")):
+            continue
         for capability, markers in categories:
             if _matches(model_id, markers):
-                editable = capability == "image" and (
-                    model_id == "dall-e-2" or model_id.startswith("gpt-image-")
-                )
-                output.append(_model("openai", model_id, capability, editable=editable))
+                output.append(_model("openai", model_id, capability))
+        if model_id.startswith(("gpt-image-", "dall-e")):
+            editable = model_id == "dall-e-2" or model_id.startswith("gpt-image-")
+            output.append(_model("openai", model_id, "image", editable=editable))
     return output
 
 
