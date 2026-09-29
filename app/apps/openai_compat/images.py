@@ -306,7 +306,7 @@ async def _generate_gemini_image(
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            params={"key": Settings.gemini_api_key},
+            headers={"x-goog-api-key": Settings.gemini_api_key or ""},
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": _gemini_image_config(model, options.size),
@@ -487,7 +487,7 @@ async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": Settings.gemini_api_key},
+                headers={"x-goog-api-key": Settings.gemini_api_key or ""},
                 json={
                     "contents": [
                         {

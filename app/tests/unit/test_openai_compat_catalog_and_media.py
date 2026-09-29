@@ -407,6 +407,21 @@ async def test_groq_catalog_exposes_benchmark_transcription_models(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_gemini_catalog_sends_api_key_in_header(monkeypatch):
+    get_rows = AsyncMock(return_value=[])
+    monkeypatch.setattr(catalog.Settings, "gemini_api_key", "private-key")
+    monkeypatch.setattr(catalog, "_get_rows", get_rows)
+
+    await catalog._gemini_models()
+
+    assert get_rows.await_args.kwargs["headers"] == {
+        "x-goog-api-key": "private-key"
+    }
+    assert "params" not in get_rows.await_args.kwargs
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(

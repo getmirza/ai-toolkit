@@ -306,8 +306,7 @@ async def _gemini_models() -> list[Model]:
     rows = await _get_rows(
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/models",
-        headers={},
-        params={"key": Settings.gemini_api_key},
+        headers={"x-goog-api-key": Settings.gemini_api_key},
         row_key="models",
     )
     output: list[Model] = []

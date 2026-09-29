@@ -402,7 +402,7 @@ async def _request_gemini_speech(
 ) -> bytes:
     response = await client.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": Settings.gemini_api_key},
+        headers={"x-goog-api-key": Settings.gemini_api_key or ""},
         json={
             "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {
@@ -756,7 +756,7 @@ async def _transcribe_gemini(
     encoded = base64.b64encode(content).decode("ascii")
     response = await client.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": Settings.gemini_api_key},
+        headers={"x-goog-api-key": Settings.gemini_api_key or ""},
         json={
             "contents": [
                 {
