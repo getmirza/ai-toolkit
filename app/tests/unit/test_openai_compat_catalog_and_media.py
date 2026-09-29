@@ -272,6 +272,31 @@ async def test_groq_transcription_uses_selected_benchmark_model():
 
 
 @pytest.mark.unit
+def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
+    monkeypatch.setattr(
+        audio.Settings,
+        "default_tts_model",
+        "google/gemini-3.1-flash-tts-preview",
+    )
+    models = {
+        "data": [
+            {
+                "id": "openrouter/bytedance-seed/seed-audio-1-0",
+                "capabilities": ["speech"],
+            },
+            {
+                "id": "gemini/gemini-3.1-flash-tts-preview",
+                "capabilities": ["speech"],
+            },
+        ]
+    }
+
+    model = audio._resolve_speech_model(None, models)
+
+    assert model == "gemini/gemini-3.1-flash-tts-preview"
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_unknown_transcription_model_is_rejected_before_quota_check():
     quota = AsyncMock()

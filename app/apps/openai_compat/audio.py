@@ -76,6 +76,10 @@ async def create_speech(
     model = _resolve_speech_model(body.get("model"), available)
     if not isinstance(model, str):
         raise openai_error(400, "invalid_request_error", "model must be a string")
+    if model.startswith("google/"):
+        gemini_model = f"gemini/{model.partition('/')[2]}"
+        if _has_capability(available, gemini_model, "speech"):
+            model = gemini_model
     provider, source_model = _provider_model(model)
     provider = _canonical_provider(provider, source_model)
     if not _has_capability(available, model, "speech"):
@@ -205,6 +209,8 @@ def _resolve_speech_model(requested: object, catalog: dict[str, object]) -> obje
     if requested:
         return requested
     default = getattr(Settings, "default_tts_model", "")
+    if default.startswith("google/"):
+        default = f"gemini/{default.partition('/')[2]}"
     if default and _has_capability(catalog, default, "speech"):
         return default
     rows = catalog.get("data", [])
