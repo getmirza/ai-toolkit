@@ -23,7 +23,7 @@ from utils.billing import finance
     [
         ("standard", "fa", {"model": "standard", "language": "fa"}),
         ("enhanced", "fa", {"model": "enhanced", "language": "fa"}),
-        ("melia-1", "fa", {"model": "melia-1"}),
+        ("melia-1", "fa", {"model": "melia-1", "language": "fa"}),
     ],
 )
 async def test_speechmatics_uses_supported_batch_model_configuration(
@@ -215,7 +215,8 @@ async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
         "speechmatics/melia-1",
     }
     melia = rows["speechmatics/melia-1"]
-    assert "language" not in melia["request_fields"]
+    assert "language" in melia["request_fields"]
+    assert melia["language_mode"] == "hint"
     assert melia["supports_streaming"] is False
 
 
