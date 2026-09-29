@@ -92,6 +92,18 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
 
 
 @pytest.mark.unit
+def test_gemini_image_size_maps_to_provider_image_configuration():
+    assert images._gemini_image_config("gemini-3.1-flash-image", "2048x1024") == {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+    }
+    assert images._gemini_image_config("gemini-2.5-flash-image", "1024x1024") == {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "imageConfig": {"aspectRatio": "1:1"},
+    }
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     monkeypatch.setattr(

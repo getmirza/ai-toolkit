@@ -52,6 +52,19 @@ def _estimate_image_cost(body: dict) -> float:
     )
 
 
+def _validated_size(value: object) -> str:
+    if isinstance(value, str):
+        try:
+            width, height = (int(part) for part in value.lower().split("x", 1))
+            if width > 0 and height > 0:
+                return value
+        except ValueError:
+            pass
+    raise openai_error(
+        400, "invalid_request_error", "size must use WIDTHxHEIGHT format"
+    )
+
+
 async def create_generation(
     body: dict, *, user_id: str, workspace_id: str | None = None
 ) -> JSONResponse:
@@ -72,7 +85,7 @@ async def create_generation(
         raise openai_error(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
-    size = body.get("size", "1024x1024")
+    size = _validated_size(body.get("size", "1024x1024"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -168,7 +181,7 @@ async def _generate_provider_image(
             response.raise_for_status()
             return response.json()
     if provider == "gemini":
-        return await _generate_gemini_image(model, prompt)
+        return await _generate_gemini_image(model, prompt, options)
     if provider == "replicate":
         prediction = await replicate_api.create_prediction(
             model,
@@ -251,14 +264,52 @@ def _provider_parameters(
     return tuple((name, body[name]) for name in names if name in body)
 
 
-async def _generate_gemini_image(model: str, prompt: str) -> dict:
+def _gemini_image_config(model: str, size: str) -> dict[str, object]:
+    try:
+        width, height = (int(value) for value in size.lower().split("x", 1))
+    except (ValueError, TypeError):
+        width, height = 1024, 1024
+    ratio = width / height if width > 0 and height > 0 else 1.0
+    aspect_ratio = (
+        "16:9"
+        if ratio >= 1.7
+        else "3:2"
+        if ratio >= 1.45
+        else "4:3"
+        if ratio >= 1.15
+        else "9:16"
+        if ratio <= 0.6
+        else "2:3"
+        if ratio <= 0.7
+        else "3:4"
+        if ratio <= 0.87
+        else "1:1"
+    )
+    image_config: dict[str, str] = {"aspectRatio": aspect_ratio}
+    if model.startswith("gemini-3"):
+        resolution = max(width, height)
+        image_config["imageSize"] = (
+            "4K"
+            if resolution > 2048
+            else "2K"
+            if resolution > 1024
+            else "512"
+            if resolution <= 512
+            else "1K"
+        )
+    return {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}
+
+
+async def _generate_gemini_image(
+    model: str, prompt: str, options: _ImageGenerationOptions
+) -> dict:
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": Settings.gemini_api_key},
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+                "generationConfig": _gemini_image_config(model, options.size),
             },
         )
         response.raise_for_status()
