@@ -168,6 +168,13 @@ def _resolve_voice(voice: object, provider: str, model: str) -> object:
         )
     if provider == "soniox":
         return "Adrian"
+    if provider == "openrouter":
+        normalized_model = model.lower()
+        if "/deepgram/flux-tts" in normalized_model:
+            return "flux-alexis-en"
+        if "/deepgram/aura-2" in normalized_model:
+            return "aura-2-asteria-en"
+        return None
     return "Zephyr" if is_gemini_tts_model(model) else "alloy"
 
 
@@ -263,14 +270,16 @@ async def _request_speech_audio(
                     if provider == "openrouter" and is_gemini_tts_model(model)
                     else response_format
                 )
+                request_body = {
+                    "model": model,
+                    "input": text,
+                    "response_format": upstream_format,
+                }
+                if voice is not None:
+                    request_body["voice"] = voice
                 response = await client.post(
                     f"{root}/audio/speech",
-                    json={
-                        "model": model,
-                        "input": text,
-                        "voice": voice,
-                        "response_format": upstream_format,
-                    },
+                    json=request_body,
                     headers={"Authorization": f"Bearer {key}"},
                 )
                 response.raise_for_status()

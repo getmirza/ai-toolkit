@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from apps.openai_compat import audio, catalog
+from apps.openai_compat import audio, catalog, images
 from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
 
@@ -37,6 +37,48 @@ async def test_audio_duration_probe_rejects_invalid_audio():
         await audio._probe_audio_duration(b"not audio", "voice.wav")
 
     assert exc.value.status_code == 400
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypatch):
+    upstream = MagicMock()
+    upstream.raise_for_status = MagicMock()
+    upstream.json.return_value = {"data": [{"url": "https://example.test/image.png"}]}
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=upstream)
+    monkeypatch.setattr(images.Settings, "openrouter_api_key", "key")
+    monkeypatch.setattr(images.httpx, "AsyncClient", MagicMock(return_value=client))
+
+    monkeypatch.setattr(
+        images.catalog_api,
+        "list_models",
+        AsyncMock(
+            return_value={
+                "data": [
+                    {
+                        "id": "openrouter/model/image",
+                        "capabilities": ["image"],
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(images.finance, "check_quota_or_error", AsyncMock())
+
+    result = await images.create_generation(
+        {
+            "model": "openrouter/model/image",
+            "prompt": "blue circle",
+            "size": "512x512",
+        },
+        user_id="user-1",
+    )
+
+    assert result.status_code == 200
+    assert client.post.await_args.kwargs["json"]["quality"] == "auto"
 
 
 @pytest.mark.unit
@@ -471,6 +513,16 @@ def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
     model = audio._resolve_speech_model(None, models)
 
     assert model == "gemini/gemini-3.1-flash-tts-preview"
+
+
+@pytest.mark.unit
+def test_openrouter_deepgram_models_resolve_provider_voices():
+    assert audio._resolve_voice(
+        None, "openrouter", "openrouter/deepgram/flux-tts:free"
+    ) == "flux-alexis-en"
+    assert audio._resolve_voice(
+        None, "openrouter", "openrouter/deepgram/aura-2"
+    ) == "aura-2-asteria-en"
 
 
 @pytest.mark.unit

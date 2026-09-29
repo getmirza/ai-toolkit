@@ -20,6 +20,22 @@ from .services import openai_error
 logger = logging.getLogger(__name__)
 
 
+def _provider_image_quality(
+    provider: str, model: str, requested_quality: object
+) -> str:
+    quality = requested_quality or (
+        "low" if model.startswith("gpt-image-") else "standard"
+    )
+    if provider == "openrouter" and quality not in {
+        "auto",
+        "low",
+        "medium",
+        "high",
+    }:
+        return "auto"
+    return str(quality)
+
+
 def _estimate_image_cost(body: dict) -> float:
     return finance.estimate_image_cost(
         count=max(1, int(body.get("n", 1))),
@@ -48,9 +64,7 @@ async def create_generation(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = body.get("size", "1024x1024")
-    quality = body.get("quality") or (
-        "low" if source_model.startswith("gpt-image-") else "standard"
-    )
+    quality = _provider_image_quality(provider, source_model, body.get("quality"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -122,16 +136,18 @@ async def _generate_provider_image(
             raise openai_error(
                 503, "service_unavailable", f"{provider} credentials are not configured"
             )
+        request_body = {
+            "model": model,
+            "prompt": prompt,
+            "n": count,
+            "size": size,
+        }
+        if provider != "xai":
+            request_body["quality"] = quality
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"{roots[provider]}/images/generations",
-                json={
-                    "model": model,
-                    "prompt": prompt,
-                    "n": count,
-                    "size": size,
-                    "quality": quality,
-                },
+                json=request_body,
                 headers={"Authorization": f"Bearer {key}"},
             )
             response.raise_for_status()
