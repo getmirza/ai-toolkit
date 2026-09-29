@@ -7,12 +7,16 @@ that providers expose are cached for 15 minutes. A temporary catalog outage
 uses the last successful result for that provider.
 
 The model list includes `name`, `owned_by`, `capabilities`, input/output
-modalities, supported REST paths, WebSocket transports, and WebSocket protocol
-names. Filter it with `capability`, `provider`, or `search`; `limit` and `after`
-provide cursor pagination. For example:
+modalities, request fields, supported REST paths, WebSocket transports, and
+WebSocket protocol names. When the upstream catalog provides them, each model
+also includes its description, price, supported parameters, defaults, voices,
+languages, limits, and streaming support. Filter with `capability`, `provider`,
+`transport`, or `search`; `limit` and `after` provide cursor pagination. For
+example:
 
 ```text
 GET /openai/v1/models?capability=image&provider=openrouter&search=flux&limit=50
+GET /openai/v1/models?capability=speech&transport=websocket&limit=50
 ```
 
 The media endpoints dispatch by the ID prefix:

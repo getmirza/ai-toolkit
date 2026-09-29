@@ -94,6 +94,7 @@ if MODELS_CONFIG_RAW:
 async def list_models(
     capability: str | None = Query(default=None, max_length=40),
     provider: str | None = Query(default=None, max_length=80),
+    transport: str | None = Query(default=None, max_length=20),
     search: str | None = Query(default=None, max_length=200),
     after: str | None = Query(default=None, max_length=300),
     limit: int = Query(default=100, ge=1, le=1000),
@@ -112,6 +113,12 @@ async def list_models(
         raise services.openai_error(
             400, "invalid_request_error", "provider must be a provider ID"
         )
+    if transport is not None and transport not in {"rest", "websocket"}:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "Unsupported transport. Choose one of: rest, websocket",
+        )
     response = await catalog_api.list_models()
     rows = response.get("data", [])
     if not isinstance(rows, list):
@@ -120,6 +127,7 @@ async def list_models(
         rows,
         capability=capability,
         provider=provider.strip().lower() if provider is not None else None,
+        transport=transport,
         search=search.strip() if search is not None else None,
         after=after,
         limit=limit,

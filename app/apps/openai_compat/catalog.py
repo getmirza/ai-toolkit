@@ -13,6 +13,26 @@ from server.config import Settings
 
 Model = dict[str, object]
 _TTL_SECONDS: Final = 900.0
+_DETAIL_FIELDS: Final = (
+    "description",
+    "pricing",
+    "supported_parameters",
+    "supported_voices",
+    "default_parameters",
+    "supports_streaming",
+    "context_length",
+    "per_request_limits",
+    "maximum_text_length_per_request",
+    "max_characters_request_free_user",
+    "max_characters_request_subscribed_user",
+    "concurrency_group",
+    "architecture",
+)
+_REQUEST_FIELDS: Final = {
+    "transcription": ["file", "model", "language", "response_format"],
+    "speech": ["input", "model", "voice", "response_format", "language"],
+    "image": ["prompt", "model", "n", "size", "quality"],
+}
 _RAW_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,11 +101,13 @@ def _model(
     }.get(capability, [])
     transports = ["rest"]
     websocket_protocols: list[str] = []
+    request_fields = list(_REQUEST_FIELDS.get(capability, []))
     if capability in {"transcription", "speech", "image"}:
         transports.append("websocket")
         websocket_protocols.append("request.create")
     if editable:
         endpoints.append("/openai/v1/images/edits")
+        request_fields = [*request_fields, "image", "mask"]
     return {
         "id": f"{provider}/{source_id}",
         "object": "model",
@@ -93,12 +115,53 @@ def _model(
         "owned_by": provider,
         "name": name or source_id,
         "capabilities": capabilities,
+        "request_fields": request_fields,
         "input_modalities": ["text", "image"] if editable else [modality[0]],
         "output_modalities": [modality[1]],
         "endpoints": endpoints,
         "transports": transports,
         "websocket_protocols": websocket_protocols,
     }
+
+
+def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
+    architecture = source.get("architecture")
+    if isinstance(architecture, dict):
+        for field in ("input_modalities", "output_modalities"):
+            value = architecture.get(field)
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                model[field] = value
+    for field in _DETAIL_FIELDS:
+        value = source.get(field)
+        if value is not None:
+            model[field] = value
+    mapped_fields = {
+        "languages": "supported_languages",
+        "supportedGenerationMethods": "supported_generation_methods",
+        "inputTokenLimit": "input_token_limit",
+        "outputTokenLimit": "output_token_limit",
+    }
+    for source_field, model_field in mapped_fields.items():
+        value = source.get(source_field)
+        if value is not None:
+            model[model_field] = value
+    supported = source.get("supported_parameters")
+    if isinstance(supported, (dict, list)):
+        supported_names = [name for name in supported if isinstance(name, str)]
+    else:
+        supported_names = []
+    if supported_names:
+        fields = model.get("request_fields", [])
+        existing_fields = fields if isinstance(fields, list) else []
+        model["request_fields"] = list(
+            dict.fromkeys(
+                [
+                    *(field for field in existing_fields if isinstance(field, str)),
+                    *supported_names,
+                ]
+            )
+        )
+    return model
 
 
 def _chat_model(model_id: str) -> Model:
@@ -144,11 +207,14 @@ async def _openrouter_models() -> list[Model]:
             params={"output_modalities": modality},
         )
         models = [
-            _model(
-                "openrouter",
-                str(row["id"]),
-                capability,
-                name=str(row.get("name") or row["id"]),
+            _apply_source_metadata(
+                _model(
+                    "openrouter",
+                    str(row["id"]),
+                    capability,
+                    name=str(row.get("name") or row["id"]),
+                ),
+                row,
             )
             for row in rows
             if isinstance(row.get("id"), str)
@@ -167,11 +233,14 @@ async def _openrouter_models() -> list[Model]:
         if not isinstance(model_id, str):
             continue
         models.append(
-            _model(
-                "openrouter",
-                model_id,
-                "image",
-                name=str(row.get("name") or model_id),
+            _apply_source_metadata(
+                _model(
+                    "openrouter",
+                    model_id,
+                    "image",
+                    name=str(row.get("name") or model_id),
+                ),
+                row,
             )
         )
     output.extend(models)
@@ -199,10 +268,19 @@ async def _openai_models() -> list[Model]:
             continue
         for capability, markers in categories:
             if _matches(model_id, markers):
-                output.append(_model("openai", model_id, capability))
+                output.append(
+                    _apply_source_metadata(
+                        _model("openai", model_id, capability), row
+                    )
+                )
         if model_id.startswith(("gpt-image-", "dall-e")):
             editable = model_id == "dall-e-2" or model_id.startswith("gpt-image-")
-            output.append(_model("openai", model_id, "image", editable=editable))
+            output.append(
+                _apply_source_metadata(
+                    _model("openai", model_id, "image", editable=editable),
+                    row,
+                )
+            )
     return output
 
 
@@ -215,7 +293,7 @@ async def _groq_models() -> list[Model]:
         headers={"Authorization": f"Bearer {Settings.groq_api_key}"},
     )
     return [
-        _model("groq", model_id, "transcription")
+        _apply_source_metadata(_model("groq", model_id, "transcription"), row)
         for row in rows
         if isinstance((model_id := row.get("id")), str)
         and model_id in {"whisper-large-v3", "whisper-large-v3-turbo"}
@@ -246,16 +324,19 @@ async def _gemini_models() -> list[Model]:
         for capability, markers in categories:
             if _matches(model_id, markers):
                 output.append(
-                    _model(
-                        "gemini",
-                        model_id,
-                        capability,
-                        name=str(row.get("displayName") or model_id),
-                        editable=(
-                            capability == "image"
-                            and "gemini" in model_id.lower()
-                            and "image" in model_id.lower()
+                    _apply_source_metadata(
+                        _model(
+                            "gemini",
+                            model_id,
+                            capability,
+                            name=str(row.get("displayName") or model_id),
+                            editable=(
+                                capability == "image"
+                                and "gemini" in model_id.lower()
+                                and "image" in model_id.lower()
+                            ),
                         ),
+                        row,
                     )
                 )
     return output
@@ -281,11 +362,17 @@ async def _soniox_models() -> list[Model]:
     for row in stt_rows:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id == "stt-async-v5":
-            output.append(_model("soniox", model_id, "transcription"))
+            output.append(
+                _apply_source_metadata(
+                    _model("soniox", model_id, "transcription"), row
+                )
+            )
     for row in tts_rows:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id == "tts-rt-v2":
-            output.append(_model("soniox", model_id, "speech"))
+            output.append(
+                _apply_source_metadata(_model("soniox", model_id, "speech"), row)
+            )
     return output
 
 
@@ -304,7 +391,9 @@ async def _elevenlabs_models() -> list[Model]:
         if not isinstance(model_id, str):
             continue
         if row.get("can_do_text_to_speech") is True:
-            output.append(_model("elevenlabs", model_id, "speech"))
+            output.append(
+                _apply_source_metadata(_model("elevenlabs", model_id, "speech"), row)
+            )
     if rows:
         output.extend(
             _model("elevenlabs", model_id, "transcription")
@@ -382,11 +471,19 @@ def _has_capability(model: Model, capability: str) -> bool:
     return isinstance(capabilities, list) and capability in capabilities
 
 
+def _has_transport(model: Model, transport: str) -> bool:
+    transports = model.get("transports")
+    return isinstance(transports, list) and transport in [
+        item for item in transports if isinstance(item, str)
+    ]
+
+
 def filter_models(
     models: list[Model],
     *,
     capability: str | None = None,
     provider: str | None = None,
+    transport: str | None = None,
     search: str | None = None,
     after: str | None = None,
     limit: int = 100,
@@ -401,6 +498,12 @@ def filter_models(
         ]
     if provider is not None:
         rows = [row for row in rows if row.get("owned_by") == provider]
+    if transport is not None:
+        rows = [
+            row
+            for row in rows
+            if _has_transport(row, transport)
+        ]
     if search is not None:
         needle = search.casefold()
         rows = [

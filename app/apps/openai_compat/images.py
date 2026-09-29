@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from dataclasses import dataclass
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -18,6 +19,14 @@ from . import catalog as catalog_api
 from .services import openai_error
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageGenerationOptions:
+    count: int
+    size: str
+    quality: str
+    provider_parameters: tuple[tuple[str, object], ...]
 
 
 def _provider_image_quality(
@@ -64,19 +73,25 @@ async def create_generation(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = body.get("size", "1024x1024")
-    quality = _provider_image_quality(provider, source_model, body.get("quality"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
     available = await catalog_api.list_models()
-    if not _catalog_has_capability(available, model, "image"):
+    model_details = _catalog_model(available, model)
+    if model_details is None or not _catalog_has_capability(available, model, "image"):
         raise openai_error(
             400, "invalid_request_error", "Unknown or unavailable image model"
         )
+    options = _ImageGenerationOptions(
+        count=n,
+        size=size,
+        quality=_provider_image_quality(provider, source_model, body.get("quality")),
+        provider_parameters=_provider_parameters(body, model_details),
+    )
     try:
         data = await _generate_provider_image(
-            provider, source_model, prompt, n, size, quality
+            provider, source_model, prompt, options
         )
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
@@ -116,9 +131,7 @@ async def _generate_provider_image(
     provider: str,
     model: str,
     prompt: str,
-    count: int,
-    size: str,
-    quality: str,
+    options: _ImageGenerationOptions,
 ) -> dict:
     if provider in {"openai", "openrouter", "xai"}:
         keys = {
@@ -139,11 +152,13 @@ async def _generate_provider_image(
         request_body = {
             "model": model,
             "prompt": prompt,
-            "n": count,
-            "size": size,
+            "n": options.count,
+            "size": options.size,
         }
         if provider != "xai":
-            request_body["quality"] = quality
+            request_body["quality"] = options.quality
+        if provider == "openrouter":
+            request_body.update(dict(options.provider_parameters))
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"{roots[provider]}/images/generations",
@@ -159,9 +174,9 @@ async def _generate_provider_image(
             model,
             {
                 "prompt": prompt,
-                "num_outputs": count,
-                "width": int(size.split("x")[0]),
-                "height": int(size.split("x")[-1]),
+                "num_outputs": options.count,
+                "width": int(options.size.split("x")[0]),
+                "height": int(options.size.split("x")[-1]),
             },
         )
         urls = prediction.get("output", [])
@@ -174,7 +189,12 @@ async def _generate_provider_image(
         }
     if provider == "fal":
         result = await fal_api.run_sync(
-            f"/{model}", {"prompt": prompt, "num_images": count, "image_size": size}
+            f"/{model}",
+            {
+                "prompt": prompt,
+                "num_images": options.count,
+                "image_size": options.size,
+            },
         )
         images = result.get("images", [])
         return {
@@ -200,6 +220,35 @@ def _catalog_has_capability(
         and capability in row.get("capabilities", [])
         for row in rows
     )
+
+
+def _catalog_model(
+    catalog: dict[str, object], model_id: str
+) -> dict[str, object] | None:
+    rows = catalog.get("data")
+    if not isinstance(rows, list):
+        return None
+    return next(
+        (
+            row
+            for row in rows
+            if isinstance(row, dict) and row.get("id") == model_id
+        ),
+        None,
+    )
+
+
+def _provider_parameters(
+    body: dict, model: dict[str, object]
+) -> tuple[tuple[str, object], ...]:
+    supported = model.get("supported_parameters")
+    if isinstance(supported, dict):
+        names = supported.keys()
+    elif isinstance(supported, list):
+        names = (name for name in supported if isinstance(name, str))
+    else:
+        return ()
+    return tuple((name, body[name]) for name in names if name in body)
 
 
 async def _generate_gemini_image(model: str, prompt: str) -> dict:

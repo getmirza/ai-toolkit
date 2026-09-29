@@ -61,6 +61,10 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
                     {
                         "id": "openrouter/model/image",
                         "capabilities": ["image"],
+                        "supported_parameters": {
+                            "aspect_ratio": {"type": "enum", "values": ["1:1"]},
+                            "output_format": {"type": "enum", "values": ["png"]},
+                        },
                     }
                 ]
             }
@@ -73,12 +77,18 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
             "model": "openrouter/model/image",
             "prompt": "blue circle",
             "size": "512x512",
+            "aspect_ratio": "1:1",
+            "output_format": "png",
+            "unsupported_option": "drop-me",
         },
         user_id="user-1",
     )
 
     assert result.status_code == 200
     assert client.post.await_args.kwargs["json"]["quality"] == "auto"
+    assert client.post.await_args.kwargs["json"]["aspect_ratio"] == "1:1"
+    assert client.post.await_args.kwargs["json"]["output_format"] == "png"
+    assert "unsupported_option" not in client.post.await_args.kwargs["json"]
 
 
 @pytest.mark.unit
@@ -135,6 +145,65 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openrouter_catalog_preserves_model_components(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "openrouter_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [
+                    {
+                        "id": "deepgram/flux-tts:free",
+                        "name": "Flux TTS",
+                        "architecture": {
+                            "input_modalities": ["text"],
+                            "output_modalities": ["speech"],
+                        },
+                        "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+                        "default_parameters": {"voice": "flux-alexis-en"},
+                        "pricing": {"prompt": "0", "completion": "0"},
+                        "supported_parameters": ["voice"],
+                        "description": "Low latency English TTS",
+                        "supports_streaming": True,
+                    }
+                ],
+                [],
+                [
+                    {
+                        "id": "black-forest-labs/flux.2-klein-4b",
+                        "name": "Flux Klein",
+                        "architecture": {
+                            "input_modalities": ["text", "image"],
+                            "output_modalities": ["image"],
+                        },
+                        "supported_parameters": {"aspect_ratio": {"type": "enum"}},
+                        "description": "Fast image model",
+                    }
+                ],
+            ]
+        ),
+    )
+
+    rows = await catalog._openrouter_models()
+    by_id = {row["id"]: row for row in rows}
+
+    assert by_id["openrouter/deepgram/flux-tts:free"]["supported_voices"] == [
+        "flux-alexis-en",
+        "flux-bree-en",
+    ]
+    assert by_id["openrouter/deepgram/flux-tts:free"]["pricing"] == {
+        "prompt": "0",
+        "completion": "0",
+    }
+    image = by_id["openrouter/black-forest-labs/flux.2-klein-4b"]
+    assert image["input_modalities"] == ["text", "image"]
+    assert image["supported_parameters"] == {"aspect_ratio": {"type": "enum"}}
+    assert "aspect_ratio" in image["request_fields"]
+
+
+@pytest.mark.unit
 def test_filter_models_by_capability_provider_search_and_cursor():
     models = [
         catalog._model("openai", "whisper-1", "transcription"),
@@ -156,10 +225,14 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     )
     assert [row["id"] for row in image_page["data"]] == ["fal/fal-ai/flux"]
     assert image_page["data"][0]["input_modalities"] == ["text", "image"]
+    assert "image" in image_page["data"][0]["request_fields"]
+    assert "mask" in image_page["data"][0]["request_fields"]
 
     transcription_page = catalog.filter_models(
         models, capability="transcription", limit=1
     )
+    websocket_models = catalog.filter_models(models, transport="websocket")
+    rest_models = catalog.filter_models(models, transport="rest")
     next_page = catalog.filter_models(
         models,
         capability="transcription",
@@ -170,6 +243,8 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     assert [row["id"] for row in next_page["data"]] == [
         "openrouter/openai/whisper-1"
     ]
+    assert len(websocket_models["data"]) == 4
+    assert len(rest_models["data"]) == 4
 
 
 @pytest.mark.unit
@@ -192,7 +267,7 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
         TestClient(app) as client,
     ):
         response = client.get(
-            "/openai/v1/models?capability=image&provider=openrouter&search=flux"
+            "/openai/v1/models?capability=image&provider=openrouter&search=flux&transport=websocket"
         )
 
     assert response.status_code == 200
@@ -201,6 +276,13 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
         "openrouter/black-forest-labs/flux"
     ]
     assert body["data"][0]["endpoints"] == ["/openai/v1/images/generations"]
+    assert body["data"][0]["request_fields"] == [
+        "prompt",
+        "model",
+        "n",
+        "size",
+        "quality",
+    ]
     assert body["data"][0]["transports"] == ["rest", "websocket"]
     assert body["has_more"] is False
 
@@ -518,11 +600,34 @@ def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
 @pytest.mark.unit
 def test_openrouter_deepgram_models_resolve_provider_voices():
     assert audio._resolve_voice(
-        None, "openrouter", "openrouter/deepgram/flux-tts:free"
-    ) == "flux-alexis-en"
+        None,
+        "openrouter",
+        "openrouter/deepgram/flux-tts:free",
+        {
+            "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+            "default_parameters": {"voice": "flux-bree-en"},
+        },
+    ) == "flux-bree-en"
     assert audio._resolve_voice(
-        None, "openrouter", "openrouter/deepgram/aura-2"
-    ) == "aura-2-asteria-en"
+        None,
+        "openrouter",
+        "openrouter/deepgram/aura-2",
+        {"supported_voices": ["aura-2-thalia-en"]},
+    ) == "aura-2-thalia-en"
+
+
+@pytest.mark.unit
+def test_tts_forwards_only_model_supported_openrouter_parameters():
+    assert audio._supported_parameters(
+        {
+            "speed": 1.2,
+            "input": "hello",
+            "model": "openrouter/model",
+            "voice": "alloy",
+            "unknown": True,
+        },
+        {"supported_parameters": ["speed", "voice"]},
+    ) == {"speed": 1.2}
 
 
 @pytest.mark.unit
