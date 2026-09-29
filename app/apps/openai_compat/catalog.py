@@ -463,8 +463,15 @@ async def list_models() -> dict[str, object]:
             if isinstance(model_id, str):
                 models[model_id] = model
     if Settings.speechmatics_api_key:
-        for model_id in ("standard", "enhanced", "melia1"):
+        for model_id in ("standard", "enhanced", "melia-1"):
             model = _model("speechmatics", model_id, "transcription")
+            if model_id == "melia-1":
+                fields = model.get("request_fields")
+                if isinstance(fields, list):
+                    model["request_fields"] = [
+                        field for field in fields if field != "language"
+                    ]
+                model["supports_streaming"] = False
             models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
         models.setdefault(model_id, _chat_model(model_id))

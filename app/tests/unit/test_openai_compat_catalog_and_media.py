@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,38 @@ from fastapi.testclient import TestClient
 from apps.openai_compat import audio, catalog, images
 from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "language", "expected"),
+    [
+        ("standard", "fa", {"model": "standard", "language": "fa"}),
+        ("enhanced", "fa", {"model": "enhanced", "language": "fa"}),
+        ("melia-1", "fa", {"model": "melia-1"}),
+    ],
+)
+async def test_speechmatics_uses_supported_batch_model_configuration(
+    model, language, expected
+):
+    created = MagicMock()
+    created.json.return_value = {"id": "job-1"}
+    status = MagicMock()
+    status.json.return_value = {"job": {"status": "done"}}
+    transcript = MagicMock()
+    transcript.text = "recognized words"
+    client = AsyncMock()
+    client.post = AsyncMock(return_value=created)
+    client.get = AsyncMock(side_effect=[status, transcript])
+
+    result = await audio._transcribe_speechmatics(
+        client, model, b"audio", "audio.wav", "audio/wav", language
+    )
+
+    config = json.loads(client.post.await_args.kwargs["files"]["config"][1])
+    assert config["transcription_config"] == expected
+    assert result == "recognized words"
 
 
 @pytest.mark.unit
@@ -154,6 +187,36 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
         "/openai/v1/chat/completions"
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
+    for provider in (
+        "_openrouter_models",
+        "_openai_models",
+        "_groq_models",
+        "_gemini_models",
+        "_soniox_models",
+        "_elevenlabs_models",
+        "_xai_models",
+    ):
+        monkeypatch.setattr(catalog, provider, AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog.Settings, "speechmatics_api_key", "credential")
+    monkeypatch.setattr(catalog.Settings, "openai_compat_models", "")
+    monkeypatch.setattr(catalog.Settings, "default_model", "openai/chat")
+
+    response = await catalog.list_models()
+    rows = {row["id"]: row for row in response["data"]}
+
+    assert {model_id for model_id in rows if model_id.startswith("speechmatics/")} == {
+        "speechmatics/standard",
+        "speechmatics/enhanced",
+        "speechmatics/melia-1",
+    }
+    melia = rows["speechmatics/melia-1"]
+    assert "language" not in melia["request_fields"]
+    assert melia["supports_streaming"] is False
 
 
 @pytest.mark.unit

@@ -807,8 +807,12 @@ async def _transcribe_speechmatics(
                 json.dumps({
                     "type": "transcription",
                     "transcription_config": {
-                        "language": language or "fa",
-                        "operating_point": model,
+                        "model": model,
+                        **(
+                            {}
+                            if model == "melia-1"
+                            else {"language": language or "fa"}
+                        ),
                     },
                 }),
                 "application/json",
