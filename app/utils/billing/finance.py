@@ -79,6 +79,8 @@ DEFAULT_PRICING: PricingConfig = {
     "speech": {
         "markup": DEFAULT_MARKUP,
         "default_per_1k_chars": 0.5,
+        "providers": {},
+        "models": {},
     },
     "ocr": {
         "markup": DEFAULT_MARKUP,
@@ -186,12 +188,20 @@ def estimate_ocr_cost(*, pages: int, engine: str | None = None) -> float:
     return max(0, pages) * per_page * markup
 
 
-def estimate_transcribe_cost(*, minutes: float, provider: str = "soniox") -> float:
+def estimate_transcribe_cost(
+    *, minutes: float, provider: str = "soniox", model: str | None = None
+) -> float:
     """Estimate transcription cost by duration and provider."""
     pricing = pricing_config()["transcribe"]
     provider_pricing = _pricing_section(pricing.get("providers")).get(provider, {})
     provider_pricing = _pricing_section(provider_pricing)
-    per_minute = _as_float(provider_pricing.get("per_minute"), 1.0)
+    model_pricing = _pricing_section(provider_pricing.get("models")).get(
+        model or "", {}
+    )
+    model_pricing = _pricing_section(model_pricing)
+    per_minute = _as_float(
+        model_pricing.get("per_minute") or provider_pricing.get("per_minute"), 1.0
+    )
     markup = _as_float(pricing.get("markup"), 1.0)
     return max(0.0, minutes) * per_minute * markup
 
@@ -212,12 +222,28 @@ def estimate_fixed_cost(section: str, price_key: str) -> float:
     )
 
 
-def estimate_speech_cost(*, chars: int) -> float:
+def estimate_speech_cost(
+    *, chars: int, provider: str | None = None, model: str | None = None
+) -> float:
     """Estimate text-to-speech cost from input character count."""
     pricing = pricing_config()["speech"]
-    base = (max(0, chars) / 1000) * _as_float(
-        pricing.get("default_per_1k_chars"), 0.5
+    provider_pricing = _pricing_section(pricing.get("providers")).get(
+        provider or "", {}
     )
+    provider_pricing = _pricing_section(provider_pricing)
+    model_pricing = _pricing_section(pricing.get("models")).get(model or "", {})
+    model_pricing = _pricing_section(model_pricing)
+    provider_models = _pricing_section(provider_pricing.get("models"))
+    model_pricing = {
+        **_pricing_section(provider_models.get(model or "")),
+        **model_pricing,
+    }
+    per_1k_chars = (
+        model_pricing.get("per_1k_chars")
+        or provider_pricing.get("per_1k_chars")
+        or pricing.get("default_per_1k_chars")
+    )
+    base = (max(0, chars) / 1000) * _as_float(per_1k_chars, 0.5)
     return max(0.01, base * _as_float(pricing.get("markup"), 1.0))
 
 

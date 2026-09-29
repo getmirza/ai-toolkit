@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+import time
 
 import httpx
 from fastapi.responses import JSONResponse
 
 from server.config import Settings
 from utils.billing import finance
-from utils.integrations.openrouter import build_headers, resolve_api_key
+from utils.integrations import fal as fal_api
+from utils.integrations import replicate as replicate_api
 
+from . import catalog as catalog_api
 from .services import openai_error
 
 logger = logging.getLogger(__name__)
@@ -26,41 +30,48 @@ def _estimate_image_cost(body: dict) -> float:
 async def create_generation(
     body: dict, *, user_id: str, workspace_id: str | None = None
 ) -> JSONResponse:
-    """Generate images via OpenRouter's images/generations endpoint."""
+    """Proxy image generation to the configured upstream."""
     prompt = body.get("prompt")
     if not prompt or not isinstance(prompt, str):
         raise openai_error(400, "invalid_request_error", "prompt is required")
 
-    model = body.get("model", "openai/dall-e-3")
+    model = body.get("model", "openai/gpt-5-image-mini")
+    if not isinstance(model, str) or "/" not in model:
+        raise openai_error(
+            400, "invalid_request_error", "model must use provider/model-id"
+        )
+    provider, source_model = model.split("/", 1)
+    provider = provider.lower()
     n = body.get("n", 1)
+    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 10:
+        raise openai_error(
+            400, "invalid_request_error", "n must be an integer from 1 to 10"
+        )
     size = body.get("size", "1024x1024")
     quality = body.get("quality", "standard")
-    response_format = body.get("response_format", "url")
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
+    available = await catalog_api.list_models()
+    if not _catalog_has_capability(available, model, "image"):
+        raise openai_error(
+            400, "invalid_request_error", "Unknown or unavailable image model"
+        )
     try:
-        resolve_api_key()
-    except Exception as exc:
-        raise openai_error(503, "service_unavailable", str(exc)) from exc
-
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "n": n,
-        "size": size,
-        "quality": quality,
-        "response_format": response_format,
-    }
-    url = f"{Settings.openai_base_url.rstrip('/')}/images/generations"
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(url, json=payload, headers=build_headers())
-
-    if resp.status_code >= 400:
-        raise openai_error(resp.status_code, "upstream_error", resp.text[:500])
-
-    data = resp.json()
+        data = await _generate_provider_image(
+            provider, source_model, prompt, n, size, quality
+        )
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Image provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Image provider request failed"
+        ) from exc
 
     try:
         await finance.meter_cost(
@@ -70,6 +81,8 @@ async def create_generation(
                 "service": "openai_compat_image_generation",
                 "model": model,
                 "n": n,
+                "upstream_usage": data.get("usage"),
+                "upstream_cost": data.get("cost"),
             },
             workspace_id=workspace_id,
         )
@@ -77,6 +90,117 @@ async def create_generation(
         logger.exception("Failed to meter image generation usage")
 
     return JSONResponse(content=data)
+
+
+async def _generate_provider_image(
+    provider: str,
+    model: str,
+    prompt: str,
+    count: int,
+    size: str,
+    quality: str,
+) -> dict:
+    if provider in {"openai", "openrouter", "xai"}:
+        keys = {
+            "openai": Settings.openai_direct_api_key,
+            "openrouter": Settings.openrouter_api_key,
+            "xai": Settings.xai_api_key,
+        }
+        roots = {
+            "openai": "https://api.openai.com/v1",
+            "openrouter": Settings.openrouter_base_url.rstrip("/"),
+            "xai": Settings.xai_base_url.rstrip("/"),
+        }
+        key = keys[provider]
+        if not key:
+            raise openai_error(
+                503, "service_unavailable", f"{provider} credentials are not configured"
+            )
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"{roots[provider]}/images/generations",
+                json={
+                    "model": model,
+                    "prompt": prompt,
+                    "n": count,
+                    "size": size,
+                    "quality": quality,
+                },
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            response.raise_for_status()
+            return response.json()
+    if provider == "gemini":
+        return await _generate_gemini_image(model, prompt)
+    if provider == "replicate":
+        prediction = await replicate_api.create_prediction(
+            model,
+            {
+                "prompt": prompt,
+                "num_outputs": count,
+                "width": int(size.split("x")[0]),
+                "height": int(size.split("x")[-1]),
+            },
+        )
+        urls = prediction.get("output", [])
+        if isinstance(urls, str):
+            urls = [urls]
+        return {
+            "created": int(time.time()),
+            "data": [{"url": url} for url in urls if isinstance(url, str)],
+            "usage": prediction.get("metrics"),
+        }
+    if provider == "fal":
+        result = await fal_api.run_sync(
+            f"/{model}", {"prompt": prompt, "num_images": count, "image_size": size}
+        )
+        images = result.get("images", [])
+        return {
+            "created": int(time.time()),
+            "data": [
+                {"url": image["url"]}
+                for image in images
+                if isinstance(image, dict) and isinstance(image.get("url"), str)
+            ],
+            "usage": result.get("usage"),
+            "cost": result.get("cost"),
+        }
+    raise openai_error(400, "invalid_request_error", "Unsupported image provider")
+
+
+def _catalog_has_capability(
+    catalog: dict[str, object], model_id: str, capability: str
+) -> bool:
+    rows = catalog.get("data")
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and row.get("id") == model_id
+        and capability in row.get("capabilities", [])
+        for row in rows
+    )
+
+
+async def _generate_gemini_image(model: str, prompt: str) -> dict:
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        response = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            params={"key": Settings.gemini_api_key},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+    parts = payload.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    images = [
+        {"b64_json": part["inlineData"]["data"]}
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("inlineData"), dict)
+        and isinstance(part["inlineData"].get("data"), str)
+    ]
+    return {"created": int(time.time()), "data": images}
 
 
 async def create_edit(
@@ -93,41 +217,37 @@ async def create_edit(
         raise openai_error(400, "invalid_request_error", "prompt is required")
 
     model = body.get("model", "openai/dall-e-2")
+    if not isinstance(model, str) or "/" not in model:
+        raise openai_error(
+            400, "invalid_request_error", "model must use provider/model-id"
+        )
+    provider, source_model = model.split("/", 1)
+    provider = provider.lower()
     n = body.get("n", 1)
+    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 10:
+        raise openai_error(
+            400, "invalid_request_error", "n must be an integer from 1 to 10"
+        )
     size = body.get("size", "1024x1024")
     response_format = body.get("response_format", "url")
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
-    try:
-        resolve_api_key()
-    except Exception as exc:
-        raise openai_error(503, "service_unavailable", str(exc)) from exc
-
-    url = f"{Settings.openai_base_url.rstrip('/')}/images/edits"
-
+    available = await catalog_api.list_models()
+    if not _catalog_has_capability(available, model, "image_edit"):
+        raise openai_error(
+            400, "invalid_request_error", "Selected model does not support image edits"
+        )
     data = {
-        "model": model,
+        "model": source_model,
         "prompt": prompt,
         "n": str(n),
         "size": size,
         "response_format": response_format,
     }
 
-    files: dict = {"prompt": (None, prompt)}
-    if image_bytes:
-        files["image"] = ("image.png", image_bytes, "image/png")
-    if mask_bytes:
-        files["mask"] = ("mask.png", mask_bytes, "image/png")
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(url, data=data, files=files, headers=build_headers())
-
-    if resp.status_code >= 400:
-        raise openai_error(resp.status_code, "upstream_error", resp.text[:500])
-
-    data = resp.json()
+    data = await _post_image_edit(provider, source_model, data, image_bytes, mask_bytes)
 
     try:
         await finance.meter_cost(
@@ -137,6 +257,8 @@ async def create_edit(
                 "service": "openai_compat_image_edit",
                 "model": model,
                 "n": n,
+                "upstream_usage": data.get("usage"),
+                "upstream_cost": data.get("cost"),
             },
             workspace_id=workspace_id,
         )
@@ -144,3 +266,126 @@ async def create_edit(
         logger.exception("Failed to meter image edit usage")
 
     return JSONResponse(content=data)
+
+
+async def _post_image_edit(
+    provider: str,
+    model: str,
+    data: dict[str, str],
+    image_bytes: bytes | None,
+    mask_bytes: bytes | None,
+) -> dict:
+    if provider == "gemini":
+        if mask_bytes:
+            raise openai_error(
+                400,
+                "invalid_request_error",
+                "Gemini image edits do not support a separate mask",
+            )
+        if not image_bytes:
+            raise openai_error(400, "invalid_request_error", "image is required")
+        return await _post_gemini_image_edit(model, data["prompt"], image_bytes)
+    return await _post_openai_compatible_image_edit(
+        provider, model, data, image_bytes, mask_bytes
+    )
+
+
+async def _post_openai_compatible_image_edit(
+    provider: str,
+    model: str,
+    data: dict[str, str],
+    image_bytes: bytes | None,
+    mask_bytes: bytes | None,
+) -> dict:
+    credentials = {
+        "openai": Settings.openai_direct_api_key,
+        "openrouter": Settings.openrouter_api_key,
+    }
+    roots = {
+        "openai": "https://api.openai.com/v1",
+        "openrouter": Settings.openrouter_base_url.rstrip("/"),
+    }
+    if provider not in roots:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "Selected provider does not support image edits",
+        )
+    key = credentials[provider]
+    if not key:
+        raise openai_error(
+            503, "service_unavailable", f"{provider} credentials are not configured"
+        )
+    files: dict = {}
+    if image_bytes:
+        files["image"] = ("image.png", image_bytes, "image/png")
+    if mask_bytes:
+        files["mask"] = ("mask.png", mask_bytes, "image/png")
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"{roots[provider]}/images/edits",
+                data={**data, "model": model},
+                files=files,
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            response.raise_for_status()
+            return response.json()
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Image provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Image provider request failed"
+        ) from exc
+
+
+async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -> dict:
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": Settings.gemini_api_key},
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {
+                                    "inline_data": {
+                                        "mime_type": "image/png",
+                                        "data": base64.b64encode(image_bytes).decode(
+                                            "ascii"
+                                        ),
+                                    }
+                                },
+                            ]
+                        }
+                    ],
+                    "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Image provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Image provider request failed"
+        ) from exc
+    parts = payload.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    images = [
+        {"b64_json": part["inlineData"]["data"]}
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("inlineData"), dict)
+        and isinstance(part["inlineData"].get("data"), str)
+    ]
+    return {"created": int(time.time()), "data": images}

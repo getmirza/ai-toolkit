@@ -6,7 +6,7 @@ import json
 import time
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 from usso import UserData
 
 from server.config import Settings
@@ -14,6 +14,7 @@ from utils.auth import require_user_id, resolve_on_behalf_ids
 from utils.usso import get_usso
 
 from . import audio as audio_api
+from . import catalog as catalog_api
 from . import images as images_api
 from . import services
 
@@ -51,9 +52,9 @@ if MODELS_CONFIG_RAW:
 
 
 @router.get("/models")
-async def list_models(user: UserData = Depends(auth)) -> dict:
-    """Return available models in OpenAI format."""
-    return {"object": "list", "data": AVAILABLE_MODELS}
+async def list_models(user: UserData = Depends(auth)) -> dict[str, object]:
+    """Return credential-backed provider models in OpenAI format."""
+    return await catalog_api.list_models()
 
 
 @router.post("/chat/completions")
@@ -149,7 +150,7 @@ async def audio_speech(
     )
 
 
-@router.post("/audio/transcriptions")
+@router.post("/audio/transcriptions", response_model=None)
 async def audio_transcriptions(
     request: Request,
     user: UserData = Depends(auth),
@@ -159,7 +160,7 @@ async def audio_transcriptions(
     response_format: str = Form("json"),
     on_behalf_user_id: str | None = Form(None, alias="user_id"),
     on_behalf_workspace_id: str | None = Form(None, alias="workspace_id"),
-) -> dict:
+) -> dict | PlainTextResponse:
     """OpenAI-compatible transcriptions backed by Soniox."""
     user_id = require_user_id(user)
     workspace_raw = getattr(user, "workspace_id", None)
@@ -173,7 +174,7 @@ async def audio_transcriptions(
     )
     content = await file.read()
     filename = file.filename or "audio.wav"
-    return await audio_api.create_transcription(
+    result = await audio_api.create_transcription(
         content,
         filename=filename,
         user_id=user_id,
@@ -182,6 +183,9 @@ async def audio_transcriptions(
         response_format=response_format,
         workspace_id=workspace_id,
     )
+    if response_format == "text":
+        return PlainTextResponse(str(result["text"]))
+    return result
 
 
 @router.post("/images/generations")

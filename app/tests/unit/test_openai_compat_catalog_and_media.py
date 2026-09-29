@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import io
+import wave
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from apps.openai_compat import audio, catalog
+from utils.billing import finance
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_audio_duration_probe_reads_uploaded_wav_duration():
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\0\0" * 8000)
+
+    duration = await audio._probe_audio_duration(buffer.getvalue(), "voice.wav")
+
+    assert duration == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_audio_duration_probe_rejects_invalid_audio():
+    with pytest.raises(Exception) as exc:
+        await audio._probe_audio_duration(b"not audio", "voice.wav")
+
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
+    monkeypatch.setattr(
+        catalog,
+        "_openrouter_models",
+        AsyncMock(
+            return_value=[
+                catalog._model("openrouter", "openai/whisper-1", "transcription"),
+                catalog._model("openrouter", "openai/tts-1", "speech"),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        catalog,
+        "_openai_models",
+        AsyncMock(
+            return_value=[
+                catalog._model("openai", "whisper-1", "transcription"),
+            ]
+        ),
+    )
+    monkeypatch.setattr(catalog, "_gemini_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog, "_soniox_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog, "_elevenlabs_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog, "_xai_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog.Settings, "openai_compat_models", "")
+    monkeypatch.setattr(catalog.Settings, "default_model", "openai/gpt-5.6-luna")
+    monkeypatch.setattr(catalog.Settings, "speechmatics_api_key", None)
+    monkeypatch.setattr(catalog.Settings, "openai_compat_replicate_image_models", "")
+    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "")
+
+    response = await catalog.list_models()
+    rows = {row["id"]: row for row in response["data"]}
+
+    assert rows["openrouter/openai/whisper-1"]["capabilities"] == ["transcription"]
+    assert rows["openai/whisper-1"]["capabilities"] == ["transcription"]
+    assert rows["openrouter/openai/tts-1"]["capabilities"] == ["speech"]
+    assert rows["openai/gpt-5.6-luna"]["capabilities"] == ["chat"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_catalog_returns_stale_provider_rows_when_refresh_fails(monkeypatch):
+    stale_rows = [{"id": "cached/model"}]
+    monkeypatch.setitem(catalog._RAW_CACHE, "test-provider", (0.0, stale_rows))
+    monkeypatch.setattr(
+        catalog.httpx,
+        "AsyncClient",
+        MagicMock(side_effect=httpx.ConnectError("offline")),
+    )
+
+    rows = await catalog._get_rows(
+        "test-provider", "https://catalog.example/models", headers={}
+    )
+
+    assert rows == stale_rows
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_groq_catalog_exposes_benchmark_transcription_models(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "groq_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            return_value=[
+                {"id": "whisper-large-v3"},
+                {"id": "whisper-large-v3-turbo"},
+                {"id": "distil-whisper-large-v3-en"},
+            ]
+        ),
+    )
+
+    rows = await catalog._groq_models()
+
+    assert [row["id"] for row in rows] == [
+        "groq/whisper-large-v3",
+        "groq/whisper-large-v3-turbo",
+    ]
+
+
+@pytest.mark.unit
+def test_transcription_cost_uses_model_override(monkeypatch):
+    monkeypatch.setattr(
+        finance,
+        "pricing_config",
+        lambda: {
+            "transcribe": {
+                "markup": 1.2,
+                "providers": {
+                    "groq": {
+                        "per_minute": 0.5,
+                        "models": {"whisper-large-v3": {"per_minute": 0.2}},
+                    }
+                },
+            }
+        },
+    )
+
+    amount = finance.estimate_transcribe_cost(
+        minutes=3, provider="groq", model="whisper-large-v3"
+    )
+
+    assert amount == pytest.approx(0.72)
+
+
+@pytest.mark.unit
+def test_speech_cost_uses_model_override(monkeypatch):
+    monkeypatch.setattr(
+        finance,
+        "pricing_config",
+        lambda: {
+            "speech": {
+                "markup": 1.2,
+                "providers": {
+                    "elevenlabs": {
+                        "per_1k_chars": 2.0,
+                        "models": {"eleven_multilingual_v2": {"per_1k_chars": 1.5}},
+                    }
+                },
+            }
+        },
+    )
+
+    amount = finance.estimate_speech_cost(
+        chars=1000,
+        provider="elevenlabs",
+        model="eleven_multilingual_v2",
+    )
+
+    assert amount == pytest.approx(1.8)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openrouter_transcription_uses_selected_model_and_text_response():
+    upstream = MagicMock()
+    upstream.raise_for_status = MagicMock()
+    upstream.json.return_value = {"text": "ترجمه"}
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=upstream)
+    quota = AsyncMock()
+    meter = AsyncMock()
+
+    with (
+        patch.object(audio.Settings, "openrouter_api_key", "secret"),
+        patch.object(
+            audio.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={
+                    "data": [
+                        {
+                            "id": "openrouter/google/gemini-3.5-transcribe",
+                            "capabilities": ["transcription"],
+                        }
+                    ]
+                }
+            ),
+        ),
+        patch.object(audio, "_probe_audio_duration", AsyncMock(return_value=12.0)),
+        patch.object(audio.finance, "check_quota_or_error", quota),
+        patch.object(audio.finance, "meter_cost", meter),
+        patch.object(audio.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await audio.create_transcription(
+            b"audio",
+            filename="voice.wav",
+            user_id="user",
+            model="openrouter/google/gemini-3.5-transcribe",
+            response_format="text",
+        )
+
+    assert result == {"text": "ترجمه"}
+    args, kwargs = client.post.await_args
+    assert args == ("https://openrouter.ai/api/v1/audio/transcriptions",)
+    assert kwargs["data"]["model"] == "google/gemini-3.5-transcribe"
+    assert kwargs["files"]["file"][1] == b"audio"
+    assert quota.await_args.args[1] == pytest.approx(0.24)
+    assert meter.await_args.args[1] == pytest.approx(0.24)
+    assert meter.await_args.kwargs["meta_data"]["audio_duration_seconds"] == pytest.approx(
+        12.0
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_groq_transcription_uses_selected_benchmark_model():
+    upstream = MagicMock()
+    upstream.raise_for_status = MagicMock()
+    upstream.json.return_value = {"text": "متن"}
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=upstream)
+
+    with (
+        patch.object(audio.Settings, "groq_api_key", "key"),
+        patch.object(
+            audio.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={
+                    "data": [
+                        {
+                            "id": "groq/whisper-large-v3-turbo",
+                            "capabilities": ["transcription"],
+                        }
+                    ]
+                }
+            ),
+        ),
+        patch.object(audio, "_probe_audio_duration", AsyncMock(return_value=10.0)),
+        patch.object(audio.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(audio.finance, "meter_cost", AsyncMock()),
+        patch.object(audio.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await audio.create_transcription(
+            b"audio",
+            filename="voice.wav",
+            user_id="user",
+            model="groq/whisper-large-v3-turbo",
+            language="fa",
+        )
+
+    assert result == {"text": "متن"}
+    args, kwargs = client.post.await_args
+    assert args == ("https://api.groq.com/openai/v1/audio/transcriptions",)
+    assert kwargs["data"]["model"] == "whisper-large-v3-turbo"
+    assert kwargs["data"]["language"] == "fa"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unknown_transcription_model_is_rejected_before_quota_check():
+    quota = AsyncMock()
+    with (
+        patch.object(audio.Settings, "openrouter_api_key", "secret"),
+        patch.object(
+            audio.catalog_api, "list_models", AsyncMock(return_value={"data": []})
+        ),
+        patch.object(audio.finance, "check_quota_or_error", quota),
+        pytest.raises(Exception) as exc,
+    ):
+        await audio.create_transcription(
+            b"audio",
+            filename="voice.wav",
+            user_id="user",
+            model="openrouter/provider/unknown-stt",
+        )
+
+    assert exc.value.status_code == 400
+    quota.assert_not_awaited()

@@ -215,11 +215,24 @@ class TestOpenAICompatAudio:
 
         with (
             patch(
-                "apps.openai_compat.audio.finance.check_quota",
+                "apps.openai_compat.audio.finance.check_quota_or_error",
                 new_callable=AsyncMock,
             ),
-            patch("apps.openai_compat.audio.resolve_api_key"),
-            patch("apps.openai_compat.audio.build_headers", return_value={}),
+            patch.object(openai_audio.Settings, "openrouter_api_key", "test-key"),
+            patch.object(
+                openai_audio.catalog_api,
+                "list_models",
+                AsyncMock(
+                    return_value={
+                        "data": [
+                            {
+                                "id": "openrouter/openai/tts-1",
+                                "capabilities": ["speech"],
+                            }
+                        ]
+                    }
+                ),
+            ),
             patch(
                 "apps.openai_compat.audio.httpx.AsyncClient",
             ) as client_cls,
@@ -235,7 +248,11 @@ class TestOpenAICompatAudio:
             client_cls.return_value = client
 
             result = await openai_audio.create_speech(
-                {"input": "hello", "response_format": "mp3"},
+                {
+                    "input": "hello",
+                    "model": "openrouter/openai/tts-1",
+                    "response_format": "mp3",
+                },
                 user_id="u1",
             )
 
@@ -251,6 +268,11 @@ class TestOpenAICompatAudio:
     async def test_create_transcription_without_soniox_key(self) -> None:
         with (
             patch.object(openai_audio.Settings, "soniox_api_key", None),
+            patch.object(
+                openai_audio.catalog_api,
+                "list_models",
+                AsyncMock(return_value={"data": []}),
+            ),
             patch(
                 "apps.openai_compat.audio.finance.check_quota",
                 new_callable=AsyncMock,

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import math
+import mimetypes
 import tempfile
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import quote
 
+import anyio
 import httpx
 from fastapi.responses import Response
 from soniox.languages import Language
@@ -17,19 +23,21 @@ from apps.openai_compat.services import openai_error
 from apps.texttospeech.audio_format import (
     encode_tts_audio,
     is_gemini_tts_model,
-    upstream_response_format,
 )
 from apps.transcribe import services as transcribe_services
 from server.config import Settings
 from utils.billing import finance
-from utils.integrations.openrouter import build_headers, resolve_api_key
+
+from . import catalog as catalog_api
 
 logger = logging.getLogger(__name__)
 
 
-def _estimate_speech_cost(text: str) -> float:
+def _estimate_speech_cost(
+    text: str, provider: str = "openrouter", model: str = ""
+) -> float:
     """Estimate TTS cost from character count."""
-    return finance.estimate_speech_cost(chars=len(text))
+    return finance.estimate_speech_cost(chars=len(text), provider=provider, model=model)
 
 
 def _language_hints(language: str | None) -> list:
@@ -59,37 +67,37 @@ async def _poll_transcription(job_id: str) -> object:
 async def create_speech(
     body: dict, *, user_id: str, workspace_id: str | None = None
 ) -> Response:
-    """Proxy OpenAI-style TTS to OpenRouter `/audio/speech`."""
+    """Generate speech with the provider selected by its catalog model ID."""
     text = body.get("input") or body.get("text")
     if not text or not isinstance(text, str):
         raise openai_error(400, "invalid_request_error", "input is required")
 
-    model = body.get("model") or getattr(
-        Settings, "default_tts_model", "google/gemini-3.1-flash-tts-preview"
-    )
-    voice = body.get("voice", "Zephyr" if is_gemini_tts_model(model) else "alloy")
+    available = await catalog_api.list_models()
+    model = _resolve_speech_model(body.get("model"), available)
+    if not isinstance(model, str):
+        raise openai_error(400, "invalid_request_error", "model must be a string")
+    provider, source_model = _provider_model(model)
+    provider = _canonical_provider(provider, source_model)
+    if not _has_capability(available, model, "speech"):
+        raise openai_error(
+            400, "invalid_request_error", "Unknown or unavailable speech model"
+        )
+    voice = body.get("voice")
+    voice = _resolve_voice(voice, provider, model)
     response_format = body.get("response_format") or "mp3"
 
-    estimated = _estimate_speech_cost(text)
+    estimated = _estimate_speech_cost(text, provider, source_model)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
-    try:
-        resolve_api_key()
-    except Exception as exc:
-        raise openai_error(503, "service_unavailable", str(exc)) from exc
-
-    payload = {
-        "model": model,
-        "input": text,
-        "voice": voice,
-        "response_format": upstream_response_format(model, response_format),
-    }
-    url = f"{Settings.openai_base_url.rstrip('/')}/audio/speech"
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(url, json=payload, headers=build_headers())
-
-    if resp.status_code >= 400:
-        raise openai_error(resp.status_code, "upstream_error", resp.text[:500])
+    _provider_credential(provider, "speech")
+    audio_content = await _request_speech_audio(
+        provider,
+        source_model,
+        text,
+        voice,
+        response_format,
+        str(body.get("language") or "fa"),
+    )
 
     try:
         await finance.meter_cost(
@@ -97,7 +105,8 @@ async def create_speech(
             estimated,
             meta_data={
                 "service": "openai_compat_speech",
-                "model": model,
+                "provider": provider,
+                "model": source_model,
                 "chars": len(text),
             },
             workspace_id=workspace_id,
@@ -108,7 +117,7 @@ async def create_speech(
     try:
         audio_bytes, output_format = await asyncio.to_thread(
             encode_tts_audio,
-            resp.content,
+            audio_content,
             model=model,
             requested_format=response_format,
         )
@@ -130,6 +139,222 @@ async def create_speech(
     return Response(content=audio_bytes, media_type=media)
 
 
+def _has_capability(catalog: dict[str, object], model: str, capability: str) -> bool:
+    rows = catalog.get("data", [])
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and row.get("id") == model
+        and capability in row.get("capabilities", [])
+        for row in rows
+    )
+
+
+def _canonical_provider(provider: str, source_model: str) -> str:
+    if provider == "google" and source_model.startswith("gemini-"):
+        return "gemini"
+    return provider
+
+
+def _resolve_voice(voice: object, provider: str, model: str) -> object:
+    if voice:
+        return voice
+    if provider == "elevenlabs":
+        raise openai_error(
+            400, "invalid_request_error", "voice is required for ElevenLabs"
+        )
+    if provider == "soniox":
+        return "Adrian"
+    return "Zephyr" if is_gemini_tts_model(model) else "alloy"
+
+
+def _provider_credential(provider: str, capability: str) -> str:
+    credentials = {
+        "speech": {
+            "openai": Settings.openai_direct_api_key,
+            "openrouter": Settings.openrouter_api_key,
+            "gemini": Settings.gemini_api_key,
+            "elevenlabs": Settings.elevenlabs_api_key,
+            "soniox": Settings.soniox_api_key,
+        },
+        "transcription": {
+            "openai": Settings.openai_direct_api_key,
+            "openrouter": Settings.openrouter_api_key,
+            "groq": Settings.groq_api_key,
+            "gemini": Settings.gemini_api_key,
+            "soniox": Settings.soniox_api_key,
+            "speechmatics": Settings.speechmatics_api_key,
+            "elevenlabs": Settings.elevenlabs_api_key,
+        },
+    }
+    provider_keys = credentials[capability]
+    if provider not in provider_keys:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            f"Model does not support {capability}",
+        )
+    key = provider_keys[provider]
+    if not key:
+        raise openai_error(
+            503, "service_unavailable", f"{provider} credentials are not configured"
+        )
+    return key
+
+
+def _resolve_speech_model(requested: object, catalog: dict[str, object]) -> object:
+    if requested:
+        return requested
+    default = getattr(Settings, "default_tts_model", "")
+    if default and _has_capability(catalog, default, "speech"):
+        return default
+    rows = catalog.get("data", [])
+    if isinstance(rows, list):
+        return next(
+            (
+                row["id"]
+                for row in rows
+                if isinstance(row, dict)
+                and "speech" in row.get("capabilities", [])
+                and isinstance(row.get("id"), str)
+            ),
+            None,
+        )
+    return None
+
+
+async def _request_speech_audio(
+    provider: str,
+    model: str,
+    text: str,
+    voice: object,
+    response_format: str,
+    language: str,
+) -> bytes:
+    key_map = {
+        "openai": Settings.openai_direct_api_key,
+        "openrouter": Settings.openrouter_api_key,
+        "gemini": Settings.gemini_api_key,
+        "elevenlabs": Settings.elevenlabs_api_key,
+        "soniox": Settings.soniox_api_key,
+    }
+    key = key_map.get(provider)
+    if not key:
+        raise openai_error(
+            503, "service_unavailable", f"{provider} credentials are not configured"
+        )
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=20.0)
+        ) as client:
+            if provider in {"openai", "openrouter"}:
+                root = (
+                    "https://api.openai.com/v1"
+                    if provider == "openai"
+                    else Settings.openrouter_base_url.rstrip("/")
+                )
+                upstream_format = (
+                    "pcm"
+                    if provider == "openrouter" and is_gemini_tts_model(model)
+                    else response_format
+                )
+                response = await client.post(
+                    f"{root}/audio/speech",
+                    json={
+                        "model": model,
+                        "input": text,
+                        "voice": voice,
+                        "response_format": upstream_format,
+                    },
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                response.raise_for_status()
+                return response.content
+            if provider == "gemini":
+                return await _request_gemini_speech(client, model, text, str(voice))
+            if provider == "elevenlabs":
+                return await _request_elevenlabs_speech(
+                    client, model, text, str(voice), response_format, key
+                )
+            if provider == "soniox":
+                response = await client.post(
+                    "https://tts-rt.soniox.com/tts",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "model": model,
+                        "text": text,
+                        "voice": voice,
+                        "language": language,
+                        "audio_format": response_format,
+                    },
+                )
+                response.raise_for_status()
+                return response.content
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Speech provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Speech provider request failed"
+        ) from exc
+    raise openai_error(400, "invalid_request_error", "Unsupported speech provider")
+
+
+async def _request_gemini_speech(
+    client: httpx.AsyncClient, model: str, text: str, voice: str
+) -> bytes:
+    response = await client.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        params={"key": Settings.gemini_api_key},
+        json={
+            "contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
+                },
+            },
+        },
+    )
+    response.raise_for_status()
+    payload = response.json()
+    parts = payload.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    encoded = next(
+        (
+            part.get("inlineData", {}).get("data")
+            for part in parts
+            if isinstance(part, dict) and isinstance(part.get("inlineData"), dict)
+        ),
+        None,
+    )
+    if not isinstance(encoded, str):
+        raise openai_error(502, "upstream_error", "Gemini returned no audio")
+    return base64.b64decode(encoded)
+
+
+async def _request_elevenlabs_speech(
+    client: httpx.AsyncClient,
+    model: str,
+    text: str,
+    voice: str,
+    response_format: str,
+    key: str,
+) -> bytes:
+    output_format = {"mp3": "mp3_44100_128", "pcm": "pcm_16000"}.get(
+        response_format, response_format
+    )
+    response = await client.post(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{quote(voice, safe='')}",
+        params={"output_format": output_format},
+        headers={"xi-api-key": key},
+        json={"text": text, "model_id": model},
+    )
+    response.raise_for_status()
+    return response.content
+
+
 async def create_transcription(
     content: bytes,
     *,
@@ -140,16 +365,76 @@ async def create_transcription(
     response_format: str = "json",
     workspace_id: str | None = None,
 ) -> dict:
-    """Transcribe uploaded audio via Soniox and return OpenAI-shaped JSON."""
+    """Transcribe uploaded audio and return OpenAI-shaped JSON."""
     if not content:
         raise openai_error(400, "invalid_request_error", "file is required")
-    if not Settings.soniox_api_key:
+    if response_format not in {"json", "text", "verbose_json"}:
+        raise openai_error(400, "invalid_request_error", "Unsupported response_format")
+    requested_model = model or "soniox/stt-async-v5"
+    provider, source_model = _provider_model(requested_model)
+    _provider_credential(provider, "transcription")
+    available = await catalog_api.list_models()
+    if not _has_capability(available, requested_model, "transcription"):
         raise openai_error(
-            503, "service_unavailable", "SONIOX_API_KEY is not configured"
+            400, "invalid_request_error", "Unknown or unavailable transcription model"
         )
 
-    estimated = finance.estimate_transcribe_cost(minutes=1.0, provider="soniox")
+    duration_seconds = await _probe_audio_duration(content, filename)
+    estimated_minutes = max(duration_seconds / 60.0, 1.0 / 60.0)
+    estimated = finance.estimate_transcribe_cost(
+        minutes=estimated_minutes, provider=provider, model=source_model
+    )
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
+
+    if provider in {
+        "openai",
+        "openrouter",
+        "groq",
+        "elevenlabs",
+        "speechmatics",
+        "gemini",
+    }:
+        text, upstream_usage = await _transcribe_http(
+            provider,
+            source_model,
+            content,
+            filename,
+            language,
+        )
+        actual_duration = duration_seconds
+        if isinstance(upstream_usage, dict):
+            usage_duration = upstream_usage.get("audio_duration_seconds")
+            if (
+                isinstance(usage_duration, int | float)
+                and not isinstance(usage_duration, bool)
+                and math.isfinite(usage_duration)
+                and usage_duration > 0
+            ):
+                actual_duration = float(usage_duration)
+        actual_minutes = max(actual_duration / 60.0, 1.0 / 60.0)
+        actual_amount = finance.estimate_transcribe_cost(
+            minutes=actual_minutes, provider=provider, model=source_model
+        )
+        try:
+            await finance.meter_cost(
+                user_id,
+                actual_amount,
+                meta_data={
+                    "service": "openai_compat_transcriptions",
+                    "provider": provider,
+                    "model": source_model,
+                    "estimated_minutes": estimated_minutes,
+                    "actual_minutes": actual_minutes,
+                    "audio_duration_seconds": actual_duration,
+                    "upstream_usage": upstream_usage,
+                },
+                workspace_id=workspace_id,
+            )
+        except Exception:
+            logger.exception("Failed to meter openai_compat transcription usage")
+        return _transcription_response(
+            text, response_format, language, actual_duration
+        )
 
     suffix = Path(filename).suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
@@ -157,7 +442,7 @@ async def create_transcription(
         tmp.flush()
 
         config = TranscriptionConfig(
-            model="stt-async-preview",
+            model=source_model,
             context=None,
             language_hints=_language_hints(language),
             enable_language_identification=True,
@@ -178,14 +463,17 @@ async def create_transcription(
 
         duration_ms = getattr(job_result, "audio_duration_ms", None) or 0
         minutes = max(duration_ms / 60_000, 1 / 60)
-        amount = finance.estimate_transcribe_cost(minutes=minutes, provider="soniox")
+        amount = finance.estimate_transcribe_cost(
+            minutes=minutes, provider="soniox", model=source_model
+        )
         try:
             await finance.meter_cost(
                 user_id,
                 amount,
                 meta_data={
                     "service": "openai_compat_transcriptions",
-                    "model": model or "soniox",
+                    "provider": provider,
+                    "model": source_model,
                     "minutes": minutes,
                 },
                 workspace_id=workspace_id,
@@ -193,6 +481,63 @@ async def create_transcription(
         except Exception:
             logger.exception("Failed to meter openai_compat transcription usage")
 
+        duration_seconds = duration_ms / 1000 if duration_ms else duration_seconds
+
+    return _transcription_response(text, response_format, language, duration_seconds)
+
+
+async def _probe_audio_duration(content: bytes, filename: str) -> float:
+    suffix = Path(filename).suffix or ".audio"
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
+        tmp.write(content)
+        tmp.flush()
+        try:
+            with anyio.fail_after(15):
+                result = await anyio.run_process(
+                    (
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        tmp.name,
+                    ),
+                    check=False,
+                    stdout=-1,
+                    stderr=-1,
+                )
+        except FileNotFoundError as exc:
+            raise openai_error(
+                503, "service_unavailable", "Audio duration probe is unavailable"
+            ) from exc
+        except TimeoutError as exc:
+            raise openai_error(
+                400, "invalid_request_error", "Invalid audio file"
+            ) from exc
+
+    try:
+        duration_seconds = float(result.stdout.decode().strip())
+    except ValueError as exc:
+        raise openai_error(
+            400, "invalid_request_error", "Invalid audio file"
+        ) from exc
+    if (
+        result.returncode != 0
+        or not math.isfinite(duration_seconds)
+        or duration_seconds <= 0
+    ):
+        raise openai_error(400, "invalid_request_error", "Invalid audio file")
+    return duration_seconds
+
+
+def _transcription_response(
+    text: str,
+    response_format: str,
+    language: str | None,
+    duration_seconds: float | None = None,
+) -> dict:
     fmt = (response_format or "json").lower()
     if fmt == "text":
         return {"text": text}
@@ -200,7 +545,203 @@ async def create_transcription(
         return {
             "task": "transcribe",
             "language": language,
-            "duration": duration_ms / 1000 if duration_ms else None,
+            "duration": duration_seconds,
             "text": text,
         }
     return {"text": text}
+
+
+def _provider_model(model: str) -> tuple[str, str]:
+    provider, separator, source_model = model.partition("/")
+    if not separator:
+        raise openai_error(
+            400, "invalid_request_error", "Model must use provider/model-id"
+        )
+    return provider.lower(), source_model
+
+
+async def _transcribe_http(
+    provider: str,
+    model: str,
+    content: bytes,
+    filename: str,
+    language: str | None,
+) -> tuple[str, dict[str, object] | None]:
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    timeout = httpx.Timeout(180.0, connect=20.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if provider in {"openai", "openrouter", "groq", "elevenlabs"}:
+                text, usage = await _transcribe_multipart(
+                    client, provider, model, content, filename, mime, language
+                )
+            elif provider == "gemini":
+                text, usage = await _transcribe_gemini(
+                    client, model, content, mime, language
+                )
+            elif provider == "speechmatics":
+                text = await _transcribe_speechmatics(
+                    client, model, content, filename, mime, language
+                )
+                usage = None
+            else:
+                raise openai_error(
+                    400, "invalid_request_error", "Unsupported transcription provider"
+                )
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Transcription provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Transcription provider request failed"
+        ) from exc
+    if not isinstance(text, str) or not text.strip():
+        raise openai_error(
+            502, "upstream_error", "Transcription provider returned no text"
+        )
+    return text.strip(), usage
+
+
+async def _transcribe_multipart(
+    client: httpx.AsyncClient,
+    provider: str,
+    model: str,
+    content: bytes,
+    filename: str,
+    mime: str,
+    language: str | None,
+) -> tuple[str, dict[str, object] | None]:
+    if provider == "openai":
+        url = "https://api.openai.com/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {Settings.openai_direct_api_key}"}
+        data = {"model": model, "response_format": "json"}
+    elif provider == "groq":
+        url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {Settings.groq_api_key}"}
+        data = {"model": model, "response_format": "json"}
+    elif provider == "openrouter":
+        url = f"{Settings.openrouter_base_url.rstrip('/')}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {Settings.openrouter_api_key}"}
+        data = {"model": model, "response_format": "json"}
+    else:
+        url = "https://api.elevenlabs.io/v1/speech-to-text"
+        headers = {
+            "xi-api-key": str(Settings.elevenlabs_api_key),
+            "accept": "application/json",
+        }
+        data = {"model_id": model, "language_code": language or "fa"}
+    if language and provider != "elevenlabs":
+        data["language"] = language
+    response = await client.post(
+        url,
+        headers=headers,
+        data=data,
+        files={"file": (filename, content, mime)},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    text = payload.get("text") if isinstance(payload, dict) else None
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    return (
+        text if isinstance(text, str) else "",
+        usage if isinstance(usage, dict) else None,
+    )
+
+
+async def _transcribe_gemini(
+    client: httpx.AsyncClient,
+    model: str,
+    content: bytes,
+    mime: str,
+    language: str | None,
+) -> tuple[str, dict[str, object] | None]:
+    encoded = base64.b64encode(content).decode("ascii")
+    response = await client.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        params={"key": Settings.gemini_api_key},
+        json={
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "text": (
+                                f"Transcribe the audio exactly in {language}. "
+                                "Return only the transcript."
+                                if language
+                                else (
+                                    "Transcribe the audio exactly. "
+                                    "Return only the transcript."
+                                )
+                            )
+                        },
+                        {"inline_data": {"mime_type": mime, "data": encoded}},
+                    ]
+                }
+            ]
+        },
+    )
+    response.raise_for_status()
+    payload = response.json()
+    candidates = payload.get("candidates", [])
+    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+    text = " ".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    usage = payload.get("usageMetadata")
+    return text, usage if isinstance(usage, dict) else None
+
+
+async def _transcribe_speechmatics(
+    client: httpx.AsyncClient,
+    model: str,
+    content: bytes,
+    filename: str,
+    mime: str,
+    language: str | None,
+) -> str:
+    root = Settings.speechmatics_base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {Settings.speechmatics_api_key}"}
+    created = await client.post(
+        f"{root}/jobs",
+        headers=headers,
+        files={
+            "data_file": (filename, content, mime),
+            "config": (
+                None,
+                json.dumps({
+                    "type": "transcription",
+                    "transcription_config": {
+                        "language": language or "fa",
+                        "operating_point": model,
+                    },
+                }),
+                "application/json",
+            ),
+        },
+    )
+    created.raise_for_status()
+    job_id = created.json().get("id")
+    if not isinstance(job_id, str):
+        raise openai_error(
+            502, "upstream_error", "Speechmatics response did not contain job id"
+        )
+    for _ in range(90):
+        await asyncio.sleep(2)
+        status = await client.get(f"{root}/jobs/{job_id}", headers=headers)
+        status.raise_for_status()
+        job = status.json().get("job", {})
+        state = str(job.get("status", status.json().get("status", ""))).lower()
+        if state in {"done", "completed", "finished"}:
+            transcript = await client.get(
+                f"{root}/jobs/{job_id}/transcript",
+                params={"format": "txt"},
+                headers={**headers, "accept": "text/plain"},
+            )
+            transcript.raise_for_status()
+            return transcript.text
+        if state in {"failed", "rejected", "error"}:
+            raise openai_error(
+                502, "upstream_error", "Speechmatics transcription failed"
+            )
+    raise openai_error(504, "timeout", "Speechmatics transcription timed out")

@@ -255,12 +255,29 @@ class TestPass3UtilsAndRoutes:
         )
         with (
             patch.object(aud.Settings, "soniox_api_key", "sk"),
+            patch.object(
+                aud.catalog_api,
+                "list_models",
+                AsyncMock(
+                    return_value={
+                        "data": [
+                            {
+                                "id": "soniox/stt-async-v5",
+                                "capabilities": ["transcription"],
+                            }
+                        ]
+                    }
+                ),
+            ),
+            patch.object(
+                aud, "_probe_audio_duration", AsyncMock(return_value=60.0)
+            ),
             patch(
                 "apps.openai_compat.audio.finance.estimate_transcribe_cost",
                 return_value=1.0,
             ),
             patch(
-                "apps.openai_compat.audio.finance.check_quota",
+                "apps.openai_compat.audio.finance.check_quota_or_error",
                 AsyncMock(),
             ),
             patch(

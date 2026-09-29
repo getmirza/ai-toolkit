@@ -1,0 +1,345 @@
+"""Credential-backed model catalogs for OpenAI-compatible media APIs."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Final
+
+import httpx
+
+from server.config import Settings
+
+Model = dict[str, object]
+_TTL_SECONDS: Final = 900.0
+_RAW_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}
+_LOGGER = logging.getLogger(__name__)
+
+
+async def _get_rows(
+    key: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, str] | None = None,
+    row_key: str = "data",
+) -> list[dict[str, object]]:
+    cached = _RAW_CACHE.get(key)
+    if cached is not None and cached[0] > time.monotonic():
+        return cached[1]
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(url, headers=headers, params=params)
+        if response.status_code in (401, 403):
+            return cached[1] if cached is not None else []
+        response.raise_for_status()
+        body = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        stale = _RAW_CACHE.get(key)
+        if stale is not None:
+            _LOGGER.warning("Model catalog refresh failed provider=%s", key)
+            return stale[1]
+        _LOGGER.warning(
+            "Model catalog unavailable provider=%s error=%s", key, type(exc).__name__
+        )
+        return []
+    rows: object
+    if isinstance(body, dict):
+        rows = body.get(row_key, [])
+    elif isinstance(body, list):
+        rows = body
+    else:
+        rows = []
+    if not isinstance(rows, list):
+        return []
+    parsed = [row for row in rows if isinstance(row, dict)]
+    _RAW_CACHE[key] = (time.monotonic() + _TTL_SECONDS, parsed)
+    return parsed
+
+
+def _model(
+    provider: str,
+    source_id: str,
+    capability: str,
+    *,
+    name: str | None = None,
+    editable: bool = False,
+) -> Model:
+    capabilities = [capability]
+    if editable:
+        capabilities.append("image_edit")
+    return {
+        "id": f"{provider}/{source_id}",
+        "object": "model",
+        "created": 0,
+        "owned_by": provider,
+        "name": name or source_id,
+        "capabilities": capabilities,
+    }
+
+
+def _ids(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _matches(model_id: str, markers: tuple[str, ...]) -> bool:
+    lowered = model_id.lower()
+    return any(marker in lowered for marker in markers)
+
+
+async def _openrouter_models() -> list[Model]:
+    if not Settings.openrouter_api_key:
+        return []
+    headers = {"Authorization": f"Bearer {Settings.openrouter_api_key}"}
+    root = Settings.openrouter_base_url.rstrip("/")
+    output: list[Model] = []
+    for capability, modality in (
+        ("transcription", "transcription"),
+        ("speech", "speech"),
+    ):
+        key = f"openrouter:{capability}"
+        rows = await _get_rows(
+            key,
+            f"{root}/models",
+            headers=headers,
+            params={"output_modalities": modality},
+        )
+        models = [
+            _model(
+                "openrouter",
+                str(row["id"]),
+                capability,
+                name=str(row.get("name") or row["id"]),
+            )
+            for row in rows
+            if isinstance(row.get("id"), str)
+        ]
+        output.extend(models)
+    key = "openrouter:image"
+    rows = await _get_rows(
+        key,
+        f"{root}/images/models",
+        headers=headers,
+        row_key="data",
+    )
+    models = []
+    for row in rows:
+        model_id = row.get("id")
+        if not isinstance(model_id, str):
+            continue
+        models.append(
+            _model(
+                "openrouter",
+                model_id,
+                "image",
+                name=str(row.get("name") or model_id),
+            )
+        )
+    output.extend(models)
+    return output
+
+
+async def _openai_models() -> list[Model]:
+    if not Settings.openai_direct_api_key:
+        return []
+    rows = await _get_rows(
+        "openai",
+        "https://api.openai.com/v1/models",
+        headers={"Authorization": f"Bearer {Settings.openai_direct_api_key}"},
+    )
+    output: list[Model] = []
+    categories = (
+        ("transcription", ("transcribe", "whisper")),
+        ("speech", ("tts", "text-to-speech")),
+        ("image", ("image", "dall-e")),
+    )
+    for row in rows:
+        model_id = row.get("id")
+        if not isinstance(model_id, str):
+            continue
+        for capability, markers in categories:
+            if _matches(model_id, markers):
+                editable = capability == "image" and (
+                    model_id == "dall-e-2" or model_id.startswith("gpt-image-")
+                )
+                output.append(_model("openai", model_id, capability, editable=editable))
+    return output
+
+
+async def _groq_models() -> list[Model]:
+    if not Settings.groq_api_key:
+        return []
+    rows = await _get_rows(
+        "groq",
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {Settings.groq_api_key}"},
+    )
+    return [
+        _model("groq", model_id, "transcription")
+        for row in rows
+        if isinstance((model_id := row.get("id")), str)
+        and model_id in {"whisper-large-v3", "whisper-large-v3-turbo"}
+    ]
+
+
+async def _gemini_models() -> list[Model]:
+    if not Settings.gemini_api_key:
+        return []
+    rows = await _get_rows(
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        headers={},
+        params={"key": Settings.gemini_api_key},
+        row_key="models",
+    )
+    output: list[Model] = []
+    categories = (
+        ("transcription", ("transcrib",)),
+        ("speech", ("tts", "text-to-speech")),
+        ("image", ("image", "imagen")),
+    )
+    for row in rows:
+        name = row.get("name")
+        if not isinstance(name, str):
+            continue
+        model_id = name.removeprefix("models/")
+        for capability, markers in categories:
+            if _matches(model_id, markers):
+                output.append(
+                    _model(
+                        "gemini",
+                        model_id,
+                        capability,
+                        name=str(row.get("displayName") or model_id),
+                        editable=(
+                            capability == "image"
+                            and "gemini" in model_id.lower()
+                            and "image" in model_id.lower()
+                        ),
+                    )
+                )
+    return output
+
+
+async def _soniox_models() -> list[Model]:
+    if not Settings.soniox_api_key:
+        return []
+    headers = {"Authorization": f"Bearer {Settings.soniox_api_key}"}
+    stt_rows = await _get_rows(
+        "soniox:transcription",
+        "https://api.soniox.com/v1/models",
+        headers=headers,
+        row_key="models",
+    )
+    tts_rows = await _get_rows(
+        "soniox:speech",
+        "https://api.soniox.com/v1/tts-models",
+        headers=headers,
+        row_key="models",
+    )
+    output: list[Model] = []
+    for row in stt_rows:
+        model_id = row.get("id")
+        if isinstance(model_id, str) and model_id == "stt-async-v5":
+            output.append(_model("soniox", model_id, "transcription"))
+    for row in tts_rows:
+        model_id = row.get("id")
+        if isinstance(model_id, str) and model_id == "tts-rt-v2":
+            output.append(_model("soniox", model_id, "speech"))
+    return output
+
+
+async def _elevenlabs_models() -> list[Model]:
+    if not Settings.elevenlabs_api_key:
+        return []
+    rows = await _get_rows(
+        "elevenlabs",
+        "https://api.elevenlabs.io/v1/models",
+        headers={"xi-api-key": Settings.elevenlabs_api_key},
+        row_key="data",
+    )
+    output = []
+    for row in rows:
+        model_id = row.get("model_id")
+        if not isinstance(model_id, str):
+            continue
+        if row.get("can_do_text_to_speech") is True:
+            output.append(_model("elevenlabs", model_id, "speech"))
+    if rows:
+        output.extend(
+            _model("elevenlabs", model_id, "transcription")
+            for model_id in ("scribe_v2", "scribe_v2_medical")
+        )
+    return output
+
+
+async def _xai_models() -> list[Model]:
+    if not Settings.xai_api_key:
+        return []
+    rows = await _get_rows(
+        "xai",
+        f"{Settings.xai_base_url.rstrip('/')}/models",
+        headers={"Authorization": f"Bearer {Settings.xai_api_key}"},
+    )
+    output = []
+    for row in rows:
+        model_id = row.get("id")
+        if isinstance(model_id, str) and _matches(model_id, ("image", "imagine")):
+            output.append(_model("xai", model_id, "image"))
+    return output
+
+
+def _configured_images(provider: str, raw: str) -> list[Model]:
+    return [_model(provider, model_id, "image") for model_id in _ids(raw)]
+
+
+async def list_models() -> dict[str, object]:
+    """Return models available from configured providers."""
+    tasks = [
+        _openrouter_models(),
+        _openai_models(),
+        _groq_models(),
+        _gemini_models(),
+        _soniox_models(),
+        _elevenlabs_models(),
+        _xai_models(),
+    ]
+    results = await asyncio.gather(*tasks)
+    models: dict[str, Model] = {}
+    for group in results:
+        for model in group:
+            model_id = model.get("id")
+            if isinstance(model_id, str):
+                models[model_id] = model
+    if Settings.speechmatics_api_key:
+        for model_id in ("standard", "enhanced", "melia1"):
+            model = _model("speechmatics", model_id, "transcription")
+            models[str(model["id"])] = model
+    for model in _configured_images(
+        "replicate", Settings.openai_compat_replicate_image_models
+    ):
+        models[str(model["id"])] = model
+    for model in _configured_images("fal", Settings.openai_compat_fal_image_models):
+        models[str(model["id"])] = model
+    for model_id in _ids(Settings.openai_compat_models):
+        model: Model = {
+            "id": model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "openrouter",
+            "capabilities": ["chat"],
+        }
+        models.setdefault(model_id, model)
+    default = Settings.default_model
+    models.setdefault(
+        default,
+        {
+            "id": default,
+            "object": "model",
+            "created": 0,
+            "owned_by": "openrouter",
+            "capabilities": ["chat"],
+        },
+    )
+    return {"object": "list", "data": list(models.values())}

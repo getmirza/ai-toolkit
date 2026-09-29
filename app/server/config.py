@@ -44,6 +44,22 @@ class Settings(config.Settings):
     youtube_transcript_api_key: str | None = os.getenv("YOUTUBE_TRANSCRIPT_API_KEY")
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://omni.uln.me/v1")
+    openai_direct_api_key: str | None = os.getenv("OPENAI_DIRECT_API_KEY")
+    openrouter_api_key: str | None = os.getenv("OPENROUTER_API_KEY")
+    openrouter_base_url: str = os.getenv(
+        "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
+    )
+    groq_api_key: str | None = os.getenv("GROQ_API_KEY")
+    gemini_api_key: str | None = os.getenv("GEMINI_API_KEY") or os.getenv(
+        "GEMINI_PROJECT_KEY"
+    )
+    elevenlabs_api_key: str | None = os.getenv("ELEVENLABS_API_KEY")
+    speechmatics_api_key: str | None = os.getenv("SPEECHMATICS_API_KEY")
+    speechmatics_base_url: str = os.getenv(
+        "SPEECHMATICS_BASE_URL", "https://asr.api.speechmatics.com/v2"
+    )
+    xai_api_key: str | None = os.getenv("XAI_API_KEY")
+    xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
     default_model: str = os.getenv("DEFAULT_MODEL", "openai/gpt-5.6-luna")
     title_model: str = os.getenv("TITLE_MODEL", "openai/gpt-5.6-terra")
     soniox_api_key: str | None = os.getenv("SONIOX_API_KEY")
@@ -59,6 +75,12 @@ class Settings(config.Settings):
         os.getenv("SONIOX_RT_MAX_BUFFER_BYTES", str(50 * 1024 * 1024))
     )
     openai_compat_models: str = os.getenv("OPENAI_COMPAT_MODELS", "")
+    openai_compat_replicate_image_models: str = os.getenv(
+        "OPENAI_COMPAT_REPLICATE_IMAGE_MODELS", ""
+    )
+    openai_compat_fal_image_models: str = os.getenv(
+        "OPENAI_COMPAT_FAL_IMAGE_MODELS", ""
+    )
     openai_stream_max_bytes: int = int(
         os.getenv("OPENAI_STREAM_MAX_BYTES", str(8 * 1024 * 1024))
     )
