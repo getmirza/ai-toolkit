@@ -74,6 +74,10 @@ async def create_generation(
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
         ) from exc
+    except (replicate_api.ReplicateError, fal_api.FalError) as exc:
+        raise openai_error(
+            502, "upstream_error", str(exc)[:500]
+        ) from exc
 
     try:
         await finance.meter_cost(
@@ -249,7 +253,24 @@ async def create_edit(
         "response_format": response_format,
     }
 
-    data = await _post_image_edit(provider, source_model, data, image_bytes, mask_bytes)
+    try:
+        data = await _post_image_edit(
+            provider, source_model, data, image_bytes, mask_bytes
+        )
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Image provider timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise openai_error(
+            exc.response.status_code, "upstream_error", exc.response.text[:500]
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Image provider request failed"
+        ) from exc
+    except (replicate_api.ReplicateError, fal_api.FalError) as exc:
+        raise openai_error(
+            502, "upstream_error", str(exc)[:500]
+        ) from exc
 
     try:
         await finance.meter_cost(

@@ -295,6 +295,21 @@ def _configured_images(provider: str, raw: str) -> list[Model]:
     return [_model(provider, model_id, "image") for model_id in _ids(raw)]
 
 
+def _configured_provider_images() -> list[Model]:
+    models: list[Model] = []
+    if Settings.replicate_api_key:
+        models.extend(
+            _configured_images(
+                "replicate", Settings.openai_compat_replicate_image_models
+            )
+        )
+    if Settings.fal_api_key:
+        models.extend(
+            _configured_images("fal", Settings.openai_compat_fal_image_models)
+        )
+    return models
+
+
 async def list_models() -> dict[str, object]:
     """Return models available from configured providers."""
     tasks = [
@@ -308,7 +323,7 @@ async def list_models() -> dict[str, object]:
     ]
     results = await asyncio.gather(*tasks)
     models: dict[str, Model] = {}
-    for group in results:
+    for group in [*results, _configured_provider_images()]:
         for model in group:
             model_id = model.get("id")
             if isinstance(model_id, str):
@@ -317,12 +332,6 @@ async def list_models() -> dict[str, object]:
         for model_id in ("standard", "enhanced", "melia1"):
             model = _model("speechmatics", model_id, "transcription")
             models[str(model["id"])] = model
-    for model in _configured_images(
-        "replicate", Settings.openai_compat_replicate_image_models
-    ):
-        models[str(model["id"])] = model
-    for model in _configured_images("fal", Settings.openai_compat_fal_image_models):
-        models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
         model: Model = {
             "id": model_id,

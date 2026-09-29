@@ -96,6 +96,70 @@ async def test_catalog_returns_stale_provider_rows_when_refresh_fails(monkeypatc
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_catalog_hides_configured_image_models_without_provider_credentials(
+    monkeypatch,
+):
+    for provider in (
+        "_openrouter_models",
+        "_openai_models",
+        "_groq_models",
+        "_gemini_models",
+        "_soniox_models",
+        "_elevenlabs_models",
+        "_xai_models",
+    ):
+        monkeypatch.setattr(catalog, provider, AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog.Settings, "openai_compat_models", "")
+    monkeypatch.setattr(catalog.Settings, "default_model", "openai/gpt-5.6-luna")
+    monkeypatch.setattr(catalog.Settings, "speechmatics_api_key", None)
+    monkeypatch.setattr(catalog.Settings, "replicate_api_key", None)
+    monkeypatch.setattr(catalog.Settings, "fal_api_key", None)
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
+    )
+    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+
+    response = await catalog.list_models()
+    model_ids = {row["id"] for row in response["data"]}
+
+    assert "replicate/owner/model" not in model_ids
+    assert "fal/owner/model" not in model_ids
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_catalog_exposes_configured_image_models_with_provider_credentials(
+    monkeypatch,
+):
+    for provider in (
+        "_openrouter_models",
+        "_openai_models",
+        "_groq_models",
+        "_gemini_models",
+        "_soniox_models",
+        "_elevenlabs_models",
+        "_xai_models",
+    ):
+        monkeypatch.setattr(catalog, provider, AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog.Settings, "openai_compat_models", "")
+    monkeypatch.setattr(catalog.Settings, "default_model", "openai/gpt-5.6-luna")
+    monkeypatch.setattr(catalog.Settings, "speechmatics_api_key", None)
+    monkeypatch.setattr(catalog.Settings, "replicate_api_key", "replicate-key")
+    monkeypatch.setattr(catalog.Settings, "fal_api_key", "fal-key")
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
+    )
+    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+
+    response = await catalog.list_models()
+    model_ids = {row["id"] for row in response["data"]}
+
+    assert "replicate/owner/model" in model_ids
+    assert "fal/owner/model" in model_ids
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_groq_catalog_exposes_benchmark_transcription_models(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "groq_api_key", "key")
     monkeypatch.setattr(
