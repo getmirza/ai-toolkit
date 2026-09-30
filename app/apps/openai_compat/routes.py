@@ -50,6 +50,13 @@ async def _compat_capabilities(user: UserData = Depends(auth)) -> dict[str, obje
         "websocket": {
             "path": "/openai/v1/ws",
             "realtime_transcription_path": "/openai/v1/realtime?model=<model-id>",
+            "realtime_path": "/openai/v1/realtime?model=<model-id>",
+            "realtime_protocols": [
+                "openai.realtime.transcription",
+                "openai.realtime.speech",
+                "openai.realtime.session",
+                "openai.live.session",
+            ],
             "request_type": "request.create",
             "request_fields": ["path", "body"],
             "response_types": [
@@ -113,11 +120,11 @@ async def list_models(
         raise services.openai_error(
             400, "invalid_request_error", "provider must be a provider ID"
         )
-    if transport is not None and transport not in {"rest", "websocket"}:
+    if transport is not None and transport not in {"rest", "websocket", "realtime"}:
         raise services.openai_error(
             400,
             "invalid_request_error",
-            "Unsupported transport. Choose one of: rest, websocket",
+            "Unsupported transport. Choose one of: rest, websocket, realtime",
         )
     response = await catalog_api.list_models()
     rows = response.get("data", [])

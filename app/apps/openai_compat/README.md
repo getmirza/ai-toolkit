@@ -8,10 +8,9 @@ uses the last successful result for that provider.
 
 The model list includes `name`, `owned_by`, `capabilities`, input/output
 modalities, request fields, supported REST paths, `websocket_path`, the
-WebSocket request/response mode, and protocol names. Every listed media model
-supports both its listed REST endpoint and `/openai/v1/ws` with the same
-namespaced model ID. When the upstream catalog provides them, each model
-also includes its description, price, supported parameters, defaults, voices,
+WebSocket request/response mode, and realtime protocol names. Each model
+advertises only transports supported by its adapter. When the upstream catalog
+provides them, each model also includes its description, price, supported parameters, defaults, voices,
 languages, limits, and streaming support. Filter with `capability`, `provider`,
 `transport`, or `search`; `limit` and `after` provide cursor pagination. For
 example:
@@ -57,18 +56,26 @@ their OpenAI response in `response.completed`; speech returns audio chunks in
 use the OpenAI `{ "type": "error", "error": ... }` shape. Authenticate the
 WebSocket handshake with a Bearer token or `x-api-key`.
 
-`/openai/v1/realtime?model=<model-id>` implements the OpenAI Realtime
-transcription event protocol. It buffers audio until
+`/openai/v1/realtime?model=<model-id>` exposes model-specific realtime
+protocols. OpenAI Realtime and GPT-Live models preserve native incremental
+audio and transcript events. Soniox TTS streams generated audio chunks. Other
+transcription models buffer audio until
 `input_audio_buffer.commit`, then calls the selected model's transcription
-adapter and returns transcript events. This endpoint currently provides
-request/response transcription over a persistent WebSocket; it does not expose
-upstream partial recognition while audio arrives. Send `session.update` with
+adapter and return transcript events. Send `session.update` with
 `session.type: "transcription"` and a catalog model ID, append base64 audio
 using `input_audio_buffer.append`, then send `input_audio_buffer.commit`. PCM16
 is the default input (`audio/pcm`, 24 kHz, mono); WAV, MP3, OGG, FLAC, WebM, and
 AAC can be selected with `session.audio.input.format.type`. The selected model
-routes to the same provider adapter as REST. This is a WebSocket request flow;
-it does not provide upstream partial recognition while audio is arriving.
+routes to the same provider adapter as REST. Native models can be found with
+`GET /openai/v1/models?transport=realtime`; their declared
+`realtime_protocols` identify the upstream event protocol.
+
+For OpenAI Realtime transcription or speech sessions, send the usual
+`session.update`, audio-buffer, conversation, and response events. GPT-Live
+starts from `session.update`, accepts `input_audio_buffer.append`, and streams
+audio and transcript events in the OpenAI Realtime event shape. For Soniox TTS,
+send `conversation.item.create` with `input_text`, then `response.create`; audio
+arrives in `response.output_audio.delta` events until `response.done`.
 
 OpenAI-compatible proxy credentials remain separate from direct OpenAI
 credentials. Use `OPENAI_API_KEY` with `OPENAI_BASE_URL` for the proxy and

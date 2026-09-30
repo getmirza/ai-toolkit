@@ -100,6 +100,7 @@ def _model(
         "image": ["/openai/v1/images/generations"],
     }.get(capability, [])
     transports = ["rest"]
+    realtime_protocols: list[str] = []
     websocket_protocols: list[str] = []
     websocket_modes: list[str] = []
     request_fields = list(_REQUEST_FIELDS.get(capability, []))
@@ -107,6 +108,30 @@ def _model(
         transports.append("websocket")
         websocket_protocols.append("request.create")
         websocket_modes.append("request_response")
+    openai_transcription_realtime = (
+        provider == "openai"
+        and capability == "transcription"
+        and source_id in {"gpt-live-transcribe", "gpt-realtime-whisper"}
+    )
+    soniox_transcription_realtime = (
+        provider == "soniox"
+        and capability == "transcription"
+        and source_id == "stt-rt-v5"
+    )
+    if openai_transcription_realtime or soniox_transcription_realtime:
+        transports = ["realtime"]
+        endpoints = ["/openai/v1/realtime"]
+        websocket_protocols.clear()
+        websocket_modes.clear()
+        realtime_protocols.append("openai.realtime.transcription")
+    elif (
+        provider == "openai"
+        and capability == "transcription"
+        and source_id == "gpt-transcribe"
+    ):
+        transports.append("realtime")
+        endpoints.append("/openai/v1/realtime")
+        realtime_protocols.append("openai.realtime.transcription")
     if editable:
         endpoints.append("/openai/v1/images/edits")
         request_fields = [*request_fields, "image", "mask"]
@@ -125,7 +150,7 @@ def _model(
         "websocket_protocols": websocket_protocols,
         "websocket_modes": websocket_modes,
         "websocket_path": "/openai/v1/ws" if websocket_modes else None,
-        "realtime_protocols": [],
+        "realtime_protocols": realtime_protocols,
     }
 
 
@@ -272,10 +297,36 @@ async def _openai_models() -> list[Model]:
         model_id = row.get("id")
         if not isinstance(model_id, str):
             continue
-        if _matches(model_id, ("realtime", "live")):
+        if _matches(model_id, ("realtime", "live")) and model_id not in {
+            "gpt-live-transcribe",
+            "gpt-realtime-whisper",
+        }:
+            realtime = _model("openai", model_id, "speech")
+            realtime["capabilities"] = ["transcription", "speech"]
+            realtime["input_modalities"] = ["text", "audio"]
+            realtime["output_modalities"] = ["text", "audio"]
+            realtime["transports"] = ["realtime"]
+            realtime["endpoints"] = ["/openai/v1/realtime"]
+            realtime["websocket_protocols"] = []
+            realtime["websocket_modes"] = []
+            realtime["websocket_path"] = None
+            realtime["realtime_protocols"] = [
+                "openai.live.session"
+                if model_id == "gpt-live-1"
+                else "openai.realtime.session"
+            ]
+            _apply_source_metadata(realtime, row)
+            output.append(realtime)
             continue
         for capability, markers in categories:
-            if _matches(model_id, markers):
+            realtime_transcription = model_id in {
+                "gpt-live-transcribe",
+                "gpt-realtime-whisper",
+                "gpt-realtime-translate",
+            }
+            if _matches(model_id, markers) or (
+                capability == "transcription" and realtime_transcription
+            ):
                 output.append(
                     _apply_source_metadata(
                         _model("openai", model_id, capability), row
@@ -372,7 +423,7 @@ async def _soniox_models() -> list[Model]:
     output: list[Model] = []
     for row in stt_rows:
         model_id = row.get("id")
-        if isinstance(model_id, str) and model_id == "stt-async-v5":
+        if isinstance(model_id, str) and model_id in {"stt-async-v5", "stt-rt-v5"}:
             output.append(
                 _apply_source_metadata(
                     _model("soniox", model_id, "transcription"), row
@@ -381,9 +432,19 @@ async def _soniox_models() -> list[Model]:
     for row in tts_rows:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id == "tts-rt-v2":
-            output.append(
-                _apply_source_metadata(_model("soniox", model_id, "speech"), row)
+            model = _apply_source_metadata(
+                _model("soniox", model_id, "speech"), row
             )
+            transports = model.get("transports")
+            endpoints = model.get("endpoints")
+            protocols = model.get("realtime_protocols")
+            if isinstance(transports, list):
+                transports.append("realtime")
+            if isinstance(endpoints, list):
+                endpoints.append("/openai/v1/realtime")
+            if isinstance(protocols, list):
+                protocols.append("openai.realtime.speech")
+            output.append(model)
     return output
 
 

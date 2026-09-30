@@ -222,6 +222,52 @@ async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_soniox_realtime_tts_model_advertises_native_transport(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "soniox_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(side_effect=[[], [{"id": "tts-rt-v2"}]]),
+    )
+
+    rows = await catalog._soniox_models()
+
+    assert len(rows) == 1
+    assert rows[0]["transports"] == ["rest", "websocket", "realtime"]
+    assert "/openai/v1/realtime" in rows[0]["endpoints"]
+    assert rows[0]["realtime_protocols"] == ["openai.realtime.speech"]
+
+
+@pytest.mark.unit
+def test_soniox_realtime_transcription_config_uses_mono_pcm():
+    from apps.openai_compat.websocket import _soniox_realtime_config
+
+    config = _soniox_realtime_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 16000},
+                        "transcription": {"language": "fa"},
+                    }
+                }
+            },
+        },
+        "provider-key",
+        "user-1",
+    )
+
+    assert config is not None
+    assert config["model"] == "stt-rt-v5"
+    assert config["audio_format"] == "pcm_s16le"
+    assert config["num_channels"] == 1
+    assert config["sample_rate"] == 16000
+    assert config["language_hints"] == ["fa"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_openrouter_catalog_preserves_model_components(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "openrouter_api_key", "key")
     monkeypatch.setattr(
@@ -307,6 +353,8 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     transcription_page = catalog.filter_models(
         models, capability="transcription", limit=1
     )
+    realtime_model = catalog._model("openai", "gpt-live-transcribe", "transcription")
+    realtime_models = catalog.filter_models([realtime_model], transport="realtime")
     websocket_models = catalog.filter_models(models, transport="websocket")
     rest_models = catalog.filter_models(models, transport="rest")
     next_page = catalog.filter_models(
@@ -321,6 +369,9 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     ]
     assert len(websocket_models["data"]) == 4
     assert len(rest_models["data"]) == 4
+    assert [row["id"] for row in realtime_models["data"]] == [
+        "openai/gpt-live-transcribe"
+    ]
 
 
 @pytest.mark.unit
@@ -523,7 +574,7 @@ async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatc
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch):
+async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(
         catalog,
@@ -533,6 +584,9 @@ async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch
                 {"id": "whisper-1"},
                 {"id": "gpt-realtime-whisper"},
                 {"id": "gpt-live-transcribe"},
+                {"id": "gpt-transcribe"},
+                {"id": "gpt-realtime-2.1"},
+                {"id": "gpt-live-1"},
                 {"id": "gpt-image-2"},
                 {"id": "chatgpt-image-latest"},
             ]
@@ -543,8 +597,25 @@ async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch
 
     assert [(row["id"], row["capabilities"]) for row in rows] == [
         ("openai/whisper-1", ["transcription"]),
+        ("openai/gpt-realtime-whisper", ["transcription"]),
+        ("openai/gpt-live-transcribe", ["transcription"]),
+        ("openai/gpt-transcribe", ["transcription"]),
+        ("openai/gpt-realtime-2.1", ["transcription", "speech"]),
+        ("openai/gpt-live-1", ["transcription", "speech"]),
         ("openai/gpt-image-2", ["image", "image_edit"]),
     ]
+    realtime = rows[1]
+    assert realtime["transports"] == ["realtime"]
+    assert realtime["endpoints"] == ["/openai/v1/realtime"]
+    assert realtime["realtime_protocols"] == ["openai.realtime.transcription"]
+    assert realtime["websocket_path"] is None
+    realtime_rest_model = rows[3]
+    assert realtime_rest_model["transports"] == ["rest", "websocket", "realtime"]
+    session_model = rows[4]
+    assert session_model["transports"] == ["realtime"]
+    assert session_model["realtime_protocols"] == ["openai.realtime.session"]
+    live_model = rows[5]
+    assert live_model["realtime_protocols"] == ["openai.live.session"]
 
 
 @pytest.mark.unit
