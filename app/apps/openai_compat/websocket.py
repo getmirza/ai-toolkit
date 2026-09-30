@@ -327,7 +327,6 @@ async def handle_openai_realtime_websocket(websocket: WebSocket) -> None:
         await websocket.close(code=4401, reason="Unauthorized")
         return
 
-    await websocket.accept()
     user_id = require_user_id(user)
     workspace_raw: Any = getattr(user, "workspace_id", None)
     workspace_id = workspace_raw if isinstance(workspace_raw, str) else None
@@ -348,6 +347,7 @@ async def handle_openai_realtime_websocket(websocket: WebSocket) -> None:
         workspace_id=workspace_id,
     ):
         return
+    await websocket.accept()
     audio_buffer = bytearray()
     session: dict[str, object] = {}
     session_id = f"sess_{uuid4().hex}"
