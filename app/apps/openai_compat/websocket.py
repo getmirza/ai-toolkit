@@ -215,6 +215,14 @@ def _error_event(exc: BaseHTTPException) -> dict[str, object]:
     }
 
 
+async def _close_websocket(websocket: WebSocket) -> None:
+    if websocket.client_state.value == 1:
+        try:
+            await websocket.close()
+        except WebSocketDisconnect:
+            return
+
+
 async def handle_openai_compat_websocket(websocket: WebSocket) -> None:
     """Authenticate a WebSocket and handle media request events."""
     try:
@@ -257,8 +265,7 @@ async def handle_openai_compat_websocket(websocket: WebSocket) -> None:
                     }
                 )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 def _realtime_error(code: str, message: str) -> dict[str, object]:
@@ -391,8 +398,7 @@ async def handle_openai_realtime_websocket(websocket: WebSocket) -> None:
                     _realtime_error("upstream_error", "Transcription request failed")
                 )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _route_soniox_realtime_model(
@@ -447,8 +453,7 @@ async def _proxy_openai_realtime_transcription(
                 _realtime_error("upstream_error", "Realtime provider unavailable")
             )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _openai_realtime_model_available(requested_model: str) -> bool:
@@ -549,8 +554,7 @@ async def _proxy_openai_live_session(
                 _realtime_error("upstream_error", "Live provider unavailable")
             )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _run_openai_live_session(
@@ -884,8 +888,7 @@ async def _proxy_openai_realtime_session(
                 _realtime_error("upstream_error", "Realtime provider unavailable")
             )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _run_openai_realtime_session_proxy(
@@ -1021,8 +1024,7 @@ async def _proxy_soniox_realtime_speech(
                 _realtime_error("upstream_error", "Realtime provider unavailable")
             )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _proxy_soniox_realtime_transcription(
@@ -1073,8 +1075,7 @@ async def _proxy_soniox_realtime_transcription(
                 _realtime_error("upstream_error", "Realtime provider unavailable")
             )
     finally:
-        if websocket.client_state.value == 1:
-            await websocket.close()
+        await _close_websocket(websocket)
 
 
 async def _run_soniox_realtime_transcription(

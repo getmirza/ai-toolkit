@@ -17,6 +17,18 @@ from apps.openai_compat import websocket as websocket_api
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_websocket_close_tolerates_client_disconnect_race():
+    socket = AsyncMock()
+    socket.client_state = WebSocketState.CONNECTED
+    socket.close.side_effect = WebSocketDisconnect(code=1000)
+
+    await websocket_api._close_websocket(socket)
+
+    socket.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_soniox_realtime_commit_sends_text_end_of_audio_frame():
     socket = AsyncMock()
     upstream = AsyncMock()
