@@ -45,15 +45,11 @@ def _decode_file(value: object, *, field: str) -> tuple[bytes, str]:
             400, "invalid_request_error", f"{field}.filename is required"
         )
     if not isinstance(encoded, str) or not encoded:
-        raise openai_error(
-            400, "invalid_request_error", f"{field}.data must be base64"
-        )
+        raise openai_error(400, "invalid_request_error", f"{field}.data must be base64")
     if encoded.startswith("data:"):
         _, separator, encoded = encoded.partition(",")
         if not separator:
-            raise openai_error(
-                400, "invalid_request_error", f"{field}.data is invalid"
-            )
+            raise openai_error(400, "invalid_request_error", f"{field}.data is invalid")
     if len(encoded) > ((_MAX_FILE_BYTES + 2) // 3) * 4:
         raise openai_error(
             413, "request_too_large", f"{field} exceeds the WebSocket file limit"
@@ -173,35 +169,29 @@ async def dispatch_request(
 async def _send_audio_events(
     websocket: WebSocket, response: Response, *, response_id: str, item_id: str
 ) -> None:
-    await websocket.send_json(
-        {
-            "type": "response.created",
-            "response": {"id": response_id, "status": "in_progress"},
-        }
-    )
+    await websocket.send_json({
+        "type": "response.created",
+        "response": {"id": response_id, "status": "in_progress"},
+    })
     content = response.body
     for offset in range(0, len(content), 48 * 1024):
-        await websocket.send_json(
-            {
-                "type": "response.output_audio.delta",
-                "response_id": response_id,
-                "item_id": item_id,
-                "output_index": 0,
-                "content_index": 0,
-                "delta": base64.b64encode(content[offset : offset + 48 * 1024]).decode(
-                    "ascii"
-                ),
-            }
-        )
-    await websocket.send_json(
-        {
-            "type": "response.output_audio.done",
+        await websocket.send_json({
+            "type": "response.output_audio.delta",
             "response_id": response_id,
             "item_id": item_id,
             "output_index": 0,
             "content_index": 0,
-        }
-    )
+            "delta": base64.b64encode(content[offset : offset + 48 * 1024]).decode(
+                "ascii"
+            ),
+        })
+    await websocket.send_json({
+        "type": "response.output_audio.done",
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": 0,
+    })
 
 
 def _error_event(exc: BaseHTTPException) -> dict[str, object]:
@@ -254,16 +244,14 @@ async def handle_openai_compat_websocket(websocket: WebSocket) -> None:
                 await websocket.send_json(_error_event(exc))
             except Exception:
                 logger.exception("OpenAI-compatible WebSocket request failed")
-                await websocket.send_json(
-                    {
-                        "type": "error",
-                        "error": {
-                            "message": "Media provider request failed",
-                            "type": "upstream_error",
-                            "code": "upstream_error",
-                        },
-                    }
-                )
+                await websocket.send_json({
+                    "type": "error",
+                    "error": {
+                        "message": "Media provider request failed",
+                        "type": "upstream_error",
+                        "code": "upstream_error",
+                    },
+                })
     finally:
         await _close_websocket(websocket)
 
@@ -338,7 +326,11 @@ async def handle_openai_realtime_websocket(websocket: WebSocket) -> None:
     workspace_raw: Any = getattr(user, "workspace_id", None)
     workspace_id = workspace_raw if isinstance(workspace_raw, str) else None
     requested_model = websocket.query_params.get("model")
-    if requested_model is not None and requested_model.startswith("openai/"):
+    if requested_model is not None and requested_model.startswith((
+        "openai/",
+        "gemini/",
+        "elevenlabs/",
+    )):
         handled = await _route_openai_realtime_model(
             websocket,
             requested_model=requested_model,
@@ -358,18 +350,16 @@ async def handle_openai_realtime_websocket(websocket: WebSocket) -> None:
     audio_buffer = bytearray()
     session: dict[str, object] = {}
     session_id = f"sess_{uuid4().hex}"
-    await websocket.send_json(
-        {
-            "event_id": f"event_{uuid4().hex}",
-            "type": "session.created",
-            "session": {
-                "id": session_id,
-                "object": "realtime.session",
-                "type": "transcription",
-                "model": requested_model,
-            },
-        }
-    )
+    await websocket.send_json({
+        "event_id": f"event_{uuid4().hex}",
+        "type": "session.created",
+        "session": {
+            "id": session_id,
+            "object": "realtime.session",
+            "type": "transcription",
+            "model": requested_model,
+        },
+    })
 
     try:
         while True:
@@ -490,6 +480,26 @@ async def _route_openai_realtime_model(
     workspace_id: str | None,
 ) -> bool:
     protocol = await _openai_realtime_protocol(requested_model)
+    if protocol == "elevenlabs.realtime.transcription":
+        from . import elevenlabs_live
+
+        await elevenlabs_live.proxy_realtime(
+            websocket,
+            requested_model=requested_model,
+            user_id=user_id,
+            workspace_id=workspace_id,
+        )
+        return True
+    if protocol in {"google.live.transcription", "google.live.session"}:
+        from . import gemini_live
+
+        await gemini_live.proxy_realtime(
+            websocket,
+            requested_model=requested_model,
+            user_id=user_id,
+            workspace_id=workspace_id,
+        )
+        return True
     if protocol == "openai.realtime.transcription":
         await _proxy_openai_realtime_transcription(
             websocket,
@@ -582,18 +592,16 @@ async def _run_openai_live_session(
         estimate = finance.estimate_transcribe_cost(
             minutes=1 / 60, provider="openai", model="gpt-live-1"
         )
-        await finance.check_quota_or_error(
-            user_id, estimate, workspace_id=workspace_id
-        )
+        await finance.check_quota_or_error(user_id, estimate, workspace_id=workspace_id)
         await upstream.send(json.dumps(start_event, separators=(",", ":")))
         raw_started = await upstream.recv()
         if isinstance(raw_started, bytes):
             raw_started = raw_started.decode("utf-8")
         started = json.loads(raw_started)
         if not isinstance(started, dict) or started.get("type") != "session.started":
-            await websocket.send_json(_realtime_error(
-                "upstream_error", "Live session could not be started"
-            ))
+            await websocket.send_json(
+                _realtime_error("upstream_error", "Live session could not be started")
+            )
             return
         await websocket.send_json({
             "event_id": f"event_{uuid4().hex}",
@@ -666,9 +674,11 @@ async def _relay_openai_live_session(
     }
     tasks = {
         asyncio.create_task(_relay_openai_live_client(websocket, upstream, stop)),
-        asyncio.create_task(_relay_openai_live_server(
-            websocket, upstream, stop, usage_state, user_id, workspace_id
-        )),
+        asyncio.create_task(
+            _relay_openai_live_server(
+                websocket, upstream, stop, usage_state, user_id, workspace_id
+            )
+        ),
     }
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     stop.set()
@@ -721,13 +731,15 @@ async def _process_openai_live_client_event(
             )
             return False
         if len(audio_bytes) > _MAX_FILE_BYTES:
-            await websocket.send_json(_realtime_error(
-                "request_too_large", "audio chunk exceeds the WebSocket limit"
-            ))
+            await websocket.send_json(
+                _realtime_error(
+                    "request_too_large", "audio chunk exceeds the WebSocket limit"
+                )
+            )
             return False
-        await upstream.send(json.dumps({
-            "type": "session.input_audio.append", "audio": audio
-        }))
+        await upstream.send(
+            json.dumps({"type": "session.input_audio.append", "audio": audio})
+        )
     elif event_type == "input_audio_buffer.commit":
         await websocket.send_json({
             "event_id": f"event_{uuid4().hex}",
@@ -742,9 +754,11 @@ async def _process_openai_live_client_event(
         await stop.wait()
         return True
     elif event_type != "response.create":
-        await websocket.send_json(_realtime_error(
-            "invalid_request_error", f"Unsupported Live event: {event_type}"
-        ))
+        await websocket.send_json(
+            _realtime_error(
+                "invalid_request_error", f"Unsupported Live event: {event_type}"
+            )
+        )
     return False
 
 
@@ -807,9 +821,7 @@ async def _meter_openai_live_session_usage(
                 "upstream_usage": usage,
             },
             workspace_id=workspace_id,
-            idempotency_key=(
-                f"ai-toolkit:openai-live:{state['session_id']}:{seconds}"
-            ),
+            idempotency_key=(f"ai-toolkit:openai-live:{state['session_id']}:{seconds}"),
         )
         state["seconds"] = float(seconds)
     except Exception:
@@ -909,9 +921,7 @@ async def _run_openai_realtime_session_proxy(
                 _relay_openai_server_events_passthrough(websocket, upstream)
             ),
         }
-        done, pending = await asyncio.wait(
-            tasks, return_when=asyncio.FIRST_COMPLETED
-        )
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -940,10 +950,12 @@ async def _relay_openai_realtime_session_events(
                 _realtime_error("invalid_json", "Event must be JSON")
             )
             continue
-        await upstream.send(json.dumps(
-            _prepare_openai_realtime_session_event(event, model_id),
-            separators=(",", ":"),
-        ))
+        await upstream.send(
+            json.dumps(
+                _prepare_openai_realtime_session_event(event, model_id),
+                separators=(",", ":"),
+            )
+        )
 
 
 def _prepare_openai_realtime_session_event(event: object, model_id: str) -> object:
@@ -1104,9 +1116,7 @@ async def _run_soniox_realtime_transcription(
         estimate = finance.estimate_transcribe_cost(
             minutes=1 / 60, provider="soniox", model="stt-rt-v5"
         )
-        await finance.check_quota_or_error(
-            user_id, estimate, workspace_id=workspace_id
-        )
+        await finance.check_quota_or_error(user_id, estimate, workspace_id=workspace_id)
         await upstream.send(json.dumps(config, separators=(",", ":")))
         await websocket.send_json({
             "event_id": f"event_{uuid4().hex}",
@@ -1251,22 +1261,24 @@ async def _process_openai_soniox_audio_event(
         try:
             audio = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error):
-            await websocket.send_json(_realtime_error(
-                "invalid_request_error", "audio must be valid base64"
-            ))
+            await websocket.send_json(
+                _realtime_error("invalid_request_error", "audio must be valid base64")
+            )
             return
         if int(state["bytes"]) + len(audio) > int(state["max_bytes"]):
-            await websocket.send_json(_realtime_error(
-                "request_too_large", "Realtime audio exceeds the configured limit"
-            ))
+            await websocket.send_json(
+                _realtime_error(
+                    "request_too_large", "Realtime audio exceeds the configured limit"
+                )
+            )
             return
         state["bytes"] = int(state["bytes"]) + len(audio)
         await upstream.send(audio)
     elif event_type == "input_audio_buffer.commit":
         if int(state["bytes"]) == 0:
-            await websocket.send_json(_realtime_error(
-                "invalid_request_error", "Audio buffer is empty"
-            ))
+            await websocket.send_json(
+                _realtime_error("invalid_request_error", "Audio buffer is empty")
+            )
             return
         await websocket.send_json({
             "event_id": f"event_{uuid4().hex}",
@@ -1276,13 +1288,18 @@ async def _process_openai_soniox_audio_event(
         })
         await upstream.send("")
     elif event_type == "input_audio_buffer.clear":
-        await websocket.send_json(_realtime_error(
-            "invalid_request_error", "Soniox streaming sessions cannot clear sent audio"
-        ))
+        await websocket.send_json(
+            _realtime_error(
+                "invalid_request_error",
+                "Soniox streaming sessions cannot clear sent audio",
+            )
+        )
     else:
-        await websocket.send_json(_realtime_error(
-            "invalid_request_error", f"Unsupported Realtime event: {event_type}"
-        ))
+        await websocket.send_json(
+            _realtime_error(
+                "invalid_request_error", f"Unsupported Realtime event: {event_type}"
+            )
+        )
 
 
 async def _relay_soniox_transcript_events(
@@ -1320,9 +1337,12 @@ async def _relay_soniox_transcript_events(
                 stop.set()
                 return
             if event["type"] == "error":
-                await websocket.send_json(_realtime_error(
-                    "upstream_error", str(event.get("detail", "Transcription failed"))
-                ))
+                await websocket.send_json(
+                    _realtime_error(
+                        "upstream_error",
+                        str(event.get("detail", "Transcription failed")),
+                    )
+                )
                 stop.set()
                 return
 
@@ -1432,9 +1452,11 @@ async def _dispatch_soniox_realtime_speech_event(
             "type": "response.cancelled",
         })
     else:
-        await websocket.send_json(_realtime_error(
-            "invalid_request_error", f"Unsupported Realtime event: {event_type}"
-        ))
+        await websocket.send_json(
+            _realtime_error(
+                "invalid_request_error", f"Unsupported Realtime event: {event_type}"
+            )
+        )
 
 
 def _update_soniox_speech_session(
@@ -1455,7 +1477,10 @@ def _update_soniox_speech_session(
             if format_type == "audio/pcm":
                 state["audio_format"] = "pcm_s16le"
             elif isinstance(format_type, str) and format_type in {
-                "audio/wav", "audio/mp3", "audio/opus", "audio/aac"
+                "audio/wav",
+                "audio/mp3",
+                "audio/opus",
+                "audio/aac",
             }:
                 state["audio_format"] = format_type.removeprefix("audio/")
     language = session.get("language")
@@ -1469,7 +1494,8 @@ def _realtime_input_text(event: dict[str, object]) -> str:
     if not isinstance(content, list):
         raise openai_error(400, "invalid_request_error", "Text content is required")
     parts = [
-        block.get("text") for block in content
+        block.get("text")
+        for block in content
         if isinstance(block, dict)
         and block.get("type") in {"input_text", "text"}
         and isinstance(block.get("text"), str)
@@ -1505,22 +1531,24 @@ async def _generate_soniox_realtime_speech(
         "type": "response.created",
         "response": {"id": response_id, "status": "in_progress"},
     })
-    await upstream.send(json.dumps({
-        "api_key": Settings.soniox_api_key,
-        "model": "tts-rt-v2",
-        "language": state["language"],
-        "voice": state["voice"],
-        "audio_format": state["audio_format"],
-        "sample_rate": state["sample_rate"],
-        "stream_id": stream_id,
-        "client_reference_id": user_id,
-    }))
-    await upstream.send(json.dumps({
-        "text": text, "text_end": False, "stream_id": stream_id
-    }))
-    await upstream.send(json.dumps({
-        "text": "", "text_end": True, "stream_id": stream_id
-    }))
+    await upstream.send(
+        json.dumps({
+            "api_key": Settings.soniox_api_key,
+            "model": "tts-rt-v2",
+            "language": state["language"],
+            "voice": state["voice"],
+            "audio_format": state["audio_format"],
+            "sample_rate": state["sample_rate"],
+            "stream_id": stream_id,
+            "client_reference_id": user_id,
+        })
+    )
+    await upstream.send(
+        json.dumps({"text": text, "text_end": False, "stream_id": stream_id})
+    )
+    await upstream.send(
+        json.dumps({"text": "", "text_end": True, "stream_id": stream_id})
+    )
     audio_emitted = False
     while True:
         message = await upstream.recv()
@@ -1530,9 +1558,11 @@ async def _generate_soniox_realtime_speech(
         if not isinstance(result, dict):
             continue
         if result.get("error_code"):
-            await websocket.send_json(_realtime_error(
-                "upstream_error", str(result.get("error_message", "TTS failed"))
-            ))
+            await websocket.send_json(
+                _realtime_error(
+                    "upstream_error", str(result.get("error_message", "TTS failed"))
+                )
+            )
             return
         audio = result.get("audio")
         if isinstance(audio, str) and audio:
@@ -1600,18 +1630,28 @@ async def _run_openai_realtime_proxy(
             "item_seconds": {},
         }
         tasks = {
-            asyncio.create_task(_relay_openai_client_events(
-                websocket, upstream, requested_model, usage_state, user_id,
-                workspace_id,
-            )),
-            asyncio.create_task(_relay_openai_server_events(
-                websocket, upstream, requested_model, usage_state, user_id,
-                workspace_id,
-            )),
+            asyncio.create_task(
+                _relay_openai_client_events(
+                    websocket,
+                    upstream,
+                    requested_model,
+                    usage_state,
+                    user_id,
+                    workspace_id,
+                )
+            ),
+            asyncio.create_task(
+                _relay_openai_server_events(
+                    websocket,
+                    upstream,
+                    requested_model,
+                    usage_state,
+                    user_id,
+                    workspace_id,
+                )
+            ),
         }
-        done, pending = await asyncio.wait(
-            tasks, return_when=asyncio.FIRST_COMPLETED
-        )
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -1706,9 +1746,7 @@ async def _track_openai_client_audio(
         estimate = finance.estimate_transcribe_cost(
             minutes=max(duration / 60, 1 / 60), provider="openai", model=model
         )
-        await finance.check_quota_or_error(
-            user_id, estimate, workspace_id=workspace_id
-        )
+        await finance.check_quota_or_error(user_id, estimate, workspace_id=workspace_id)
         pending = usage_state["pending_seconds"]
         if isinstance(pending, list):
             pending.append(duration)
@@ -1789,9 +1827,7 @@ def _log_realtime_task_errors(tasks: set[asyncio.Task[None]]) -> None:
             logger.info("OpenAI Realtime proxy ended: %s", type(exception).__name__)
 
 
-def _prepare_openai_realtime_event(
-    event: object, requested_model: str
-) -> object:
+def _prepare_openai_realtime_event(event: object, requested_model: str) -> object:
     if not isinstance(event, dict) or event.get("type") != "session.update":
         return event
     session = event.get("session")
@@ -1833,20 +1869,23 @@ async def _dispatch_realtime_event(
     event_type = event["type"]
     if event_type == "session.update":
         await _update_realtime_session(
-            event, websocket=websocket, session=session,
-            session_id=session_id, requested_model=requested_model
+            event,
+            websocket=websocket,
+            session=session,
+            session_id=session_id,
+            requested_model=requested_model,
         )
     elif event_type == "input_audio_buffer.append":
         _append_realtime_audio(event, audio_buffer)
     elif event_type == "input_audio_buffer.clear":
         audio_buffer.clear()
-        await websocket.send_json(
-            {"event_id": f"event_{uuid4().hex}", "type": "input_audio_buffer.cleared"}
-        )
+        await websocket.send_json({
+            "event_id": f"event_{uuid4().hex}",
+            "type": "input_audio_buffer.cleared",
+        })
     elif event_type == "input_audio_buffer.commit":
         await _commit_realtime_audio(
-            websocket, session, audio_buffer, user_id=user_id,
-            workspace_id=workspace_id
+            websocket, session, audio_buffer, user_id=user_id, workspace_id=workspace_id
         )
     else:
         raise openai_error(
@@ -1868,8 +1907,9 @@ async def _update_realtime_session(
         or candidate.get("type", "transcription") != "transcription"
     ):
         raise openai_error(
-            400, "invalid_request_error",
-            "This Realtime endpoint supports transcription sessions"
+            400,
+            "invalid_request_error",
+            "This Realtime endpoint supports transcription sessions",
         )
     audio = candidate.get("audio")
     input_config = audio.get("input") if isinstance(audio, dict) else None
@@ -1888,11 +1928,14 @@ async def _update_realtime_session(
     session.update(candidate)
     session["model"] = model
     await websocket.send_json({
-        "event_id": f"event_{uuid4().hex}", "type": "session.updated",
+        "event_id": f"event_{uuid4().hex}",
+        "type": "session.updated",
         "session": {
-            "id": session_id, "object": "realtime.session",
-            "type": "transcription", "model": model
-        }
+            "id": session_id,
+            "object": "realtime.session",
+            "type": "transcription",
+            "model": model,
+        },
     })
 
 
@@ -1942,8 +1985,10 @@ async def _commit_realtime_audio(
     audio_buffer.clear()
     item_id = f"item_{uuid4().hex}"
     await websocket.send_json({
-        "event_id": f"event_{uuid4().hex}", "type": "input_audio_buffer.committed",
-        "previous_item_id": None, "item_id": item_id
+        "event_id": f"event_{uuid4().hex}",
+        "type": "input_audio_buffer.committed",
+        "previous_item_id": None,
+        "item_id": item_id,
     })
     transcription = input_config.get("transcription")
     transcription = transcription if isinstance(transcription, dict) else {}
@@ -1952,18 +1997,25 @@ async def _commit_realtime_audio(
     if not isinstance(language, str) and isinstance(languages, list):
         language = next((value for value in languages if isinstance(value, str)), None)
     result = await audio_api.create_transcription(
-        file_content, filename=filename, user_id=user_id, model=model,
+        file_content,
+        filename=filename,
+        user_id=user_id,
+        model=model,
         language=language if isinstance(language, str) else None,
-        workspace_id=workspace_id
+        workspace_id=workspace_id,
     )
     transcript = str(result.get("text", ""))
     await websocket.send_json({
         "event_id": f"event_{uuid4().hex}",
         "type": "conversation.item.input_audio_transcription.delta",
-        "item_id": item_id, "content_index": 0, "delta": transcript
+        "item_id": item_id,
+        "content_index": 0,
+        "delta": transcript,
     })
     await websocket.send_json({
         "event_id": f"event_{uuid4().hex}",
         "type": "conversation.item.input_audio_transcription.completed",
-        "item_id": item_id, "content_index": 0, "transcript": transcript
+        "item_id": item_id,
+        "content_index": 0,
+        "transcript": transcript,
     })

@@ -11,6 +11,8 @@ import httpx
 
 from server.config import Settings
 
+from . import gemini_live
+
 Model = dict[str, object]
 _TTL_SECONDS: Final = 900.0
 _DETAIL_FIELDS: Final = (
@@ -118,7 +120,16 @@ def _model(
         and capability == "transcription"
         and source_id == "stt-rt-v5"
     )
-    if openai_transcription_realtime or soniox_transcription_realtime:
+    elevenlabs_transcription_realtime = (
+        provider == "elevenlabs"
+        and capability == "transcription"
+        and source_id == "scribe_v2_realtime"
+    )
+    if (
+        openai_transcription_realtime
+        or soniox_transcription_realtime
+        or elevenlabs_transcription_realtime
+    ):
         transports = ["realtime"]
         endpoints = ["/openai/v1/realtime"]
         websocket_protocols.clear()
@@ -184,12 +195,10 @@ def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
         fields = model.get("request_fields", [])
         existing_fields = fields if isinstance(fields, list) else []
         model["request_fields"] = list(
-            dict.fromkeys(
-                [
-                    *(field for field in existing_fields if isinstance(field, str)),
-                    *supported_names,
-                ]
-            )
+            dict.fromkeys([
+                *(field for field in existing_fields if isinstance(field, str)),
+                *supported_names,
+            ])
         )
     return model
 
@@ -328,9 +337,7 @@ async def _openai_models() -> list[Model]:
                 capability == "transcription" and realtime_transcription
             ):
                 output.append(
-                    _apply_source_metadata(
-                        _model("openai", model_id, capability), row
-                    )
+                    _apply_source_metadata(_model("openai", model_id, capability), row)
                 )
         if model_id.startswith(("gpt-image-", "dall-e")):
             editable = model_id == "dall-e-2" or model_id.startswith("gpt-image-")
@@ -401,6 +408,7 @@ async def _gemini_models() -> list[Model]:
                         row,
                     )
                 )
+    output.extend(await gemini_live.discover_models(Settings.gemini_api_key))
     return output
 
 
@@ -425,16 +433,12 @@ async def _soniox_models() -> list[Model]:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id in {"stt-async-v5", "stt-rt-v5"}:
             output.append(
-                _apply_source_metadata(
-                    _model("soniox", model_id, "transcription"), row
-                )
+                _apply_source_metadata(_model("soniox", model_id, "transcription"), row)
             )
     for row in tts_rows:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id == "tts-rt-v2":
-            model = _apply_source_metadata(
-                _model("soniox", model_id, "speech"), row
-            )
+            model = _apply_source_metadata(_model("soniox", model_id, "speech"), row)
             transports = model.get("transports")
             endpoints = model.get("endpoints")
             protocols = model.get("realtime_protocols")
@@ -451,26 +455,47 @@ async def _soniox_models() -> list[Model]:
 async def _elevenlabs_models() -> list[Model]:
     if not Settings.elevenlabs_api_key:
         return []
-    rows = await _get_rows(
-        "elevenlabs",
-        "https://api.elevenlabs.io/v1/models",
-        headers={"xi-api-key": Settings.elevenlabs_api_key},
-        row_key="data",
+    headers = {"xi-api-key": Settings.elevenlabs_api_key}
+    rows, voices = await asyncio.gather(
+        _get_rows(
+            "elevenlabs:models",
+            "https://api.elevenlabs.io/v1/models",
+            headers=headers,
+            row_key="data",
+        ),
+        _get_rows(
+            "elevenlabs:voices",
+            "https://api.elevenlabs.io/v1/voices",
+            headers=headers,
+            row_key="voices",
+        ),
     )
+    available_voices = [
+        str(voice["voice_id"])
+        for voice in voices
+        if voice.get("is_owner") is True and isinstance(voice.get("voice_id"), str)
+    ]
     output = []
     for row in rows:
         model_id = row.get("model_id")
         if not isinstance(model_id, str):
             continue
-        if row.get("can_do_text_to_speech") is True:
-            output.append(
-                _apply_source_metadata(_model("elevenlabs", model_id, "speech"), row)
+        if row.get("can_do_text_to_speech") is True and available_voices:
+            model = _apply_source_metadata(
+                _model("elevenlabs", model_id, "speech"), row
             )
+            model["supported_voices"] = available_voices
+            output.append(model)
     if rows:
         output.extend(
             _model("elevenlabs", model_id, "transcription")
             for model_id in ("scribe_v2", "scribe_v2_medical")
         )
+        realtime = _model("elevenlabs", "scribe_v2_realtime", "transcription")
+        realtime["transports"] = ["realtime"]
+        realtime["endpoints"] = ["/openai/v1/realtime"]
+        realtime["realtime_protocols"] = ["elevenlabs.realtime.transcription"]
+        output.append(realtime)
     return output
 
 
@@ -566,19 +591,11 @@ def filter_models(
     """Filter and paginate model rows using stable OpenAI-compatible IDs."""
     rows = models
     if capability is not None:
-        rows = [
-            row
-            for row in rows
-            if _has_capability(row, capability)
-        ]
+        rows = [row for row in rows if _has_capability(row, capability)]
     if provider is not None:
         rows = [row for row in rows if row.get("owned_by") == provider]
     if transport is not None:
-        rows = [
-            row
-            for row in rows
-            if _has_transport(row, transport)
-        ]
+        rows = [row for row in rows if _has_transport(row, transport)]
     if search is not None:
         needle = search.casefold()
         rows = [

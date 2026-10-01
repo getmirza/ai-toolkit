@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from apps.openai_compat import audio, catalog, images
+from apps.openai_compat import audio, catalog, elevenlabs_live, gemini_live, images
 from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
 
@@ -184,9 +184,7 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert catalog._model("openai", "whisper-1", "transcription")[
         "websocket_protocols"
     ] == ["request.create"]
-    assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
-        "/openai/v1/chat/completions"
-    ]
+    assert rows["openai/gpt-5.6-luna"]["endpoints"] == ["/openai/v1/chat/completions"]
 
 
 @pytest.mark.unit
@@ -218,6 +216,121 @@ async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
     assert "language" in melia["request_fields"]
     assert melia["language_mode"] == "hint"
     assert melia["supports_streaming"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elevenlabs_catalog_exposes_verified_realtime_transcription(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "elevenlabs_api_key", "credential")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [{"model_id": "eleven_multilingual_v2", "can_do_text_to_speech": True}],
+                [{"voice_id": "account-voice", "is_owner": True}],
+            ]
+        ),
+    )
+
+    rows = await catalog._elevenlabs_models()
+    model = next(row for row in rows if row["id"] == "elevenlabs/scribe_v2_realtime")
+
+    assert model["capabilities"] == ["transcription"]
+    assert model["transports"] == ["realtime"]
+    assert model["endpoints"] == ["/openai/v1/realtime"]
+    assert model["realtime_protocols"] == ["elevenlabs.realtime.transcription"]
+    speech = next(
+        row for row in rows if row["id"] == "elevenlabs/eleven_multilingual_v2"
+    )
+    assert speech["supported_voices"] == ["account-voice"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elevenlabs_catalog_hides_tts_without_account_voice(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "elevenlabs_api_key", "credential")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [{"model_id": "eleven_multilingual_v2", "can_do_text_to_speech": True}],
+                [{"voice_id": "public-voice", "is_owner": False}],
+            ]
+        ),
+    )
+
+    rows = await catalog._elevenlabs_models()
+
+    assert "elevenlabs/eleven_multilingual_v2" not in {row["id"] for row in rows}
+    assert "elevenlabs/scribe_v2_realtime" in {row["id"] for row in rows}
+
+
+@pytest.mark.unit
+def test_elevenlabs_realtime_parses_openai_pcm_session():
+    rate, language = elevenlabs_live._config({
+        "type": "session.update",
+        "session": {
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 16000},
+                    "transcription": {"language": "fa"},
+                }
+            }
+        },
+    })
+
+    assert (rate, language) == (16000, "fa")
+
+
+@pytest.mark.unit
+def test_gemini_live_maps_openai_voice_to_supported_provider_voice():
+    assert gemini_live._provider_voice("alloy") == "Zephyr"
+    assert gemini_live._provider_voice("Kore") == "Kore"
+    assert gemini_live._provider_voice("unsupported") is None
+
+
+@pytest.mark.unit
+def test_gemini_live_requires_provider_pcm_rates_and_maps_audio_output():
+    config, sample_rate, error = gemini_live._setup_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {
+                    "input": {"format": {"type": "audio/pcm", "rate": 16000}},
+                    "output": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "voice": "alloy",
+                    },
+                }
+            },
+        },
+        "gemini-3.8-live",
+        False,
+    )
+
+    assert error is None
+    assert sample_rate == 16000
+    assert config is not None
+    assert (
+        config["generationConfig"]["speechConfig"]["voiceConfig"][
+            "prebuiltVoiceConfig"
+        ]["voiceName"]
+        == "Zephyr"
+    )
+    bad_config, _, error = gemini_live._setup_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}
+            },
+        },
+        "gemini-3.8-live",
+        False,
+    )
+    assert bad_config is None
+    assert error == "Gemini Live requires 16 kHz PCM input"
 
 
 @pytest.mark.unit
@@ -364,9 +477,7 @@ def test_filter_models_by_capability_provider_search_and_cursor():
         limit=1,
     )
     assert transcription_page["has_more"] is True
-    assert [row["id"] for row in next_page["data"]] == [
-        "openrouter/openai/whisper-1"
-    ]
+    assert [row["id"] for row in next_page["data"]] == ["openrouter/openai/whisper-1"]
     assert len(websocket_models["data"]) == 4
     assert len(rest_models["data"]) == 4
     assert [row["id"] for row in realtime_models["data"]] == [
@@ -399,9 +510,7 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
 
     assert response.status_code == 200
     body = response.json()
-    assert [row["id"] for row in body["data"]] == [
-        "openrouter/black-forest-labs/flux"
-    ]
+    assert [row["id"] for row in body["data"]] == ["openrouter/black-forest-labs/flux"]
     assert body["data"][0]["endpoints"] == ["/openai/v1/images/generations"]
     assert body["data"][0]["request_fields"] == [
         "prompt",
@@ -458,7 +567,9 @@ async def test_catalog_hides_configured_image_models_without_provider_credential
     monkeypatch.setattr(
         catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
     )
-    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_fal_image_models", "owner/model"
+    )
 
     response = await catalog.list_models()
     model_ids = {row["id"] for row in response["data"]}
@@ -490,7 +601,9 @@ async def test_catalog_exposes_configured_image_models_with_provider_credentials
     monkeypatch.setattr(
         catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
     )
-    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_fal_image_models", "owner/model"
+    )
 
     response = await catalog.list_models()
     model_ids = {row["id"] for row in response["data"]}
@@ -532,9 +645,7 @@ async def test_gemini_catalog_sends_api_key_in_header(monkeypatch):
 
     await catalog._gemini_models()
 
-    assert get_rows.await_args.kwargs["headers"] == {
-        "x-goog-api-key": "private-key"
-    }
+    assert get_rows.await_args.kwargs["headers"] == {"x-goog-api-key": "private-key"}
     assert "params" not in get_rows.await_args.kwargs
 
 
@@ -556,9 +667,7 @@ async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatc
     )
 
     hidden_rows = await catalog._gemini_models()
-    assert "gemini/gemini-3.1-flash-image" not in {
-        row["id"] for row in hidden_rows
-    }
+    assert "gemini/gemini-3.1-flash-image" not in {row["id"] for row in hidden_rows}
 
     monkeypatch.setattr(
         catalog.Settings, "gemini_image_models", "gemini-3.1-flash-image"
@@ -574,7 +683,9 @@ async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatc
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(monkeypatch):
+async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(
+    monkeypatch,
+):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(
         catalog,
@@ -719,9 +830,9 @@ async def test_openrouter_transcription_uses_selected_model_and_text_response():
     assert kwargs["files"]["file"][1] == b"audio"
     assert quota.await_args.args[1] == pytest.approx(0.24)
     assert meter.await_args.args[1] == pytest.approx(0.24)
-    assert meter.await_args.kwargs["meta_data"]["audio_duration_seconds"] == pytest.approx(
-        12.0
-    )
+    assert meter.await_args.kwargs["meta_data"][
+        "audio_duration_seconds"
+    ] == pytest.approx(12.0)
 
 
 @pytest.mark.unit
@@ -798,21 +909,27 @@ def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
 
 @pytest.mark.unit
 def test_openrouter_deepgram_models_resolve_provider_voices():
-    assert audio._resolve_voice(
-        None,
-        "openrouter",
-        "openrouter/deepgram/flux-tts:free",
-        {
-            "supported_voices": ["flux-alexis-en", "flux-bree-en"],
-            "default_parameters": {"voice": "flux-bree-en"},
-        },
-    ) == "flux-bree-en"
-    assert audio._resolve_voice(
-        None,
-        "openrouter",
-        "openrouter/deepgram/aura-2",
-        {"supported_voices": ["aura-2-thalia-en"]},
-    ) == "aura-2-thalia-en"
+    assert (
+        audio._resolve_voice(
+            None,
+            "openrouter",
+            "openrouter/deepgram/flux-tts:free",
+            {
+                "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+                "default_parameters": {"voice": "flux-bree-en"},
+            },
+        )
+        == "flux-bree-en"
+    )
+    assert (
+        audio._resolve_voice(
+            None,
+            "openrouter",
+            "openrouter/deepgram/aura-2",
+            {"supported_voices": ["aura-2-thalia-en"]},
+        )
+        == "aura-2-thalia-en"
+    )
 
 
 @pytest.mark.unit

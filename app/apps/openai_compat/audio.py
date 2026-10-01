@@ -167,11 +167,7 @@ def _find_catalog_model(
     if not isinstance(rows, list):
         return None
     return next(
-        (
-            row
-            for row in rows
-            if isinstance(row, dict) and row.get("id") == model
-        ),
+        (row for row in rows if isinstance(row, dict) and row.get("id") == model),
         None,
     )
 
@@ -191,6 +187,15 @@ def _resolve_voice(
     if voice:
         return voice
     if provider == "elevenlabs":
+        voices = (
+            model_details.get("supported_voices") if model_details is not None else None
+        )
+        if isinstance(voices, list):
+            default_voice = next(
+                (item for item in voices if isinstance(item, str)), None
+            )
+            if default_voice is not None:
+                return default_voice
         raise openai_error(
             400, "invalid_request_error", "voice is required for ElevenLabs"
         )
@@ -238,11 +243,7 @@ def _supported_parameters(
     else:
         return {}
     reserved = {"model", "input", "voice", "response_format"}
-    return {
-        name: body[name]
-        for name in names
-        if name in body and name not in reserved
-    }
+    return {name: body[name] for name in names if name in body and name not in reserved}
 
 
 def _provider_credential(provider: str, capability: str) -> str:
@@ -527,9 +528,7 @@ async def create_transcription(
             )
         except Exception:
             logger.exception("Failed to meter openai_compat transcription usage")
-        return _transcription_response(
-            text, response_format, language, actual_duration
-        )
+        return _transcription_response(text, response_format, language, actual_duration)
 
     suffix = Path(filename).suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
@@ -615,9 +614,7 @@ async def _probe_audio_duration(content: bytes, filename: str) -> float:
     try:
         duration_seconds = float(result.stdout.decode().strip())
     except ValueError as exc:
-        raise openai_error(
-            400, "invalid_request_error", "Invalid audio file"
-        ) from exc
+        raise openai_error(400, "invalid_request_error", "Invalid audio file") from exc
     if (
         result.returncode != 0
         or not math.isfinite(duration_seconds)
