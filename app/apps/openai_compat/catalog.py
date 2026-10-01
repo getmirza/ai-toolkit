@@ -166,12 +166,7 @@ def _model(
 
 
 def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
-    architecture = source.get("architecture")
-    if isinstance(architecture, dict):
-        for field in ("input_modalities", "output_modalities"):
-            value = architecture.get(field)
-            if isinstance(value, list) and all(isinstance(item, str) for item in value):
-                model[field] = value
+    _apply_architecture_metadata(model, source)
     for field in _DETAIL_FIELDS:
         value = source.get(field)
         if value is not None:
@@ -186,6 +181,9 @@ def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
         value = source.get(source_field)
         if value is not None:
             model[model_field] = value
+    supported_voices = _supported_voice_ids(source)
+    if supported_voices is not None:
+        model["supported_voices"] = supported_voices
     supported = source.get("supported_parameters")
     if isinstance(supported, (dict, list)):
         supported_names = [name for name in supported if isinstance(name, str)]
@@ -201,6 +199,27 @@ def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
             ])
         )
     return model
+
+
+def _apply_architecture_metadata(model: Model, source: dict[str, object]) -> None:
+    architecture = source.get("architecture")
+    if not isinstance(architecture, dict):
+        return
+    for field in ("input_modalities", "output_modalities"):
+        value = architecture.get(field)
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            model[field] = value
+
+
+def _supported_voice_ids(source: dict[str, object]) -> list[str] | None:
+    voices = source.get("voices")
+    if not isinstance(voices, list):
+        return None
+    return [
+        voice["id"]
+        for voice in voices
+        if isinstance(voice, dict) and isinstance(voice.get("id"), str)
+    ]
 
 
 def _chat_model(model_id: str) -> Model:

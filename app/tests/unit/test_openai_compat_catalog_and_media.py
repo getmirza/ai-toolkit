@@ -50,6 +50,77 @@ async def test_speechmatics_uses_supported_batch_model_configuration(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_gemini_transcription_uses_interactions_and_deletes_uploaded_audio():
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        if request.url.host == "upload.example":
+            return httpx.Response(
+                200, json={"file": {"name": "files/temp-audio", "uri": "gs://audio"}}
+            )
+        if request.url.path == "/upload/v1beta/files":
+            return httpx.Response(
+                200, headers={"x-goog-upload-url": "https://upload.example/finalize"}
+            )
+        if request.url.path == "/v1beta/interactions":
+            return httpx.Response(
+                200,
+                json={
+                    "steps": [
+                        {"type": "model_output", "content": [{"text": "hello there"}]}
+                    ],
+                    "usage": {"total_input_tokens": 12},
+                },
+            )
+        if request.method == "DELETE":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with patch.object(audio.Settings, "gemini_api_key", "gemini-test-key"):
+            text, usage = await audio._transcribe_gemini(
+                client, "gemini-3.5-transcribe", b"audio", "audio/mpeg", None
+            )
+
+    assert text == "hello there"
+    assert usage == {"total_input_tokens": 12}
+    interaction = next(
+        request for request in requests if request.url.path.endswith("interactions")
+    )
+    assert interaction.read()
+    assert any(request.method == "DELETE" for request in requests)
+
+
+@pytest.mark.unit
+def test_tts_resolves_openai_voice_aliases_for_gemini_and_soniox():
+    assert (
+        audio._resolve_voice("alloy", "gemini", "gemini/gemini-3.8-flash-tts")
+        == "Zephyr"
+    )
+    assert (
+        audio._resolve_voice("coral", "gemini", "gemini/gemini-3.8-flash-tts") == "Kore"
+    )
+    assert (
+        audio._resolve_voice(
+            "alloy", "soniox", "soniox/tts-rt-v2", {"supported_voices": ["Adrian"]}
+        )
+        == "Adrian"
+    )
+
+
+@pytest.mark.unit
+def test_catalog_maps_soniox_voice_details_to_supported_voice_ids():
+    model = catalog._apply_source_metadata(
+        catalog._model("soniox", "tts-rt-v2", "speech"),
+        {"voices": [{"id": "Adrian"}, {"id": "Nina"}, {"description": "no id"}]},
+    )
+
+    assert model["supported_voices"] == ["Adrian", "Nina"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_audio_duration_probe_reads_uploaded_wav_duration():
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
