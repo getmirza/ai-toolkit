@@ -30,6 +30,91 @@ from .schemas import OcrEngineType
 
 logger = logging.getLogger(__name__)
 
+# Arabic script family (Persian/Arabic/Uyghur over Unicode blocks) ranges for
+# the zero-network script classifier of the fast-lang routing (MIR-60/MIR-64).
+_ARABIC_SCRIPT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x0600, 0x06FF),  # Arabic
+    (0x0750, 0x077F),  # Arabic Supplement
+    (0x08A0, 0x08FF),  # Arabic Extended-A
+    (0xFB50, 0xFDFF),  # Arabic Presentation Forms-A
+    (0xFE70, 0xFEFF),  # Arabic Presentation Forms-B
+)
+_SCRIPT_DOMINANCE_THRESHOLD = 0.30
+
+
+def arabic_script_ratio(text: str) -> float:
+    """
+    Share of Arabic-script (Persian/Arabic) characters among text letters.
+
+    Zero-network Unicode-range classifier; digits, whitespace and punctuation
+    are ignored. Returns 0.0 for empty or letterless text. Used as the free
+    Persian/Arabic script signal recorded by the fast-lang routing.
+    """
+    if not text:
+        return 0.0
+    letters = [char for char in text if char.isalpha()]
+    if not letters:
+        return 0.0
+    arabic = sum(
+        1
+        for char in letters
+        if any(low <= ord(char) <= high for low, high in _ARABIC_SCRIPT_RANGES)
+    )
+    return arabic / len(letters)
+
+
+def _parse_fast_lang_engine(raw: object) -> tuple[OcrEngineType, str] | None:
+    """
+    Parse ``OCR_FAST_LANG_ENGINE`` ("<engine>:<model>" or bare "<model>").
+
+    Only the plain ``llm`` engine is currently supported as the fast engine
+    (MIR-60: single-page plain-text routing; structure stays with DI).
+    Accepted raw values: ``llm:<model>``, ``llm``, or a bare ``<vendor>/<model>``
+    OpenRouter model id. Any unusable value (wrong engine, unknown name,
+    wrong type, missing model with no configured fallback) returns ``None``
+    so routing stays disabled -- the safe default.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    spec = raw.strip()
+    engine_name, separator, model = spec.partition(":")
+    engine_name = engine_name.strip().lower()
+    if separator:
+        if engine_name != OcrEngineType.llm.value:
+            return None
+        model = model.strip()
+    elif spec == OcrEngineType.llm.value:
+        model = ""
+    elif "/" in spec:
+        model = spec
+    else:
+        return None
+    if not model:
+        fallback = getattr(Settings, "ocr_vlm_model", None)
+        model = fallback.strip() if isinstance(fallback, str) else ""
+    if not model:
+        return None
+    return OcrEngineType.llm, model
+
+
+def _input_is_single_page(file_content: BytesIO, file_type: str) -> bool:
+    """
+    Whether the input is a single page: any image, or a one-page PDF.
+
+    Page counting must stay cheap (no rasterization); a counting failure
+    returns False so routing never derails a task (safe default keeps the
+    standard engine path).
+    """
+    if file_type != "application/pdf":
+        return True
+    try:
+        from .pipeline.renderer import count_pdf_bytes
+
+        return count_pdf_bytes(file_content) == 1
+    except Exception:
+        logger.exception("Failed counting PDF pages; skipping fast-lang routing")
+        return False
+
 
 class PipelineAssets(Protocol):
     """Pipeline surface used when uploading figure assets."""
@@ -121,6 +206,165 @@ def _make_progress_reporter(task: OcrTask) -> Callable[[int, int], Awaitable[Non
     return _report
 
 
+def _script_routing_meta(text: str) -> dict:
+    """Build provider_meta diagnostics for the fast-lang routing (MIR-60)."""
+    ratio = arabic_script_ratio(text)
+    return {
+        "script_routing": {
+            "arabic_script_ratio": round(ratio, 4),
+            "dominant": ratio >= _SCRIPT_DOMINANCE_THRESHOLD,
+        }
+    }
+
+
+async def _maybe_process_with_fast_lang(
+    task: OcrTask, file_content: BytesIO, file_type: str
+) -> OcrTask | None:
+    """
+    Persian-first fast routing for single-page, engine-unspecified traffic.
+
+    Returns the completed task, or ``None`` whenever routing does not apply:
+    ``OCR_FAST_LANG_ENGINE`` unset/unusable, multi-page input (keeps the
+    standard default engine), or fast-engine processing failure (falls back
+    to the standard engine path; the safe default per MIR-64).
+    """
+    spec = _parse_fast_lang_engine(Settings.ocr_fast_lang_engine)
+    if spec is None:
+        return None
+    if not _input_is_single_page(file_content, file_type):
+        return None
+    return await _process_fast_single_page(task, file_content, file_type, spec)
+
+
+async def _process_fast_single_page(
+    task: OcrTask,
+    file_content: BytesIO,
+    file_type: str,
+    spec: tuple[OcrEngineType, str],
+) -> OcrTask | None:
+    """
+    Run one page on the fast engine and accept the result.
+
+    CTO-approved MIR-64 design. The fast engine's OCR output is itself the
+    cheapest and most accurate script signal: the Persian/Arabic share of the
+    produced text is computed
+    with a zero-network Unicode-range classifier and recorded in
+    provider_meta. No extra VLM probe call. Any processing failure returns
+    ``None`` so the caller falls back to the standard engine.
+    """
+    engine, model = spec
+    try:
+        pages = prepare_pages(file_content, file_type)
+        if not pages:
+            return None
+
+        quota = await finance.check_quota(
+            task.user_id,
+            len(pages),
+            raise_exception=False,
+            workspace_id=task.workspace_id,
+        )
+        if quota < len(pages):
+            logging.error("Insufficient quota for task %s", task.uid)
+            return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+
+        text_pages = await process_pages_batch(pages, max_concurrent=10, model=model)
+        result = "\n\n".join([t for t in text_pages if t])
+    except Exception:
+        logger.exception("Fast-lang OCR failed for task %s; falling back", task.uid)
+        return None
+
+    ratio = arabic_script_ratio(result)
+    logger.info(
+        "ocr.fast_lang_routing task=%s engine=%s model=%s arabic_ratio=%.3f "
+        "dominant=%s",
+        task.uid,
+        engine.value,
+        model,
+        ratio,
+        ratio >= _SCRIPT_DOMINANCE_THRESHOLD,
+    )
+    amount = finance.estimate_ocr_cost(pages=len(pages), engine=engine.value)
+    usage = await _meter_usage(
+        task,
+        amount,
+        meta_data={
+            "service": "ocr",
+            "engine": engine.value,
+            "model": model,
+            "pages": len(pages),
+        },
+    )
+    return await save_result(
+        task,
+        result,
+        usage_amount=float(usage.amount) if usage else None,
+        usage_id=usage.uid if usage else None,
+        provider_meta={
+            "provider": "ocr",
+            "engine": engine.value,
+            "usage": {"pages": len(pages)},
+            **_script_routing_meta(result),
+        },
+    )
+
+
+async def _run_legacy_engine_ocr(
+    task: OcrTask,
+    file_content: BytesIO,
+    file_type: str,
+    engine: OcrEngineType,
+) -> OcrTask:
+    """Legacy engine processing (LLM/Paddle) preserving pre-MIR-60 behavior."""
+    pages = prepare_pages(file_content, file_type)
+    if not pages:
+        return await save_error(
+            task, f"Failed to prepare pages for file type: {file_type}"
+        )
+
+    # Check quota
+    quota = await finance.check_quota(
+        task.user_id,
+        len(pages),
+        raise_exception=False,
+        workspace_id=task.workspace_id,
+    )
+    if quota < len(pages):
+        logging.error("Insufficient quota for task %s", task.uid)
+        return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+
+    if engine in (OcrEngineType.paddle, OcrEngineType.paddleocr_vl_1_5):
+        text_pages: list[str] | list[str | None] = await process_pages_with_paddle(
+            pages
+        )
+    else:
+        text_pages = await process_pages_batch(pages, max_concurrent=10)
+
+    amount = finance.estimate_ocr_cost(pages=len(pages), engine=engine.value)
+    usage = await _meter_usage(
+        task,
+        amount,
+        meta_data={
+            "service": "ocr",
+            "engine": engine.value,
+            "pages": len(pages),
+        },
+    )
+
+    result = "\n\n".join([t for t in text_pages if t])
+    return await save_result(
+        task,
+        result,
+        usage_amount=float(usage.amount) if usage else None,
+        usage_id=usage.uid if usage else None,
+        provider_meta={
+            "provider": "ocr",
+            "engine": engine.value,
+            "usage": {"pages": len(pages)},
+        },
+    )
+
+
 async def process_ocr(task: OcrTask) -> OcrTask:
     """
     Process an OCR task and extract text from the uploaded file.
@@ -131,6 +375,14 @@ async def process_ocr(task: OcrTask) -> OcrTask:
     - ``pipeline`` — layout detection + VLM element extraction
     - ``document_intelligence`` — AST pipeline with DOCX/OMML output
     - legacy: ``llm``, ``paddle`` / ``paddleocr_vl_1_5``
+
+    Persian-first fast routing (``OCR_FAST_LANG_ENGINE``, MIR-60/MIR-64):
+    when enabled and the request left ``ocr_engine`` unspecified, single-page
+    inputs (one image or one-page PDF) run the configured fast engine first;
+    the Persian/Arabic share of its output text is recorded in
+    ``provider_meta["script_routing"]`` and the result is accepted. Only a
+    processing failure falls back to the standard engine path. Multi-page
+    inputs keep the standard engine.
     """
     try:
         file_content = await task.file_content()
@@ -144,6 +396,15 @@ async def process_ocr(task: OcrTask) -> OcrTask:
             return await save_result(task, result)
 
         engine = _resolve_ocr_engine(task)
+
+        fast_task: OcrTask | None = None
+        if task.ocr_engine is None:
+            fast_task = await _maybe_process_with_fast_lang(
+                task, file_content, file_type
+            )
+        if fast_task is not None:
+            return fast_task
+
         dispatch = {
             OcrEngineType.pipeline: _process_with_pipeline,
             OcrEngineType.document_intelligence: _process_with_document_intelligence,
@@ -153,53 +414,7 @@ async def process_ocr(task: OcrTask) -> OcrTask:
             return await handler(task, file_content, file_type, engine)
 
         # Legacy engines (LLM, Paddle)
-        pages = prepare_pages(file_content, file_type)
-        if not pages:
-            return await save_error(
-                task, f"Failed to prepare pages for file type: {file_type}"
-            )
-
-        # Check quota
-        quota = await finance.check_quota(
-            task.user_id,
-            len(pages),
-            raise_exception=False,
-            workspace_id=task.workspace_id,
-        )
-        if quota < len(pages):
-            logging.error("Insufficient quota for task %s", task.uid)
-            return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
-
-        if engine in (OcrEngineType.paddle, OcrEngineType.paddleocr_vl_1_5):
-            text_pages: list[str] | list[str | None] = await process_pages_with_paddle(
-                pages
-            )
-        else:
-            text_pages = await process_pages_batch(pages, max_concurrent=10)
-
-        amount = finance.estimate_ocr_cost(pages=len(pages), engine=engine.value)
-        usage = await _meter_usage(
-            task,
-            amount,
-            meta_data={
-                "service": "ocr",
-                "engine": engine.value,
-                "pages": len(pages),
-            },
-        )
-
-        result = "\n\n".join([t for t in text_pages if t])
-        return await save_result(
-            task,
-            result,
-            usage_amount=float(usage.amount) if usage else None,
-            usage_id=usage.uid if usage else None,
-            provider_meta={
-                "provider": "ocr",
-                "engine": engine.value,
-                "usage": {"pages": len(pages)},
-            },
-        )
+        return await _run_legacy_engine_ocr(task, file_content, file_type, engine)
 
     except Exception as exc:
         logging.exception("Error processing task %s", task.uid)

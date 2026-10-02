@@ -1,0 +1,2 @@
+engine,model,pages,cer_raw,cer_norm,wer_raw,wer_norm,cer_content,wer_content,cer_fa_norm,heading_score,heading_text_f1,table_score,list_score,time_s_per_page,calls_per_page,cost_usd_per_page_response,cost_usd_per_page_estimated
+document_intelligence,qwen/qwen3-vl-235b-a22b-instruct,6,0.19554826598304295,0.17931199012735632,0.2957937472049171,0.26737667529394005,0.16344955063511105,0.23744552930149884,0.14904280371541626,,,,,12.25215643100008,7.333333333333333,0.0013122333333333335,0.0013122333333333335

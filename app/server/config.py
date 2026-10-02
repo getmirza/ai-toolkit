@@ -93,7 +93,10 @@ class Settings(config.Settings):
     replicate_api_key: str | None = os.getenv("REPLICATE_API_KEY")
     fal_api_key: str | None = os.getenv("FAL_API_KEY")
 
-    ocr_engine: str = os.getenv("OCR_ENGINE", "pipeline")
+    # Persian-first routing (MIR-60): pipeline is broken for Persian output
+    # (CER ~0.55 in the MIR-42 benchmark), so the in-code default is the AST
+    # pipeline; deployments wanting another engine set OCR_ENGINE explicitly.
+    ocr_engine: str = os.getenv("OCR_ENGINE", "document_intelligence")
     ocr_pipeline_dpi: int = int(os.getenv("OCR_PIPELINE_DPI", "300"))
     ocr_pipeline_enable_layout: bool = (
         os.getenv("OCR_PIPELINE_ENABLE_LAYOUT", "true").lower() == "true"
@@ -101,7 +104,13 @@ class Settings(config.Settings):
     ocr_pipeline_enable_preprocessing: bool = (
         os.getenv("OCR_PIPELINE_ENABLE_PREPROCESSING", "true").lower() == "true"
     )
-    ocr_vlm_model: str = os.getenv("OCR_VLM_MODEL", "google/gemini-3.1-flash-lite")
+    ocr_vlm_model: str = os.getenv("OCR_VLM_MODEL", "qwen/qwen3-vl-235b-a22b-instruct")
+    # MIR-60 Persian-first fast routing: when set (e.g.
+    # "llm:qwen/qwen3-vl-235b-a22b-instruct"), single-page inputs with an
+    # unspecified request engine run this engine first;
+    # the Persian/Arabic share of the fast OCR output is recorded in provider_meta.
+    # Unset disables routing entirely (legacy behavior; rollback = unset env).
+    ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
     ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-terra")
     ocr_refine_briefing_max_chars: int = int(

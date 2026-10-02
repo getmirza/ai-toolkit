@@ -164,14 +164,17 @@ async def _ocr_attempt(
 
 
 async def process_pages_batch(
-    pages: list[BytesIO], max_concurrent: int = 10
+    pages: list[BytesIO],
+    max_concurrent: int = 10,
+    *,
+    model: str | None = None,
 ) -> list[str]:
     """Process multiple pages concurrently with semaphore control."""
     semaphore = asyncio.Semaphore(max_concurrent)
 
     async def process_single_page(page: BytesIO) -> str:
         async with semaphore:
-            text = await ocr_to_text(page)
+            text = await ocr_to_text(page, model=model)
             return await text_enhancement(text)
 
     return await asyncio.gather(*(process_single_page(page) for page in pages))

@@ -1,0 +1,113 @@
+{
+  "render_dpi": 300,
+  "items": [
+    {
+      "id": "en-digital-report",
+      "kind": "digital_text",
+      "language": "en",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf",
+        "page2.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "cab62a98cf2cff3a6267e04fd96ca4871de383b92cb19f4d51f99dddf072d5e2",
+        "page2.pdf": "1ad77bd6af07447b684becb5f76df730e6f5500364c4700f2df524bd26d2dac2"
+      }
+    },
+    {
+      "id": "fa-digital-medical",
+      "kind": "digital_text",
+      "language": "fa",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf",
+        "page2.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "ae2f6bedb82b348b434e90d1077dc58d74d7d14b061e3587afcf5b4e8d40fa43",
+        "page2.pdf": "b9d27ba80f7a22111c203265d144d76b3cd1931bbf0fe4c0ee5a6d04c323cc2c"
+      }
+    },
+    {
+      "id": "fa-scan-clinic",
+      "kind": "scanned",
+      "language": "fa",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "770396155f4b259b8836ce54c8d5665558833fc2c7acba454296765705ac078e"
+      }
+    },
+    {
+      "id": "fa-table-invoice",
+      "kind": "tables",
+      "language": "fa",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "b095262a50d8e12a8b57460b17a70394268fdb2c7fe3184cb34e792cfbe2f784"
+      }
+    },
+    {
+      "id": "fa-multicol-news",
+      "kind": "multi_column",
+      "language": "fa",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "a4e474264ce0c50b11363a607412945247ae45ab92cc8fd026cb07988f1c6750"
+      }
+    },
+    {
+      "id": "en-multicol-paper",
+      "kind": "multi_column",
+      "language": "en",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "fd47546b8f3098337b4bd7597799d549e2e787e47e19fc6df0adcaa8e175ed5b"
+      }
+    },
+    {
+      "id": "fa-complex-mixed",
+      "kind": "complex_layout",
+      "language": "fa",
+      "source": "synthetic",
+      "files": [
+        "page1.pdf"
+      ],
+      "sha256": {
+        "page1.pdf": "d10fafcf36a3de077ef2a7577c986a8f4d12d43691e30329c2d442c5fc100117"
+      }
+    }
+  ],
+  "real_media_item": {
+    "id": "real-psych-pages",
+    "media_uid": "01a0eda0-3d8b-7f10-bf53-a23c10f7457c",
+    "source": "real_media",
+    "fetched": true,
+    "digital_pages": [
+      2,
+      9,
+      22,
+      36,
+      53,
+      58
+    ],
+    "scan_pages": [
+      37,
+      38,
+      43
+    ],
+    "sha256": "bfe5b8362eda0f9e16550a22a9d4dcf394e23788b721f864ffb236ca890fd05f"
+  }
+}

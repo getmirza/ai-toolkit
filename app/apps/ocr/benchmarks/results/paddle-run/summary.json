@@ -1,0 +1,28 @@
+[
+  {
+    "engine": "paddle_markdown_projection",
+    "model": "",
+    "pages": 8,
+    "scored_pages": 8,
+    "failed_pages": 0,
+    "cer_raw": 1.2013070897691214,
+    "cer_norm": 1.1888004191296255,
+    "wer_raw": 0.6077654384966478,
+    "wer_norm": 0.5828225587734591,
+    "cer_content": 0.20011857088478288,
+    "wer_content": 0.26747723787878736,
+    "cer_fa_norm": 0.19568547630307667,
+    "cer_latin_norm": 34.26043985839921,
+    "cer_digit_norm": 0.40702778581068055,
+    "heading_score": 0.8333333333333334,
+    "heading_text_f1": 0.5333333333333333,
+    "table_score": 0.0,
+    "list_score": 0.5,
+    "time_s_per_page": 450.71252472912784,
+    "calls_per_page": 0.0,
+    "prompt_tokens_per_page": 0.0,
+    "completion_tokens_per_page": 0.0,
+    "cost_usd_per_page_response": null,
+    "cost_usd_per_page_estimated": null
+  }
+]

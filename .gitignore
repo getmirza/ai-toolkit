@@ -43,3 +43,6 @@ sessions/
 tmp/
 temp/
 
+
+# MIR-42 benchmark: gitignored runtime cache for the real Media corpus item
+app/apps/ocr/benchmarks/corpus/.cache/

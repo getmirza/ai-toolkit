@@ -15,8 +15,8 @@ Backend سرویس هوش مصنوعی — FastAPI + MongoDB/Beanie. ماژول�
 
 | Engine | روش | توضیح |
 |--------|-----|-------|
-| `pipeline` (پیش‌فرض) | Layout Detection + VLM | تشخیص layout با PP-DocLayoutV2+V3 ensemble، dedup با IOU >40%، استخراج عنصر به عنصر |
-| `document_intelligence` | AST-based | Pipeline کامل: Loader → Layout → Element Processing → AST → Markdown + DOCX |
+| `document_intelligence` (پیش‌فرض) | AST-based | Pipeline کامل: Loader → Layout → Element Processing → AST → Markdown + DOCX |
+| `pipeline` | Layout Detection + VLM | تشخیص layout با PP-DocLayoutV2+V3 ensemble، dedup با IOU >40%، استخراج عنصر به عنصر |
 | `paddleocr_vl_1_5` | PaddleOCR محلی | پردازش تصویر کامل روی CPU |
 | `llm` | VLM تمام‌صفحه | ارسال کل صفحه به مدل بینایی |
 
@@ -30,6 +30,7 @@ Document Loader → Layout Detection (V2+V3)
 ```
 
 ویژگی‌ها:
+- **مسیریابی سریع فارسی‌محور (اختیاری)**: با `OCR_FAST_LANG_ENGINE`، ورودی‌های تک‌صفحهٔ بدون `ocr_engine` ابتدا با موتور سریع (مثلاً `llm@qwen3-vl`) پردازش می‌شوند؛ سهم خط فارسی/عربیِ خروجی در `provider_meta.script_routing` ثبت می‌شود و خطای پردازش به موتور پیش‌فرض برمی‌گردد.
 - **تشخیص dual-model** با PP-DocLayoutV2 و V3 هم‌زمان، ادغام با IOU dedup
 - **Font Detection** خودکار از PDF → B Nazanin (فارسی) / Calibri (انگلیسی)
 - **خروجی DOCX واقعی** با OMML برای فرمول‌ها، Table Grid برای جداول، Header/Footer
@@ -99,8 +100,9 @@ uv run pytest
 
 | متغیر | پیش‌فرض | توضیح |
 |-------|---------|-------|
-| `OCR_ENGINE` | `pipeline` | موتور پیش‌فرض OCR (`pipeline` یا `document_intelligence` و…) |
-| `OCR_VLM_MODEL` | `google/gemini-3.1-flash-lite` | مدل VLM برای OCR |
+| `OCR_ENGINE` | `document_intelligence` | موتور پیش‌فرض OCR (`pipeline` یا `document_intelligence` و…) |
+| `OCR_VLM_MODEL` | `qwen/qwen3-vl-235b-a22b-instruct` | مدل VLM برای OCR |
+| `OCR_FAST_LANG_ENGINE` | — (خاموش) | مسیریابی سریع فارسی‌محور برای ورودی تک‌صفحه‌ای بدون `ocr_engine` (مثل ربات). قالب `llm:<model>` یا فقط `<model>`. سهم فارسی/عربیِ خروجی OCR در `provider_meta.script_routing` ثبت می‌شود؛ خطا → موتور پیش‌فرض |
 | `OCR_PIPELINE_DPI` | `300` | رزولوشن صفحات PDF |
 | `DEFAULT_MODEL` | `openai/gpt-5.6-luna` | مدل پیش‌فرض Chat |
 | `DEFAULT_TTS_MODEL` | `google/gemini-3.1-flash-tts-preview` | مدل TTS برای `/openai/v1/audio/speech` |
