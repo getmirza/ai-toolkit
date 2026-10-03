@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from PIL import Image
 
@@ -78,8 +79,22 @@ class TestOpenAICompatImagesAndRoutes:
         client.__aexit__ = AsyncMock(return_value=None)
         ok = MagicMock(status_code=200)
         ok.json.return_value = {"data": [{"url": "https://img"}]}
+        ok.raise_for_status = MagicMock()
         bad = MagicMock(status_code=502, text="upstream fail")
+        bad.raise_for_status = MagicMock(
+            side_effect=httpx.HTTPStatusError(
+                "fail", request=httpx.Request("POST", "https://x"), response=bad
+            )
+        )
         client.post = AsyncMock(side_effect=[ok, bad, ok, bad])
+        image_catalog = {
+            "data": [
+                {
+                    "id": "openai/dall-e-2",
+                    "capabilities": ["image", "image_edit"],
+                }
+            ]
+        }
 
         with (
             patch(
@@ -91,13 +106,10 @@ class TestOpenAICompatImagesAndRoutes:
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.images.resolve_api_key",
-                return_value="k",
+                "apps.openai_compat.images.catalog_api.list_models",
+                AsyncMock(return_value=image_catalog),
             ),
-            patch(
-                "apps.openai_compat.images.build_headers",
-                return_value={},
-            ),
+            patch.object(img.Settings, "openai_direct_api_key", "k"),
             patch(
                 "apps.openai_compat.images.finance.meter_cost",
                 AsyncMock(side_effect=[None, RuntimeError("meter")]),
@@ -105,11 +117,15 @@ class TestOpenAICompatImagesAndRoutes:
             patch("httpx.AsyncClient", return_value=client),
         ):
             resp = await img.create_generation(
-                {"prompt": "cat", "n": 2}, user_id="u1", workspace_id="w1"
+                {"prompt": "cat", "n": 2, "model": "openai/dall-e-2"},
+                user_id="u1",
+                workspace_id="w1",
             )
             assert resp.body
             with pytest.raises(BaseHTTPException):
-                await img.create_generation({"prompt": "cat"}, user_id="u1")
+                await img.create_generation(
+                    {"prompt": "cat", "model": "openai/dall-e-2"}, user_id="u1"
+                )
 
             resp = await img.create_edit(
                 {"prompt": "dog"},
@@ -122,6 +138,7 @@ class TestOpenAICompatImagesAndRoutes:
             with pytest.raises(BaseHTTPException):
                 await img.create_edit({"prompt": "dog"}, user_id="u1")
 
+        # Missing provider credentials surface as an OpenAI error, not a crash.
         with (
             patch(
                 "apps.openai_compat.images.finance.estimate_image_cost",
@@ -132,29 +149,17 @@ class TestOpenAICompatImagesAndRoutes:
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.images.resolve_api_key",
-                side_effect=RuntimeError("no key"),
+                "apps.openai_compat.images.catalog_api.list_models",
+                AsyncMock(return_value=image_catalog),
             ),
-            pytest.raises(BaseHTTPException),
+            patch.object(img.Settings, "openai_direct_api_key", None),
         ):
-            await img.create_generation({"prompt": "x"}, user_id="u1")
-
-        with (
-            patch(
-                "apps.openai_compat.images.finance.estimate_image_cost",
-                return_value=1.0,
-            ),
-            patch(
-                "apps.openai_compat.images.finance.check_quota_or_error",
-                AsyncMock(),
-            ),
-            patch(
-                "apps.openai_compat.images.resolve_api_key",
-                side_effect=RuntimeError("no key"),
-            ),
-            pytest.raises(BaseHTTPException),
-        ):
-            await img.create_edit({"prompt": "x"}, user_id="u1")
+            with pytest.raises(BaseHTTPException):
+                await img.create_generation(
+                    {"prompt": "x", "model": "openai/dall-e-2"}, user_id="u1"
+                )
+            with pytest.raises(BaseHTTPException):
+                await img.create_edit({"prompt": "x"}, user_id="u1", image_bytes=b"PNG")
 
         with pytest.raises(BaseHTTPException):
             await img.create_edit({}, user_id="u1")
@@ -2066,9 +2071,19 @@ class TestOpenAICompatServicesAudioExtras:
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.audio.resolve_api_key",
-                side_effect=RuntimeError("nope"),
+                "apps.openai_compat.audio.catalog_api.list_models",
+                AsyncMock(
+                    return_value={
+                        "data": [
+                            {
+                                "id": "openrouter/openai/tts-1",
+                                "capabilities": ["speech"],
+                            }
+                        ]
+                    }
+                ),
             ),
+            patch.object(aud.Settings, "openrouter_api_key", None),
             pytest.raises(BaseHTTPException),
         ):
             await aud.create_speech({"input": "hi"}, user_id="u1")

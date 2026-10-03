@@ -10,6 +10,7 @@ from fastapi_mongo_base.errors import BadRequestError
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from apps.artifacts.enums import ArtifactFormat
+from apps.converter import media_source
 from apps.converter.media_source import normalize_media_source_uri
 from apps.converter.task_services import process_conversion_from_media
 
@@ -20,8 +21,19 @@ class TestNormalizeMediaSourceUri:
 
     def test_media_https_path(self) -> None:
         uri = normalize_media_source_uri(
-            "https://media.uln.me/api/media/v1/f/fileUid99?signed_url=1"
+            "https://getmirza.ir/api/media/v1/f/fileUid99?signed_url=1"
         )
+        assert uri == "media:fileUid99"
+
+    def test_configured_media_host_is_allowed(self) -> None:
+        with patch.object(
+            media_source.Settings,
+            "media_base_url",
+            "https://media.example.test/api/media/v1/",
+        ):
+            uri = normalize_media_source_uri(
+                "https://media.example.test/api/media/v1/f/fileUid99"
+            )
         assert uri == "media:fileUid99"
 
     def test_rejects_arbitrary_url(self) -> None:

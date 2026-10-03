@@ -86,6 +86,7 @@ class TestPass3UtilsAndRoutes:
         resp.raise_for_status = MagicMock()
         resp.headers = {"content-type": "application/octet-stream"}
         resp.content = b"file"
+        resp.aread = AsyncMock()
         client = AsyncMock()
         client.__aenter__ = AsyncMock(return_value=client)
         client.__aexit__ = AsyncMock(return_value=None)
@@ -108,9 +109,11 @@ class TestPass3UtilsAndRoutes:
         final.headers = {"content-type": "text/html"}
         final.text = 'href="/uc?confirm=tok123"'
         final.content = b"html"
+        final.aread = AsyncMock()
         confirmed = MagicMock()
         confirmed.raise_for_status = MagicMock()
         confirmed.content = b"ok"
+        confirmed.aread = AsyncMock()
         client.get = AsyncMock(side_effect=[redir, final, confirmed])
         with (
             patch("utils.downloaders.web.assert_safe_url"),
@@ -146,9 +149,11 @@ class TestPass3UtilsAndRoutes:
             "</form>"
         )
         form_page.content = b"html"
+        form_page.aread = AsyncMock()
         confirmed_video = MagicMock()
         confirmed_video.raise_for_status = MagicMock()
         confirmed_video.content = b"video-bytes"
+        confirmed_video.aread = AsyncMock()
         client.get = AsyncMock(side_effect=[form_page, confirmed_video])
         with (
             patch("utils.downloaders.web.assert_safe_url"),
@@ -168,10 +173,22 @@ class TestPass3UtilsAndRoutes:
         )
 
         user = SimpleNamespace(uid="u1", user_id="u1")
-        assert await oc.list_models(user) == {
-            "object": "list",
-            "data": oc.AVAILABLE_MODELS,
-        }
+        chat_row = {"id": "m1", "object": "model", "capabilities": ["chat"]}
+        with patch(
+            "apps.openai_compat.routes.catalog_api.list_models",
+            AsyncMock(return_value={"object": "list", "data": [chat_row]}),
+        ):
+            listed = await oc.list_models(
+                capability=None,
+                provider=None,
+                transport=None,
+                search=None,
+                after=None,
+                limit=100,
+                user=user,
+            )
+        assert listed["object"] == "list"
+        assert [row["id"] for row in listed["data"]] == ["m1"]
 
         req = MagicMock()
         req.headers = {}
@@ -269,9 +286,7 @@ class TestPass3UtilsAndRoutes:
                     }
                 ),
             ),
-            patch.object(
-                aud, "_probe_audio_duration", AsyncMock(return_value=60.0)
-            ),
+            patch.object(aud, "_probe_audio_duration", AsyncMock(return_value=60.0)),
             patch(
                 "apps.openai_compat.audio.finance.estimate_transcribe_cost",
                 return_value=1.0,

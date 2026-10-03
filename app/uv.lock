@@ -26,7 +26,7 @@ resolution-markers = [
 
 [[package]]
 name = "ai-tools"
-version = "0.1.71"
+version = "0.1.72"
 source = { virtual = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -80,7 +80,7 @@ dev = [
 requires-dist = [
     { name = "aiofiles", specifier = ">=25.1.0" },
     { name = "beanie", specifier = ">=2.1.0" },
-    { name = "fastapi-mongo-base", extras = ["sentry"], specifier = ">=1.8.8" },
+    { name = "fastapi-mongo-base", extras = ["sentry"], specifier = ">=1.8.13" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "latex2mathml", specifier = ">=3.77.0" },
     { name = "matplotlib", specifier = ">=3.10" },
@@ -1103,7 +1103,7 @@ wheels = [
 
 [[package]]
 name = "fastapi-mongo-base"
-version = "1.8.8"
+version = "1.8.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beanie" },
@@ -1117,9 +1117,9 @@ dependencies = [
     { name = "uuid6" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6c/9d/8cb2a774c8f11bb7877820e6a75d15b8ef93538c4d0132f53d035247f0ff/fastapi_mongo_base-1.8.8.tar.gz", hash = "sha256:3fb1ad9129f8f43eeb9f890307679a9ef9e89b2e2c16d897b5500114fbb08b14", size = 126147, upload-time = "2026-08-13T04:44:36.117Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/16/60/7225edb6dccb294fb660756890cfb377c2b13fa78a7434fa6beda73c9aeb/fastapi_mongo_base-1.8.13.tar.gz", hash = "sha256:45db03e6508f0d0c71bb5d8267d41af7ea7c177007d595b9cc7f499185d9eae6", size = 128167, upload-time = "2026-10-03T10:22:51.418Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f8/f1/3be69438cdbe88ba8bbaafb83d828f3f5c207b9f2e7d4e90724341a41c3d/fastapi_mongo_base-1.8.8-py3-none-any.whl", hash = "sha256:4046a065c331eb92de562a6a1585c300902c3eedf43bc93a530a461d645c3122", size = 87379, upload-time = "2026-08-13T04:44:34.79Z" },
+    { url = "https://files.pythonhosted.org/packages/be/ae/fbfb000cc096098344b183004d7c067a642d451e592f569ede1590942234/fastapi_mongo_base-1.8.13-py3-none-any.whl", hash = "sha256:01604ede947819199476c7ca052b28871571ba52faf5ad4f4b73f04f68bbc194", size = 88314, upload-time = "2026-10-03T10:22:50.051Z" },
 ]
 
 [package.optional-dependencies]

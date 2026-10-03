@@ -107,7 +107,7 @@ class TestMediaClient:
                 BytesIO(b"data"), user_id="u1", workspace_id="w1"
             )
 
-        assert url == "https://media.uln.me/api/media/v1/f/f1"
+        assert url == "https://getmirza.ir/api/media/v1/f/f1"
         assert "storage/signed" not in url
         assert mock_client.post.await_args.kwargs["data"] == {
             "user_id": "u1",

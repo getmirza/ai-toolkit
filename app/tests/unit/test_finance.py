@@ -798,7 +798,7 @@ class TestGetUfaasClient:
                 assert client is mock_client
 
         kwargs = client_cls.call_args.kwargs
-        assert kwargs["base_url"] == "https://saas.uln.me/api/saas/v1/"
+        assert kwargs["base_url"] == "https://getmirza.ir/api/saas/v1/"
         assert kwargs["headers"]["x-api-key"] == ""
 
 
@@ -809,9 +809,7 @@ class TestMeterCostRetryRaise:
 
         request = httpx.Request("POST", "https://saas.example/usages")
         response = httpx.Response(400, request=request)
-        error = httpx.HTTPStatusError(
-            "bad request", request=request, response=response
-        )
+        error = httpx.HTTPStatusError("bad request", request=request, response=response)
         mock_client = AsyncMock()
         mock_client.post = AsyncMock(side_effect=error)
 
