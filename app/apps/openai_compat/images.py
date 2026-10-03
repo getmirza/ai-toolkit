@@ -26,6 +26,7 @@ class _ImageGenerationOptions:
     count: int
     size: str
     quality: str
+    response_format: str
     provider_parameters: tuple[tuple[str, object], ...]
 
 
@@ -65,6 +66,54 @@ def _validated_size(value: object) -> str:
     )
 
 
+def _response_format(value: object) -> str:
+    if isinstance(value, str) and value in {"url", "b64_json"}:
+        return value
+    raise openai_error(
+        400, "invalid_request_error", "response_format must be url or b64_json"
+    )
+
+
+def _openai_image_response(data: dict, response_format: str) -> dict:
+    if response_format not in {"url", "b64_json"}:
+        raise openai_error(
+            400, "invalid_request_error", "response_format must be url or b64_json"
+        )
+    rows = data.get("data")
+    if not isinstance(rows, list):
+        return data
+    normalized = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        encoded = item.get("b64_json")
+        media_type = item.get("media_type", "image/png")
+        if isinstance(encoded, str):
+            if response_format == "url":
+                item["url"] = f"data:{media_type};base64,{encoded}"
+            item.pop("media_type", None)
+            if response_format == "url":
+                item.pop("b64_json", None)
+        elif response_format == "b64_json" and isinstance(item.get("url"), str):
+            raise openai_error(
+                502,
+                "upstream_error",
+                "Image provider returned a URL but not base64 data",
+            )
+        normalized.append(item)
+    data["data"] = normalized
+    return data
+
+
+def _upstream_cost(data: dict) -> object:
+    cost = data.get("cost")
+    usage = data.get("usage")
+    if cost is not None:
+        return cost
+    return usage.get("cost") if isinstance(usage, dict) else None
+
+
 async def create_generation(
     body: dict, *, user_id: str, workspace_id: str | None = None
 ) -> JSONResponse:
@@ -86,6 +135,7 @@ async def create_generation(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = _validated_size(body.get("size", "1024x1024"))
+    response_format = _response_format(body.get("response_format", "url"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -100,12 +150,11 @@ async def create_generation(
         count=n,
         size=size,
         quality=_provider_image_quality(provider, source_model, body.get("quality")),
+        response_format=response_format,
         provider_parameters=_provider_parameters(body, model_details),
     )
     try:
-        data = await _generate_provider_image(
-            provider, source_model, prompt, options
-        )
+        data = await _generate_provider_image(provider, source_model, prompt, options)
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
@@ -117,9 +166,7 @@ async def create_generation(
             502, "upstream_error", "Image provider request failed"
         ) from exc
     except (replicate_api.ReplicateError, fal_api.FalError) as exc:
-        raise openai_error(
-            502, "upstream_error", str(exc)[:500]
-        ) from exc
+        raise openai_error(502, "upstream_error", str(exc)[:500]) from exc
 
     try:
         await finance.meter_cost(
@@ -130,14 +177,14 @@ async def create_generation(
                 "model": model,
                 "n": n,
                 "upstream_usage": data.get("usage"),
-                "upstream_cost": data.get("cost"),
+                "upstream_cost": _upstream_cost(data),
             },
             workspace_id=workspace_id,
         )
     except Exception:
         logger.exception("Failed to meter image generation usage")
 
-    return JSONResponse(content=data)
+    return JSONResponse(content=_openai_image_response(data, response_format))
 
 
 async def _generate_provider_image(
@@ -170,11 +217,16 @@ async def _generate_provider_image(
         }
         if provider != "xai":
             request_body["quality"] = options.quality
+        if provider == "openai":
+            request_body["response_format"] = options.response_format
         if provider == "openrouter":
             request_body.update(dict(options.provider_parameters))
+            endpoint = "images"
+        else:
+            endpoint = "images/generations"
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
-                f"{roots[provider]}/images/generations",
+                f"{roots[provider]}/{endpoint}",
                 json=request_body,
                 headers={"Authorization": f"Bearer {key}"},
             )
@@ -242,11 +294,7 @@ def _catalog_model(
     if not isinstance(rows, list):
         return None
     return next(
-        (
-            row
-            for row in rows
-            if isinstance(row, dict) and row.get("id") == model_id
-        ),
+        (row for row in rows if isinstance(row, dict) and row.get("id") == model_id),
         None,
     )
 
@@ -351,7 +399,7 @@ async def create_edit(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = body.get("size", "1024x1024")
-    response_format = body.get("response_format", "url")
+    response_format = _response_format(body.get("response_format", "url"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -384,9 +432,7 @@ async def create_edit(
             502, "upstream_error", "Image provider request failed"
         ) from exc
     except (replicate_api.ReplicateError, fal_api.FalError) as exc:
-        raise openai_error(
-            502, "upstream_error", str(exc)[:500]
-        ) from exc
+        raise openai_error(502, "upstream_error", str(exc)[:500]) from exc
 
     try:
         await finance.meter_cost(
@@ -397,14 +443,14 @@ async def create_edit(
                 "model": model,
                 "n": n,
                 "upstream_usage": data.get("usage"),
-                "upstream_cost": data.get("cost"),
+                "upstream_cost": _upstream_cost(data),
             },
             workspace_id=workspace_id,
         )
     except Exception:
         logger.exception("Failed to meter image edit usage")
 
-    return JSONResponse(content=data)
+    return JSONResponse(content=_openai_image_response(data, response_format))
 
 
 async def _post_image_edit(
@@ -455,6 +501,10 @@ async def _post_openai_compatible_image_edit(
         raise openai_error(
             503, "service_unavailable", f"{provider} credentials are not configured"
         )
+    if provider == "openrouter":
+        return await _post_openrouter_image_edit(
+            roots[provider], key, model, data, image_bytes, mask_bytes
+        )
     files: dict = {}
     if image_bytes:
         files["image"] = ("image.png", image_bytes, "image/png")
@@ -480,6 +530,40 @@ async def _post_openai_compatible_image_edit(
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
         ) from exc
+
+
+async def _post_openrouter_image_edit(
+    root: str,
+    key: str,
+    model: str,
+    data: dict[str, str],
+    image_bytes: bytes | None,
+    mask_bytes: bytes | None,
+) -> dict:
+    if mask_bytes:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "OpenRouter image edits do not support a separate mask",
+        )
+    if not image_bytes:
+        raise openai_error(400, "invalid_request_error", "image is required")
+    reference = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    request_body = {
+        "model": model,
+        "prompt": data["prompt"],
+        "n": int(data["n"]),
+        "size": data["size"],
+        "input_references": [{"type": "image_url", "image_url": {"url": reference}}],
+    }
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        response = await client.post(
+            f"{root}/images",
+            json=request_body,
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        response.raise_for_status()
+        return response.json()
 
 
 async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -> dict:

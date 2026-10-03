@@ -148,7 +148,10 @@ async def test_audio_duration_probe_rejects_invalid_audio():
 async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypatch):
     upstream = MagicMock()
     upstream.raise_for_status = MagicMock()
-    upstream.json.return_value = {"data": [{"url": "https://example.test/image.png"}]}
+    upstream.json.return_value = {
+        "data": [{"b64_json": "AQID", "media_type": "image/png"}],
+        "usage": {"cost": 0.04},
+    }
     client = AsyncMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
@@ -175,6 +178,8 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
         ),
     )
     monkeypatch.setattr(images.finance, "check_quota_or_error", AsyncMock())
+    meter_cost = AsyncMock()
+    monkeypatch.setattr(images.finance, "meter_cost", meter_cost)
 
     result = await images.create_generation(
         {
@@ -183,16 +188,24 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
             "size": "512x512",
             "aspect_ratio": "1:1",
             "output_format": "png",
+            "response_format": "url",
             "unsupported_option": "drop-me",
         },
         user_id="user-1",
     )
 
     assert result.status_code == 200
+    assert client.post.await_args.args[0] == "https://openrouter.ai/api/v1/images"
     assert client.post.await_args.kwargs["json"]["quality"] == "auto"
     assert client.post.await_args.kwargs["json"]["aspect_ratio"] == "1:1"
     assert client.post.await_args.kwargs["json"]["output_format"] == "png"
     assert "unsupported_option" not in client.post.await_args.kwargs["json"]
+    response_body = json.loads(result.body)
+    assert response_body["data"][0]["url"] == "data:image/png;base64,AQID"
+    assert "b64_json" not in response_body["data"][0]
+    assert meter_cost.await_args.kwargs["meta_data"]["upstream_cost"] == pytest.approx(
+        0.04
+    )
 
 
 @pytest.mark.unit
@@ -488,6 +501,25 @@ async def test_openrouter_catalog_preserves_model_components(monkeypatch):
                         "description": "Fast image model",
                     }
                 ],
+                [
+                    {
+                        "provider_name": "Black Forest Labs",
+                        "provider_slug": "black-forest-labs",
+                        "provider_tag": "black-forest-labs",
+                        "supported_parameters": {
+                            "aspect_ratio": {"type": "enum", "values": ["1:1"]}
+                        },
+                        "allowed_passthrough_parameters": ["steps"],
+                        "supports_streaming": False,
+                        "pricing": [
+                            {
+                                "billable": "output_image",
+                                "unit": "image",
+                                "cost_usd": 0.025,
+                            }
+                        ],
+                    }
+                ],
             ]
         ),
     )
@@ -507,6 +539,10 @@ async def test_openrouter_catalog_preserves_model_components(monkeypatch):
     assert image["input_modalities"] == ["text", "image"]
     assert image["supported_parameters"] == {"aspect_ratio": {"type": "enum"}}
     assert "aspect_ratio" in image["request_fields"]
+    assert image["provider_endpoints"][0]["provider_slug"] == "black-forest-labs"
+    assert image["provider_endpoints"][0]["pricing"][0]["cost_usd"] == pytest.approx(
+        0.025
+    )
 
 
 @pytest.mark.unit

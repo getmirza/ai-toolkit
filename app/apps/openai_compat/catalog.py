@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 
@@ -35,6 +36,16 @@ _REQUEST_FIELDS: Final = {
     "speech": ["input", "model", "voice", "response_format", "language"],
     "image": ["prompt", "model", "n", "size", "quality"],
 }
+_IMAGE_ENDPOINT_FIELDS: Final = (
+    "provider_name",
+    "provider_slug",
+    "provider_tag",
+    "supported_parameters",
+    "allowed_passthrough_parameters",
+    "supports_streaming",
+    "pricing",
+)
+_IMAGE_DISCOVERY_CONCURRENCY: Final = 8
 _RAW_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}
 _LOGGER = logging.getLogger(__name__)
 
@@ -288,22 +299,66 @@ async def _openrouter_models() -> list[Model]:
         headers=headers,
         row_key="data",
     )
+    semaphore = asyncio.Semaphore(_IMAGE_DISCOVERY_CONCURRENCY)
+
+    async def get_endpoint_details(model_id: str) -> list[dict[str, object]]:
+        async with semaphore:
+            return await _get_rows(
+                f"openrouter:image-endpoints:{model_id}",
+                f"{root}/images/models/{quote(model_id, safe='/.-_:')}/endpoints",
+                headers=headers,
+                row_key="endpoints",
+            )
+
+    image_rows = [row for row in rows if isinstance(row.get("id"), str)]
+    details = await asyncio.gather(
+        *(get_endpoint_details(str(row["id"])) for row in image_rows)
+    )
     models = []
-    for row in rows:
+    for row, endpoints in zip(image_rows, details, strict=True):
         model_id = row.get("id")
         if not isinstance(model_id, str):
             continue
-        models.append(
-            _apply_source_metadata(
-                _model(
-                    "openrouter",
-                    model_id,
-                    "image",
-                    name=str(row.get("name") or model_id),
-                ),
-                row,
-            )
+        input_modalities = (
+            row.get("architecture", {}).get("input_modalities", [])
+            if isinstance(row.get("architecture"), dict)
+            else []
         )
+        supported_parameters = row.get("supported_parameters")
+        editable = "image" in input_modalities or (
+            isinstance(supported_parameters, dict)
+            and "input_references" in supported_parameters
+        )
+        model = _apply_source_metadata(
+            _model(
+                "openrouter",
+                model_id,
+                "image",
+                name=str(row.get("name") or model_id),
+                editable=editable,
+            ),
+            row,
+        )
+        model["provider_endpoints"] = [
+            {
+                field: endpoint[field]
+                for field in _IMAGE_ENDPOINT_FIELDS
+                if field in endpoint
+            }
+            for endpoint in endpoints
+        ]
+        if model["provider_endpoints"]:
+            model["pricing"] = {
+                "currency": "USD",
+                "endpoints": [
+                    {
+                        "provider_slug": endpoint.get("provider_slug"),
+                        "rates": endpoint.get("pricing", []),
+                    }
+                    for endpoint in model["provider_endpoints"]
+                ],
+            }
+        models.append(model)
     output.extend(models)
     return output
 
