@@ -1154,3 +1154,26 @@ async def test_speechmatics_without_language_uses_auto_detection():
 
     config = json.loads(client.post.await_args.kwargs["files"]["config"][1])
     assert config["transcription_config"]["language"] == "auto"
+
+
+@pytest.mark.unit
+def test_image_edits_route_passes_quality_and_omitted_response_format():
+    create_edit = AsyncMock(return_value={"data": []})
+    with (
+        patch.object(openai_routes.images_api, "create_edit", create_edit),
+        TestClient(_routes_app()) as client,
+    ):
+        response = client.post(
+            "/openai/v1/images/edits",
+            data={
+                "prompt": "make it blue",
+                "model": "openai/gpt-image-1-mini",
+                "quality": "medium",
+            },
+            files={"image": ("in.png", b"png-bytes", "image/png")},
+        )
+
+    assert response.status_code == 200, response.text
+    body = create_edit.await_args.args[0]
+    assert body["quality"] == "medium"
+    assert "response_format" not in body
