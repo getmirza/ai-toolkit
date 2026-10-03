@@ -103,7 +103,11 @@ class TestWebSearchWorkspaceStamping:
 
         router = WebSearchRouter.__new__(WebSearchRouter)
         user = SimpleNamespace(
-            uid="svc", user_id="svc", tenant_id="t1", workspace_id="svc-ws"
+            uid="svc",
+            user_id="svc",
+            tenant_id="t1",
+            workspace_id="svc-ws",
+            scopes=["admin:ai/*"],
         )
         request = _ServiceRequest()
         data = SimpleNamespace(

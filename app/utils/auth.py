@@ -4,6 +4,13 @@ from collections.abc import Awaitable, Mapping
 from typing import Any, Protocol, cast, runtime_checkable
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from usso import authorization
+
+# Acting for another user or workspace needs admin on the AI service, i.e. a
+# scope such as `admin:ai/*` held by service accounts (e.g. mirza-bot creating
+# tasks for its users). Self-service user keys can only act as their owner, so a
+# leaked or user-issued key cannot bill someone else.
+ON_BEHALF_RESOURCE_PATHS = ("ai/ai-toolkit", "ai/ai-toolkit/on_behalf")
 
 
 @runtime_checkable
@@ -70,26 +77,64 @@ def is_service_request(request: object) -> bool:
     return bool(request.headers.get("x-api-key"))
 
 
+def can_act_on_behalf(user: object) -> bool:
+    """Return True when the principal holds admin on the AI service."""
+    scopes = getattr(user, "scopes", None) or []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    return any(
+        authorization.check_access(
+            user_scopes=list(scopes), resource_path=path, action="admin"
+        )
+        for path in ON_BEHALF_RESOURCE_PATHS
+    )
+
+
+def _require_on_behalf_access(user: object) -> None:
+    if not can_act_on_behalf(user):
+        raise BaseHTTPException(
+            status_code=403,
+            error_code="on_behalf_forbidden",
+            detail=(
+                "Acting for another user or workspace requires an API key "
+                "with admin access to the AI service (e.g. admin:ai/*)"
+            ),
+            message={
+                "en": "This API key cannot act for another user or workspace.",
+                "fa": (
+                    "این کلید API اجازهٔ انجام کار برای کاربر یا "
+                    "فضای کاری دیگر را ندارد."
+                ),
+            },
+        )
+
+
 def resolve_on_behalf_ids(
     request: object,
     user_id: str,
     workspace_id: str | None,
     *,
+    user: object,
     override_user_id: str | None,
     override_workspace_id: str | None,
 ) -> tuple[str, str | None]:
     """
-    Let a service (API-key) caller act on behalf of a specific end user.
+    Let an AI-admin service (API-key) caller act on behalf of an end user.
 
     Without this, every request through a shared API key (e.g. mirza-bot,
     acting for many Telegram users through one key) bills and checks quota
-    against the key's own identity instead of the actual end user, no
-    matter who's asking. JWT end-users can never override this: always
-    billed/limited as themselves, never a client-claimed identity.
+    against the key's own identity instead of the actual end user. Only keys
+    with admin on the AI service may switch identity; other keys (including
+    self-service user keys) get 403 when they ask for another user/workspace.
+    JWT end-users can never override this: always billed as themselves.
     """
     if not is_service_request(request):
         return user_id, workspace_id
-    return override_user_id or user_id, override_workspace_id or workspace_id
+    target_user = override_user_id or user_id
+    target_workspace = override_workspace_id or workspace_id
+    if target_user != user_id or target_workspace != workspace_id:
+        _require_on_behalf_access(user)
+    return target_user, target_workspace
 
 
 def _resolve_workspace_id_on_behalf(
@@ -144,6 +189,10 @@ async def authorize_create_on_behalf(
     data.user_id = data.user_id or owner_id
     _resolve_workspace_id_on_behalf(request, user, data)
     if is_service_request(request):
+        target_workspace = getattr(data, "workspace_id", None)
+        own_workspace = getattr(user, "workspace_id", None)
+        if data.user_id != owner_id or target_workspace not in (None, own_workspace):
+            _require_on_behalf_access(user)
         return
     if not require_create_authorization and data.user_id == owner_id:
         return

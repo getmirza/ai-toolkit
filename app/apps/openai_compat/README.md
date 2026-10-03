@@ -53,6 +53,12 @@ WebSocket message, then `response.done`. Usage is metered once, from the
 completed event; an upstream error or a stream without a completed image is
 not charged.
 
+Acting for another user (`user_id` / `workspace_id` in the request body) is
+allowed only for API keys with admin on the AI service, e.g. `admin:ai/*`
+(service accounts such as mirza-bot). Other keys, including self-service user
+keys, are always billed as their owner and get 403 `on_behalf_forbidden` when
+they name a different user or workspace.
+
 Errors keep the platform envelope (`message`, `error_code`, `detail`) and add
 OpenAI's `error` object (`message`, `type`, `param`, `code`), so OpenAI SDKs
 raise typed errors.
