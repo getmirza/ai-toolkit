@@ -49,11 +49,37 @@ def _provider_image_quality(
     return str(quality)
 
 
-def _estimate_image_cost(body: dict) -> float:
+def _validated_n(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 10:
+        raise openai_error(
+            400, "invalid_request_error", "n must be an integer from 1 to 10"
+        )
+    return value
+
+
+def _estimate_image_cost(body: dict, count: int | None = None) -> float:
     return finance.estimate_image_cost(
-        count=max(1, int(body.get("n", 1))),
+        count=count if count is not None else _validated_n(body.get("n", 1)),
         model=body.get("model"),
     )
+
+
+def _upstream_error(status: int, detail: str) -> BaseHTTPException:
+    """Map provider auth/billing failures to 502, not the caller's own error."""
+    if status in {401, 402, 403}:
+        logger.error("Image provider rejected our request with %s", status)
+        return openai_error(502, "upstream_error", "Image provider request failed")
+    return openai_error(status, "upstream_error", detail[:500])
+
+
+def _image_count(data: dict) -> int:
+    rows = data.get("data")
+    count = (
+        sum(1 for row in rows if isinstance(row, dict)) if isinstance(rows, list) else 0
+    )
+    if count == 0:
+        raise openai_error(502, "upstream_error", "Image provider returned no images")
+    return count
 
 
 def _validated_size(value: object) -> str:
@@ -169,7 +195,7 @@ def _parse_stream_line(line: str) -> dict | None:
 async def _raise_for_stream_status(response: httpx.Response) -> None:
     if response.status_code >= 400:
         detail = (await response.aread()).decode("utf-8", "replace")
-        raise openai_error(response.status_code, "upstream_error", detail[:500])
+        raise _upstream_error(response.status_code, detail)
 
 
 class _OpenRouterImageStream:
@@ -240,23 +266,25 @@ async def _metered_events(
         # Closing this generator (client disconnect) does not close the inner
         # one; close it so the upstream connection is released.
         await events.aclose()
-    if completed is None:
-        logger.warning("Image stream ended without a completed event")
-        return
-    try:
-        await finance.meter_cost(
-            user_id,
-            estimated,
-            meta_data={
-                **meta_data,
-                "stream": True,
-                "upstream_usage": completed.get("usage"),
-                "upstream_cost": _upstream_cost(completed),
-            },
-            workspace_id=workspace_id,
-        )
-    except Exception:
-        logger.exception("Failed to meter streamed image usage")
+        # Bill in finally: a client that drops right after `completed` must
+        # still pay for the image that was generated.
+        if completed is None:
+            logger.warning("Image stream ended without a completed event")
+        else:
+            try:
+                await finance.meter_cost(
+                    user_id,
+                    estimated,
+                    meta_data={
+                        **meta_data,
+                        "stream": True,
+                        "upstream_usage": completed.get("usage"),
+                        "upstream_cost": _upstream_cost(completed),
+                    },
+                    workspace_id=workspace_id,
+                )
+            except Exception:
+                logger.exception("Failed to meter streamed image usage")
 
 
 async def _start_stream(
@@ -354,6 +382,7 @@ async def open_generation_stream(
             400, "invalid_request_error", "model must use provider/model-id"
         )
     _stream_requested(body)
+    _validated_n(body.get("n", 1))
     provider, source_model = model.split("/", 1)
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -408,11 +437,7 @@ async def _create_generation(
         )
     provider, source_model = model.split("/", 1)
     provider = provider.lower()
-    n = body.get("n", 1)
-    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 10:
-        raise openai_error(
-            400, "invalid_request_error", "n must be an integer from 1 to 10"
-        )
+    n = _validated_n(body.get("n", 1))
     size = _validated_size(body.get("size", "1024x1024"))
     response_format = _response_format(body.get("response_format"), source_model)
 
@@ -437,9 +462,7 @@ async def _create_generation(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise openai_error(
-            exc.response.status_code, "upstream_error", exc.response.text[:500]
-        ) from exc
+        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -447,14 +470,16 @@ async def _create_generation(
     except (replicate_api.ReplicateError, fal_api.FalError) as exc:
         raise openai_error(502, "upstream_error", str(exc)[:500]) from exc
 
+    response = _openai_image_response(data, response_format)
+    returned = _image_count(response)
     try:
         await finance.meter_cost(
             user_id,
-            estimated,
+            _estimate_image_cost(body, count=returned),
             meta_data={
                 "service": "openai_compat_image_generation",
                 "model": model,
-                "n": n,
+                "n": returned,
                 "upstream_usage": data.get("usage"),
                 "upstream_cost": _upstream_cost(data),
             },
@@ -463,7 +488,7 @@ async def _create_generation(
     except Exception:
         logger.exception("Failed to meter image generation usage")
 
-    return JSONResponse(content=_openai_image_response(data, response_format))
+    return JSONResponse(content=response)
 
 
 async def _generate_provider_image(
@@ -708,11 +733,7 @@ async def _create_edit(
         )
     provider, source_model = model.split("/", 1)
     provider = provider.lower()
-    n = body.get("n", 1)
-    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 10:
-        raise openai_error(
-            400, "invalid_request_error", "n must be an integer from 1 to 10"
-        )
+    n = _validated_n(body.get("n", 1))
     size = body.get("size", "1024x1024")
     response_format = _response_format(body.get("response_format"), source_model)
     _reject_empty_image(image_bytes)
@@ -741,9 +762,7 @@ async def _create_edit(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise openai_error(
-            exc.response.status_code, "upstream_error", exc.response.text[:500]
-        ) from exc
+        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -751,14 +770,16 @@ async def _create_edit(
     except (replicate_api.ReplicateError, fal_api.FalError) as exc:
         raise openai_error(502, "upstream_error", str(exc)[:500]) from exc
 
+    response = _openai_image_response(data, response_format)
+    returned = _image_count(response)
     try:
         await finance.meter_cost(
             user_id,
-            estimated,
+            _estimate_image_cost(body, count=returned),
             meta_data={
                 "service": "openai_compat_image_edit",
                 "model": model,
-                "n": n,
+                "n": returned,
                 "upstream_usage": data.get("usage"),
                 "upstream_cost": _upstream_cost(data),
             },
@@ -767,7 +788,7 @@ async def _create_edit(
     except Exception:
         logger.exception("Failed to meter image edit usage")
 
-    return JSONResponse(content=_openai_image_response(data, response_format))
+    return JSONResponse(content=response)
 
 
 async def _post_image_edit(
@@ -846,9 +867,7 @@ async def _post_openai_compatible_image_edit(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise openai_error(
-            exc.response.status_code, "upstream_error", exc.response.text[:500]
-        ) from exc
+        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -922,9 +941,7 @@ async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise openai_error(
-            exc.response.status_code, "upstream_error", exc.response.text[:500]
-        ) from exc
+        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"

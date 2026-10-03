@@ -370,3 +370,86 @@ async def test_openrouter_edit_sends_quality(requested, sent) -> None:
         await images.create_edit(body, user_id="u1", image_bytes=b"png")
 
     assert client.post.await_args.kwargs["json"]["quality"] == sent
+
+
+async def _generate_with_payload(payload: dict, body: dict) -> AsyncMock:
+    meter_cost = AsyncMock()
+    model = "openai/gpt-image-2"
+    with (
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", meter_cost),
+        patch.object(images.Settings, "openai_direct_api_key", "key"),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={"data": [{"id": model, "capabilities": ["image"]}]}
+            ),
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=_image_client(payload)),
+    ):
+        await images.create_generation({"prompt": "cat", **body}, user_id="u1")
+    return meter_cost
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_generation_bills_images_returned_not_requested() -> None:
+    meter_cost = await _generate_with_payload({"data": [{"b64_json": "a"}]}, {"n": 3})
+
+    meter_cost.assert_awaited_once()
+    assert meter_cost.await_args.kwargs["meta_data"]["n"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_generation_with_no_images_is_502_and_not_billed() -> None:
+    with pytest.raises(Exception) as exc:
+        await _generate_with_payload({"data": []}, {})
+
+    assert exc.value.status_code == 502
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_generation_url_only_provider_with_b64_json_is_not_billed() -> None:
+    meter = AsyncMock()
+    with (
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", meter),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={"data": [{"id": "fal/x/y", "capabilities": ["image"]}]}
+            ),
+        ),
+        patch.object(
+            images,
+            "_generate_provider_image",
+            AsyncMock(return_value={"data": [{"url": "https://x/y.png"}]}),
+        ),
+        pytest.raises(Exception) as exc,
+    ):
+        await images.create_generation(
+            {"prompt": "cat", "model": "fal/x/y", "response_format": "b64_json"},
+            user_id="u1",
+        )
+
+    assert exc.value.status_code == 502
+    meter.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", ["x", 0, 50, True])
+async def test_generation_rejects_invalid_n_before_quota(n) -> None:
+    quota = AsyncMock()
+    with (
+        patch.object(images.finance, "check_quota_or_error", quota),
+        pytest.raises(Exception) as exc,
+    ):
+        await images.create_generation({"prompt": "cat", "n": n}, user_id="u1")
+
+    assert exc.value.status_code == 400
+    quota.assert_not_awaited()

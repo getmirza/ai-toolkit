@@ -286,9 +286,54 @@ async def test_generation_stream_upstream_error_is_http_error_and_not_metered():
             {"prompt": "cat", "model": _MODEL, "stream": True}, user_id="u1"
         )
 
-    assert exc.value.status_code == 402
+    assert exc.value.status_code == 502
+    assert "credits" not in str(exc.value.detail)
     meter_cost.assert_not_awaited()
     client.aclose.assert_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", ["x", 0, 50, 2.5, True])
+async def test_generation_stream_validates_n_before_quota_or_upstream(n):
+    quota = AsyncMock()
+    with (
+        patch.object(images.finance, "check_quota_or_error", quota),
+        pytest.raises(BaseHTTPException) as exc,
+    ):
+        await images.create_generation(
+            {"prompt": "cat", "model": _MODEL, "stream": True, "n": n}, user_id="u1"
+        )
+
+    assert exc.value.status_code == 400
+    quota.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_generation_stream_meters_when_client_disconnects_after_completed():
+    upstream = _StreamResponse(200, _SSE_LINES)
+    client = _stream_client(upstream)
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()) as meter_cost,
+        patch.object(images.Settings, "openrouter_api_key", "key"),
+        patch.object(
+            images.catalog_api, "list_models", _catalog(_MODEL, streaming=True)
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        events = await images.open_generation_stream(
+            {"prompt": "cat", "model": _MODEL, "stream": True}, user_id="u1"
+        )
+        await anext(events)
+        completed = await anext(events)
+        await events.aclose()
+
+    assert completed["type"] == "image_generation.completed"
+    assert upstream.closed is True
+    meter_cost.assert_awaited_once()
 
 
 @pytest.mark.unit
