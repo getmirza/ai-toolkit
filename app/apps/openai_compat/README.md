@@ -34,6 +34,23 @@ the OpenAI SDKs), `image[]`, or the legacy `file` field. GPT image models
 always return base64 upstream; `response_format` is applied by this service.
 Speechmatics detects the language when `language` is omitted.
 
+OpenRouter image models are listed only when at least one provider endpoint
+publishes a price; models with no endpoint or empty rates are hidden because
+they cannot be billed safely.
+
+Image streaming follows OpenAI's image streaming API. Send `stream: true`
+(optionally `partial_images` 0-3) to `POST /openai/v1/images/generations` or
+`POST /openai/v1/images/edits`; the response is `text/event-stream` with
+`image_generation.partial_image` / `image_generation.completed` events
+(`image_edit.*` for edits) and a final `data: [DONE]`. Only models with
+`supports_streaming: true` and `stream_protocols: ["sse"]` accept it; others
+return 400 with `param: "stream"`. Streamed images are always base64, so
+`response_format` must be omitted or `b64_json`. On `/openai/v1/ws`, the same
+`request.create` body with `stream: true` relays each event as its own
+WebSocket message, then `response.done`. Usage is metered once, from the
+completed event; an upstream error or a stream without a completed image is
+not charged.
+
 Errors keep the platform envelope (`message`, `error_code`, `detail`) and add
 OpenAI's `error` object (`message`, `type`, `param`, `code`), so OpenAI SDKs
 raise typed errors.

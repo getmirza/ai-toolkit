@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import time
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 
 import httpx
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from server.config import Settings
 from utils.billing import finance
@@ -110,6 +113,334 @@ def _openai_image_response(data: dict, response_format: str) -> dict:
     return data
 
 
+def _stream_requested(body: dict) -> bool:
+    stream = body.get("stream", False)
+    if not isinstance(stream, bool):
+        raise openai_error(
+            400, "invalid_request_error", "stream must be a boolean", param="stream"
+        )
+    if stream and body.get("response_format") not in (None, "b64_json"):
+        # Streamed image events carry base64 data only, as in OpenAI's API.
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "Streaming image responses support only response_format=b64_json",
+            param="response_format",
+        )
+    return stream
+
+
+def _require_streaming_model(provider: str, model_details: dict | None) -> None:
+    if provider != "openrouter" or not (
+        model_details and model_details.get("supports_streaming") is True
+    ):
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "Selected model does not support streaming",
+            param="stream",
+        )
+
+
+def _openrouter_key() -> str:
+    key = Settings.openrouter_api_key
+    if not key:
+        raise openai_error(
+            503, "service_unavailable", "openrouter credentials are not configured"
+        )
+    return key
+
+
+def _stream_event_name(event_type: str, prefix: str) -> str:
+    # OpenRouter uses image_generation.* for edits too; OpenAI names edit
+    # events image_edit.*.
+    return event_type.replace("image_generation.", f"{prefix}.", 1)
+
+
+def _parse_stream_line(line: str, prefix: str) -> dict | None:
+    if not line.startswith("data:"):
+        return None
+    data = line[5:].strip()
+    if not data or data == "[DONE]":
+        return None
+    try:
+        event = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        return None
+    event["type"] = _stream_event_name(event["type"], prefix)
+    return event
+
+
+async def _raise_for_stream_status(response: httpx.Response) -> None:
+    if response.status_code >= 400:
+        detail = (await response.aread()).decode("utf-8", "replace")
+        raise openai_error(response.status_code, "upstream_error", detail[:500])
+
+
+class _OpenRouterImageStream:
+    """
+    One OpenRouter image SSE request.
+
+    ``open`` sends the request and raises on an upstream HTTP error, so the error
+    reaches the caller before any stream starts. ``events`` relays parsed events
+    and always closes the connection, including when the consumer disconnects.
+    """
+
+    def __init__(self, request_body: dict, *, prefix: str) -> None:
+        self._request_body = {**request_body, "stream": True}
+        self._prefix = prefix
+        self._client: httpx.AsyncClient | None = None
+        self._response: httpx.Response | None = None
+
+    async def open(self) -> None:
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0))
+        try:
+            self._response = await self._client.send(
+                self._client.build_request(
+                    "POST",
+                    f"{Settings.openrouter_base_url.rstrip('/')}/images",
+                    json=self._request_body,
+                    headers={"Authorization": f"Bearer {_openrouter_key()}"},
+                ),
+                stream=True,
+            )
+            await _raise_for_stream_status(self._response)
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def events(self) -> AsyncGenerator[dict]:
+        try:
+            if self._response is None:
+                return
+            async for line in self._response.aiter_lines():
+                event = _parse_stream_line(line, self._prefix)
+                if event is not None:
+                    yield event
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._response is not None:
+            await self._response.aclose()
+        if self._client is not None:
+            await self._client.aclose()
+
+
+async def _metered_events(
+    events: AsyncGenerator[dict],
+    *,
+    user_id: str,
+    workspace_id: str | None,
+    estimated: float,
+    meta_data: dict[str, object],
+) -> AsyncIterator[dict]:
+    """Relay stream events and meter once, only after a completed image."""
+    completed: dict | None = None
+    try:
+        async for event in events:
+            if str(event.get("type", "")).endswith(".completed"):
+                completed = event
+            yield event
+    finally:
+        # Closing this generator (client disconnect) does not close the inner
+        # one; close it so the upstream connection is released.
+        await events.aclose()
+    if completed is None:
+        logger.warning("Image stream ended without a completed event")
+        return
+    try:
+        await finance.meter_cost(
+            user_id,
+            estimated,
+            meta_data={
+                **meta_data,
+                "stream": True,
+                "upstream_usage": completed.get("usage"),
+                "upstream_cost": _upstream_cost(completed),
+            },
+            workspace_id=workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter streamed image usage")
+
+
+async def _start_stream(
+    request_body: dict,
+    *,
+    prefix: str,
+    user_id: str,
+    workspace_id: str | None,
+    estimated: float,
+    meta_data: dict[str, object],
+) -> AsyncIterator[dict]:
+    stream = _OpenRouterImageStream(request_body, prefix=prefix)
+    try:
+        await stream.open()
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Image provider timed out") from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(
+            502, "upstream_error", "Image provider request failed"
+        ) from exc
+    return _metered_events(
+        stream.events(),
+        user_id=user_id,
+        workspace_id=workspace_id,
+        estimated=estimated,
+        meta_data=meta_data,
+    )
+
+
+async def _sse(events: AsyncIterator[dict]) -> AsyncIterator[str]:
+    try:
+        async for event in events:
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+    except (httpx.HTTPError, BaseHTTPException):
+        logger.warning("Image stream interrupted")
+        error = {
+            "type": "error",
+            "error": {
+                "message": "Image stream interrupted",
+                "type": "upstream_error",
+                "code": "upstream_error",
+            },
+        }
+        yield f"event: error\ndata: {json.dumps(error)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+def _sse_response(events: AsyncIterator[dict]) -> StreamingResponse:
+    return StreamingResponse(
+        _sse(events),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _stream_body(
+    source_model: str, prompt: str, body: dict, model_details: dict
+) -> dict[str, object]:
+    request_body: dict[str, object] = {
+        "model": source_model,
+        "prompt": prompt,
+        "n": body.get("n", 1),
+        "size": _validated_size(body.get("size", "1024x1024")),
+        "quality": _provider_image_quality(
+            "openrouter", source_model, body.get("quality")
+        ),
+        **dict(_provider_parameters(body, model_details)),
+    }
+    partial_images = body.get("partial_images")
+    if partial_images is not None:
+        if (
+            not isinstance(partial_images, int)
+            or isinstance(partial_images, bool)
+            or not 0 <= partial_images <= 3
+        ):
+            raise openai_error(
+                400,
+                "invalid_request_error",
+                "partial_images must be an integer from 0 to 3",
+                param="partial_images",
+            )
+        request_body["partial_images"] = partial_images
+    return request_body
+
+
+async def open_generation_stream(
+    body: dict, *, user_id: str, workspace_id: str | None = None
+) -> AsyncIterator[dict]:
+    """Validate, quota-check and open a streamed image generation."""
+    prompt = body.get("prompt")
+    if not prompt or not isinstance(prompt, str):
+        raise openai_error(400, "invalid_request_error", "prompt is required")
+    model = body.get("model")
+    if not isinstance(model, str) or "/" not in model:
+        raise openai_error(
+            400, "invalid_request_error", "model must use provider/model-id"
+        )
+    _stream_requested(body)
+    provider, source_model = model.split("/", 1)
+    estimated = _estimate_image_cost(body)
+    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
+    model_details = _catalog_model(await catalog_api.list_models(), model)
+    _require_streaming_model(provider.lower(), model_details)
+    request_body = _stream_body(source_model, prompt, body, model_details or {})
+    return await _start_stream(
+        request_body,
+        prefix="image_generation",
+        user_id=user_id,
+        workspace_id=workspace_id,
+        estimated=estimated,
+        meta_data={
+            "service": "openai_compat_image_generation",
+            "model": model,
+            "n": request_body["n"],
+        },
+    )
+
+
+async def open_edit_stream(
+    body: dict,
+    *,
+    user_id: str,
+    image_bytes: bytes | None,
+    mask_bytes: bytes | None = None,
+    workspace_id: str | None = None,
+) -> AsyncIterator[dict]:
+    """Validate, quota-check and open a streamed image edit."""
+    prompt = body.get("prompt")
+    if not prompt or not isinstance(prompt, str):
+        raise openai_error(400, "invalid_request_error", "prompt is required")
+    model = body.get("model")
+    if not isinstance(model, str) or "/" not in model:
+        raise openai_error(
+            400, "invalid_request_error", "model must use provider/model-id"
+        )
+    _stream_requested(body)
+    if mask_bytes:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "OpenRouter image edits do not support a separate mask",
+            param="mask",
+        )
+    if not image_bytes:
+        raise openai_error(
+            400, "invalid_request_error", "image is required", param="image"
+        )
+    provider, source_model = model.split("/", 1)
+    estimated = _estimate_image_cost(body)
+    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
+    available = await catalog_api.list_models()
+    if not _catalog_has_capability(available, model, "image_edit"):
+        raise openai_error(
+            400, "invalid_request_error", "Selected model does not support image edits"
+        )
+    model_details = _catalog_model(available, model)
+    _require_streaming_model(provider.lower(), model_details)
+    request_body = _stream_body(source_model, prompt, body, model_details or {})
+    reference = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    request_body["input_references"] = [
+        {"type": "image_url", "image_url": {"url": reference}}
+    ]
+    return await _start_stream(
+        request_body,
+        prefix="image_edit",
+        user_id=user_id,
+        workspace_id=workspace_id,
+        estimated=estimated,
+        meta_data={
+            "service": "openai_compat_image_edit",
+            "model": model,
+            "n": request_body["n"],
+        },
+    )
+
+
 def _upstream_cost(data: dict) -> object:
     cost = data.get("cost")
     usage = data.get("usage")
@@ -120,8 +451,20 @@ def _upstream_cost(data: dict) -> object:
 
 async def create_generation(
     body: dict, *, user_id: str, workspace_id: str | None = None
+) -> JSONResponse | StreamingResponse:
+    """Proxy image generation; ``stream: true`` returns OpenAI image SSE events."""
+    if body.get("stream"):
+        return _sse_response(
+            await open_generation_stream(
+                body, user_id=user_id, workspace_id=workspace_id
+            )
+        )
+    return await _create_generation(body, user_id=user_id, workspace_id=workspace_id)
+
+
+async def _create_generation(
+    body: dict, *, user_id: str, workspace_id: str | None
 ) -> JSONResponse:
-    """Proxy image generation to the configured upstream."""
     prompt = body.get("prompt")
     if not prompt or not isinstance(prompt, str):
         raise openai_error(400, "invalid_request_error", "prompt is required")
@@ -394,8 +737,36 @@ async def create_edit(
     image_bytes: bytes | None = None,
     mask_bytes: bytes | None = None,
     workspace_id: str | None = None,
+) -> JSONResponse | StreamingResponse:
+    """Edit an image; ``stream: true`` returns OpenAI image edit SSE events."""
+    if body.get("stream"):
+        _reject_empty_image(image_bytes)
+        return _sse_response(
+            await open_edit_stream(
+                body,
+                user_id=user_id,
+                image_bytes=image_bytes,
+                mask_bytes=mask_bytes,
+                workspace_id=workspace_id,
+            )
+        )
+    return await _create_edit(
+        body,
+        user_id=user_id,
+        image_bytes=image_bytes,
+        mask_bytes=mask_bytes,
+        workspace_id=workspace_id,
+    )
+
+
+async def _create_edit(
+    body: dict,
+    *,
+    user_id: str,
+    image_bytes: bytes | None,
+    mask_bytes: bytes | None,
+    workspace_id: str | None,
 ) -> JSONResponse:
-    """Edit an image via OpenRouter's images/edits endpoint."""
     prompt = body.get("prompt")
     if not prompt or not isinstance(prompt, str):
         raise openai_error(400, "invalid_request_error", "prompt is required")

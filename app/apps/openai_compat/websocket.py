@@ -8,7 +8,7 @@ import binascii
 import json
 import logging
 import wave
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from io import BytesIO
 from typing import Any
 from uuid import uuid4
@@ -137,6 +137,11 @@ async def dispatch_request(
         }
 
     if path == "/images/generations":
+        if body.get("stream"):
+            events = await images_api.open_generation_stream(
+                body, user_id=user_id, workspace_id=workspace_id
+            )
+            return await _relay_image_events(websocket, events)
         response = await images_api.create_generation(
             body, user_id=user_id, workspace_id=workspace_id
         )
@@ -150,6 +155,15 @@ async def dispatch_request(
             if mask_value is not None
             else None
         )
+        if body.get("stream"):
+            events = await images_api.open_edit_stream(
+                body,
+                user_id=user_id,
+                image_bytes=image_content,
+                mask_bytes=mask_content,
+                workspace_id=workspace_id,
+            )
+            return await _relay_image_events(websocket, events)
         response = await images_api.create_edit(
             body,
             user_id=user_id,
@@ -164,6 +178,16 @@ async def dispatch_request(
         "invalid_request_error",
         "Unsupported path; use an OpenAI-compatible audio or image endpoint",
     )
+
+
+async def _relay_image_events(
+    websocket: WebSocket, events: AsyncIterator[dict | None]
+) -> tuple[str, object]:
+    """Forward each upstream image event (partial and completed) as it arrives."""
+    async for event in events:
+        if event is not None:
+            await websocket.send_json(event)
+    return "response.done", {"status": "completed"}
 
 
 async def _send_audio_events(
