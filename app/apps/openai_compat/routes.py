@@ -309,7 +309,9 @@ async def image_generations(
 async def image_edits(
     request: Request,
     user: UserData = Depends(auth),
-    file: UploadFile = File(...),
+    image: UploadFile | None = File(None),
+    image_list: list[UploadFile] | None = File(None, alias="image[]"),
+    file: UploadFile | None = File(None),
     prompt: str = Form(...),
     mask: UploadFile | None = File(None),
     model: str | None = Form(None),
@@ -330,7 +332,13 @@ async def image_edits(
         override_user_id=on_behalf_user_id,
         override_workspace_id=on_behalf_workspace_id,
     )
-    image_bytes = await file.read()
+    # OpenAI SDKs send `image` (or `image[]`); `file` is kept for older clients.
+    source = image or (image_list[0] if image_list else None) or file
+    if source is None:
+        raise services.openai_error(
+            400, "invalid_request_error", "image is required", param="image"
+        )
+    image_bytes = await source.read()
     mask_bytes = await mask.read() if mask else None
     body = {
         "prompt": prompt,

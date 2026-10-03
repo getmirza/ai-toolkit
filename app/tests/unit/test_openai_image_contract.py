@@ -46,7 +46,6 @@ async def test_generation_uses_unified_image_api() -> None:
             "n": 2,
             "size": "1024x1024",
             "quality": "low",
-            "response_format": "url",
         },
         headers={"Authorization": "Bearer key"},
     )
@@ -168,3 +167,96 @@ async def test_generation_returns_openai_error_for_image_provider_failure(
         )
 
     assert exc.value.status_code == 502
+
+
+def _image_client(payload: dict) -> AsyncMock:
+    response = MagicMock(status_code=200)
+    response.json.return_value = payload
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=response)
+    return client
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["url", "b64_json"])
+async def test_gpt_image_generation_omits_unsupported_response_format(
+    response_format: str,
+) -> None:
+    # GPT image models reject response_format upstream and always return b64_json;
+    # the OpenAI-compatible response_format is applied locally instead.
+    client = _image_client({"data": [{"b64_json": "AQID"}]})
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()),
+        patch.object(images.Settings, "openai_direct_api_key", "key"),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={
+                    "data": [
+                        {"id": "openai/gpt-image-1-mini", "capabilities": ["image"]}
+                    ]
+                }
+            ),
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await images.create_generation(
+            {
+                "prompt": "cat",
+                "model": "openai/gpt-image-1-mini",
+                "response_format": response_format,
+            },
+            user_id="u1",
+        )
+
+    assert "response_format" not in client.post.await_args.kwargs["json"]
+    item = json.loads(result.body)["data"][0]
+    if response_format == "url":
+        assert item["url"] == "data:image/png;base64,AQID"
+    else:
+        assert item["b64_json"] == "AQID"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gpt_image_edit_omits_unsupported_response_format() -> None:
+    client = _image_client({"data": [{"b64_json": "AQID"}]})
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()),
+        patch.object(images.Settings, "openai_direct_api_key", "key"),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={
+                    "data": [
+                        {
+                            "id": "openai/gpt-image-1-mini",
+                            "capabilities": ["image", "image_edit"],
+                        }
+                    ]
+                }
+            ),
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await images.create_edit(
+            {
+                "prompt": "make it blue",
+                "model": "openai/gpt-image-1-mini",
+                "response_format": "b64_json",
+            },
+            user_id="u1",
+            image_bytes=b"png",
+        )
+
+    assert "response_format" not in client.post.await_args.kwargs["data"]
+    assert json.loads(result.body)["data"][0]["b64_json"] == "AQID"

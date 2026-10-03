@@ -896,7 +896,9 @@ async def _transcribe_speechmatics(
                     "type": "transcription",
                     "transcription_config": {
                         "model": model,
-                        "language": language or "fa",
+                        # Without a language, Speechmatics returns an empty
+                        # transcript for non-Persian audio; let it detect.
+                        "language": language or "auto",
                     },
                 }),
                 "application/json",

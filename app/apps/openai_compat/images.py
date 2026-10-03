@@ -217,7 +217,9 @@ async def _generate_provider_image(
         }
         if provider != "xai":
             request_body["quality"] = options.quality
-        if provider == "openai":
+        if provider == "openai" and not model.startswith("gpt-image-"):
+            # GPT image models reject response_format and always return
+            # b64_json; _openai_image_response applies the requested format.
             request_body["response_format"] = options.response_format
         if provider == "openrouter":
             request_body.update(dict(options.provider_parameters))
@@ -505,6 +507,8 @@ async def _post_openai_compatible_image_edit(
         return await _post_openrouter_image_edit(
             roots[provider], key, model, data, image_bytes, mask_bytes
         )
+    if model.startswith("gpt-image-"):
+        data = {key: value for key, value in data.items() if key != "response_format"}
     files: dict = {}
     if image_bytes:
         files["image"] = ("image.png", image_bytes, "image/png")

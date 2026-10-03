@@ -1074,3 +1074,83 @@ async def test_unknown_transcription_model_is_rejected_before_quota_check():
 
     assert exc.value.status_code == 400
     quota.assert_not_awaited()
+
+
+def _routes_app() -> FastAPI:
+    from fastapi_mongo_base.core.exceptions import BaseHTTPException
+    from fastapi_mongo_base.errors.handlers import base_http_exception_handler
+
+    app = FastAPI()
+    app.add_exception_handler(BaseHTTPException, base_http_exception_handler)
+    app.include_router(openai_routes.router)
+    app.dependency_overrides[openai_routes.auth] = lambda: SimpleNamespace(
+        user_id="user-1"
+    )
+    return app
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["image", "image[]", "file"])
+def test_image_edits_route_accepts_openai_sdk_image_field(field):
+    # The OpenAI SDK uploads the source image as `image` (or `image[]` for lists).
+    create_edit = AsyncMock(return_value={"data": []})
+    with (
+        patch.object(openai_routes.images_api, "create_edit", create_edit),
+        TestClient(_routes_app()) as client,
+    ):
+        response = client.post(
+            "/openai/v1/images/edits",
+            data={"prompt": "make it blue", "model": "openai/gpt-image-1-mini"},
+            files={field: ("in.png", b"png-bytes", "image/png")},
+        )
+
+    assert response.status_code == 200, response.text
+    assert create_edit.await_args.kwargs["image_bytes"] == b"png-bytes"
+    assert create_edit.await_args.args[0]["model"] == "openai/gpt-image-1-mini"
+
+
+@pytest.mark.unit
+def test_image_edits_route_requires_image_with_openai_error():
+    with TestClient(_routes_app()) as client:
+        response = client.post(
+            "/openai/v1/images/edits",
+            data={"prompt": "make it blue", "model": "openai/gpt-image-1-mini"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "image"
+
+
+@pytest.mark.unit
+def test_openai_errors_include_openai_error_object():
+    error = openai_routes.services.openai_error(
+        400, "invalid_request_error", "Unknown or unavailable speech model"
+    )
+
+    assert error.data["error"] == {
+        "message": "Unknown or unavailable speech model",
+        "type": "invalid_request_error",
+        "param": None,
+        "code": "invalid_request_error",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_speechmatics_without_language_uses_auto_detection():
+    created = MagicMock()
+    created.json.return_value = {"id": "job-1"}
+    status = MagicMock()
+    status.json.return_value = {"job": {"status": "done"}}
+    transcript = MagicMock()
+    transcript.text = "hello"
+    client = AsyncMock()
+    client.post = AsyncMock(return_value=created)
+    client.get = AsyncMock(side_effect=[status, transcript])
+
+    await audio._transcribe_speechmatics(
+        client, "standard", b"audio", "audio.wav", "audio/wav", None
+    )
+
+    config = json.loads(client.post.await_args.kwargs["files"]["config"][1])
+    assert config["transcription_config"]["language"] == "auto"
