@@ -30,6 +30,7 @@ async def convert(
         request,
         owner_id,
         data.workspace_id or default_workspace,
+        user=user,
         override_user_id=data.user_id,
         override_workspace_id=data.workspace_id,
     )

@@ -193,7 +193,7 @@ class TestConverterRoutes:
         assert convert_svc.await_args.kwargs["user_id"] == "u1"
 
     async def test_convert_route_service_on_behalf_user_id(self) -> None:
-        user = UserData(sub="service-1", tenant_id="t1")
+        user = UserData(sub="service-1", tenant_id="t1", scopes=["admin:ai/*"])
         child = MagicMock(uid="out-1")
         data = ConvertRequest(
             artifact_id="a1",
@@ -245,7 +245,7 @@ class TestMarkdownPdfCompile:
         assert result == b"%PDF-ok"
         assert len(calls) == 2
         assert "= Title" in calls[0]
-        assert '@preview/mitex:0.2.7' in calls[0]
+        assert "@preview/mitex:0.2.7" in calls[0]
         assert "@preview/mitex" not in calls[1]
 
     def test_markdown_bytes_to_pdf_decodes_source(self) -> None:

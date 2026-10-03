@@ -191,6 +191,7 @@ async def chat_completions(
         request,
         user_id,
         workspace_id,
+        user=user,
         override_user_id=_optional_str(body.get("user_id")),
         override_workspace_id=_optional_str(body.get("workspace_id")),
     )
@@ -228,6 +229,7 @@ async def audio_speech(
         request,
         user_id,
         workspace_id,
+        user=user,
         override_user_id=_optional_str(body.get("user_id")),
         override_workspace_id=_optional_str(body.get("workspace_id")),
     )
@@ -255,6 +257,7 @@ async def audio_transcriptions(
         request,
         user_id,
         workspace_id,
+        user=user,
         override_user_id=on_behalf_user_id,
         override_workspace_id=on_behalf_workspace_id,
     )
@@ -297,6 +300,7 @@ async def image_generations(
         request,
         user_id,
         workspace_id,
+        user=user,
         override_user_id=_optional_str(body.get("user_id")),
         override_workspace_id=_optional_str(body.get("workspace_id")),
     )
@@ -331,6 +335,7 @@ async def image_edits(
         request,
         user_id,
         workspace_id,
+        user=user,
         override_user_id=on_behalf_user_id,
         override_workspace_id=on_behalf_workspace_id,
     )

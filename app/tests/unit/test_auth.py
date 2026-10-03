@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from utils.auth import (
     authorize_create_on_behalf,
@@ -63,7 +64,7 @@ def test_is_service_request_requires_api_key_header() -> None:
 async def test_authorize_create_on_behalf_allows_service_request() -> None:
     """Verify service requests can create tasks for another user."""
     router = SimpleNamespace(authorize=AsyncMock())
-    user = SimpleNamespace(user_id="service-user")
+    user = SimpleNamespace(user_id="service-user", scopes=["admin:ai/*"])
     data = DummyData(user_id="end-user")
 
     await authorize_create_on_behalf(
@@ -132,7 +133,7 @@ async def test_authorize_create_on_behalf_requires_self_auth_when_flagged() -> N
 async def test_authorize_create_on_behalf_keeps_service_bypass_when_flagged() -> None:
     """Verify service requests bypass create authorization even when restricted."""
     router = SimpleNamespace(authorize=AsyncMock())
-    user = SimpleNamespace(user_id="service-user")
+    user = SimpleNamespace(user_id="service-user", scopes=["admin:ai/*"])
     data = DummyData(user_id="end-user")
 
     await authorize_create_on_behalf(
@@ -167,7 +168,9 @@ async def test_authorize_create_on_behalf_service_request_defaults_workspace() -
     calling principal's own workspace_id.
     """
     router = SimpleNamespace(authorize=AsyncMock())
-    user = SimpleNamespace(user_id="service-user", workspace_id="svc-ws")
+    user = SimpleNamespace(
+        user_id="service-user", scopes=["admin:ai/*"], workspace_id="svc-ws"
+    )
     data = DummyWorkspaceData(user_id="end-user", workspace_id=None)
 
     await authorize_create_on_behalf(
@@ -188,7 +191,9 @@ async def test_authorize_create_on_behalf_service_request_keeps_explicit_workspa
     instead of the shared service account's.
     """
     router = SimpleNamespace(authorize=AsyncMock())
-    user = SimpleNamespace(user_id="service-user", workspace_id="svc-ws")
+    user = SimpleNamespace(
+        user_id="service-user", scopes=["admin:ai/*"], workspace_id="svc-ws"
+    )
     data = DummyWorkspaceData(user_id="end-user", workspace_id="telegram-user-ws")
 
     await authorize_create_on_behalf(
@@ -245,6 +250,7 @@ def test_resolve_on_behalf_ids_service_request_honors_override() -> None:
         request,
         "service-key-uid",
         "service-key-ws",
+        user=SimpleNamespace(scopes=["admin:ai/*"]),
         override_user_id="telegram-user-1",
         override_workspace_id="telegram-user-1-ws",
     )
@@ -261,6 +267,7 @@ def test_resolve_on_behalf_ids_service_request_falls_back_without_override() -> 
         request,
         "service-key-uid",
         "service-key-ws",
+        user=SimpleNamespace(scopes=[]),
         override_user_id=None,
         override_workspace_id=None,
     )
@@ -277,6 +284,7 @@ def test_resolve_on_behalf_ids_jwt_user_cannot_override() -> None:
         request,
         "real-user",
         "real-ws",
+        user=SimpleNamespace(scopes=[]),
         override_user_id="attacker-uid",
         override_workspace_id="attacker-ws",
     )
@@ -324,3 +332,89 @@ async def test_authorize_create_on_behalf_type_errors() -> None:
             SimpleNamespace(uid="u"),
             object(),
         )
+
+
+API_KEY = DummyRequest({"x-api-key": "uak-test"})
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [["admin:ai/*"], ["admin:ai/ai-toolkit/*"], ["*:*"], ["admin:*"]],
+)
+def test_on_behalf_allows_ai_admin_scopes(scopes: list[str]) -> None:
+    """Service accounts with admin on the AI service may act for an end user."""
+    assert resolve_on_behalf_ids(
+        API_KEY,
+        "svc",
+        None,
+        user=SimpleNamespace(scopes=scopes),
+        override_user_id="end-user",
+        override_workspace_id="end-ws",
+    ) == ("end-user", "end-ws")
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [[], ["manage:ai/*"], ["create:ai/ai-toolkit/*"], ["admin:sso/usso/user"], None],
+)
+@pytest.mark.parametrize(
+    ("override_user", "override_ws"), [("victim", None), (None, "victim-ws")]
+)
+def test_on_behalf_rejects_keys_without_ai_admin(
+    scopes: list[str] | None, override_user: str | None, override_ws: str | None
+) -> None:
+    """A user-issued key cannot bill another user or workspace."""
+    with pytest.raises(BaseHTTPException) as exc:
+        resolve_on_behalf_ids(
+            API_KEY,
+            "key-owner",
+            "owner-ws",
+            user=SimpleNamespace(scopes=scopes),
+            override_user_id=override_user,
+            override_workspace_id=override_ws,
+        )
+    assert exc.value.status_code == 403
+    assert exc.value.error_code == "on_behalf_forbidden"
+
+
+def test_on_behalf_allows_naming_own_identity_without_admin() -> None:
+    """Sending the key owner's own ids is not acting for someone else."""
+    assert resolve_on_behalf_ids(
+        API_KEY,
+        "key-owner",
+        "owner-ws",
+        user=SimpleNamespace(scopes=[]),
+        override_user_id="key-owner",
+        override_workspace_id="owner-ws",
+    ) == ("key-owner", "owner-ws")
+
+
+@pytest.mark.asyncio
+async def test_create_on_behalf_rejects_user_key_for_other_user() -> None:
+    """Task creation through a non-admin key cannot target another user."""
+    router = SimpleNamespace(authorize=AsyncMock())
+    user = SimpleNamespace(user_id="key-owner", scopes=["manage:ai/*"])
+    with pytest.raises(BaseHTTPException) as exc:
+        await authorize_create_on_behalf(
+            router, API_KEY, user, DummyData(user_id="victim")
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_create_on_behalf_rejects_user_key_for_other_workspace() -> None:
+    router = SimpleNamespace(authorize=AsyncMock())
+    user = SimpleNamespace(user_id="key-owner", workspace_id="own", scopes=[])
+    data = DummyWorkspaceData(user_id="key-owner", workspace_id="victim-ws")
+    with pytest.raises(BaseHTTPException):
+        await authorize_create_on_behalf(router, API_KEY, user, data)
+
+
+@pytest.mark.asyncio
+async def test_create_on_behalf_user_key_for_self_is_allowed() -> None:
+    router = SimpleNamespace(authorize=AsyncMock())
+    user = SimpleNamespace(user_id="key-owner", workspace_id="own", scopes=[])
+    data = DummyWorkspaceData(user_id=None, workspace_id=None)
+    await authorize_create_on_behalf(router, API_KEY, user, data)
+    assert (data.user_id, data.workspace_id) == ("key-owner", "own")
+    router.authorize.assert_not_awaited()
