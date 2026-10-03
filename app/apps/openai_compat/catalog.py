@@ -261,6 +261,20 @@ def _matches(model_id: str, markers: tuple[str, ...]) -> bool:
     return any(marker in lowered for marker in markers)
 
 
+def _apply_image_streaming(model: Model, endpoints: list[dict[str, object]]) -> None:
+    """Advertise SSE/WebSocket image streaming only when an endpoint supports it."""
+    streaming = any(
+        endpoint.get("supports_streaming") is True for endpoint in endpoints
+    )
+    model["supports_streaming"] = streaming
+    if not streaming:
+        return
+    model["request_fields"] = [*model["request_fields"], "stream", "partial_images"]
+    model["stream_protocols"] = ["sse"]
+    if "request_response" in model.get("websocket_modes", []):
+        model["websocket_modes"] = [*model["websocket_modes"], "stream"]
+
+
 async def _openrouter_models() -> list[Model]:
     if not Settings.openrouter_api_key:
         return []
@@ -339,25 +353,31 @@ async def _openrouter_models() -> list[Model]:
             ),
             row,
         )
-        model["provider_endpoints"] = [
+        # Only endpoints with a published price are callable and billable; a model
+        # with none (e.g. zero endpoints, or empty rates) is not offered.
+        priced = [
             {
                 field: endpoint[field]
                 for field in _IMAGE_ENDPOINT_FIELDS
                 if field in endpoint
             }
             for endpoint in endpoints
+            if endpoint.get("pricing")
         ]
-        if model["provider_endpoints"]:
-            model["pricing"] = {
-                "currency": "USD",
-                "endpoints": [
-                    {
-                        "provider_slug": endpoint.get("provider_slug"),
-                        "rates": endpoint.get("pricing", []),
-                    }
-                    for endpoint in model["provider_endpoints"]
-                ],
-            }
+        if not priced:
+            continue
+        model["provider_endpoints"] = priced
+        model["pricing"] = {
+            "currency": "USD",
+            "endpoints": [
+                {
+                    "provider_slug": endpoint.get("provider_slug"),
+                    "rates": endpoint.get("pricing", []),
+                }
+                for endpoint in priced
+            ],
+        }
+        _apply_image_streaming(model, priced)
         models.append(model)
     output.extend(models)
     return output

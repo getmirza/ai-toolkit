@@ -319,6 +319,8 @@ async def image_edits(
     size: str = Form("1024x1024"),
     quality: str | None = Form(None),
     response_format: str | None = Form(None),
+    stream: bool = Form(False),
+    partial_images: int | None = Form(None),
     on_behalf_user_id: str | None = Form(None, alias="user_id"),
     on_behalf_workspace_id: str | None = Form(None, alias="workspace_id"),
 ) -> object:
@@ -351,6 +353,10 @@ async def image_edits(
         body["quality"] = quality
     if response_format is not None:
         body["response_format"] = response_format
+    if stream:
+        body["stream"] = True
+    if partial_images is not None:
+        body["partial_images"] = partial_images
     return await images_api.create_edit(
         body,
         user_id=user_id,
