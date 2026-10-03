@@ -877,6 +877,9 @@ async def _post_openrouter_image_edit(
         "prompt": data["prompt"],
         "n": int(data["n"]),
         "size": data["size"],
+        # Same low default as generation; high-quality edits can exceed the CDN
+        # timeout after the upstream call has been charged.
+        "quality": _provider_image_quality("openrouter", model, data.get("quality")),
         "input_references": [{"type": "image_url", "image_url": {"url": reference}}],
     }
     async with httpx.AsyncClient(timeout=120.0) as client:
