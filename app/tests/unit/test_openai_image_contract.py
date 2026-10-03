@@ -334,3 +334,39 @@ async def test_edit_rejects_empty_image_before_quota_or_upstream() -> None:
     assert exc.value.status_code == 400
     assert exc.value.data["error"]["param"] == "image"
     check_quota.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "sent"), [(None, "low"), ("medium", "medium")])
+async def test_openrouter_edit_sends_quality(requested, sent) -> None:
+    # Without quality, OpenRouter GPT image edits default to high and exceed the
+    # CDN timeout (seen live as a 504 after the upstream call was charged).
+    client = _image_client({"data": [{"b64_json": "AQID"}]})
+    body = {"prompt": "make it blue", "model": "openrouter/openai/gpt-image-1-mini"}
+    if requested:
+        body["quality"] = requested
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()),
+        patch.object(images.Settings, "openrouter_api_key", "key"),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            AsyncMock(
+                return_value={
+                    "data": [
+                        {
+                            "id": "openrouter/openai/gpt-image-1-mini",
+                            "capabilities": ["image", "image_edit"],
+                        }
+                    ]
+                }
+            ),
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        await images.create_edit(body, user_id="u1", image_bytes=b"png")
+
+    assert client.post.await_args.kwargs["json"]["quality"] == sent
