@@ -29,8 +29,23 @@ from server.config import Settings
 from utils.billing import finance
 
 from . import catalog as catalog_api
+from . import gemini_live
 
 logger = logging.getLogger(__name__)
+
+_OPENAI_VOICE_ALIASES = {
+    "alloy": "Zephyr",
+    "ash": "Charon",
+    "ballad": "Aoede",
+    "coral": "Kore",
+    "echo": "Puck",
+    "fable": "Fenrir",
+    "onyx": "Orus",
+    "nova": "Autonoe",
+    "shimmer": "Leda",
+    "sage": "Achernar",
+    "verse": "Sulafat",
+}
 
 
 def _estimate_speech_cost(
@@ -167,11 +182,7 @@ def _find_catalog_model(
     if not isinstance(rows, list):
         return None
     return next(
-        (
-            row
-            for row in rows
-            if isinstance(row, dict) and row.get("id") == model
-        ),
+        (row for row in rows if isinstance(row, dict) and row.get("id") == model),
         None,
     )
 
@@ -188,17 +199,54 @@ def _resolve_voice(
     model: str,
     model_details: catalog_api.Model | None = None,
 ) -> object:
+    if provider in {"gemini", "soniox"}:
+        return _resolve_provider_voice(voice, provider, model_details)
     if voice:
         return voice
     if provider == "elevenlabs":
+        voices = (
+            model_details.get("supported_voices") if model_details is not None else None
+        )
+        if isinstance(voices, list):
+            default_voice = next(
+                (item for item in voices if isinstance(item, str)), None
+            )
+            if default_voice is not None:
+                return default_voice
         raise openai_error(
             400, "invalid_request_error", "voice is required for ElevenLabs"
         )
-    if provider == "soniox":
-        return "Adrian"
     if provider == "openrouter":
         return _openrouter_default_voice(model, model_details)
     return "Zephyr" if is_gemini_tts_model(model) else "alloy"
+
+
+def _resolve_provider_voice(
+    voice: object, provider: str, model_details: catalog_api.Model | None
+) -> str:
+    requested = voice if isinstance(voice, str) else None
+    if provider == "gemini":
+        resolved = gemini_live._provider_voice(requested or "Zephyr")
+        if resolved is None:
+            raise openai_error(400, "invalid_request_error", "Unsupported Gemini voice")
+        return resolved
+    voices = (
+        model_details.get("supported_voices") if model_details is not None else None
+    )
+    if requested and isinstance(voices, list):
+        match = next(
+            (
+                item
+                for item in voices
+                if isinstance(item, str) and item.casefold() == requested.casefold()
+            ),
+            None,
+        )
+        if match:
+            return match
+        if requested.casefold() not in _OPENAI_VOICE_ALIASES:
+            raise openai_error(400, "invalid_request_error", "Unsupported Soniox voice")
+    return "Adrian"
 
 
 def _openrouter_default_voice(
@@ -238,11 +286,7 @@ def _supported_parameters(
     else:
         return {}
     reserved = {"model", "input", "voice", "response_format"}
-    return {
-        name: body[name]
-        for name in names
-        if name in body and name not in reserved
-    }
+    return {name: body[name] for name in names if name in body and name not in reserved}
 
 
 def _provider_credential(provider: str, capability: str) -> str:
@@ -527,9 +571,7 @@ async def create_transcription(
             )
         except Exception:
             logger.exception("Failed to meter openai_compat transcription usage")
-        return _transcription_response(
-            text, response_format, language, actual_duration
-        )
+        return _transcription_response(text, response_format, language, actual_duration)
 
     suffix = Path(filename).suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
@@ -615,9 +657,7 @@ async def _probe_audio_duration(content: bytes, filename: str) -> float:
     try:
         duration_seconds = float(result.stdout.decode().strip())
     except ValueError as exc:
-        raise openai_error(
-            400, "invalid_request_error", "Invalid audio file"
-        ) from exc
+        raise openai_error(400, "invalid_request_error", "Invalid audio file") from exc
     if (
         result.returncode != 0
         or not math.isfinite(duration_seconds)
@@ -753,38 +793,86 @@ async def _transcribe_gemini(
     mime: str,
     language: str | None,
 ) -> tuple[str, dict[str, object] | None]:
-    encoded = base64.b64encode(content).decode("ascii")
-    response = await client.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        headers={"x-goog-api-key": Settings.gemini_api_key or ""},
-        json={
-            "contents": [
-                {
-                    "parts": [
-                        {
-                            "text": (
-                                f"Transcribe the audio exactly in {language}. "
-                                "Return only the transcript."
-                                if language
-                                else (
-                                    "Transcribe the audio exactly. "
-                                    "Return only the transcript."
-                                )
-                            )
-                        },
-                        {"inline_data": {"mime_type": mime, "data": encoded}},
-                    ]
-                }
-            ]
+    key = Settings.gemini_api_key or ""
+    upload = await client.post(
+        "https://generativelanguage.googleapis.com/upload/v1beta/files",
+        headers={
+            "x-goog-api-key": key,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(content)),
+            "X-Goog-Upload-Header-Content-Type": mime,
+            "Content-Type": "application/json",
         },
+        json={"file": {"display_name": "openai-compatible-transcription"}},
     )
-    response.raise_for_status()
-    payload = response.json()
-    candidates = payload.get("candidates", [])
-    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-    text = " ".join(part.get("text", "") for part in parts if isinstance(part, dict))
-    usage = payload.get("usageMetadata")
-    return text, usage if isinstance(usage, dict) else None
+    upload.raise_for_status()
+    upload_url = upload.headers.get("x-goog-upload-url")
+    if not upload_url:
+        raise openai_error(502, "upstream_error", "Gemini did not return an upload URL")
+    uploaded = await client.post(
+        upload_url,
+        headers={
+            "Content-Length": str(len(content)),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        content=content,
+    )
+    uploaded.raise_for_status()
+    file = uploaded.json().get("file", {})
+    file_uri = file.get("uri") if isinstance(file, dict) else None
+    file_name = file.get("name") if isinstance(file, dict) else None
+    if not isinstance(file_uri, str) or not isinstance(file_name, str):
+        raise openai_error(
+            502, "upstream_error", "Gemini returned invalid file metadata"
+        )
+    try:
+        result = await client.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": key},
+            json={
+                "model": model,
+                "input": [{"type": "audio", "uri": file_uri, "mime_type": mime}],
+                **(
+                    {
+                        "generation_config": {
+                            "transcription_config": {"language_codes": [language]}
+                        }
+                    }
+                    if language
+                    else {}
+                ),
+            },
+        )
+        result.raise_for_status()
+        payload = result.json()
+        steps = payload.get("steps", [])
+        parts = (
+            [
+                part
+                for step in steps
+                if isinstance(step, dict) and step.get("type") == "model_output"
+                for part in step.get("content", [])
+                if isinstance(part, dict)
+            ]
+            if isinstance(steps, list)
+            else []
+        )
+        text = " ".join(
+            part["text"] for part in parts if isinstance(part.get("text"), str)
+        )
+        usage = payload.get("usage")
+        return text, usage if isinstance(usage, dict) else None
+    finally:
+        try:
+            deleted = await client.delete(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
+                headers={"x-goog-api-key": key},
+            )
+            deleted.raise_for_status()
+        except httpx.HTTPError:
+            logger.warning("Gemini temporary audio file cleanup failed")
 
 
 async def _transcribe_speechmatics(

@@ -58,7 +58,11 @@ WebSocket handshake with a Bearer token or `x-api-key`.
 
 `/openai/v1/realtime?model=<model-id>` exposes model-specific realtime
 protocols. OpenAI Realtime and GPT-Live models preserve native incremental
-audio and transcript events. Soniox TTS streams generated audio chunks. Other
+audio and transcript events. Gemini Live models are listed only after an
+authenticated setup probe; the adapter accepts 16 kHz PCM input and emits
+24 kHz PCM output. ElevenLabs `scribe_v2_realtime` maps Scribe partial and
+committed transcripts to OpenAI Realtime events. Soniox TTS streams generated
+audio chunks. Other
 transcription models buffer audio until
 `input_audio_buffer.commit`, then calls the selected model's transcription
 adapter and return transcript events. Send `session.update` with
@@ -69,6 +73,11 @@ AAC can be selected with `session.audio.input.format.type`. The selected model
 routes to the same provider adapter as REST. Native models can be found with
 `GET /openai/v1/models?transport=realtime`; their declared
 `realtime_protocols` identify the upstream event protocol.
+
+ElevenLabs TTS models require a voice the configured account owns. The model
+catalog includes the account's available voice IDs and omits ElevenLabs TTS
+models when the account has no usable voice. Public library voices are not
+advertised as callable for accounts that cannot use them.
 
 For OpenAI Realtime transcription or speech sessions, send the usual
 `session.update`, audio-buffer, conversation, and response events. GPT-Live

@@ -6,10 +6,13 @@ import asyncio
 import logging
 import time
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 
 from server.config import Settings
+
+from . import gemini_live
 
 Model = dict[str, object]
 _TTL_SECONDS: Final = 900.0
@@ -33,6 +36,16 @@ _REQUEST_FIELDS: Final = {
     "speech": ["input", "model", "voice", "response_format", "language"],
     "image": ["prompt", "model", "n", "size", "quality"],
 }
+_IMAGE_ENDPOINT_FIELDS: Final = (
+    "provider_name",
+    "provider_slug",
+    "provider_tag",
+    "supported_parameters",
+    "allowed_passthrough_parameters",
+    "supports_streaming",
+    "pricing",
+)
+_IMAGE_DISCOVERY_CONCURRENCY: Final = 8
 _RAW_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}
 _LOGGER = logging.getLogger(__name__)
 
@@ -118,7 +131,16 @@ def _model(
         and capability == "transcription"
         and source_id == "stt-rt-v5"
     )
-    if openai_transcription_realtime or soniox_transcription_realtime:
+    elevenlabs_transcription_realtime = (
+        provider == "elevenlabs"
+        and capability == "transcription"
+        and source_id == "scribe_v2_realtime"
+    )
+    if (
+        openai_transcription_realtime
+        or soniox_transcription_realtime
+        or elevenlabs_transcription_realtime
+    ):
         transports = ["realtime"]
         endpoints = ["/openai/v1/realtime"]
         websocket_protocols.clear()
@@ -155,12 +177,7 @@ def _model(
 
 
 def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
-    architecture = source.get("architecture")
-    if isinstance(architecture, dict):
-        for field in ("input_modalities", "output_modalities"):
-            value = architecture.get(field)
-            if isinstance(value, list) and all(isinstance(item, str) for item in value):
-                model[field] = value
+    _apply_architecture_metadata(model, source)
     for field in _DETAIL_FIELDS:
         value = source.get(field)
         if value is not None:
@@ -175,6 +192,9 @@ def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
         value = source.get(source_field)
         if value is not None:
             model[model_field] = value
+    supported_voices = _supported_voice_ids(source)
+    if supported_voices is not None:
+        model["supported_voices"] = supported_voices
     supported = source.get("supported_parameters")
     if isinstance(supported, (dict, list)):
         supported_names = [name for name in supported if isinstance(name, str)]
@@ -184,14 +204,33 @@ def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
         fields = model.get("request_fields", [])
         existing_fields = fields if isinstance(fields, list) else []
         model["request_fields"] = list(
-            dict.fromkeys(
-                [
-                    *(field for field in existing_fields if isinstance(field, str)),
-                    *supported_names,
-                ]
-            )
+            dict.fromkeys([
+                *(field for field in existing_fields if isinstance(field, str)),
+                *supported_names,
+            ])
         )
     return model
+
+
+def _apply_architecture_metadata(model: Model, source: dict[str, object]) -> None:
+    architecture = source.get("architecture")
+    if not isinstance(architecture, dict):
+        return
+    for field in ("input_modalities", "output_modalities"):
+        value = architecture.get(field)
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            model[field] = value
+
+
+def _supported_voice_ids(source: dict[str, object]) -> list[str] | None:
+    voices = source.get("voices")
+    if not isinstance(voices, list):
+        return None
+    return [
+        voice["id"]
+        for voice in voices
+        if isinstance(voice, dict) and isinstance(voice.get("id"), str)
+    ]
 
 
 def _chat_model(model_id: str) -> Model:
@@ -260,22 +299,66 @@ async def _openrouter_models() -> list[Model]:
         headers=headers,
         row_key="data",
     )
+    semaphore = asyncio.Semaphore(_IMAGE_DISCOVERY_CONCURRENCY)
+
+    async def get_endpoint_details(model_id: str) -> list[dict[str, object]]:
+        async with semaphore:
+            return await _get_rows(
+                f"openrouter:image-endpoints:{model_id}",
+                f"{root}/images/models/{quote(model_id, safe='/.-_:')}/endpoints",
+                headers=headers,
+                row_key="endpoints",
+            )
+
+    image_rows = [row for row in rows if isinstance(row.get("id"), str)]
+    details = await asyncio.gather(
+        *(get_endpoint_details(str(row["id"])) for row in image_rows)
+    )
     models = []
-    for row in rows:
+    for row, endpoints in zip(image_rows, details, strict=True):
         model_id = row.get("id")
         if not isinstance(model_id, str):
             continue
-        models.append(
-            _apply_source_metadata(
-                _model(
-                    "openrouter",
-                    model_id,
-                    "image",
-                    name=str(row.get("name") or model_id),
-                ),
-                row,
-            )
+        input_modalities = (
+            row.get("architecture", {}).get("input_modalities", [])
+            if isinstance(row.get("architecture"), dict)
+            else []
         )
+        supported_parameters = row.get("supported_parameters")
+        editable = "image" in input_modalities or (
+            isinstance(supported_parameters, dict)
+            and "input_references" in supported_parameters
+        )
+        model = _apply_source_metadata(
+            _model(
+                "openrouter",
+                model_id,
+                "image",
+                name=str(row.get("name") or model_id),
+                editable=editable,
+            ),
+            row,
+        )
+        model["provider_endpoints"] = [
+            {
+                field: endpoint[field]
+                for field in _IMAGE_ENDPOINT_FIELDS
+                if field in endpoint
+            }
+            for endpoint in endpoints
+        ]
+        if model["provider_endpoints"]:
+            model["pricing"] = {
+                "currency": "USD",
+                "endpoints": [
+                    {
+                        "provider_slug": endpoint.get("provider_slug"),
+                        "rates": endpoint.get("pricing", []),
+                    }
+                    for endpoint in model["provider_endpoints"]
+                ],
+            }
+        models.append(model)
     output.extend(models)
     return output
 
@@ -328,9 +411,7 @@ async def _openai_models() -> list[Model]:
                 capability == "transcription" and realtime_transcription
             ):
                 output.append(
-                    _apply_source_metadata(
-                        _model("openai", model_id, capability), row
-                    )
+                    _apply_source_metadata(_model("openai", model_id, capability), row)
                 )
         if model_id.startswith(("gpt-image-", "dall-e")):
             editable = model_id == "dall-e-2" or model_id.startswith("gpt-image-")
@@ -401,6 +482,7 @@ async def _gemini_models() -> list[Model]:
                         row,
                     )
                 )
+    output.extend(await gemini_live.discover_models(Settings.gemini_api_key))
     return output
 
 
@@ -425,16 +507,12 @@ async def _soniox_models() -> list[Model]:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id in {"stt-async-v5", "stt-rt-v5"}:
             output.append(
-                _apply_source_metadata(
-                    _model("soniox", model_id, "transcription"), row
-                )
+                _apply_source_metadata(_model("soniox", model_id, "transcription"), row)
             )
     for row in tts_rows:
         model_id = row.get("id")
         if isinstance(model_id, str) and model_id == "tts-rt-v2":
-            model = _apply_source_metadata(
-                _model("soniox", model_id, "speech"), row
-            )
+            model = _apply_source_metadata(_model("soniox", model_id, "speech"), row)
             transports = model.get("transports")
             endpoints = model.get("endpoints")
             protocols = model.get("realtime_protocols")
@@ -451,26 +529,47 @@ async def _soniox_models() -> list[Model]:
 async def _elevenlabs_models() -> list[Model]:
     if not Settings.elevenlabs_api_key:
         return []
-    rows = await _get_rows(
-        "elevenlabs",
-        "https://api.elevenlabs.io/v1/models",
-        headers={"xi-api-key": Settings.elevenlabs_api_key},
-        row_key="data",
+    headers = {"xi-api-key": Settings.elevenlabs_api_key}
+    rows, voices = await asyncio.gather(
+        _get_rows(
+            "elevenlabs:models",
+            "https://api.elevenlabs.io/v1/models",
+            headers=headers,
+            row_key="data",
+        ),
+        _get_rows(
+            "elevenlabs:voices",
+            "https://api.elevenlabs.io/v1/voices",
+            headers=headers,
+            row_key="voices",
+        ),
     )
+    available_voices = [
+        str(voice["voice_id"])
+        for voice in voices
+        if voice.get("is_owner") is True and isinstance(voice.get("voice_id"), str)
+    ]
     output = []
     for row in rows:
         model_id = row.get("model_id")
         if not isinstance(model_id, str):
             continue
-        if row.get("can_do_text_to_speech") is True:
-            output.append(
-                _apply_source_metadata(_model("elevenlabs", model_id, "speech"), row)
+        if row.get("can_do_text_to_speech") is True and available_voices:
+            model = _apply_source_metadata(
+                _model("elevenlabs", model_id, "speech"), row
             )
+            model["supported_voices"] = available_voices
+            output.append(model)
     if rows:
         output.extend(
             _model("elevenlabs", model_id, "transcription")
             for model_id in ("scribe_v2", "scribe_v2_medical")
         )
+        realtime = _model("elevenlabs", "scribe_v2_realtime", "transcription")
+        realtime["transports"] = ["realtime"]
+        realtime["endpoints"] = ["/openai/v1/realtime"]
+        realtime["realtime_protocols"] = ["elevenlabs.realtime.transcription"]
+        output.append(realtime)
     return output
 
 
@@ -566,19 +665,11 @@ def filter_models(
     """Filter and paginate model rows using stable OpenAI-compatible IDs."""
     rows = models
     if capability is not None:
-        rows = [
-            row
-            for row in rows
-            if _has_capability(row, capability)
-        ]
+        rows = [row for row in rows if _has_capability(row, capability)]
     if provider is not None:
         rows = [row for row in rows if row.get("owned_by") == provider]
     if transport is not None:
-        rows = [
-            row
-            for row in rows
-            if _has_transport(row, transport)
-        ]
+        rows = [row for row in rows if _has_transport(row, transport)]
     if search is not None:
         needle = search.casefold()
         rows = [

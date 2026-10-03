@@ -56,6 +56,8 @@ async def _compat_capabilities(user: UserData = Depends(auth)) -> dict[str, obje
                 "openai.realtime.speech",
                 "openai.realtime.session",
                 "openai.live.session",
+                "google.live.transcription",
+                "google.live.session",
             ],
             "request_type": "request.create",
             "request_fields": ["path", "body"],

@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from apps.openai_compat import audio, catalog, images
+from apps.openai_compat import audio, catalog, elevenlabs_live, gemini_live, images
 from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
 
@@ -50,6 +50,77 @@ async def test_speechmatics_uses_supported_batch_model_configuration(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_gemini_transcription_uses_interactions_and_deletes_uploaded_audio():
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        if request.url.host == "upload.example":
+            return httpx.Response(
+                200, json={"file": {"name": "files/temp-audio", "uri": "gs://audio"}}
+            )
+        if request.url.path == "/upload/v1beta/files":
+            return httpx.Response(
+                200, headers={"x-goog-upload-url": "https://upload.example/finalize"}
+            )
+        if request.url.path == "/v1beta/interactions":
+            return httpx.Response(
+                200,
+                json={
+                    "steps": [
+                        {"type": "model_output", "content": [{"text": "hello there"}]}
+                    ],
+                    "usage": {"total_input_tokens": 12},
+                },
+            )
+        if request.method == "DELETE":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with patch.object(audio.Settings, "gemini_api_key", "gemini-test-key"):
+            text, usage = await audio._transcribe_gemini(
+                client, "gemini-3.5-transcribe", b"audio", "audio/mpeg", None
+            )
+
+    assert text == "hello there"
+    assert usage == {"total_input_tokens": 12}
+    interaction = next(
+        request for request in requests if request.url.path.endswith("interactions")
+    )
+    assert interaction.read()
+    assert any(request.method == "DELETE" for request in requests)
+
+
+@pytest.mark.unit
+def test_tts_resolves_openai_voice_aliases_for_gemini_and_soniox():
+    assert (
+        audio._resolve_voice("alloy", "gemini", "gemini/gemini-3.8-flash-tts")
+        == "Zephyr"
+    )
+    assert (
+        audio._resolve_voice("coral", "gemini", "gemini/gemini-3.8-flash-tts") == "Kore"
+    )
+    assert (
+        audio._resolve_voice(
+            "alloy", "soniox", "soniox/tts-rt-v2", {"supported_voices": ["Adrian"]}
+        )
+        == "Adrian"
+    )
+
+
+@pytest.mark.unit
+def test_catalog_maps_soniox_voice_details_to_supported_voice_ids():
+    model = catalog._apply_source_metadata(
+        catalog._model("soniox", "tts-rt-v2", "speech"),
+        {"voices": [{"id": "Adrian"}, {"id": "Nina"}, {"description": "no id"}]},
+    )
+
+    assert model["supported_voices"] == ["Adrian", "Nina"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_audio_duration_probe_reads_uploaded_wav_duration():
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
@@ -77,7 +148,10 @@ async def test_audio_duration_probe_rejects_invalid_audio():
 async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypatch):
     upstream = MagicMock()
     upstream.raise_for_status = MagicMock()
-    upstream.json.return_value = {"data": [{"url": "https://example.test/image.png"}]}
+    upstream.json.return_value = {
+        "data": [{"b64_json": "AQID", "media_type": "image/png"}],
+        "usage": {"cost": 0.04},
+    }
     client = AsyncMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
@@ -104,6 +178,8 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
         ),
     )
     monkeypatch.setattr(images.finance, "check_quota_or_error", AsyncMock())
+    meter_cost = AsyncMock()
+    monkeypatch.setattr(images.finance, "meter_cost", meter_cost)
 
     result = await images.create_generation(
         {
@@ -112,16 +188,24 @@ async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypa
             "size": "512x512",
             "aspect_ratio": "1:1",
             "output_format": "png",
+            "response_format": "url",
             "unsupported_option": "drop-me",
         },
         user_id="user-1",
     )
 
     assert result.status_code == 200
+    assert client.post.await_args.args[0] == "https://openrouter.ai/api/v1/images"
     assert client.post.await_args.kwargs["json"]["quality"] == "auto"
     assert client.post.await_args.kwargs["json"]["aspect_ratio"] == "1:1"
     assert client.post.await_args.kwargs["json"]["output_format"] == "png"
     assert "unsupported_option" not in client.post.await_args.kwargs["json"]
+    response_body = json.loads(result.body)
+    assert response_body["data"][0]["url"] == "data:image/png;base64,AQID"
+    assert "b64_json" not in response_body["data"][0]
+    assert meter_cost.await_args.kwargs["meta_data"]["upstream_cost"] == pytest.approx(
+        0.04
+    )
 
 
 @pytest.mark.unit
@@ -184,9 +268,7 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert catalog._model("openai", "whisper-1", "transcription")[
         "websocket_protocols"
     ] == ["request.create"]
-    assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
-        "/openai/v1/chat/completions"
-    ]
+    assert rows["openai/gpt-5.6-luna"]["endpoints"] == ["/openai/v1/chat/completions"]
 
 
 @pytest.mark.unit
@@ -218,6 +300,121 @@ async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
     assert "language" in melia["request_fields"]
     assert melia["language_mode"] == "hint"
     assert melia["supports_streaming"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elevenlabs_catalog_exposes_verified_realtime_transcription(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "elevenlabs_api_key", "credential")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [{"model_id": "eleven_multilingual_v2", "can_do_text_to_speech": True}],
+                [{"voice_id": "account-voice", "is_owner": True}],
+            ]
+        ),
+    )
+
+    rows = await catalog._elevenlabs_models()
+    model = next(row for row in rows if row["id"] == "elevenlabs/scribe_v2_realtime")
+
+    assert model["capabilities"] == ["transcription"]
+    assert model["transports"] == ["realtime"]
+    assert model["endpoints"] == ["/openai/v1/realtime"]
+    assert model["realtime_protocols"] == ["elevenlabs.realtime.transcription"]
+    speech = next(
+        row for row in rows if row["id"] == "elevenlabs/eleven_multilingual_v2"
+    )
+    assert speech["supported_voices"] == ["account-voice"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elevenlabs_catalog_hides_tts_without_account_voice(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "elevenlabs_api_key", "credential")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [{"model_id": "eleven_multilingual_v2", "can_do_text_to_speech": True}],
+                [{"voice_id": "public-voice", "is_owner": False}],
+            ]
+        ),
+    )
+
+    rows = await catalog._elevenlabs_models()
+
+    assert "elevenlabs/eleven_multilingual_v2" not in {row["id"] for row in rows}
+    assert "elevenlabs/scribe_v2_realtime" in {row["id"] for row in rows}
+
+
+@pytest.mark.unit
+def test_elevenlabs_realtime_parses_openai_pcm_session():
+    rate, language = elevenlabs_live._config({
+        "type": "session.update",
+        "session": {
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 16000},
+                    "transcription": {"language": "fa"},
+                }
+            }
+        },
+    })
+
+    assert (rate, language) == (16000, "fa")
+
+
+@pytest.mark.unit
+def test_gemini_live_maps_openai_voice_to_supported_provider_voice():
+    assert gemini_live._provider_voice("alloy") == "Zephyr"
+    assert gemini_live._provider_voice("Kore") == "Kore"
+    assert gemini_live._provider_voice("unsupported") is None
+
+
+@pytest.mark.unit
+def test_gemini_live_requires_provider_pcm_rates_and_maps_audio_output():
+    config, sample_rate, error = gemini_live._setup_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {
+                    "input": {"format": {"type": "audio/pcm", "rate": 16000}},
+                    "output": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "voice": "alloy",
+                    },
+                }
+            },
+        },
+        "gemini-3.8-live",
+        False,
+    )
+
+    assert error is None
+    assert sample_rate == 16000
+    assert config is not None
+    assert (
+        config["generationConfig"]["speechConfig"]["voiceConfig"][
+            "prebuiltVoiceConfig"
+        ]["voiceName"]
+        == "Zephyr"
+    )
+    bad_config, _, error = gemini_live._setup_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}
+            },
+        },
+        "gemini-3.8-live",
+        False,
+    )
+    assert bad_config is None
+    assert error == "Gemini Live requires 16 kHz PCM input"
 
 
 @pytest.mark.unit
@@ -304,6 +501,25 @@ async def test_openrouter_catalog_preserves_model_components(monkeypatch):
                         "description": "Fast image model",
                     }
                 ],
+                [
+                    {
+                        "provider_name": "Black Forest Labs",
+                        "provider_slug": "black-forest-labs",
+                        "provider_tag": "black-forest-labs",
+                        "supported_parameters": {
+                            "aspect_ratio": {"type": "enum", "values": ["1:1"]}
+                        },
+                        "allowed_passthrough_parameters": ["steps"],
+                        "supports_streaming": False,
+                        "pricing": [
+                            {
+                                "billable": "output_image",
+                                "unit": "image",
+                                "cost_usd": 0.025,
+                            }
+                        ],
+                    }
+                ],
             ]
         ),
     )
@@ -323,6 +539,10 @@ async def test_openrouter_catalog_preserves_model_components(monkeypatch):
     assert image["input_modalities"] == ["text", "image"]
     assert image["supported_parameters"] == {"aspect_ratio": {"type": "enum"}}
     assert "aspect_ratio" in image["request_fields"]
+    assert image["provider_endpoints"][0]["provider_slug"] == "black-forest-labs"
+    assert image["provider_endpoints"][0]["pricing"][0]["cost_usd"] == pytest.approx(
+        0.025
+    )
 
 
 @pytest.mark.unit
@@ -364,9 +584,7 @@ def test_filter_models_by_capability_provider_search_and_cursor():
         limit=1,
     )
     assert transcription_page["has_more"] is True
-    assert [row["id"] for row in next_page["data"]] == [
-        "openrouter/openai/whisper-1"
-    ]
+    assert [row["id"] for row in next_page["data"]] == ["openrouter/openai/whisper-1"]
     assert len(websocket_models["data"]) == 4
     assert len(rest_models["data"]) == 4
     assert [row["id"] for row in realtime_models["data"]] == [
@@ -399,9 +617,7 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
 
     assert response.status_code == 200
     body = response.json()
-    assert [row["id"] for row in body["data"]] == [
-        "openrouter/black-forest-labs/flux"
-    ]
+    assert [row["id"] for row in body["data"]] == ["openrouter/black-forest-labs/flux"]
     assert body["data"][0]["endpoints"] == ["/openai/v1/images/generations"]
     assert body["data"][0]["request_fields"] == [
         "prompt",
@@ -458,7 +674,9 @@ async def test_catalog_hides_configured_image_models_without_provider_credential
     monkeypatch.setattr(
         catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
     )
-    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_fal_image_models", "owner/model"
+    )
 
     response = await catalog.list_models()
     model_ids = {row["id"] for row in response["data"]}
@@ -490,7 +708,9 @@ async def test_catalog_exposes_configured_image_models_with_provider_credentials
     monkeypatch.setattr(
         catalog.Settings, "openai_compat_replicate_image_models", "owner/model"
     )
-    monkeypatch.setattr(catalog.Settings, "openai_compat_fal_image_models", "owner/model")
+    monkeypatch.setattr(
+        catalog.Settings, "openai_compat_fal_image_models", "owner/model"
+    )
 
     response = await catalog.list_models()
     model_ids = {row["id"] for row in response["data"]}
@@ -532,9 +752,7 @@ async def test_gemini_catalog_sends_api_key_in_header(monkeypatch):
 
     await catalog._gemini_models()
 
-    assert get_rows.await_args.kwargs["headers"] == {
-        "x-goog-api-key": "private-key"
-    }
+    assert get_rows.await_args.kwargs["headers"] == {"x-goog-api-key": "private-key"}
     assert "params" not in get_rows.await_args.kwargs
 
 
@@ -556,9 +774,7 @@ async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatc
     )
 
     hidden_rows = await catalog._gemini_models()
-    assert "gemini/gemini-3.1-flash-image" not in {
-        row["id"] for row in hidden_rows
-    }
+    assert "gemini/gemini-3.1-flash-image" not in {row["id"] for row in hidden_rows}
 
     monkeypatch.setattr(
         catalog.Settings, "gemini_image_models", "gemini-3.1-flash-image"
@@ -574,7 +790,9 @@ async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatc
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(monkeypatch):
+async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(
+    monkeypatch,
+):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(
         catalog,
@@ -719,9 +937,9 @@ async def test_openrouter_transcription_uses_selected_model_and_text_response():
     assert kwargs["files"]["file"][1] == b"audio"
     assert quota.await_args.args[1] == pytest.approx(0.24)
     assert meter.await_args.args[1] == pytest.approx(0.24)
-    assert meter.await_args.kwargs["meta_data"]["audio_duration_seconds"] == pytest.approx(
-        12.0
-    )
+    assert meter.await_args.kwargs["meta_data"][
+        "audio_duration_seconds"
+    ] == pytest.approx(12.0)
 
 
 @pytest.mark.unit
@@ -798,21 +1016,27 @@ def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
 
 @pytest.mark.unit
 def test_openrouter_deepgram_models_resolve_provider_voices():
-    assert audio._resolve_voice(
-        None,
-        "openrouter",
-        "openrouter/deepgram/flux-tts:free",
-        {
-            "supported_voices": ["flux-alexis-en", "flux-bree-en"],
-            "default_parameters": {"voice": "flux-bree-en"},
-        },
-    ) == "flux-bree-en"
-    assert audio._resolve_voice(
-        None,
-        "openrouter",
-        "openrouter/deepgram/aura-2",
-        {"supported_voices": ["aura-2-thalia-en"]},
-    ) == "aura-2-thalia-en"
+    assert (
+        audio._resolve_voice(
+            None,
+            "openrouter",
+            "openrouter/deepgram/flux-tts:free",
+            {
+                "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+                "default_parameters": {"voice": "flux-bree-en"},
+            },
+        )
+        == "flux-bree-en"
+    )
+    assert (
+        audio._resolve_voice(
+            None,
+            "openrouter",
+            "openrouter/deepgram/aura-2",
+            {"supported_voices": ["aura-2-thalia-en"]},
+        )
+        == "aura-2-thalia-en"
+    )
 
 
 @pytest.mark.unit

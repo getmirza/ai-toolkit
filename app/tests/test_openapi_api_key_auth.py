@@ -24,9 +24,9 @@ def test_openapi_documents_usso_api_key_authentication() -> None:
         {"ApiKeyAuth": []},
         {"BearerAuth": []},
     ]
-    assert effective_security(schema, "/api/ai/v1/artifacts", "post") == schema[
-        "security"
-    ]
+    assert (
+        effective_security(schema, "/api/ai/v1/artifacts", "post") == schema["security"]
+    )
     assert effective_security(schema, "/api/ai/v1/health", "get") == []
     assert effective_security(schema, "/api/ai/v1/prompts/", "get") == []
     assert effective_security(schema, "/api/ai/v1/insights/events", "post") == [

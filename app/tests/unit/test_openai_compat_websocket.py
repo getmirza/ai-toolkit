@@ -29,6 +29,47 @@ async def test_websocket_close_tolerates_client_disconnect_race():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol", "adapter"),
+    [
+        ("google.live.transcription", "apps.openai_compat.gemini_live.proxy_realtime"),
+        ("google.live.session", "apps.openai_compat.gemini_live.proxy_realtime"),
+        (
+            "elevenlabs.realtime.transcription",
+            "apps.openai_compat.elevenlabs_live.proxy_realtime",
+        ),
+    ],
+)
+async def test_realtime_routes_provider_specific_protocols_to_the_correct_adapter(
+    protocol, adapter
+):
+    socket = AsyncMock()
+    with (
+        patch.object(
+            websocket_api,
+            "_openai_realtime_protocol",
+            AsyncMock(return_value=protocol),
+        ),
+        patch(adapter, new_callable=AsyncMock) as proxy,
+    ):
+        handled = await websocket_api._route_openai_realtime_model(
+            socket,
+            requested_model="provider/model-id",
+            user_id="user-id",
+            workspace_id="workspace-id",
+        )
+
+    assert handled is True
+    proxy.assert_awaited_once_with(
+        socket,
+        requested_model="provider/model-id",
+        user_id="user-id",
+        workspace_id="workspace-id",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_soniox_realtime_commit_sends_text_end_of_audio_frame():
     socket = AsyncMock()
     upstream = AsyncMock()
@@ -195,7 +236,8 @@ def test_openai_compat_websocket_route_authenticates_and_handles_requests():
             "create_generation",
             AsyncMock(return_value=response),
         ),
-        TestClient(app) as client, client.websocket_connect("/openai/v1/ws") as socket
+        TestClient(app) as client,
+        client.websocket_connect("/openai/v1/ws") as socket,
     ):
         socket.send_json(envelope)
         result = socket.receive_json()
@@ -254,7 +296,9 @@ def test_openai_realtime_websocket_routes_transcription_model():
             return_value=SimpleNamespace(workspace_id=None),
         ),
         patch.object(websocket_api, "require_user_id", return_value="u1"),
-        patch.object(websocket_api.catalog_api, "list_models", AsyncMock(return_value=catalog)),
+        patch.object(
+            websocket_api.catalog_api, "list_models", AsyncMock(return_value=catalog)
+        ),
         patch.object(
             websocket_api.audio_api,
             "create_transcription",
@@ -266,16 +310,15 @@ def test_openai_realtime_websocket_routes_transcription_model():
         ) as socket,
     ):
         assert socket.receive_json()["type"] == "session.created"
-        socket.send_json(
-            {"type": "session.update", "session": {"type": "transcription"}}
-        )
+        socket.send_json({
+            "type": "session.update",
+            "session": {"type": "transcription"},
+        })
         assert socket.receive_json()["type"] == "session.updated"
-        socket.send_json(
-            {
-                "type": "input_audio_buffer.append",
-                "audio": base64.b64encode(b"\x00\x00").decode("ascii"),
-            }
-        )
+        socket.send_json({
+            "type": "input_audio_buffer.append",
+            "audio": base64.b64encode(b"\x00\x00").decode("ascii"),
+        })
         socket.send_json({"type": "input_audio_buffer.commit"})
         assert socket.receive_json()["type"] == "input_audio_buffer.committed"
         assert socket.receive_json()["type"] == (
@@ -322,9 +365,7 @@ def test_openai_live_session_start_maps_voice_and_pcm_format():
             "type": "realtime",
             "instructions": "Answer briefly.",
             "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": 16000}
-                },
+                "input": {"format": {"type": "audio/pcm", "rate": 16000}},
                 "output": {"voice": "marin"},
             },
         },
@@ -401,9 +442,7 @@ async def test_native_openai_realtime_meters_only_completed_transcriptions():
         patch.object(
             websocket_api.finance, "estimate_transcribe_cost", return_value=1.0
         ),
-        patch.object(
-            websocket_api.finance, "meter_cost", AsyncMock()
-        ) as meter,
+        patch.object(websocket_api.finance, "meter_cost", AsyncMock()) as meter,
     ):
         await websocket_api._track_openai_server_usage(
             '{"type":"input_audio_buffer.committed","item_id":"it_1"}',
@@ -458,15 +497,11 @@ async def test_soniox_realtime_tts_streams_audio_and_meters_on_completion(monkey
     }
     with (
         patch("server.config.Settings.soniox_api_key", "secret"),
-        patch.object(
-            websocket_api.finance, "estimate_speech_cost", return_value=1.5
-        ),
+        patch.object(websocket_api.finance, "estimate_speech_cost", return_value=1.5),
         patch.object(
             websocket_api.finance, "check_quota_or_error", AsyncMock()
         ) as check_quota,
-        patch.object(
-            websocket_api.finance, "meter_cost", AsyncMock()
-        ) as meter,
+        patch.object(websocket_api.finance, "meter_cost", AsyncMock()) as meter,
     ):
         await websocket_api._generate_soniox_realtime_speech(
             websocket,
