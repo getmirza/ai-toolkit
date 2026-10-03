@@ -260,3 +260,77 @@ async def test_gpt_image_edit_omits_unsupported_response_format() -> None:
 
     assert "response_format" not in client.post.await_args.kwargs["data"]
     assert json.loads(result.body)["data"][0]["b64_json"] == "AQID"
+
+
+def _gpt_image_catalog(capabilities: list[str]) -> AsyncMock:
+    return AsyncMock(
+        return_value={
+            "data": [{"id": "openai/gpt-image-1-mini", "capabilities": capabilities}]
+        }
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gpt_image_generation_defaults_to_b64_json_like_openai() -> None:
+    # OpenAI SDK clients omit response_format for GPT image models and read b64_json.
+    client = _image_client({"data": [{"b64_json": "AQID"}]})
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()),
+        patch.object(images.Settings, "openai_direct_api_key", "key"),
+        patch.object(images.catalog_api, "list_models", _gpt_image_catalog(["image"])),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await images.create_generation(
+            {"prompt": "cat", "model": "openai/gpt-image-1-mini"}, user_id="u1"
+        )
+
+    assert json.loads(result.body)["data"][0] == {"b64_json": "AQID"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gpt_image_edit_defaults_to_b64_json_and_low_quality() -> None:
+    client = _image_client({"data": [{"b64_json": "AQID"}]})
+    with (
+        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
+        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
+        patch.object(images.finance, "meter_cost", AsyncMock()),
+        patch.object(images.Settings, "openai_direct_api_key", "key"),
+        patch.object(
+            images.catalog_api,
+            "list_models",
+            _gpt_image_catalog(["image", "image_edit"]),
+        ),
+        patch.object(images.httpx, "AsyncClient", return_value=client),
+    ):
+        result = await images.create_edit(
+            {"prompt": "make it blue", "model": "openai/gpt-image-1-mini"},
+            user_id="u1",
+            image_bytes=b"png",
+        )
+
+    # Low quality matches generation and keeps edits inside the CDN timeout.
+    assert client.post.await_args.kwargs["data"]["quality"] == "low"
+    assert json.loads(result.body)["data"][0] == {"b64_json": "AQID"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_edit_rejects_empty_image_before_quota_or_upstream() -> None:
+    check_quota = AsyncMock()
+    with (
+        patch.object(images.finance, "check_quota_or_error", check_quota),
+        pytest.raises(Exception) as exc,
+    ):
+        await images.create_edit(
+            {"prompt": "make it blue", "model": "openai/gpt-image-1-mini"},
+            user_id="u1",
+            image_bytes=b"",
+        )
+
+    assert exc.value.status_code == 400
+    assert exc.value.data["error"]["param"] == "image"
+    check_quota.assert_not_awaited()

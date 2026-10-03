@@ -66,7 +66,11 @@ def _validated_size(value: object) -> str:
     )
 
 
-def _response_format(value: object) -> str:
+def _response_format(value: object, model: str = "") -> str:
+    if value is None:
+        # Match OpenAI: GPT image models return b64_json, which SDK clients
+        # read when they omit response_format; older models default to url.
+        return "b64_json" if model.startswith("gpt-image-") else "url"
     if isinstance(value, str) and value in {"url", "b64_json"}:
         return value
     raise openai_error(
@@ -135,7 +139,7 @@ async def create_generation(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = _validated_size(body.get("size", "1024x1024"))
-    response_format = _response_format(body.get("response_format", "url"))
+    response_format = _response_format(body.get("response_format"), source_model)
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -375,6 +379,14 @@ async def _generate_gemini_image(
     return {"created": int(time.time()), "data": images}
 
 
+def _reject_empty_image(image_bytes: bytes | None) -> None:
+    # Fail before the quota check and upstream call; providers reject empty files.
+    if image_bytes is not None and not image_bytes:
+        raise openai_error(
+            400, "invalid_request_error", "image must not be empty", param="image"
+        )
+
+
 async def create_edit(
     body: dict,
     *,
@@ -401,7 +413,8 @@ async def create_edit(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
     size = body.get("size", "1024x1024")
-    response_format = _response_format(body.get("response_format", "url"))
+    response_format = _response_format(body.get("response_format"), source_model)
+    _reject_empty_image(image_bytes)
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
@@ -417,6 +430,7 @@ async def create_edit(
         "n": str(n),
         "size": size,
         "response_format": response_format,
+        "quality": str(body.get("quality") or "low"),
     }
 
     try:
@@ -508,7 +522,11 @@ async def _post_openai_compatible_image_edit(
             roots[provider], key, model, data, image_bytes, mask_bytes
         )
     if model.startswith("gpt-image-"):
+        # GPT image models reject response_format. Low quality is the same default
+        # as generation; high-quality edits can exceed the CDN timeout.
         data = {key: value for key, value in data.items() if key != "response_format"}
+    else:
+        data = {key: value for key, value in data.items() if key != "quality"}
     files: dict = {}
     if image_bytes:
         files["image"] = ("image.png", image_bytes, "image/png")

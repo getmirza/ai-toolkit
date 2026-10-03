@@ -317,7 +317,8 @@ async def image_edits(
     model: str | None = Form(None),
     n: int = Form(1),
     size: str = Form("1024x1024"),
-    response_format: str = Form("url"),
+    quality: str | None = Form(None),
+    response_format: str | None = Form(None),
     on_behalf_user_id: str | None = Form(None, alias="user_id"),
     on_behalf_workspace_id: str | None = Form(None, alias="workspace_id"),
 ) -> object:
@@ -345,8 +346,11 @@ async def image_edits(
         "model": model or "openai/dall-e-2",
         "n": n,
         "size": size,
-        "response_format": response_format,
     }
+    if quality is not None:
+        body["quality"] = quality
+    if response_format is not None:
+        body["response_format"] = response_format
     return await images_api.create_edit(
         body,
         user_id=user_id,
