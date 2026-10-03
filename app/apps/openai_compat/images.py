@@ -151,13 +151,7 @@ def _openrouter_key() -> str:
     return key
 
 
-def _stream_event_name(event_type: str, prefix: str) -> str:
-    # OpenRouter uses image_generation.* for edits too; OpenAI names edit
-    # events image_edit.*.
-    return event_type.replace("image_generation.", f"{prefix}.", 1)
-
-
-def _parse_stream_line(line: str, prefix: str) -> dict | None:
+def _parse_stream_line(line: str) -> dict | None:
     if not line.startswith("data:"):
         return None
     data = line[5:].strip()
@@ -169,7 +163,6 @@ def _parse_stream_line(line: str, prefix: str) -> dict | None:
         return None
     if not isinstance(event, dict) or not isinstance(event.get("type"), str):
         return None
-    event["type"] = _stream_event_name(event["type"], prefix)
     return event
 
 
@@ -188,9 +181,8 @@ class _OpenRouterImageStream:
     and always closes the connection, including when the consumer disconnects.
     """
 
-    def __init__(self, request_body: dict, *, prefix: str) -> None:
+    def __init__(self, request_body: dict) -> None:
         self._request_body = {**request_body, "stream": True}
-        self._prefix = prefix
         self._client: httpx.AsyncClient | None = None
         self._response: httpx.Response | None = None
 
@@ -216,7 +208,7 @@ class _OpenRouterImageStream:
             if self._response is None:
                 return
             async for line in self._response.aiter_lines():
-                event = _parse_stream_line(line, self._prefix)
+                event = _parse_stream_line(line)
                 if event is not None:
                     yield event
         finally:
@@ -270,13 +262,12 @@ async def _metered_events(
 async def _start_stream(
     request_body: dict,
     *,
-    prefix: str,
     user_id: str,
     workspace_id: str | None,
     estimated: float,
     meta_data: dict[str, object],
 ) -> AsyncIterator[dict]:
-    stream = _OpenRouterImageStream(request_body, prefix=prefix)
+    stream = _OpenRouterImageStream(request_body)
     try:
         await stream.open()
     except httpx.TimeoutException as exc:
@@ -371,70 +362,11 @@ async def open_generation_stream(
     request_body = _stream_body(source_model, prompt, body, model_details or {})
     return await _start_stream(
         request_body,
-        prefix="image_generation",
         user_id=user_id,
         workspace_id=workspace_id,
         estimated=estimated,
         meta_data={
             "service": "openai_compat_image_generation",
-            "model": model,
-            "n": request_body["n"],
-        },
-    )
-
-
-async def open_edit_stream(
-    body: dict,
-    *,
-    user_id: str,
-    image_bytes: bytes | None,
-    mask_bytes: bytes | None = None,
-    workspace_id: str | None = None,
-) -> AsyncIterator[dict]:
-    """Validate, quota-check and open a streamed image edit."""
-    prompt = body.get("prompt")
-    if not prompt or not isinstance(prompt, str):
-        raise openai_error(400, "invalid_request_error", "prompt is required")
-    model = body.get("model")
-    if not isinstance(model, str) or "/" not in model:
-        raise openai_error(
-            400, "invalid_request_error", "model must use provider/model-id"
-        )
-    _stream_requested(body)
-    if mask_bytes:
-        raise openai_error(
-            400,
-            "invalid_request_error",
-            "OpenRouter image edits do not support a separate mask",
-            param="mask",
-        )
-    if not image_bytes:
-        raise openai_error(
-            400, "invalid_request_error", "image is required", param="image"
-        )
-    provider, source_model = model.split("/", 1)
-    estimated = _estimate_image_cost(body)
-    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
-    available = await catalog_api.list_models()
-    if not _catalog_has_capability(available, model, "image_edit"):
-        raise openai_error(
-            400, "invalid_request_error", "Selected model does not support image edits"
-        )
-    model_details = _catalog_model(available, model)
-    _require_streaming_model(provider.lower(), model_details)
-    request_body = _stream_body(source_model, prompt, body, model_details or {})
-    reference = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
-    request_body["input_references"] = [
-        {"type": "image_url", "image_url": {"url": reference}}
-    ]
-    return await _start_stream(
-        request_body,
-        prefix="image_edit",
-        user_id=user_id,
-        workspace_id=workspace_id,
-        estimated=estimated,
-        meta_data={
-            "service": "openai_compat_image_edit",
             "model": model,
             "n": request_body["n"],
         },
@@ -737,18 +669,16 @@ async def create_edit(
     image_bytes: bytes | None = None,
     mask_bytes: bytes | None = None,
     workspace_id: str | None = None,
-) -> JSONResponse | StreamingResponse:
-    """Edit an image; ``stream: true`` returns OpenAI image edit SSE events."""
+) -> JSONResponse:
+    """Edit an image with the provider selected by its catalog model ID."""
     if body.get("stream"):
-        _reject_empty_image(image_bytes)
-        return _sse_response(
-            await open_edit_stream(
-                body,
-                user_id=user_id,
-                image_bytes=image_bytes,
-                mask_bytes=mask_bytes,
-                workspace_id=workspace_id,
-            )
+        # OpenRouter rejects streaming for image-to-image requests, and no other
+        # edit adapter streams; fail clearly instead of returning a normal body.
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            "Streaming is supported for image generation only, not image edits",
+            param="stream",
         )
     return await _create_edit(
         body,

@@ -262,7 +262,12 @@ def _matches(model_id: str, markers: tuple[str, ...]) -> bool:
 
 
 def _apply_image_streaming(model: Model, endpoints: list[dict[str, object]]) -> None:
-    """Advertise SSE/WebSocket image streaming only when an endpoint supports it."""
+    """
+    Advertise SSE/WebSocket streaming for generation when an endpoint supports it.
+
+    OpenRouter rejects streaming for image-to-image (edit) requests, so streaming
+    applies to ``/images/generations`` only.
+    """
     streaming = any(
         endpoint.get("supports_streaming") is True for endpoint in endpoints
     )
@@ -271,6 +276,7 @@ def _apply_image_streaming(model: Model, endpoints: list[dict[str, object]]) -> 
         return
     model["request_fields"] = [*model["request_fields"], "stream", "partial_images"]
     model["stream_protocols"] = ["sse"]
+    model["stream_endpoints"] = ["/openai/v1/images/generations"]
     if "request_response" in model.get("websocket_modes", []):
         model["websocket_modes"] = [*model["websocket_modes"], "stream"]
 

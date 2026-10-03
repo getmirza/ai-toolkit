@@ -82,6 +82,7 @@ async def test_catalog_advertises_image_streaming_only_for_streaming_endpoints(
     streaming = rows["openrouter/openai/gpt-image-1-mini"]
     assert streaming["supports_streaming"] is True
     assert streaming["stream_protocols"] == ["sse"]
+    assert streaming["stream_endpoints"] == ["/openai/v1/images/generations"]
     assert {"stream", "partial_images"} <= set(streaming["request_fields"])
     assert streaming["websocket_modes"] == ["request_response", "stream"]
     plain = rows["openrouter/recraft/v4"]
@@ -315,38 +316,24 @@ async def test_generation_stream_without_completed_event_is_not_metered():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_edit_stream_sends_reference_and_uses_image_edit_events():
-    client = _stream_client(_StreamResponse(200, _SSE_LINES))
+async def test_edit_rejects_stream_before_quota_or_upstream():
+    # OpenRouter: "Streaming is not supported for image-to-image (edit) requests".
+    check_quota = AsyncMock()
     with (
-        patch.object(images.finance, "estimate_image_cost", return_value=1.0),
-        patch.object(images.finance, "check_quota_or_error", AsyncMock()),
-        patch.object(images.finance, "meter_cost", AsyncMock()) as meter_cost,
-        patch.object(images.Settings, "openrouter_api_key", "key"),
-        patch.object(
-            images.catalog_api,
-            "list_models",
-            _catalog(_MODEL, streaming=True, edit=True),
-        ),
-        patch.object(images.httpx, "AsyncClient", return_value=client),
+        patch.object(images.finance, "check_quota_or_error", check_quota),
+        patch.object(images.httpx, "AsyncClient") as client_cls,
+        pytest.raises(BaseHTTPException) as exc,
     ):
-        response = await images.create_edit(
+        await images.create_edit(
             {"prompt": "make it blue", "model": _MODEL, "stream": True},
             user_id="u1",
             image_bytes=b"png",
         )
-        text = await _body_text(response)
 
-    sent = _sent_request(client).json
-    assert sent["input_references"][0]["image_url"]["url"].startswith(
-        "data:image/png;base64,"
-    )
-    assert [event["type"] for event in _events(text)] == [
-        "image_edit.partial_image",
-        "image_edit.completed",
-    ]
-    assert meter_cost.await_args.kwargs["meta_data"]["service"] == (
-        "openai_compat_image_edit"
-    )
+    assert exc.value.status_code == 400
+    assert exc.value.data["error"]["param"] == "stream"
+    check_quota.assert_not_awaited()
+    client_cls.assert_not_called()
 
 
 @pytest.mark.unit
@@ -381,7 +368,7 @@ async def test_websocket_image_stream_relays_each_event():
 
 
 @pytest.mark.unit
-def test_image_edits_route_forwards_stream_fields():
+def test_image_edits_route_forwards_stream_flag():
     app = FastAPI()
     app.include_router(openai_routes.router)
     app.dependency_overrides[openai_routes.auth] = lambda: SimpleNamespace(
@@ -394,19 +381,12 @@ def test_image_edits_route_forwards_stream_fields():
     ):
         response = client.post(
             "/openai/v1/images/edits",
-            data={
-                "prompt": "make it blue",
-                "model": _MODEL,
-                "stream": "true",
-                "partial_images": "2",
-            },
+            data={"prompt": "make it blue", "model": _MODEL, "stream": "true"},
             files={"image": ("in.png", b"png", "image/png")},
         )
 
     assert response.status_code == 200, response.text
-    body = create_edit.await_args.args[0]
-    assert body["stream"] is True
-    assert body["partial_images"] == 2
+    assert create_edit.await_args.args[0]["stream"] is True
 
 
 @pytest.mark.unit
