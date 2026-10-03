@@ -39,10 +39,12 @@ publishes a price; models with no endpoint or empty rates are hidden because
 they cannot be billed safely.
 
 Image streaming follows OpenAI's image streaming API. Send `stream: true`
-(optionally `partial_images` 0-3) to `POST /openai/v1/images/generations` or
-`POST /openai/v1/images/edits`; the response is `text/event-stream` with
-`image_generation.partial_image` / `image_generation.completed` events
-(`image_edit.*` for edits) and a final `data: [DONE]`. Only models with
+(optionally `partial_images` 0-3) to `POST /openai/v1/images/generations`; the
+response is `text/event-stream` with `image_generation.partial_image` /
+`image_generation.completed` events and a final `data: [DONE]`. Image edits do
+not stream: OpenRouter rejects streaming for image-to-image requests, so
+`images/edits` with `stream: true` returns 400 (`param: "stream"`) before any
+charge; `stream_endpoints` in the catalog lists where streaming applies. Only models with
 `supports_streaming: true` and `stream_protocols: ["sse"]` accept it; others
 return 400 with `param: "stream"`. Streamed images are always base64, so
 `response_format` must be omitted or `b64_json`. On `/openai/v1/ws`, the same

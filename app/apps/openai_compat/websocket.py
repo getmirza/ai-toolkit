@@ -155,15 +155,6 @@ async def dispatch_request(
             if mask_value is not None
             else None
         )
-        if body.get("stream"):
-            events = await images_api.open_edit_stream(
-                body,
-                user_id=user_id,
-                image_bytes=image_content,
-                mask_bytes=mask_content,
-                workspace_id=workspace_id,
-            )
-            return await _relay_image_events(websocket, events)
         response = await images_api.create_edit(
             body,
             user_id=user_id,
