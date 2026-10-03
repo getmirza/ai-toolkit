@@ -29,6 +29,15 @@ The media endpoints dispatch by the ID prefix:
 | `POST /openai/v1/images/generations` | OpenAI, OpenRouter, Gemini, xAI, Replicate, fal |
 | `POST /openai/v1/images/edits` | Models advertised with the `image_edit` capability |
 
+`POST /openai/v1/images/edits` accepts the source image as `image` (as sent by
+the OpenAI SDKs), `image[]`, or the legacy `file` field. GPT image models
+always return base64 upstream; `response_format` is applied by this service.
+Speechmatics detects the language when `language` is omitted.
+
+Errors keep the platform envelope (`message`, `error_code`, `detail`) and add
+OpenAI's `error` object (`message`, `type`, `param`, `code`), so OpenAI SDKs
+raise typed errors.
+
 `GET /openai/v1/capabilities` lists all paths. REST uses the OpenAI request
 schemas in the table above. TTS and image generation do not have an OpenAI
 WebSocket protocol, so `/openai/v1/ws` provides a WebSocket transport for the

@@ -206,7 +206,9 @@ class TestOpenAICompatImagesAndRoutes:
             await oc.image_edits(
                 req,
                 user,
-                file=file,
+                image=file,
+                image_list=None,
+                file=None,
                 prompt="p",
                 mask=mask,
                 model="m",

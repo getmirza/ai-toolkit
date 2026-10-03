@@ -23,13 +23,21 @@ from utils.integrations.openrouter import (
 logger = logging.getLogger(__name__)
 
 
-def openai_error(status: int, code: str, message: str) -> BaseHTTPException:
-    """Build an OpenAI-shaped BaseHTTPException."""
+def openai_error(
+    status: int, code: str, message: str, *, param: str | None = None
+) -> BaseHTTPException:
+    """
+    Build an OpenAI-shaped BaseHTTPException.
+
+    The body keeps the platform envelope (message/error_code/detail) for existing
+    clients and adds OpenAI's ``error`` object so OpenAI SDKs can parse it.
+    """
     return BaseHTTPException(
         status_code=status,
         error_code=code,
         detail=message,
         message={"en": message},
+        error={"message": message, "type": code, "param": param, "code": code},
     )
 
 
