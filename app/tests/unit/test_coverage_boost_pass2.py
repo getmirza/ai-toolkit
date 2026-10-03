@@ -12,6 +12,10 @@ import pytest
 from docx import Document
 from PIL import Image
 
+SPEECH_CATALOG = {
+    "data": [{"id": "openrouter/openai/tts-1", "capabilities": ["speech"]}]
+}
+
 
 @pytest.mark.unit
 class TestOcrServicesCoverage:
@@ -768,17 +772,14 @@ class TestMiscSmallModules:
 
         with (
             patch(
-                "apps.openai_compat.audio.finance.check_quota",
+                "apps.openai_compat.audio.finance.check_quota_or_error",
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.audio.resolve_api_key",
-                return_value="k",
+                "apps.openai_compat.audio.catalog_api.list_models",
+                AsyncMock(return_value=SPEECH_CATALOG),
             ),
-            patch(
-                "apps.openai_compat.audio.build_headers",
-                return_value={},
-            ),
+            patch.object(aud.Settings, "openrouter_api_key", "k"),
             patch(
                 "apps.openai_compat.audio.finance.meter_cost",
                 AsyncMock(),

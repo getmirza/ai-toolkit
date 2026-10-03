@@ -21,6 +21,8 @@ pytest_plugins = ["tests.fixtures.file_fixtures"]
 
 # Tests must not hit the real finance API from a developer's local .env.
 Settings.finance_api_key = None
+# Provider clients need a key to build headers; HTTP is always mocked in unit tests.
+Settings.openai_api_key = "test-openai-key"
 
 
 @pytest.fixture(scope="session")

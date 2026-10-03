@@ -263,20 +263,25 @@ class TestFinalCoverageGap:
         client2.__aenter__ = AsyncMock(return_value=client2)
         client2.__aexit__ = AsyncMock(return_value=None)
         bad = MagicMock(status_code=502, text="fail", content=b"")
+        bad.raise_for_status = MagicMock(
+            side_effect=httpx.HTTPStatusError(
+                "fail", request=httpx.Request("POST", "https://x"), response=bad
+            )
+        )
         client2.post = AsyncMock(return_value=bad)
+        speech_catalog = {
+            "data": [{"id": "openrouter/openai/tts-1", "capabilities": ["speech"]}]
+        }
         with (
             patch(
                 "apps.openai_compat.audio.finance.check_quota_or_error",
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.audio.resolve_api_key",
-                return_value="k",
+                "apps.openai_compat.audio.catalog_api.list_models",
+                AsyncMock(return_value=speech_catalog),
             ),
-            patch(
-                "apps.openai_compat.audio.build_headers",
-                return_value={},
-            ),
+            patch.object(aud.Settings, "openrouter_api_key", "k"),
             patch("httpx.AsyncClient", return_value=client2),
             pytest.raises(BaseHTTPException),
         ):
@@ -290,13 +295,10 @@ class TestFinalCoverageGap:
                 AsyncMock(),
             ),
             patch(
-                "apps.openai_compat.audio.resolve_api_key",
-                return_value="k",
+                "apps.openai_compat.audio.catalog_api.list_models",
+                AsyncMock(return_value=speech_catalog),
             ),
-            patch(
-                "apps.openai_compat.audio.build_headers",
-                return_value={},
-            ),
+            patch.object(aud.Settings, "openrouter_api_key", "k"),
             patch(
                 "apps.openai_compat.audio.finance.meter_cost",
                 AsyncMock(side_effect=RuntimeError("m")),
