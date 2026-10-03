@@ -86,8 +86,14 @@ async def create_speech(
         raise openai_error(
             400, "invalid_request_error", "Unknown or unavailable speech model"
         )
-    voice = body.get("voice")
-    voice = _resolve_voice(voice, provider, model)
+    voice = _resolve_voice(
+        body.get("voice"),
+        provider,
+        model,
+        _find_catalog_model(available, model),
+    )
+    model_details = _find_catalog_model(available, model)
+    provider_parameters = _supported_parameters(body, model_details)
     response_format = body.get("response_format") or "mp3"
 
     estimated = _estimate_speech_cost(text, provider, source_model)
@@ -101,6 +107,7 @@ async def create_speech(
         voice,
         response_format,
         str(body.get("language") or "fa"),
+        provider_parameters,
     )
 
     try:
@@ -153,13 +160,34 @@ def _has_capability(catalog: dict[str, object], model: str, capability: str) -> 
     )
 
 
+def _find_catalog_model(
+    catalog: dict[str, object], model: str
+) -> catalog_api.Model | None:
+    rows = catalog.get("data", [])
+    if not isinstance(rows, list):
+        return None
+    return next(
+        (
+            row
+            for row in rows
+            if isinstance(row, dict) and row.get("id") == model
+        ),
+        None,
+    )
+
+
 def _canonical_provider(provider: str, source_model: str) -> str:
     if provider == "google" and source_model.startswith("gemini-"):
         return "gemini"
     return provider
 
 
-def _resolve_voice(voice: object, provider: str, model: str) -> object:
+def _resolve_voice(
+    voice: object,
+    provider: str,
+    model: str,
+    model_details: catalog_api.Model | None = None,
+) -> object:
     if voice:
         return voice
     if provider == "elevenlabs":
@@ -168,7 +196,53 @@ def _resolve_voice(voice: object, provider: str, model: str) -> object:
         )
     if provider == "soniox":
         return "Adrian"
+    if provider == "openrouter":
+        return _openrouter_default_voice(model, model_details)
     return "Zephyr" if is_gemini_tts_model(model) else "alloy"
+
+
+def _openrouter_default_voice(
+    model: str, model_details: catalog_api.Model | None
+) -> str | None:
+    if model_details is not None:
+        default_parameters = model_details.get("default_parameters")
+        if isinstance(default_parameters, dict):
+            default_voice = default_parameters.get("voice")
+            if isinstance(default_voice, str) and default_voice:
+                return default_voice
+        supported_voices = model_details.get("supported_voices")
+        if isinstance(supported_voices, list):
+            first_voice = next(
+                (item for item in supported_voices if isinstance(item, str)), None
+            )
+            if first_voice is not None:
+                return first_voice
+    normalized_model = model.lower()
+    if "/deepgram/flux-tts" in normalized_model:
+        return "flux-alexis-en"
+    if "/deepgram/aura-2" in normalized_model:
+        return "aura-2-asteria-en"
+    return None
+
+
+def _supported_parameters(
+    body: dict, model_details: catalog_api.Model | None
+) -> dict[str, object]:
+    if model_details is None:
+        return {}
+    supported = model_details.get("supported_parameters")
+    if isinstance(supported, dict):
+        names = supported.keys()
+    elif isinstance(supported, list):
+        names = (name for name in supported if isinstance(name, str))
+    else:
+        return {}
+    reserved = {"model", "input", "voice", "response_format"}
+    return {
+        name: body[name]
+        for name in names
+        if name in body and name not in reserved
+    }
 
 
 def _provider_credential(provider: str, capability: str) -> str:
@@ -235,6 +309,7 @@ async def _request_speech_audio(
     voice: object,
     response_format: str,
     language: str,
+    provider_parameters: dict[str, object] | None = None,
 ) -> bytes:
     key_map = {
         "openai": Settings.openai_direct_api_key,
@@ -263,14 +338,19 @@ async def _request_speech_audio(
                     if provider == "openrouter" and is_gemini_tts_model(model)
                     else response_format
                 )
+                request_body = {
+                    "model": model,
+                    "input": text,
+                    "response_format": upstream_format,
+                }
+                if voice is not None:
+                    request_body["voice"] = voice
+                _apply_openrouter_tts_parameters(
+                    request_body, provider, provider_parameters
+                )
                 response = await client.post(
                     f"{root}/audio/speech",
-                    json={
-                        "model": model,
-                        "input": text,
-                        "voice": voice,
-                        "response_format": upstream_format,
-                    },
+                    json=request_body,
                     headers={"Authorization": f"Bearer {key}"},
                 )
                 response.raise_for_status()
@@ -308,12 +388,21 @@ async def _request_speech_audio(
     raise openai_error(400, "invalid_request_error", "Unsupported speech provider")
 
 
+def _apply_openrouter_tts_parameters(
+    request_body: dict[str, object],
+    provider: str,
+    provider_parameters: dict[str, object] | None,
+) -> None:
+    if provider == "openrouter" and provider_parameters:
+        request_body.update(provider_parameters)
+
+
 async def _request_gemini_speech(
     client: httpx.AsyncClient, model: str, text: str, voice: str
 ) -> bytes:
     response = await client.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": Settings.gemini_api_key},
+        headers={"x-goog-api-key": Settings.gemini_api_key or ""},
         json={
             "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {
@@ -667,7 +756,7 @@ async def _transcribe_gemini(
     encoded = base64.b64encode(content).decode("ascii")
     response = await client.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": Settings.gemini_api_key},
+        headers={"x-goog-api-key": Settings.gemini_api_key or ""},
         json={
             "contents": [
                 {
@@ -718,8 +807,8 @@ async def _transcribe_speechmatics(
                 json.dumps({
                     "type": "transcription",
                     "transcription_config": {
+                        "model": model,
                         "language": language or "fa",
-                        "operating_point": model,
                     },
                 }),
                 "application/json",

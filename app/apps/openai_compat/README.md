@@ -7,12 +7,17 @@ that providers expose are cached for 15 minutes. A temporary catalog outage
 uses the last successful result for that provider.
 
 The model list includes `name`, `owned_by`, `capabilities`, input/output
-modalities, supported REST paths, WebSocket transports, and WebSocket protocol
-names. Filter it with `capability`, `provider`, or `search`; `limit` and `after`
-provide cursor pagination. For example:
+modalities, request fields, supported REST paths, `websocket_path`, the
+WebSocket request/response mode, and realtime protocol names. Each model
+advertises only transports supported by its adapter. When the upstream catalog
+provides them, each model also includes its description, price, supported parameters, defaults, voices,
+languages, limits, and streaming support. Filter with `capability`, `provider`,
+`transport`, or `search`; `limit` and `after` provide cursor pagination. For
+example:
 
 ```text
 GET /openai/v1/models?capability=image&provider=openrouter&search=flux&limit=50
+GET /openai/v1/models?capability=speech&transport=websocket&limit=50
 ```
 
 The media endpoints dispatch by the ID prefix:
@@ -51,22 +56,35 @@ their OpenAI response in `response.completed`; speech returns audio chunks in
 use the OpenAI `{ "type": "error", "error": ... }` shape. Authenticate the
 WebSocket handshake with a Bearer token or `x-api-key`.
 
-For streaming transcription, `/openai/v1/realtime?model=<model-id>` implements
-the OpenAI Realtime transcription event protocol. Send `session.update` with
+`/openai/v1/realtime?model=<model-id>` exposes model-specific realtime
+protocols. OpenAI Realtime and GPT-Live models preserve native incremental
+audio and transcript events. Soniox TTS streams generated audio chunks. Other
+transcription models buffer audio until
+`input_audio_buffer.commit`, then calls the selected model's transcription
+adapter and return transcript events. Send `session.update` with
 `session.type: "transcription"` and a catalog model ID, append base64 audio
 using `input_audio_buffer.append`, then send `input_audio_buffer.commit`. PCM16
 is the default input (`audio/pcm`, 24 kHz, mono); WAV, MP3, OGG, FLAC, WebM, and
 AAC can be selected with `session.audio.input.format.type`. The selected model
-routes to the same provider adapter as REST. This endpoint accepts complete
-audio buffers and returns transcript delta/completed events after commit; it
-does not stream partial recognition while audio is arriving.
+routes to the same provider adapter as REST. Native models can be found with
+`GET /openai/v1/models?transport=realtime`; their declared
+`realtime_protocols` identify the upstream event protocol.
+
+For OpenAI Realtime transcription or speech sessions, send the usual
+`session.update`, audio-buffer, conversation, and response events. GPT-Live
+starts from `session.update`, accepts `input_audio_buffer.append`, and streams
+audio and transcript events in the OpenAI Realtime event shape. For Soniox TTS,
+send `conversation.item.create` with `input_text`, then `response.create`; audio
+arrives in `response.output_audio.delta` events until `response.done`.
 
 OpenAI-compatible proxy credentials remain separate from direct OpenAI
 credentials. Use `OPENAI_API_KEY` with `OPENAI_BASE_URL` for the proxy and
 `OPENAI_DIRECT_API_KEY` for OpenAI's API. Other credentials use their provider
 names in `sample.env`. Replicate and fal image models also require explicit
 IDs in `OPENAI_COMPAT_REPLICATE_IMAGE_MODELS` and
-`OPENAI_COMPAT_FAL_IMAGE_MODELS`.
+`OPENAI_COMPAT_FAL_IMAGE_MODELS`. Direct Gemini image IDs are opt-in through
+`GEMINI_IMAGE_MODELS`; add only IDs for which the Google project has image
+generation quota. OpenRouter's Google image models remain listed independently.
 
 Quota estimates use the existing finance configuration. Transcription pricing
 can be set by provider and model under `transcribe.providers`; TTS pricing can

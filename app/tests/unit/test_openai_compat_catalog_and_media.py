@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,9 +11,41 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from apps.openai_compat import audio, catalog
+from apps.openai_compat import audio, catalog, images
 from apps.openai_compat import routes as openai_routes
 from utils.billing import finance
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "language", "expected"),
+    [
+        ("standard", "fa", {"model": "standard", "language": "fa"}),
+        ("enhanced", "fa", {"model": "enhanced", "language": "fa"}),
+        ("melia-1", "fa", {"model": "melia-1", "language": "fa"}),
+    ],
+)
+async def test_speechmatics_uses_supported_batch_model_configuration(
+    model, language, expected
+):
+    created = MagicMock()
+    created.json.return_value = {"id": "job-1"}
+    status = MagicMock()
+    status.json.return_value = {"job": {"status": "done"}}
+    transcript = MagicMock()
+    transcript.text = "recognized words"
+    client = AsyncMock()
+    client.post = AsyncMock(return_value=created)
+    client.get = AsyncMock(side_effect=[status, transcript])
+
+    result = await audio._transcribe_speechmatics(
+        client, model, b"audio", "audio.wav", "audio/wav", language
+    )
+
+    config = json.loads(client.post.await_args.kwargs["files"]["config"][1])
+    assert config["transcription_config"] == expected
+    assert result == "recognized words"
 
 
 @pytest.mark.unit
@@ -37,6 +70,70 @@ async def test_audio_duration_probe_rejects_invalid_audio():
         await audio._probe_audio_duration(b"not audio", "voice.wav")
 
     assert exc.value.status_code == 400
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openrouter_image_quality_uses_supported_openrouter_value(monkeypatch):
+    upstream = MagicMock()
+    upstream.raise_for_status = MagicMock()
+    upstream.json.return_value = {"data": [{"url": "https://example.test/image.png"}]}
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=upstream)
+    monkeypatch.setattr(images.Settings, "openrouter_api_key", "key")
+    monkeypatch.setattr(images.httpx, "AsyncClient", MagicMock(return_value=client))
+
+    monkeypatch.setattr(
+        images.catalog_api,
+        "list_models",
+        AsyncMock(
+            return_value={
+                "data": [
+                    {
+                        "id": "openrouter/model/image",
+                        "capabilities": ["image"],
+                        "supported_parameters": {
+                            "aspect_ratio": {"type": "enum", "values": ["1:1"]},
+                            "output_format": {"type": "enum", "values": ["png"]},
+                        },
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(images.finance, "check_quota_or_error", AsyncMock())
+
+    result = await images.create_generation(
+        {
+            "model": "openrouter/model/image",
+            "prompt": "blue circle",
+            "size": "512x512",
+            "aspect_ratio": "1:1",
+            "output_format": "png",
+            "unsupported_option": "drop-me",
+        },
+        user_id="user-1",
+    )
+
+    assert result.status_code == 200
+    assert client.post.await_args.kwargs["json"]["quality"] == "auto"
+    assert client.post.await_args.kwargs["json"]["aspect_ratio"] == "1:1"
+    assert client.post.await_args.kwargs["json"]["output_format"] == "png"
+    assert "unsupported_option" not in client.post.await_args.kwargs["json"]
+
+
+@pytest.mark.unit
+def test_gemini_image_size_maps_to_provider_image_configuration():
+    assert images._gemini_image_config("gemini-3.1-flash-image", "2048x1024") == {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+    }
+    assert images._gemini_image_config("gemini-2.5-flash-image", "1024x1024") == {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "imageConfig": {"aspectRatio": "1:1"},
+    }
 
 
 @pytest.mark.unit
@@ -83,11 +180,149 @@ async def test_catalog_namespaces_models_and_keeps_chat_capability(monkeypatch):
     assert rows["openrouter/openai/whisper-1"]["transports"] == ["rest", "websocket"]
     assert rows["openrouter/openai/whisper-1"]["websocket_protocols"] == [
         "request.create",
-        "openai_realtime_transcription",
     ]
+    assert catalog._model("openai", "whisper-1", "transcription")[
+        "websocket_protocols"
+    ] == ["request.create"]
     assert rows["openai/gpt-5.6-luna"]["endpoints"] == [
         "/openai/v1/chat/completions"
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_speechmatics_catalog_uses_callable_batch_model_ids(monkeypatch):
+    for provider in (
+        "_openrouter_models",
+        "_openai_models",
+        "_groq_models",
+        "_gemini_models",
+        "_soniox_models",
+        "_elevenlabs_models",
+        "_xai_models",
+    ):
+        monkeypatch.setattr(catalog, provider, AsyncMock(return_value=[]))
+    monkeypatch.setattr(catalog.Settings, "speechmatics_api_key", "credential")
+    monkeypatch.setattr(catalog.Settings, "openai_compat_models", "")
+    monkeypatch.setattr(catalog.Settings, "default_model", "openai/chat")
+
+    response = await catalog.list_models()
+    rows = {row["id"]: row for row in response["data"]}
+
+    assert {model_id for model_id in rows if model_id.startswith("speechmatics/")} == {
+        "speechmatics/standard",
+        "speechmatics/enhanced",
+        "speechmatics/melia-1",
+    }
+    melia = rows["speechmatics/melia-1"]
+    assert "language" in melia["request_fields"]
+    assert melia["language_mode"] == "hint"
+    assert melia["supports_streaming"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_soniox_realtime_tts_model_advertises_native_transport(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "soniox_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(side_effect=[[], [{"id": "tts-rt-v2"}]]),
+    )
+
+    rows = await catalog._soniox_models()
+
+    assert len(rows) == 1
+    assert rows[0]["transports"] == ["rest", "websocket", "realtime"]
+    assert "/openai/v1/realtime" in rows[0]["endpoints"]
+    assert rows[0]["realtime_protocols"] == ["openai.realtime.speech"]
+
+
+@pytest.mark.unit
+def test_soniox_realtime_transcription_config_uses_mono_pcm():
+    from apps.openai_compat.websocket import _soniox_realtime_config
+
+    config = _soniox_realtime_config(
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 16000},
+                        "transcription": {"language": "fa"},
+                    }
+                }
+            },
+        },
+        "provider-key",
+        "user-1",
+    )
+
+    assert config is not None
+    assert config["model"] == "stt-rt-v5"
+    assert config["audio_format"] == "pcm_s16le"
+    assert config["num_channels"] == 1
+    assert config["sample_rate"] == 16000
+    assert config["language_hints"] == ["fa"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openrouter_catalog_preserves_model_components(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "openrouter_api_key", "key")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            side_effect=[
+                [
+                    {
+                        "id": "deepgram/flux-tts:free",
+                        "name": "Flux TTS",
+                        "architecture": {
+                            "input_modalities": ["text"],
+                            "output_modalities": ["speech"],
+                        },
+                        "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+                        "default_parameters": {"voice": "flux-alexis-en"},
+                        "pricing": {"prompt": "0", "completion": "0"},
+                        "supported_parameters": ["voice"],
+                        "description": "Low latency English TTS",
+                        "supports_streaming": True,
+                    }
+                ],
+                [],
+                [
+                    {
+                        "id": "black-forest-labs/flux.2-klein-4b",
+                        "name": "Flux Klein",
+                        "architecture": {
+                            "input_modalities": ["text", "image"],
+                            "output_modalities": ["image"],
+                        },
+                        "supported_parameters": {"aspect_ratio": {"type": "enum"}},
+                        "description": "Fast image model",
+                    }
+                ],
+            ]
+        ),
+    )
+
+    rows = await catalog._openrouter_models()
+    by_id = {row["id"]: row for row in rows}
+
+    assert by_id["openrouter/deepgram/flux-tts:free"]["supported_voices"] == [
+        "flux-alexis-en",
+        "flux-bree-en",
+    ]
+    assert by_id["openrouter/deepgram/flux-tts:free"]["pricing"] == {
+        "prompt": "0",
+        "completion": "0",
+    }
+    image = by_id["openrouter/black-forest-labs/flux.2-klein-4b"]
+    assert image["input_modalities"] == ["text", "image"]
+    assert image["supported_parameters"] == {"aspect_ratio": {"type": "enum"}}
+    assert "aspect_ratio" in image["request_fields"]
 
 
 @pytest.mark.unit
@@ -112,10 +347,16 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     )
     assert [row["id"] for row in image_page["data"]] == ["fal/fal-ai/flux"]
     assert image_page["data"][0]["input_modalities"] == ["text", "image"]
+    assert "image" in image_page["data"][0]["request_fields"]
+    assert "mask" in image_page["data"][0]["request_fields"]
 
     transcription_page = catalog.filter_models(
         models, capability="transcription", limit=1
     )
+    realtime_model = catalog._model("openai", "gpt-live-transcribe", "transcription")
+    realtime_models = catalog.filter_models([realtime_model], transport="realtime")
+    websocket_models = catalog.filter_models(models, transport="websocket")
+    rest_models = catalog.filter_models(models, transport="rest")
     next_page = catalog.filter_models(
         models,
         capability="transcription",
@@ -125,6 +366,11 @@ def test_filter_models_by_capability_provider_search_and_cursor():
     assert transcription_page["has_more"] is True
     assert [row["id"] for row in next_page["data"]] == [
         "openrouter/openai/whisper-1"
+    ]
+    assert len(websocket_models["data"]) == 4
+    assert len(rest_models["data"]) == 4
+    assert [row["id"] for row in realtime_models["data"]] == [
+        "openai/gpt-live-transcribe"
     ]
 
 
@@ -148,7 +394,7 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
         TestClient(app) as client,
     ):
         response = client.get(
-            "/openai/v1/models?capability=image&provider=openrouter&search=flux"
+            "/openai/v1/models?capability=image&provider=openrouter&search=flux&transport=websocket"
         )
 
     assert response.status_code == 200
@@ -157,7 +403,17 @@ def test_models_endpoint_filters_models_and_returns_component_metadata():
         "openrouter/black-forest-labs/flux"
     ]
     assert body["data"][0]["endpoints"] == ["/openai/v1/images/generations"]
+    assert body["data"][0]["request_fields"] == [
+        "prompt",
+        "model",
+        "n",
+        "size",
+        "quality",
+    ]
     assert body["data"][0]["transports"] == ["rest", "websocket"]
+    assert body["data"][0]["websocket_path"] == "/openai/v1/ws"
+    assert body["data"][0]["websocket_protocols"] == ["request.create"]
+    assert body["data"][0]["websocket_modes"] == ["request_response"]
     assert body["has_more"] is False
 
 
@@ -269,7 +525,56 @@ async def test_groq_catalog_exposes_benchmark_transcription_models(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch):
+async def test_gemini_catalog_sends_api_key_in_header(monkeypatch):
+    get_rows = AsyncMock(return_value=[])
+    monkeypatch.setattr(catalog.Settings, "gemini_api_key", "private-key")
+    monkeypatch.setattr(catalog, "_get_rows", get_rows)
+
+    await catalog._gemini_models()
+
+    assert get_rows.await_args.kwargs["headers"] == {
+        "x-goog-api-key": "private-key"
+    }
+    assert "params" not in get_rows.await_args.kwargs
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gemini_image_catalog_requires_explicit_quota_allowlist(monkeypatch):
+    monkeypatch.setattr(catalog.Settings, "gemini_api_key", "private-key")
+    monkeypatch.setattr(catalog.Settings, "gemini_image_models", "")
+    monkeypatch.setattr(
+        catalog,
+        "_get_rows",
+        AsyncMock(
+            return_value=[
+                {"name": "models/gemini-3.1-flash-image"},
+                {"name": "models/gemini-3.1-flash-tts-preview"},
+                {"name": "models/gemini-3.5-transcribe"},
+            ]
+        ),
+    )
+
+    hidden_rows = await catalog._gemini_models()
+    assert "gemini/gemini-3.1-flash-image" not in {
+        row["id"] for row in hidden_rows
+    }
+
+    monkeypatch.setattr(
+        catalog.Settings, "gemini_image_models", "gemini-3.1-flash-image"
+    )
+    rows = await catalog._gemini_models()
+
+    assert {row["id"] for row in rows} == {
+        "gemini/gemini-3.1-flash-image",
+        "gemini/gemini-3.1-flash-tts-preview",
+        "gemini/gemini-3.5-transcribe",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_catalog_lists_native_realtime_and_hides_tool_only_models(monkeypatch):
     monkeypatch.setattr(catalog.Settings, "openai_direct_api_key", "key")
     monkeypatch.setattr(
         catalog,
@@ -279,6 +584,9 @@ async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch
                 {"id": "whisper-1"},
                 {"id": "gpt-realtime-whisper"},
                 {"id": "gpt-live-transcribe"},
+                {"id": "gpt-transcribe"},
+                {"id": "gpt-realtime-2.1"},
+                {"id": "gpt-live-1"},
                 {"id": "gpt-image-2"},
                 {"id": "chatgpt-image-latest"},
             ]
@@ -289,8 +597,25 @@ async def test_openai_catalog_excludes_realtime_and_tool_only_models(monkeypatch
 
     assert [(row["id"], row["capabilities"]) for row in rows] == [
         ("openai/whisper-1", ["transcription"]),
+        ("openai/gpt-realtime-whisper", ["transcription"]),
+        ("openai/gpt-live-transcribe", ["transcription"]),
+        ("openai/gpt-transcribe", ["transcription"]),
+        ("openai/gpt-realtime-2.1", ["transcription", "speech"]),
+        ("openai/gpt-live-1", ["transcription", "speech"]),
         ("openai/gpt-image-2", ["image", "image_edit"]),
     ]
+    realtime = rows[1]
+    assert realtime["transports"] == ["realtime"]
+    assert realtime["endpoints"] == ["/openai/v1/realtime"]
+    assert realtime["realtime_protocols"] == ["openai.realtime.transcription"]
+    assert realtime["websocket_path"] is None
+    realtime_rest_model = rows[3]
+    assert realtime_rest_model["transports"] == ["rest", "websocket", "realtime"]
+    session_model = rows[4]
+    assert session_model["transports"] == ["realtime"]
+    assert session_model["realtime_protocols"] == ["openai.realtime.session"]
+    live_model = rows[5]
+    assert live_model["realtime_protocols"] == ["openai.live.session"]
 
 
 @pytest.mark.unit
@@ -469,6 +794,39 @@ def test_default_tts_model_resolves_legacy_google_prefix(monkeypatch):
     model = audio._resolve_speech_model(None, models)
 
     assert model == "gemini/gemini-3.1-flash-tts-preview"
+
+
+@pytest.mark.unit
+def test_openrouter_deepgram_models_resolve_provider_voices():
+    assert audio._resolve_voice(
+        None,
+        "openrouter",
+        "openrouter/deepgram/flux-tts:free",
+        {
+            "supported_voices": ["flux-alexis-en", "flux-bree-en"],
+            "default_parameters": {"voice": "flux-bree-en"},
+        },
+    ) == "flux-bree-en"
+    assert audio._resolve_voice(
+        None,
+        "openrouter",
+        "openrouter/deepgram/aura-2",
+        {"supported_voices": ["aura-2-thalia-en"]},
+    ) == "aura-2-thalia-en"
+
+
+@pytest.mark.unit
+def test_tts_forwards_only_model_supported_openrouter_parameters():
+    assert audio._supported_parameters(
+        {
+            "speed": 1.2,
+            "input": "hello",
+            "model": "openrouter/model",
+            "voice": "alloy",
+            "unknown": True,
+        },
+        {"supported_parameters": ["speed", "voice"]},
+    ) == {"speed": 1.2}
 
 
 @pytest.mark.unit

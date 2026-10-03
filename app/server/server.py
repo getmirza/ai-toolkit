@@ -75,4 +75,55 @@ for router in [
 
 app.include_router(server_router, prefix=config.Settings.base_path)
 
+_openapi_schema = app.openapi()
+_security_schemes = _openapi_schema.setdefault("components", {}).setdefault(
+    "securitySchemes", {}
+)
+_security_schemes.update(
+    {
+        "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "x-api-key"},
+        "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"},
+        "MirzaEventsKey": {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-Mirza-Events-Key",
+        },
+        "TranscriptionWebhookToken": {
+            "type": "apiKey",
+            "in": "query",
+            "name": "token",
+        },
+    }
+)
+_openapi_schema["security"] = [{"ApiKeyAuth": []}, {"BearerAuth": []}]
+
+for _path in ("/api/ai/v1/health", "/api/ai/v1/ready", "/api/ai/v1/prompts/"):
+    for _method in _openapi_schema["paths"].get(_path, {}):
+        if _method in {"get", "post", "put", "patch", "delete"}:
+            _openapi_schema["paths"][_path][_method]["security"] = []
+
+_openapi_schema["paths"].get("/api/ai/v1/prompts/{prompt_name}/schema", {}).get(
+    "get", {}
+)["security"] = []
+for _path in ("/api/ai/v1/insights/events", "/api/ai/v1/insights/operations"):
+    for _method in _openapi_schema["paths"].get(_path, {}):
+        if _method in {"get", "post", "put", "patch", "delete"}:
+            _openapi_schema["paths"][_path][_method]["security"] = [
+                {"MirzaEventsKey": []}
+            ]
+for _path in (
+    "/api/ai/v1/transcribes/{uid}/webhook",
+    "/api/ai/v1/transcribes/{uid}/webhook/{chunk_id}",
+):
+    _operation = _openapi_schema["paths"].get(_path, {}).get("post")
+    if _operation is not None:
+        _operation["security"] = [{"TranscriptionWebhookToken": []}]
+
+_conversion_webhook = _openapi_schema["paths"].get(
+    "/api/ai/v1/conversions/{uid}/webhook", {}
+).get("post")
+if _conversion_webhook is not None:
+    _conversion_webhook["security"] = []
+app.openapi_schema = _openapi_schema
+
 install_http_402_filter()

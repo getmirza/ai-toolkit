@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from dataclasses import dataclass
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -20,10 +21,47 @@ from .services import openai_error
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class _ImageGenerationOptions:
+    count: int
+    size: str
+    quality: str
+    provider_parameters: tuple[tuple[str, object], ...]
+
+
+def _provider_image_quality(
+    provider: str, model: str, requested_quality: object
+) -> str:
+    quality = requested_quality or (
+        "low" if model.startswith("gpt-image-") else "standard"
+    )
+    if provider == "openrouter" and quality not in {
+        "auto",
+        "low",
+        "medium",
+        "high",
+    }:
+        return "auto"
+    return str(quality)
+
+
 def _estimate_image_cost(body: dict) -> float:
     return finance.estimate_image_cost(
         count=max(1, int(body.get("n", 1))),
         model=body.get("model"),
+    )
+
+
+def _validated_size(value: object) -> str:
+    if isinstance(value, str):
+        try:
+            width, height = (int(part) for part in value.lower().split("x", 1))
+            if width > 0 and height > 0:
+                return value
+        except ValueError:
+            pass
+    raise openai_error(
+        400, "invalid_request_error", "size must use WIDTHxHEIGHT format"
     )
 
 
@@ -47,22 +85,26 @@ async def create_generation(
         raise openai_error(
             400, "invalid_request_error", "n must be an integer from 1 to 10"
         )
-    size = body.get("size", "1024x1024")
-    quality = body.get("quality") or (
-        "low" if source_model.startswith("gpt-image-") else "standard"
-    )
+    size = _validated_size(body.get("size", "1024x1024"))
 
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
     available = await catalog_api.list_models()
-    if not _catalog_has_capability(available, model, "image"):
+    model_details = _catalog_model(available, model)
+    if model_details is None or not _catalog_has_capability(available, model, "image"):
         raise openai_error(
             400, "invalid_request_error", "Unknown or unavailable image model"
         )
+    options = _ImageGenerationOptions(
+        count=n,
+        size=size,
+        quality=_provider_image_quality(provider, source_model, body.get("quality")),
+        provider_parameters=_provider_parameters(body, model_details),
+    )
     try:
         data = await _generate_provider_image(
-            provider, source_model, prompt, n, size, quality
+            provider, source_model, prompt, options
         )
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
@@ -102,9 +144,7 @@ async def _generate_provider_image(
     provider: str,
     model: str,
     prompt: str,
-    count: int,
-    size: str,
-    quality: str,
+    options: _ImageGenerationOptions,
 ) -> dict:
     if provider in {"openai", "openrouter", "xai"}:
         keys = {
@@ -122,30 +162,34 @@ async def _generate_provider_image(
             raise openai_error(
                 503, "service_unavailable", f"{provider} credentials are not configured"
             )
+        request_body = {
+            "model": model,
+            "prompt": prompt,
+            "n": options.count,
+            "size": options.size,
+        }
+        if provider != "xai":
+            request_body["quality"] = options.quality
+        if provider == "openrouter":
+            request_body.update(dict(options.provider_parameters))
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"{roots[provider]}/images/generations",
-                json={
-                    "model": model,
-                    "prompt": prompt,
-                    "n": count,
-                    "size": size,
-                    "quality": quality,
-                },
+                json=request_body,
                 headers={"Authorization": f"Bearer {key}"},
             )
             response.raise_for_status()
             return response.json()
     if provider == "gemini":
-        return await _generate_gemini_image(model, prompt)
+        return await _generate_gemini_image(model, prompt, options)
     if provider == "replicate":
         prediction = await replicate_api.create_prediction(
             model,
             {
                 "prompt": prompt,
-                "num_outputs": count,
-                "width": int(size.split("x")[0]),
-                "height": int(size.split("x")[-1]),
+                "num_outputs": options.count,
+                "width": int(options.size.split("x")[0]),
+                "height": int(options.size.split("x")[-1]),
             },
         )
         urls = prediction.get("output", [])
@@ -158,7 +202,12 @@ async def _generate_provider_image(
         }
     if provider == "fal":
         result = await fal_api.run_sync(
-            f"/{model}", {"prompt": prompt, "num_images": count, "image_size": size}
+            f"/{model}",
+            {
+                "prompt": prompt,
+                "num_images": options.count,
+                "image_size": options.size,
+            },
         )
         images = result.get("images", [])
         return {
@@ -186,14 +235,81 @@ def _catalog_has_capability(
     )
 
 
-async def _generate_gemini_image(model: str, prompt: str) -> dict:
+def _catalog_model(
+    catalog: dict[str, object], model_id: str
+) -> dict[str, object] | None:
+    rows = catalog.get("data")
+    if not isinstance(rows, list):
+        return None
+    return next(
+        (
+            row
+            for row in rows
+            if isinstance(row, dict) and row.get("id") == model_id
+        ),
+        None,
+    )
+
+
+def _provider_parameters(
+    body: dict, model: dict[str, object]
+) -> tuple[tuple[str, object], ...]:
+    supported = model.get("supported_parameters")
+    if isinstance(supported, dict):
+        names = supported.keys()
+    elif isinstance(supported, list):
+        names = (name for name in supported if isinstance(name, str))
+    else:
+        return ()
+    return tuple((name, body[name]) for name in names if name in body)
+
+
+def _gemini_image_config(model: str, size: str) -> dict[str, object]:
+    try:
+        width, height = (int(value) for value in size.lower().split("x", 1))
+    except (ValueError, TypeError):
+        width, height = 1024, 1024
+    ratio = width / height if width > 0 and height > 0 else 1.0
+    aspect_ratio = (
+        "16:9"
+        if ratio >= 1.7
+        else "3:2"
+        if ratio >= 1.45
+        else "4:3"
+        if ratio >= 1.15
+        else "9:16"
+        if ratio <= 0.6
+        else "2:3"
+        if ratio <= 0.7
+        else "3:4"
+        if ratio <= 0.87
+        else "1:1"
+    )
+    image_config: dict[str, str] = {"aspectRatio": aspect_ratio}
+    if model.startswith("gemini-3"):
+        resolution = max(width, height)
+        image_config["imageSize"] = (
+            "4K"
+            if resolution > 2048
+            else "2K"
+            if resolution > 1024
+            else "512"
+            if resolution <= 512
+            else "1K"
+        )
+    return {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}
+
+
+async def _generate_gemini_image(
+    model: str, prompt: str, options: _ImageGenerationOptions
+) -> dict:
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            params={"key": Settings.gemini_api_key},
+            headers={"x-goog-api-key": Settings.gemini_api_key or ""},
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+                "generationConfig": _gemini_image_config(model, options.size),
             },
         )
         response.raise_for_status()
@@ -371,7 +487,7 @@ async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": Settings.gemini_api_key},
+                headers={"x-goog-api-key": Settings.gemini_api_key or ""},
                 json={
                     "contents": [
                         {

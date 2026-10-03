@@ -408,6 +408,82 @@ class TestWebDownloader:
         assert buf.read() == b"ok"
         assert mock_client.get.await_count == 2
 
+    async def test_download_bytes_retries_404_until_media_ready(self) -> None:
+        """Regression: media GET 404s briefly while upload storage catches up."""
+        req = httpx.Request("GET", "https://media.example/file.pdf")
+        missing = httpx.Response(404, request=req)
+        ready = httpx.Response(
+            200,
+            headers={"content-length": "2"},
+            content=b"ok",
+            request=req,
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[missing, missing, ready])
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch(
+                "utils.downloaders.web.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+            patch("utils.downloaders.web.asyncio.sleep", new=AsyncMock()),
+        ):
+            buf = await web_downloader.download_bytes("https://media.example/file.pdf")
+
+        assert buf.read() == b"ok"
+        assert mock_client.get.await_count == 3
+
+    async def test_download_bytes_keeps_retrying_404_past_old_window(self) -> None:
+        """Production evidence 2026-09-29: media object stayed 404 for >8s.
+
+        The old 4-fetch window (sleeps 1+2+4 = 7s) gave up before the object
+        appeared; the retry schedule must keep polling for ~90s.
+        """
+        req = httpx.Request("GET", "https://media.example/file.pdf")
+        missing = httpx.Response(404, request=req)
+        ready = httpx.Response(
+            200,
+            headers={"content-length": "2"},
+            content=b"ok",
+            request=req,
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[missing] * 5 + [ready])
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+
+        sleeps: list[float] = []
+
+        async def record_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch(
+                "utils.downloaders.web.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+            patch("utils.downloaders.web.asyncio.sleep", side_effect=record_sleep),
+        ):
+            buf = await web_downloader.download_bytes("https://media.example/file.pdf")
+
+        assert buf.read() == b"ok"
+        assert mock_client.get.await_count == 6
+        assert sleeps == [1, 2, 4, 8, 15.0]
+
+    async def test_fetch_with_404_retries_window_at_least_90s(self) -> None:
+        """The total 404 retry window must cover ~90s of storage lag."""
+        total = sum(min(2**attempt, web_downloader._404_RETRY_MAX_SLEEP_SECONDS)
+                    for attempt in range(web_downloader._404_RETRY_ATTEMPTS))
+        assert total >= 90
+
 
 @pytest.mark.unit
 class TestArchiveUtilsExtended:
