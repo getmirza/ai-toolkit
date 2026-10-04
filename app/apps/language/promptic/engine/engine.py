@@ -156,7 +156,7 @@ class PromptEngine:
 
         # Render the task with Jinja2
         task_template = Template(comp_data.get("task", ""))
-        rendered_task = task_template.render(**context)
+        rendered_task = task_template.render(context)
 
         return {
             "task": rendered_task,
@@ -213,7 +213,7 @@ class PromptEngine:
                 if comp_key in ("task", "file"):
                     continue
                 rendered = (
-                    Template(comp_val).render(**render_ctx)
+                    Template(comp_val).render(render_ctx)
                     if isinstance(comp_val, str)
                     else _render_value(comp_val)
                 )
@@ -226,7 +226,7 @@ class PromptEngine:
         """Render a system key value to XML string."""
         tag = "persona" if key == "personas" else key
         rendered = (
-            Template(value).render(**render_ctx)
+            Template(value).render(render_ctx)
             if isinstance(value, str)
             else _render_value(value)
         )
@@ -278,7 +278,7 @@ class PromptEngine:
         main_config = load_data(prompt_path)
         render_ctx = self._prepare_render_context(input_data)
         if isinstance(main_config, str):
-            return "", Template(main_config).render(**render_ctx), None
+            return "", Template(main_config).render(render_ctx), None
         if not isinstance(main_config, dict):
             error = PromptDataTypeError("Prompt file must yield a dict or string")
             raise error
@@ -309,7 +309,7 @@ class PromptEngine:
             or main_config.get("prompt")
             or ""
         )
-        user_xml = Template(user_template).render(**render_ctx)
+        user_xml = Template(user_template).render(render_ctx)
 
         response_format: dict | None = None
         if merged_output_schema:
