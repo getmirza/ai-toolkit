@@ -1,5 +1,19 @@
 # OpenAI-compatible media APIs
 
+Public base URL: `https://getmirza.ir/v1` (Traefik rewrites `/v1/...` to
+`/api/ai/v1/openai/v1/...`; the long form keeps working). Authenticate with
+`x-api-key: <key>` or `Authorization: Bearer <key>`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://getmirza.ir/v1", api_key=MIRZA_API_KEY)
+```
+
+WebSockets use the same prefix: `wss://getmirza.ir/v1/ws` and
+`wss://getmirza.ir/v1/realtime?model=<model-id>`. Paths below are relative to
+the service root.
+
 `GET /openai/v1/models` returns chat models and media models from configured
 providers. Media IDs use `provider/upstream-model-id`; capability metadata is
 one of `transcription`, `speech`, `image`, or `image_edit`. Model catalogs
