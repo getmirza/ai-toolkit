@@ -75,7 +75,8 @@ async def cleanup_dictation(
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
     input_variables: dict[str, object] = {
         "content": text,
-        "terms": terms,
+        # PromptEngine stringifies lists as JSON, so pass a ready bullet list.
+        "terms": "\n".join(f"- {term}" for term in terms),
         "language": "Persian",
     }
     idempotency_key = hashlib.sha256(

@@ -33,9 +33,7 @@ system: |
   {% if terms %}
 
   Personal vocabulary (spell these exactly when the speaker means them):
-  {% for term in terms %}
-  - {{ term }}
-  {% endfor %}
+  {{ terms }}
   {% endif %}
 prompt: |
   Dictation → keyboard text.

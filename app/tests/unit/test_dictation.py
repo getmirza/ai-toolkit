@@ -86,7 +86,7 @@ class TestCleanupPrompt:
         engine = PromptEngine(base_dir=PROMPTS_DIR)
         system, user, _ = engine.generate(
             PROMPTS_DIR / "cleanup.yaml",
-            {"content": "RAW_SENTINEL", "terms": ["میرزا", "Soniox"]},
+            {"content": "RAW_SENTINEL", "terms": "- میرزا\n- Soniox"},
         )
         assert "RAW_SENTINEL" in user
         assert "- میرزا" in system
@@ -177,7 +177,7 @@ class TestCleanupService:
         payload = create_item.await_args.args[0]
         assert payload["prompt_name"] == "cleanup"
         assert payload["input_variables"]["content"] == "خب سلام"
-        assert payload["input_variables"]["terms"] == ["میرزا"]
+        assert payload["input_variables"]["terms"] == "- میرزا"
         assert payload["workspace_id"] == "ws"
         assert payload["meta_data"] == {
             "source": "dictation",
