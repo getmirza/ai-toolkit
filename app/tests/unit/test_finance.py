@@ -608,6 +608,21 @@ class TestEstimateOcrCost:
 
         assert result == pytest.approx(12.0)
 
+    def test_markup_1_0_charges_exactly_page_count(self) -> None:
+        """With markup 1.0 the charged amount must equal page_count exactly."""
+        from utils.billing.finance import estimate_ocr_cost
+
+        with patch(
+            "utils.billing.finance.pricing_config",
+            return_value={
+                "ocr": {"markup": 1.0, "default_per_page": 1.0, "engines": {}}
+            },
+        ):
+            assert estimate_ocr_cost(pages=1, engine="document_intelligence") == (
+                pytest.approx(1.0)
+            )
+            assert estimate_ocr_cost(pages=72, engine="llm") == pytest.approx(72.0)
+
 
 @pytest.mark.unit
 class TestEstimateTranscribeCost:

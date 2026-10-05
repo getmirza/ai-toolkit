@@ -1,0 +1,28 @@
+[
+  {
+    "engine": "document_intelligence",
+    "model": "qwen/qwen3-vl-235b-a22b-instruct",
+    "pages": 18,
+    "scored_pages": 15,
+    "failed_pages": 0,
+    "cer_raw": 0.14039517409518176,
+    "cer_norm": 0.1269928489568082,
+    "wer_raw": 0.27933085267107116,
+    "wer_norm": 0.26630446659677603,
+    "cer_content": 0.11143059427823068,
+    "wer_content": 0.23253405907478586,
+    "cer_fa_norm": 0.09985026963201132,
+    "cer_latin_norm": 0.05539368516524006,
+    "cer_digit_norm": 0.22332926332926334,
+    "heading_score": 0.8296296296296296,
+    "heading_text_f1": 0.7305555555555555,
+    "table_score": 0.9166666666666666,
+    "list_score": 0.5555555555555556,
+    "time_s_per_page": 10.261888141222219,
+    "calls_per_page": 7.222222222222222,
+    "prompt_tokens_per_page": 3238.222222222222,
+    "completion_tokens_per_page": 302.22222222222223,
+    "cost_usd_per_page_response": 0.0011886161111111112,
+    "cost_usd_per_page_estimated": 0.0011886161111111112
+  }
+]

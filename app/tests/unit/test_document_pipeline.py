@@ -152,7 +152,7 @@ class TestVisionOcr:
     """Test the configured vision model request."""
 
     async def test_uses_configured_ocr_vlm_model(self) -> None:
-        """OCR block extraction uses the dedicated current Gemini model."""
+        """OCR block extraction uses the dedicated current Qwen3-VL model."""
         image = Image.new("RGB", (16, 16), "white")
         image_bytes = BytesIO()
         image.save(image_bytes, format="PNG")
@@ -166,4 +166,7 @@ class TestVisionOcr:
             result = await ocr_to_text(image_bytes, block_type="paragraph")
 
         assert result == "متن"
-        assert complete.await_args.args[0]["model"] == "google/gemini-3.1-flash-lite"
+        assert (
+            complete.await_args.args[0]["model"]
+            == "qwen/qwen3-vl-235b-a22b-instruct"
+        )

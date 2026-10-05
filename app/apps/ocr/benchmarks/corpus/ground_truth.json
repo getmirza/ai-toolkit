@@ -1,0 +1,89 @@
+{
+  "en-digital-report": {
+    "kind": "digital_text",
+    "language": "en",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "Quarterly Operations Report\n\nThis report summarizes the operational performance of the fulfillment network for the second quarter. Overall volume grew by 14 percent while the average handling time dropped from 3.4 to 2.9 hours across regional hubs.\n\nKey Metrics\n\n| Metric | Q1 | Q2 | Change |\n|---|---|---|---|\n| Orders shipped | 48,210 | 55,004 | +14.1% |\n| On-time delivery | 92.3% | 94.8% | +2.5 pts |\n| Return rate | 3.1% | 2.6% | -0.5 pts |\n| Cost per order | $4.12 | $3.87 | -6.1% |\n\nRegional Highlights\n\n- The northern hub exceeded its capacity plan by 8 percent.\n- Two new cross-dock facilities came online in April.\n- Carrier on-time performance improved for the third quarter in a row.\n\nCustomer satisfaction surveys returned a net promoter score of 61, up from 57 in the previous quarter. Support tickets per thousand orders fell from 12.4 to 10.9.\n\nPage 1 of 2 - Confidential",
+        "markdown": "# Quarterly Operations Report\n\nThis report summarizes the operational performance of the fulfillment network for the second quarter. Overall volume grew by 14 percent while the average handling time dropped from 3.4 to 2.9 hours across regional hubs.\n\n## Key Metrics\n\n| Metric | Q1 | Q2 | Change |\n|---|---|---|---|\n| Orders shipped | 48,210 | 55,004 | +14.1% |\n| On-time delivery | 92.3% | 94.8% | +2.5 pts |\n| Return rate | 3.1% | 2.6% | -0.5 pts |\n| Cost per order | $4.12 | $3.87 | -6.1% |\n\n## Regional Highlights\n\n- The northern hub exceeded its capacity plan by 8 percent.\n- Two new cross-dock facilities came online in April.\n- Carrier on-time performance improved for the third quarter in a row.\n\nCustomer satisfaction surveys returned a net promoter score of 61, up from 57 in the previous quarter. Support tickets per thousand orders fell from 12.4 to 10.9.\n\nPage 1 of 2 - Confidential"
+      },
+      {
+        "page_number": 2,
+        "text": "Risk Register and Mitigations\n\nThe register below tracks the top operational risks for the next quarter. Each risk is reviewed weekly by the operations council and assigned a named owner.\n\n| Risk | Likelihood | Impact | Owner |\n|---|---|---|---|\n| Carrier capacity shortfall | Medium | High | A. Reyes |\n| Warehouse staffing gap | High | Medium | M. Chen |\n| Peak-season demand spike | Medium | Medium | L. Ortiz |\n\nMitigation Plan\n\n1. Secure standby carrier contracts before the peak window.\n2. Cross-train 40 warehouse associates across two shifts.\n3. Pre-stage packaging supplies at the two new cross-docks.\n\nBudget variance for mitigation activities is projected at 2.3 percent of quarterly operating expense, within the approved contingency envelope.\n\nPage 2 of 2 - Confidential",
+        "markdown": "# Risk Register and Mitigations\n\nThe register below tracks the top operational risks for the next quarter. Each risk is reviewed weekly by the operations council and assigned a named owner.\n\n| Risk | Likelihood | Impact | Owner |\n|---|---|---|---|\n| Carrier capacity shortfall | Medium | High | A. Reyes |\n| Warehouse staffing gap | High | Medium | M. Chen |\n| Peak-season demand spike | Medium | Medium | L. Ortiz |\n\n## Mitigation Plan\n\n1. Secure standby carrier contracts before the peak window.\n2. Cross-train 40 warehouse associates across two shifts.\n3. Pre-stage packaging supplies at the two new cross-docks.\n\nBudget variance for mitigation activities is projected at 2.3 percent of quarterly operating expense, within the approved contingency envelope.\n\nPage 2 of 2 - Confidential"
+      }
+    ]
+  },
+  "fa-digital-medical": {
+    "kind": "digital_text",
+    "language": "fa",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "گزارش ویزیت اولیه\n\nبیمار خانمی ۴۲ ساله است که با شکایت خستگی مزمن و سردرد مقطعی مراجعه کرده است. علائم از حدود سه ماه پیش آغاز شده و به‌تدریج تشدید شده است. سابقه فشار خون در خانواده درجه یک گزارش شده است.\n\nمعاینه بالینی\n\nفشار خون ۱۲۵ بر ۸۰ میلی‌متر جیوه و نبض ۷۸ ضربه در دقیقه و منظم ثبت شد. شاخص توده بدنی ۲۶٫۴ محاسبه گردید. در معاینه قلب و ریه شواهدی از ناهنجاری مشاهده نشد. آزمایش HbA1c برابر ۵٫۹ درصد گزارش شده است.\n\nداروهای فعلی\n\n- لوزارتان ۲۵ میلی‌گرم، روزانه یک قرص\n- متفورمین ۵۰۰ میلی‌گرم، دو بار در روز\n- قرص مکمل ویتامین D، هفته‌ای یک بار\n\nصفحه ۱ از ۲ - پرونده شماره ۴۵۲۱",
+        "markdown": "# گزارش ویزیت اولیه\n\nبیمار خانمی ۴۲ ساله است که با شکایت خستگی مزمن و سردرد مقطعی مراجعه کرده است. علائم از حدود سه ماه پیش آغاز شده و به‌تدریج تشدید شده است. سابقه فشار خون در خانواده درجه یک گزارش شده است.\n\n## معاینه بالینی\n\nفشار خون ۱۲۵ بر ۸۰ میلی‌متر جیوه و نبض ۷۸ ضربه در دقیقه و منظم ثبت شد. شاخص توده بدنی ۲۶٫۴ محاسبه گردید. در معاینه قلب و ریه شواهدی از ناهنجاری مشاهده نشد. آزمایش HbA1c برابر ۵٫۹ درصد گزارش شده است.\n\n## داروهای فعلی\n\n- لوزارتان ۲۵ میلی‌گرم، روزانه یک قرص\n- متفورمین ۵۰۰ میلی‌گرم، دو بار در روز\n- قرص مکمل ویتامین D، هفته‌ای یک بار\n\nصفحه ۱ از ۲ - پرونده شماره ۴۵۲۱"
+      },
+      {
+        "page_number": 2,
+        "text": "نتایج آزمایش‌ها و برنامه درمان\n\n| آزمایش | نتیجه | دامنه مرجع |\n|---|---|---|\n| هموگلوبین | ۱۳٫۲ | ۱۲ تا ۱۵ |\n| قند خون ناشتا | ۱۰۸ | ۷۰ تا ۱۰۰ |\n| TSH | ۲٫۱ | ۰٫۴ تا ۴٫۰ |\n| کلسترول بد LDL | ۱۱۹ | کمتر از ۱۰۰ |\n\nبرنامه پیگیری\n\n1. کنترل مجدد فشار خون پس از دو هفته\n2. آزمایش قند خون دوماهه در آزمایشگاه طرف قرارداد\n3. ارجاع به برنامه تغذیه در صورت عدم پاسخ کافی\n\nبیمار توصیه شد روزانه حداقل سی دقیقه پیاده‌روی کند و مصرف نمک را به کمتر از پنج گرم در روز کاهش دهد. MRI مغز در صورت ادامه سردرد درخواست خواهد شد.\n\nصفحه ۲ از ۲ - پرونده شماره ۴۵۲۱",
+        "markdown": "# نتایج آزمایش‌ها و برنامه درمان\n\n| آزمایش | نتیجه | دامنه مرجع |\n|---|---|---|\n| هموگلوبین | ۱۳٫۲ | ۱۲ تا ۱۵ |\n| قند خون ناشتا | ۱۰۸ | ۷۰ تا ۱۰۰ |\n| TSH | ۲٫۱ | ۰٫۴ تا ۴٫۰ |\n| کلسترول بد LDL | ۱۱۹ | کمتر از ۱۰۰ |\n\n## برنامه پیگیری\n\n1. کنترل مجدد فشار خون پس از دو هفته\n2. آزمایش قند خون دوماهه در آزمایشگاه طرف قرارداد\n3. ارجاع به برنامه تغذیه در صورت عدم پاسخ کافی\n\nبیمار توصیه شد روزانه حداقل سی دقیقه پیاده‌روی کند و مصرف نمک را به کمتر از پنج گرم در روز کاهش دهد. MRI مغز در صورت ادامه سردرد درخواست خواهد شد.\n\nصفحه ۲ از ۲ - پرونده شماره ۴۵۲۱"
+      }
+    ]
+  },
+  "fa-scan-clinic": {
+    "kind": "scanned",
+    "language": "fa",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "نامه ارجاع به متخصص داخلی\n\nبدین‌وسیله خانم مریم رضایی ۵۶ ساله با سابقه دیابت نوع دو و کم‌کاری تیروئید جهت بررسی ادامه افت وزن بی‌دلیل به خدمت جنابعالی ارجاع می‌گردد. وزن بیمار در شش ماه گذشته ۸ کیلوگرم کاهش یافته است.\n\nدر آخرین آزمایش، قند خون ناشتا ۱۳۴ و هموگلوبین A1c برابر ۷٫۸ درصد گزارش شده است. TSH بیمار ۵٫۶ و تحت لووتیروکسین ۱۰۰ میکروگرم روزانه است. فشار خون امروز ۱۳۵ بر ۸۵ ثبت شد.\n\nخواهشمند است پس از معاینه، نظر مساعد در مورد ادامه روند درمان فعلی یا تنظیم دوز داروها اعلام گردد.\n\nدکتر سعید کاظمی - متخصص پزشکی داخلی",
+        "markdown": "# نامه ارجاع به متخصص داخلی\n\nبدین‌وسیله خانم مریم رضایی ۵۶ ساله با سابقه دیابت نوع دو و کم‌کاری تیروئید جهت بررسی ادامه افت وزن بی‌دلیل به خدمت جنابعالی ارجاع می‌گردد. وزن بیمار در شش ماه گذشته ۸ کیلوگرم کاهش یافته است.\n\nدر آخرین آزمایش، قند خون ناشتا ۱۳۴ و هموگلوبین A1c برابر ۷٫۸ درصد گزارش شده است. TSH بیمار ۵٫۶ و تحت لووتیروکسین ۱۰۰ میکروگرم روزانه است. فشار خون امروز ۱۳۵ بر ۸۵ ثبت شد.\n\nخواهشمند است پس از معاینه، نظر مساعد در مورد ادامه روند درمان فعلی یا تنظیم دوز داروها اعلام گردد.\n\nدکتر سعید کاظمی - متخصص پزشکی داخلی"
+      }
+    ]
+  },
+  "fa-table-invoice": {
+    "kind": "tables",
+    "language": "fa",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "صورت‌حساب خدمات آبان ۱۴۰۴\n\nمشخصات مشترک: شرکت مهندسی آرکان، شناسه ملی ۱۴۰۰۳۵۵۲۱۸۷، نشانی: تهران، خیابان ولیعصر، پلاک ۲۱۴۰\n\n| شرح خدمات | تعداد | بهای واحد (تومان) | مبلغ (تومان) |\n|---|---|---|---|\n| طراحی صفحات داشبورد | ۳ | ۱۸٬۰۰۰٬۰۰۰ | ۵۴٬۰۰۰٬۰۰۰ |\n| پشتیبانی ماهانه سرور | ۱ | ۹٬۵۰۰٬۰۰۰ | ۹٬۵۰۰٬۰۰۰ |\n| سئو و بهینه‌سازی | ۲ | ۷٬۲۰۰٬۰۰۰ | ۱۴٬۴۰۰٬۰۰۰ |\n\n| جمع کل | ۷۷٬۹۰۰٬۰۰۰ |\n|---|---|\n| مالیات بر ارزش افزوده (۱۰٪) | ۷٬۷۹۰٬۰۰۰ |\n| مبلغ قابل پرداخت | ۸۵٬۶۹۰٬۰۰۰ |\n\nمهلت پرداخت تا ۳۰ آبان ۱۴۰۴ است. شماره پیگیری این صورت‌حساب ۹۹-۱۲۳۴۵ می‌باشد.\n\nامضای واحد مالی: M. Ahmadi",
+        "markdown": "# صورت‌حساب خدمات آبان ۱۴۰۴\n\nمشخصات مشترک: شرکت مهندسی آرکان، شناسه ملی ۱۴۰۰۳۵۵۲۱۸۷، نشانی: تهران، خیابان ولیعصر، پلاک ۲۱۴۰\n\n| شرح خدمات | تعداد | بهای واحد (تومان) | مبلغ (تومان) |\n|---|---|---|---|\n| طراحی صفحات داشبورد | ۳ | ۱۸٬۰۰۰٬۰۰۰ | ۵۴٬۰۰۰٬۰۰۰ |\n| پشتیبانی ماهانه سرور | ۱ | ۹٬۵۰۰٬۰۰۰ | ۹٬۵۰۰٬۰۰۰ |\n| سئو و بهینه‌سازی | ۲ | ۷٬۲۰۰٬۰۰۰ | ۱۴٬۴۰۰٬۰۰۰ |\n\n| جمع کل | ۷۷٬۹۰۰٬۰۰۰ |\n|---|---|\n| مالیات بر ارزش افزوده (۱۰٪) | ۷٬۷۹۰٬۰۰۰ |\n| مبلغ قابل پرداخت | ۸۵٬۶۹۰٬۰۰۰ |\n\nمهلت پرداخت تا ۳۰ آبان ۱۴۰۴ است. شماره پیگیری این صورت‌حساب ۹۹-۱۲۳۴۵ می‌باشد.\n\nامضای واحد مالی: M. Ahmadi"
+      }
+    ]
+  },
+  "fa-multicol-news": {
+    "kind": "multi_column",
+    "language": "fa",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "خبرنامه فناوری - شماره ۴۲\n\nپردازنده‌های موبایلی جدید\n\nشرکت‌های بزرگ تراشه، نسل جدید پردازنده‌های موبایل را با فرآیند ۲ نانومتری معرفی کردند. مصرف انرژی تا ۲۵ درصد کاهش یافته و پردازش هوش مصنوعی روی دستگاه تا دو برابر سریع‌تر شده است.\n\nبازار خودروهای برقی\n\nفروش جهانی خودروهای برقی در نیمه نخست امسال به ۹٫۲ میلیون دستگاه رسید. سهم چین از این بازار ۵۸ درصد است و اروپا با تأخیر در یارانه‌ها رشد کندتری را تجربه می‌کند.\n\nاستارتاپ‌های ایرانی\n\nسه استارتاپ ایرانی در حوزه سلامت دیجیتال موفق به جذب سرمایه شدند. بزرگ‌ترین دور، ۱۲ میلیون دلار برای پلتفرم نوبت‌دهی هوشمند بود که در ۱۹ شهر فعال است.\n\nتقویم رویدادها\n\n- همایش ملی هوش مصنوعی، ۱۲ آذر، تهران\n- نمایشگاه الکامپ، ۲۰ آبان، دائمی علوم\n- کارگاه امنیت وب، ۵ آذر، آنلاین",
+        "markdown": "# خبرنامه فناوری - شماره ۴۲\n\n## پردازنده‌های موبایلی جدید\n\nشرکت‌های بزرگ تراشه، نسل جدید پردازنده‌های موبایل را با فرآیند ۲ نانومتری معرفی کردند. مصرف انرژی تا ۲۵ درصد کاهش یافته و پردازش هوش مصنوعی روی دستگاه تا دو برابر سریع‌تر شده است.\n\n## بازار خودروهای برقی\n\nفروش جهانی خودروهای برقی در نیمه نخست امسال به ۹٫۲ میلیون دستگاه رسید. سهم چین از این بازار ۵۸ درصد است و اروپا با تأخیر در یارانه‌ها رشد کندتری را تجربه می‌کند.\n\n## استارتاپ‌های ایرانی\n\nسه استارتاپ ایرانی در حوزه سلامت دیجیتال موفق به جذب سرمایه شدند. بزرگ‌ترین دور، ۱۲ میلیون دلار برای پلتفرم نوبت‌دهی هوشمند بود که در ۱۹ شهر فعال است.\n\n## تقویم رویدادها\n\n- همایش ملی هوش مصنوعی، ۱۲ آذر، تهران\n- نمایشگاه الکامپ، ۲۰ آبان، دائمی علوم\n- کارگاه امنیت وب، ۵ آذر، آنلاین"
+      }
+    ]
+  },
+  "en-multicol-paper": {
+    "kind": "multi_column",
+    "language": "en",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "Efficient Retrieval for Low-Resource Languages\n\nAbstract. We study dense retrieval for low-resource languages under a strict token budget. We introduce a distilled encoder that matches 96 percent of teacher quality on Persian and Amharic benchmarks while running 3.1x faster on CPU.\n\nIntroduction\n\nDense retrievers dominate high-resource benchmarks, yet their cost limits adoption for low-resource collections. Our approach distills a multilingual teacher into a compact student with vocabulary pruning and layer sharing.\n\nResults\n\n| Model | nDCG@10 | Latency (ms) |\n|---|---|---|\n| Teacher (1.2B) | 0.512 | 41 |\n| Student (Ours) | 0.491 | 13 |\n| BM25 baseline | 0.402 | 4 |\n\nAblations show vocabulary pruning contributes most of the speedup, while layer sharing preserves cross-lingual transfer.",
+        "markdown": "# Efficient Retrieval for Low-Resource Languages\n\nAbstract. We study dense retrieval for low-resource languages under a strict token budget. We introduce a distilled encoder that matches 96 percent of teacher quality on Persian and Amharic benchmarks while running 3.1x faster on CPU.\n\n## Introduction\n\nDense retrievers dominate high-resource benchmarks, yet their cost limits adoption for low-resource collections. Our approach distills a multilingual teacher into a compact student with vocabulary pruning and layer sharing.\n\n## Results\n\n| Model | nDCG@10 | Latency (ms) |\n|---|---|---|\n| Teacher (1.2B) | 0.512 | 41 |\n| Student (Ours) | 0.491 | 13 |\n| BM25 baseline | 0.402 | 4 |\n\nAblations show vocabulary pruning contributes most of the speedup, while layer sharing preserves cross-lingual transfer."
+      }
+    ]
+  },
+  "fa-complex-mixed": {
+    "kind": "complex_layout",
+    "language": "fa",
+    "pages": [
+      {
+        "page_number": 1,
+        "text": "دستورالعمل نگهداری تجهیزات اتاق سرور\n\nاین دستورالعمل برای اپراتورهای شیفت دوم و سوم تدوین شده است و جایگزین نسخه ۳٫۱ سال گذشته می‌شود. مدل‌های تحت پوشش: DL380 Gen10 و R750xs.\n\nبازدیدهای دوره‌ای\n\n| فعالیت | تواتر | مسئول |\n|---|---|---|\n| بررسی دمای ورودی | هر ۱۲ ساعت | اپراتور شیفت |\n| تعویض فیلتر | هر ۹۰ روز | تیم نگهداری |\n| تست UPS | هر ۳۰ روز | تیم برق |\n\nمراحل خاموش‌کاری اضطراری\n\n1. قطع تغذیه رک‌های A3 و A4 از پنل اصلی\n2. فعال‌سازی خروج اضطراری تهویه\n3. ثبت رویداد در دفتر ثبت و اطلاع به سرپرست\n\nدر صورت مشاهده دمای بالای ۲۸ درجه سلسیوس به مدت بیش از پنج دقیقه، فرآیند P0 را فعال کنید.\n\nسند داخلی - نسخه ۳٫۲ - محرمانه",
+        "markdown": "# دستورالعمل نگهداری تجهیزات اتاق سرور\n\nاین دستورالعمل برای اپراتورهای شیفت دوم و سوم تدوین شده است و جایگزین نسخه ۳٫۱ سال گذشته می‌شود. مدل‌های تحت پوشش: DL380 Gen10 و R750xs.\n\n## بازدیدهای دوره‌ای\n\n| فعالیت | تواتر | مسئول |\n|---|---|---|\n| بررسی دمای ورودی | هر ۱۲ ساعت | اپراتور شیفت |\n| تعویض فیلتر | هر ۹۰ روز | تیم نگهداری |\n| تست UPS | هر ۳۰ روز | تیم برق |\n\n## مراحل خاموش‌کاری اضطراری\n\n1. قطع تغذیه رک‌های A3 و A4 از پنل اصلی\n2. فعال‌سازی خروج اضطراری تهویه\n3. ثبت رویداد در دفتر ثبت و اطلاع به سرپرست\n\nدر صورت مشاهده دمای بالای ۲۸ درجه سلسیوس به مدت بیش از پنج دقیقه، فرآیند P0 را فعال کنید.\n\nسند داخلی - نسخه ۳٫۲ - محرمانه"
+      }
+    ]
+  }
+}
