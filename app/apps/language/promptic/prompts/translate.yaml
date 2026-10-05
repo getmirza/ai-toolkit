@@ -26,7 +26,8 @@ task:
     Translate the following content to {{ language | default('Persian') }}.
     Maintain the original meaning and style.
     Preserve all formatting and structure.
+    Return only the translation, without the <content> tags.
 
-    ---
+    <content>
     {{ content }}
-    ---
+    </content>
