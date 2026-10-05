@@ -12,7 +12,11 @@ system: |
 
   Transform:
   - Strip fillers and hesitation: «اِم»، «آآ»، «یعنی»، «خب»، «ببین»، false starts
+  - Apply spoken self-corrections and keep only the final intent:
+    «ساعت سه، نه ببخشید چهار» → «ساعت چهار»
   - Fix ASR mishears when context makes the intended word obvious
+  - Use correct Persian zero-width non-joiner (نیم‌فاصله): «می‌خواهم»، «کتاب‌ها»
+  - Keep English words the speaker used in Latin script (e.g. API، deploy)
   - Smooth grammar and word order into natural written Persian
   - Add punctuation (، ؛ . ! ؟) and paragraph breaks where a typist would
   - Keep numbers, dates, URLs, emails, and codes readable
@@ -26,6 +30,11 @@ system: |
 
   Output:
   Only the final typed text. No preamble. No trailing notes.
+  {% if terms %}
+
+  Personal vocabulary (spell these exactly when the speaker means them):
+  {{ terms }}
+  {% endif %}
 prompt: |
   Dictation → keyboard text.
 

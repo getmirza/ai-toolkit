@@ -535,6 +535,25 @@ async def _bridge_loops(
     return _merge_finished(finished, progress)
 
 
+async def _apply_vocabulary(soniox_config: dict[str, Any], user: UserData) -> None:
+    """Add the user's dictation vocabulary to Soniox ``context.terms``."""
+    from apps.dictation.services import get_vocabulary_terms, merge_context_terms
+
+    if not user.tenant_id:
+        return
+    try:
+        terms = await get_vocabulary_terms(
+            tenant_id=str(user.tenant_id), user_id=str(user.uid)
+        )
+    except Exception:
+        logger.exception("Failed to load dictation vocabulary user=%s", user.uid)
+        return
+    if terms:
+        soniox_config["context"] = merge_context_terms(
+            soniox_config.get("context"), terms
+        )
+
+
 async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
     client_config = await _read_client_config(websocket)
     if client_config is None:
@@ -545,6 +564,7 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
         api_key=Settings.soniox_api_key or "",
         client_reference_id=str(user.uid),
     )
+    await _apply_vocabulary(soniox_config, user)
     audio_format = str(soniox_config.get("audio_format") or "auto")
     model = soniox_config.get("model")
     model_str = str(model) if model is not None else None

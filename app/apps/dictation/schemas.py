@@ -1,0 +1,68 @@
+"""Schemas for Mirza Flow dictation: vocabulary, cleanup, and feedback."""
+
+from typing import Literal
+
+from fastapi_mongo_base.schemas import TenantUserEntitySchema
+from pydantic import BaseModel, Field, field_validator
+
+MAX_TERMS = 200
+MAX_TERM_CHARS = 64
+MAX_CLEANUP_CHARS = 8000
+
+
+def normalize_terms(terms: list[str]) -> list[str]:
+    """Strip, drop empties, de-duplicate (order kept), and enforce limits."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in terms:
+        term = " ".join(str(raw).split())
+        if not term or term in seen:
+            continue
+        if len(term) > MAX_TERM_CHARS:
+            msg = f"Each term must be at most {MAX_TERM_CHARS} characters"
+            raise ValueError(msg)
+        seen.add(term)
+        result.append(term)
+    if len(result) > MAX_TERMS:
+        msg = f"At most {MAX_TERMS} terms are allowed"
+        raise ValueError(msg)
+    return result
+
+
+class VocabularyUpdate(BaseModel):
+    """Replace the user's personal vocabulary."""
+
+    terms: list[str] = Field(default_factory=list)
+
+    @field_validator("terms")
+    @classmethod
+    def _normalize(cls, value: list[str]) -> list[str]:
+        return normalize_terms(value)
+
+
+class VocabularySchema(TenantUserEntitySchema):
+    """One vocabulary document per tenant/user."""
+
+    terms: list[str] = Field(default_factory=list)
+
+
+class CleanupRequest(BaseModel):
+    """Raw ASR text to turn into typed text."""
+
+    text: str = Field(..., min_length=1, max_length=MAX_CLEANUP_CHARS)
+    transcribe_task_uid: str | None = None
+
+
+class CleanupResponse(BaseModel):
+    """Cleaned dictation text and the PrompticTask that produced it."""
+
+    uid: str
+    text: str
+    raw_text: str
+
+
+class FeedbackRequest(BaseModel):
+    """User rating of one cleanup result."""
+
+    rating: Literal["good", "bad"]
+    note: str | None = Field(default=None, max_length=1000)
