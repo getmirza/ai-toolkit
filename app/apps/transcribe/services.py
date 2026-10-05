@@ -33,7 +33,8 @@ from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
 from .x_media import XMediaDownloadError, download_x_audio
-from .x_url import is_social_video_url
+from .x_post import XPost, XPostUnavailableError, fetch_x_post
+from .x_url import is_social_video_url, is_x_video_url
 
 CHUNK_STORAGE_ROOT = Path(Settings.storage_path) / "transcribe-chunks"
 _soniox_client: SonioxClient | None = None
@@ -121,6 +122,88 @@ async def _prepare_x_video(task: TranscribeTask) -> None:
     )
 
 
+async def _read_x_post(task: TranscribeTask) -> XPost | None:
+    """Read X post text up front; ``None`` when the URL is not an X status."""
+    if not (isinstance(task.file_url, str) and is_x_video_url(task.file_url)):
+        return None
+    try:
+        return await fetch_x_post(task.file_url)
+    except XPostUnavailableError as exc:
+        logging.warning("X post text unavailable for %s: %s", task.uid, exc)
+        return None
+
+
+async def _complete_with_x_post(task: TranscribeTask, post: XPost) -> TranscribeTask:
+    """
+    Finish an X task with the post's own text instead of audio.
+
+    Text-only posts and X Articles have no audio for Soniox; before this,
+    they ran Cobalt/yt-dlp, failed, and the user got a generic error.
+    Billed like a webpage read, not as a transcription minute.
+    """
+    amount = finance.estimate_fixed_cost("webpage", "per_request")
+    quota = await finance.check_quota(
+        task.user_id,
+        amount,
+        raise_exception=False,
+        workspace_id=task.workspace_id,
+    )
+    if quota < amount:
+        return await save_error(task, "insufficient_quota")
+    usage = None
+    try:
+        usage = await finance.meter_cost(
+            task.user_id,
+            amount,
+            meta_data={
+                "service": "webpage",
+                "provider": "fxtwitter",
+                "task_uid": task.uid,
+            },
+            workspace_id=task.workspace_id,
+        )
+    except Exception as exc:
+        finance.log_metering_failure(task.uid, exc, kind="x_post")
+    task.result = post.markdown
+    task.task_status = TaskStatusEnum.completed
+    task.usage_amount = float(usage.amount) if usage else amount
+    task.usage_id = usage.uid if usage else None
+    task.provider_meta = {
+        "provider": "fxtwitter",
+        "source": "x_post",
+        "title": post.title,
+    }
+    await task.update_and_emit(task_report="Task processed successfully")
+    await conditions.get_conditions().release_condition(task.uid)
+    return task
+
+
+async def _prepare_social_video_or_finish(
+    task: TranscribeTask, x_post: XPost | None
+) -> TranscribeTask | None:
+    """Fetch social audio; return a finished task when audio is unavailable."""
+    try:
+        await _prepare_x_video(task)
+    except XMediaDownloadError as exc:
+        if exc.plan is not None:
+            task.provider_meta = {
+                "recovery": {
+                    "status": "exhausted",
+                    "plan": {
+                        "providers": list(exc.plan.providers),
+                        "reason": exc.plan.reason,
+                    },
+                }
+            }
+        if x_post is not None:
+            logging.warning(
+                "X audio unavailable for %s (%s); using post text", task.uid, exc
+            )
+            return await _complete_with_x_post(task, x_post)
+        return await save_error(task, f"x_video_unavailable:{exc}")
+    return None
+
+
 async def process_transcribe(
     task: TranscribeTask,
     *,
@@ -143,6 +226,12 @@ async def process_transcribe(
             task,
             f"Unsupported transcribe provider: {provider}",
         )
+    # X posts: read the text first. Posts without video (plain text, threads,
+    # X Articles) are answered from text; video posts still go to Cobalt,
+    # and fall back to the text if the audio cannot be fetched.
+    x_post = await _read_x_post(task) if is_social_video else None
+    if x_post is not None and not x_post.has_video:
+        return await _complete_with_x_post(task, x_post)
     estimated_minutes = task.audio_duration / 60
     if is_social_video and estimated_minutes <= 0:
         estimated_minutes = 1
@@ -159,20 +248,9 @@ async def process_transcribe(
     if quota < estimated_cost:
         return await save_error(task, "insufficient_quota")
     if is_social_video:
-        try:
-            await _prepare_x_video(task)
-        except XMediaDownloadError as exc:
-            if exc.plan is not None:
-                task.provider_meta = {
-                    "recovery": {
-                        "status": "exhausted",
-                        "plan": {
-                            "providers": list(exc.plan.providers),
-                            "reason": exc.plan.reason,
-                        },
-                    }
-                }
-            return await save_error(task, f"x_video_unavailable:{exc}")
+        finished = await _prepare_social_video_or_finish(task, x_post)
+        if finished is not None:
+            return finished
 
     if Settings.transcribe_enable_chunking:
         logging.info("Chunked transcription enabled for task %s", task.uid)
