@@ -95,9 +95,7 @@ class TestCleanupPrompt:
 
     def test_renders_without_terms(self) -> None:
         engine = PromptEngine(base_dir=PROMPTS_DIR)
-        system, _, _ = engine.generate(
-            PROMPTS_DIR / "cleanup.yaml", {"content": "x"}
-        )
+        system, _, _ = engine.generate(PROMPTS_DIR / "cleanup.yaml", {"content": "x"})
         assert "Personal vocabulary" not in system
 
 
