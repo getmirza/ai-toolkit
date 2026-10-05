@@ -1,0 +1,24 @@
+"""Beanie models for Mirza Flow dictation."""
+
+from typing import ClassVar
+
+from fastapi_mongo_base.models import TenantUserEntity
+from pymongo import ASCENDING, IndexModel
+
+from .schemas import VocabularySchema
+
+
+class DictationVocabulary(VocabularySchema, TenantUserEntity):
+    """Personal terms injected into Soniox context and the cleanup prompt."""
+
+    class Settings:
+        """One document per tenant/user."""
+
+        name = "dictation_vocabulary"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [("tenant_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+            ),
+        ]
