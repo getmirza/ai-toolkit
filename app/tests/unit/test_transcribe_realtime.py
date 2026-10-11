@@ -382,7 +382,7 @@ class TestHandleRealtimeSession:
             patch(
                 "apps.transcribe.realtime.websockets.connect",
                 return_value=fake_soniox,
-            ),
+            ) as mock_ws_connect,
             patch(
                 "apps.transcribe.realtime.media.upload_file",
                 new_callable=AsyncMock,
@@ -403,6 +403,11 @@ class TestHandleRealtimeSession:
             ) as meter,
         ):
             await realtime.handle_realtime_session(websocket)
+
+        mock_ws_connect.assert_called_once()
+        assert mock_ws_connect.call_args.kwargs.get("additional_headers") == {
+            "Authorization": "Bearer sk-test"
+        }
 
         assert any(
             isinstance(item, str) and "sk-test" in item for item in fake_soniox.sent
