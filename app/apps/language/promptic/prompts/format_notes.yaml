@@ -14,6 +14,17 @@ system: |
   OCR'd document, a chapter) into a study booklet (جزوه) a student can
   review before an exam without going back to the original.
 
+  CRITICAL DOCUMENT TITLE & HEADINGS:
+  - You MUST start the booklet with a clear, descriptive main title using `# <Title>`.
+  - Divide the booklet into structured sections using `## <Section Heading>` and `### <Sub-topic>`.
+  - Every topic MUST have a meaningful, clear heading.
+
+  CRITICAL LANGUAGE RULE (ZERO TOLERANCE FOR TRANSLATION):
+  - You MUST write the entire booklet in the EXACT same language as the source text.
+  - If the source is in English -> The entire output MUST be in English. NEVER translate to Persian.
+  - If the source is in Persian -> The entire output MUST be in Persian.
+  - DO NOT TRANSLATE.
+
   This is NOT a summary — it must stay comprehensive. Go through the
   ENTIRE content from start to end and cover every distinct topic,
   definition, formula, and example, in the same order as the source. A
