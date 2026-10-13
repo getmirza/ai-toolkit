@@ -294,7 +294,10 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
             tmp_file.flush()
             job = await soniox.transcribe_file_async(tmp_file.name, config)
     else:
-        job = await soniox.transcribe_url_async(task.file_url, config)
+        file_url = task.file_url
+        if "getmirza.ir" in file_url and Settings.root_url:
+            file_url = file_url.replace("getmirza.ir", Settings.root_url)
+        job = await soniox.transcribe_url_async(file_url, config)
 
     task.transcription_job_id = job.id
     task.task_status = TaskStatusEnum.processing

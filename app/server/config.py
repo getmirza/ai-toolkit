@@ -17,6 +17,7 @@ class Settings(config.Settings):
     """Server config settings."""
 
     project_name: str = os.getenv("PROJECT_NAME", "pishrun ai")
+    root_url: str = os.getenv("ROOT_URL", "getmirza.ir")
     base_dir: Path = Path(__file__).resolve().parent.parent
     prompts_dir: ClassVar[Path] = (
         Path(__file__).resolve().parent.parent
