@@ -31,10 +31,10 @@ system: |
   - Keep formulas, numbers, dates, and names exactly as in the source
   - Optionally end a major section with a short "خلاصه" of a few
     bullets — only the key takeaways, not a re-listing of the section
-  - Always write in {{ language | default('auto-detect') }}
+  - Always write in {{ language | default('the exact same language as the source text (no translation)') }}
 prompt: |
   Turn the following content into a well-organized study booklet (جزوه)
-  in {{ language | default('auto-detect') }}.
+  in {{ language | default('the exact same language as the source text (do NOT translate)') }}.
   Cover the ENTIRE content from start to end — every section of the
   source must appear in the booklet. Do not skip or compress sections
   just to keep the output short. Prefer prose; use bullets sparingly.

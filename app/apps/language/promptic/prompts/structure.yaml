@@ -39,10 +39,10 @@ system: |
   - Preserve all original information — do not add or remove facts
   - Clean filler, false starts, and obvious ASR errors; fix grammar
     without changing meaning
-  - Always write in {{ language | default('auto-detect') }}
+  - Always write in {{ language | default('the exact same language as the source text (no translation)') }}
 prompt: |
   Turn the following lecture/spoken transcript into a well-titled,
-  readable Markdown document in {{ language | default('auto-detect') }}.
+  readable Markdown document in {{ language | default('the exact same language as the source text (do NOT translate)') }}.
   Use headings and continuous prose. Use bullets only where the source
   is listing distinct items — do not bulletize the whole text.
   Do not add any information that is not in the original text.

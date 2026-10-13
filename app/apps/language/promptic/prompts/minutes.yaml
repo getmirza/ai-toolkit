@@ -1,5 +1,5 @@
 name: minutes
-model: openai/gpt-5.6-terra
+model: openai/gpt-5.6-luna
 temperature: 0.3
 max_tokens: 8000
 system: |
@@ -30,6 +30,7 @@ system: |
   | [تسک] | [فرد] | [تاریخ] |
 
   Rules:
+  - Keep the output in the EXACT same language as the source text (do not translate)
   - Extract ALL decisions, action items, and key discussion points
   - Assign tasks to specific people when mentioned
   - Preserve important details and numbers
