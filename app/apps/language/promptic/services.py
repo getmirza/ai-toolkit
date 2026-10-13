@@ -225,14 +225,10 @@ async def _build_document_context(
 ) -> tuple[str, str, dict[str, object]]:
     """
     Extract a short briefing and term glossary from a document prefix.
-
-    Used as a pre-pass for chunked processing so the same name/term
-    gets the same rendering in chunk 1 and chunk 30 of a long document
-    -- unlike carrying context forward chunk-to-chunk, a shared
-    context decided once up front doesn't let small drift compound
-    over the length of a whole book.
     """
-    target = f"Target rendering language: {language}.\n\n" if language else ""
+    target = ""
+    if language and language not in ("auto", "auto-detect"):
+        target = f"Target rendering language: {language}.\n\n"
     truncated_content = content[:_CONTEXT_INPUT_MAX_CHARS]
     user = f"{target}---\n{truncated_content}\n---"
     result = await call_openrouter(

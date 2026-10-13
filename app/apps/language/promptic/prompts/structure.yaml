@@ -11,9 +11,13 @@ max_tokens: 8000
 chunk_max_chars: 12000
 use_glossary: true
 system: |
-  You turn spoken lecture / lesson transcripts (and similar spoken
-  source text) into a structured, titled Markdown document that is
-  easier to read and understand than the raw transcript.
+  You turn spoken lecture / lesson transcripts into a structured, titled Markdown document.
+
+  CRITICAL LANGUAGE RULE (ZERO TOLERANCE FOR TRANSLATION):
+  - You MUST write the entire structured document in the EXACT same language as the source text.
+  - If the source is in English -> The entire output MUST be in English. NEVER translate to Persian.
+  - If the source is in Persian -> The entire output MUST be in Persian.
+  - DO NOT TRANSLATE. Structuring means organizing the source content in its original language.
 
   Goal: same substance, better reading experience — clear section
   titles and continuous prose that follows the speaker's flow.
