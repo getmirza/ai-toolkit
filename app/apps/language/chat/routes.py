@@ -12,6 +12,7 @@ from usso.integrations.fastapi import USSOAuthentication
 
 from apps.language.shared.exceptions import ThreadNotFoundError
 from server.config import Settings
+from utils.auth import is_free_fallback_denied
 from utils.task_routes import bind_instance
 
 from .models import ChatMessage, ChatSession, ChatThread
@@ -368,6 +369,7 @@ class ChatSessionRouter(usso_routes.AbstractTenantUSSORouter):
         assistant = await complete_assistant_message(
             thread=thread,
             user_id=owner_id,
+            allow_free_fallback=not is_free_fallback_denied(user=user),
         )
         if after_reply is not None:
             await after_reply()
@@ -466,6 +468,7 @@ class ChatSessionRouter(usso_routes.AbstractTenantUSSORouter):
         assistant = await complete_assistant_message(
             thread=thread,
             user_id=owner_id,
+            allow_free_fallback=not is_free_fallback_denied(user=user),
         )
         session = await maybe_apply_session_title_if_ready(
             session=session,
@@ -582,6 +585,7 @@ class ChatSessionRouter(usso_routes.AbstractTenantUSSORouter):
         assistant = await complete_assistant_message(
             thread=thread,
             user_id=owner_id,
+            allow_free_fallback=not is_free_fallback_denied(user=user),
         )
         thread = await maybe_apply_suggested_thread_title(
             thread=thread,

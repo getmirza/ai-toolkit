@@ -13,6 +13,7 @@ from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import Field
 
 from utils.downloaders import download_bytes
+from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -178,7 +179,9 @@ class OcrTaskBase64Schema(TaskCreateFieldsMixin):
         )
 
 
-class OcrTaskSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema):
+class OcrTaskSchema(
+    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+):
     """Complete OCR task schema including result and usage fields."""
 
     user_id: str

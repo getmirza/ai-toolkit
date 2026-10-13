@@ -43,9 +43,7 @@ def _inline(value: str, *, raw_formulas: bool) -> str:
     output: list[str] = []
     for index, part in enumerate(parts):
         output.append(
-            _formula(part, raw=raw_formulas)
-            if index % 2
-            else _typst_string(part)
+            _formula(part, raw=raw_formulas) if index % 2 else _typst_string(part)
         )
     return "".join(output)
 
@@ -100,7 +98,9 @@ def emit_markdown(  # ruff: ignore[complex-structure]
             caption, source = image.groups()
             path = paths.get(source.strip())
             if path:
-                lines.append(f'#align(center)[#image("{_typst_string(path.as_posix())}")]')
+                lines.append(
+                    f'#align(center)[#image("{_typst_string(path.as_posix())}")]'
+                )
             if caption:
                 lines.append(f"_({_typst_string(caption)})_")
             i += 1
@@ -148,7 +148,5 @@ def emit_markdown(  # ruff: ignore[complex-structure]
             i += 1
         text = " ".join(paragraph)
         body = _inline(text, raw_formulas=raw_formulas)
-        lines.append(
-            f"#text(dir: rtl)[{body}]" if _is_rtl_paragraph(text) else body
-        )
+        lines.append(f"#text(dir: rtl)[{body}]" if _is_rtl_paragraph(text) else body)
     return "\n\n".join(lines) + "\n"

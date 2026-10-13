@@ -51,9 +51,7 @@ def media_storage_uri(file_uid: str) -> str:
 
 def media_https_url(file_uid: str, filename: str | None = None) -> str:
     """Build a Media-service HTTPS URL (never raw S3/RFS)."""
-    base = (Settings.media_base_url or "https://getmirza.ir/api/media/v1/").rstrip(
-        "/"
-    )
+    base = (Settings.media_base_url or "https://getmirza.ir/api/media/v1/").rstrip("/")
     if filename:
         return f"{base}/f/{file_uid}/{filename}"
     return f"{base}/f/{file_uid}"

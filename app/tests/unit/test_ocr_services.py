@@ -581,8 +581,10 @@ class TestResumeStuckOcrTasks:
             for task in list(services_mod._background_tasks):
                 await task
 
+        # Grace-tier tasks are excluded: the free queue recovers them.
         mock_find.assert_called_once_with({
-            "task_status": TaskStatusEnum.processing.value
+            "task_status": TaskStatusEnum.processing.value,
+            "is_free_fallback": {"$ne": True},
         })
         assert mock_process.await_args_list == [
             ((stuck_a,),),

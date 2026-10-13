@@ -14,9 +14,11 @@ _INSTAGRAM_PATH = re.compile(r"^/(?:reel|reels|p|tv|stories)/[^/]+(?:/|$)")
 def is_x_video_url(value: str) -> bool:
     """Return whether a URL points to a public X status."""
     parsed = urlparse(value.strip())
-    return parsed.scheme in {"http", "https"} and (
-        parsed.hostname or ""
-    ).lower() in _X_HOSTS and bool(_STATUS_PATH.match(parsed.path))
+    return (
+        parsed.scheme in {"http", "https"}
+        and (parsed.hostname or "").lower() in _X_HOSTS
+        and bool(_STATUS_PATH.match(parsed.path))
+    )
 
 
 def is_social_video_url(value: str) -> bool:

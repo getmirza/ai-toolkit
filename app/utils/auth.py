@@ -77,6 +77,29 @@ def is_service_request(request: object) -> bool:
     return bool(request.headers.get("x-api-key"))
 
 
+def is_free_fallback_denied(
+    *, request: object | None = None, user: object | None = None
+) -> bool:
+    """
+    Return True when the caller must get a 402 instead of the free tier.
+
+    Source: CEO policy 2026-10-08. The free fallback is for human end-users
+    (web sessions) and official bots. A generic API-key / service caller with
+    depleted quota is rejected. Official bots (e.g. mirza-bot) hold admin on
+    the AI service and act for end users, so they keep the fallback.
+    """
+    headers = getattr(request, "headers", None) or {}
+    service = bool(headers.get("x-api-key")) or (
+        user is not None and _is_service_principal(user)
+    )
+    return service and not (user is not None and can_act_on_behalf(user))
+
+
+def _is_service_principal(user: object) -> bool:
+    claims = getattr(user, "claims", None) or {}
+    return claims.get("sub_type") in ("agent", "api_key")
+
+
 def can_act_on_behalf(user: object) -> bool:
     """Return True when the principal holds admin on the AI service."""
     scopes = getattr(user, "scopes", None) or []

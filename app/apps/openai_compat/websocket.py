@@ -1008,9 +1008,11 @@ async def _proxy_soniox_realtime_speech(
         "text": "",
     }
     session_id = f"sess_{uuid4().hex}"
+    headers = {"Authorization": f"Bearer {Settings.soniox_api_key}"}
     try:
         async with websockets.connect(
             "wss://tts-rt.soniox.com/tts-websocket",
+            additional_headers=headers,
             open_timeout=15,
             close_timeout=5,
             max_size=10 * 1024 * 1024,
@@ -1115,8 +1117,10 @@ async def _run_soniox_realtime_transcription(
 ) -> None:
     from server.config import Settings
 
+    headers = {"Authorization": f"Bearer {api_key}"}
     async with websockets.connect(
         url,
+        additional_headers=headers,
         open_timeout=15,
         close_timeout=5,
         max_size=10 * 1024 * 1024,

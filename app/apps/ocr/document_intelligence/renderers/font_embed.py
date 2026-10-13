@@ -121,9 +121,7 @@ def _ensure_fntdata_content_type(content_types: Element) -> None:
     default_el.set("ContentType", _OBFUSCATED_FONT_CONTENT_TYPE)
 
 
-def _find_or_create_font_element(
-    font_table: Element, font_name: str
-) -> Element:
+def _find_or_create_font_element(font_table: Element, font_name: str) -> Element:
     for candidate in font_table.findall(_q(_W_NS, "font")):
         if candidate.get(_q(_W_NS, "name")) == font_name:
             return candidate

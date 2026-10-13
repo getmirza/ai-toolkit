@@ -22,7 +22,7 @@ from soniox.types import (
 )
 
 from server.config import Settings
-from utils import conditions, texttools
+from utils import conditions, free_fallback, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
@@ -204,6 +204,16 @@ async def _prepare_social_video_or_finish(
     return None
 
 
+async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
+    """Queue an unfunded task on the free tier, else keep the quota error."""
+    routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    if routed is free_fallback.RouteResult.queued:
+        # Wake blocking callers so they get the queued status and notice.
+        await conditions.get_conditions().release_condition(task.uid)
+        return task
+    return await save_error(task, "insufficient_quota")
+
+
 async def process_transcribe(
     task: TranscribeTask,
     *,
@@ -246,7 +256,7 @@ async def process_transcribe(
         workspace_id=task.workspace_id,
     )
     if quota < estimated_cost:
-        return await save_error(task, "insufficient_quota")
+        return await _route_unfunded(task)
     if is_social_video:
         finished = await _prepare_social_video_or_finish(task, x_post)
         if finished is not None:

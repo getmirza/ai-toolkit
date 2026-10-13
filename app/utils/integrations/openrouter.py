@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+import logging
 from asyncio import Queue, create_task
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 
 import httpx
 
 from server.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class OpenRouterError(Exception):
@@ -46,26 +49,112 @@ def _raise_openrouter_http_error(exc: httpx.HTTPStatusError) -> None:
     raise request_error from exc
 
 
-def chat_completions_url() -> str:
+def chat_completions_url(*, model: str | None = None) -> str:
     """Full URL for POST /chat/completions."""
+    # Fast path for OpenRouter-native models
+    if model and (
+        model.startswith("google/")
+        or model.startswith("meta-")
+        or model.startswith("deepseek/")
+    ):
+        return f"{Settings.openrouter_base_url}/chat/completions"
     return f"{Settings.openai_base_url}/chat/completions"
 
 
-def resolve_api_key(explicit: str | None = None) -> str:
+def resolve_api_key(explicit: str | None = None, *, model: str | None = None) -> str:
     """Return API key from argument or settings, or raise if missing."""
-    key = explicit or Settings.openai_api_key
+    if explicit:
+        return explicit
+    if model and (
+        model.startswith("google/")
+        or model.startswith("meta-")
+        or model.startswith("deepseek/")
+    ):
+        if Settings.openrouter_api_key:
+            return Settings.openrouter_api_key
+    key = Settings.openai_api_key
     if not key:
         error = OpenRouterConfigurationError("OpenAI API key not configured")
         raise error
     return key
 
 
-def build_headers(*, api_key: str | None = None) -> dict[str, str]:
+def build_headers(*, api_key: str | None = None, model: str | None = None) -> dict[str, str]:
     """Build authorization and JSON headers for OpenRouter."""
     return {
-        "Authorization": f"Bearer {resolve_api_key(api_key)}",
+        "Authorization": f"Bearer {resolve_api_key(api_key, model=model)}",
         "Content-Type": "application/json",
+        "HTTP-Referer": "https://getmirza.ir",
+        "X-Title": "Mirza",
     }
+
+
+def platform_fallback_bodies(body: dict, *, api_key: str | None) -> list[dict]:
+    """
+    Return ``body`` re-targeted at fallbacks to try in order.
+
+    Order of defense:
+    1. First try Omniroute tier (openai/gpt-5.6-luna) if the failed request was OpenRouter direct.
+    2. Only if Omniroute fails or is not available, try free-tier models (Gemma / free models).
+    """
+    if not Settings.platform_credits_fallback_enabled or api_key is not None:
+        return []
+
+    omni_fallback = Settings.default_model or "openai/gpt-5.6-luna"
+    candidates = [omni_fallback, Settings.free_chat_model, *Settings.platform_credits_fallback_models]
+    seen = {body.get("model")}
+    bodies = []
+    for model in candidates:
+        if model and model not in seen:
+            seen.add(model)
+            bodies.append({**body, "model": model})
+    return bodies
+
+
+def fallback_target_for_model(model: str | None = None) -> tuple[str, dict[str, str]]:
+    """Return URL and headers appropriate for the specific fallback model."""
+    url = chat_completions_url(model=model)
+    headers = build_headers(model=model)
+    return url, headers
+
+
+def platform_fallback_target() -> tuple[str, dict[str, str]]:
+    """URL and headers for fallback models."""
+    return chat_completions_url(), build_headers()
+
+
+def report_platform_credits_exhausted(body: dict, fallbacks: list[dict]) -> None:
+    """
+    Alert the admin that platform credits are empty; the user is still served.
+
+    Logged at CRITICAL without ``exc_info``: the Sentry 402 filter
+    (utils/sentry_filters.py) drops events that carry an HTTP 402
+    exception, and this alert must reach Sentry.
+    """
+    logger.critical(
+        "platform_credits.exhausted requested_model=%s fallback_models=%s "
+        "action=serve_with_free_model",
+        body.get("model"),
+        ",".join(fallback["model"] for fallback in fallbacks),
+    )
+
+
+def _report_fallback_model_failed(fallback: dict, error: Exception) -> None:
+    """Log one free model that could not serve; the next one is tried."""
+    logger.warning(
+        "platform_credits.fallback_model_failed model=%s error=%s",
+        fallback["model"],
+        str(error)[:300],
+    )
+
+
+def _report_fallback_exhausted(body: dict) -> None:
+    """Alert that no free model could serve; the user gets the 402 error."""
+    logger.critical(
+        "platform_credits.fallback_failed requested_model=%s "
+        "action=user_request_failed",
+        body.get("model"),
+    )
 
 
 def extract_provider_meta(data: dict, *, provider: str) -> dict[str, object]:
@@ -94,36 +183,83 @@ def parse_sse_delta_line(line: str) -> str | None:
         return None
 
 
+async def _post_chat_json(
+    body: dict, *, url: str, headers: dict[str, str], http_timeout: float
+) -> dict:
+    """POST one chat/completions request and return parsed JSON with automatic retry on disconnects."""
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    url, json=body, headers=headers, timeout=http_timeout
+                )
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.HTTPStatusError as e:
+            _raise_openrouter_http_error(e)
+            raise
+        except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError) as e:
+            if attempt < max_retries:
+                logger.warning(
+                    "LLM upstream connection dropped (%s), retrying attempt %d/%d...",
+                    e,
+                    attempt + 1,
+                    max_retries,
+                )
+                await asyncio.sleep(0.3 * (attempt + 1))
+                continue
+            error = OpenRouterRequestError(f"Upstream request failed after retries: {e}")
+            raise error from e
+        except httpx.RequestError as e:
+            error = OpenRouterRequestError(f"Upstream request failed: {e}")
+            raise error from e
+
+
 async def complete_chat_json(
     body: dict,
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
 ) -> dict:
-    """POST chat/completions and return parsed JSON (raises on HTTP errors)."""
-    url = chat_completions_url()
+    """
+    POST chat/completions and return parsed JSON (raises on HTTP errors).
+
+    On HTTP 402 with platform credentials, the free models serve the
+    request instead (see platform_fallback_bodies).
+    """
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                url,
-                json=body,
-                headers=build_headers(api_key=api_key),
-                timeout=http_timeout,
+        body_model = body.get("model")
+        return await _post_chat_json(
+            body,
+            url=chat_completions_url(model=body_model),
+            headers=build_headers(api_key=api_key, model=body_model),
+            http_timeout=http_timeout,
+        )
+    except OpenRouterCreditsExhaustedError as error:
+        fallbacks = platform_fallback_bodies(body, api_key=api_key)
+        if not fallbacks:
+            raise
+        credits_error = error
+    report_platform_credits_exhausted(body, fallbacks)
+    for fallback in fallbacks:
+        fb_model = fallback.get("model")
+        url, headers = fallback_target_for_model(fb_model)
+        try:
+            return await _post_chat_json(
+                fallback, url=url, headers=headers, http_timeout=http_timeout
             )
-            resp.raise_for_status()
-            return resp.json()
-    except httpx.HTTPStatusError as e:
-        _raise_openrouter_http_error(e)
-        raise
-    except httpx.RequestError as e:
-        error = OpenRouterRequestError(f"Upstream request failed: {e}")
-        raise error from e
+        except OpenRouterRequestError as error:
+            _report_fallback_model_failed(fallback, error)
+    _report_fallback_exhausted(body)
+    raise credits_error
 
 
 async def _iter_chat_chunks(
     body: dict,
     *,
-    api_key: str | None,
+    url: str,
+    headers: dict[str, str],
     http_timeout: float,
 ) -> AsyncIterator[dict]:
     """Yield parsed JSON chunks from a successful OpenRouter streaming request."""
@@ -135,9 +271,9 @@ async def _iter_chat_chunks(
                 httpx.AsyncClient() as client,
                 client.stream(
                     "POST",
-                    chat_completions_url(),
+                    url,
                     json={**body, "stream": True},
-                    headers=build_headers(api_key=api_key),
+                    headers=headers,
                     timeout=http_timeout,
                 ) as resp,
             ):
@@ -198,11 +334,84 @@ async def stream_chat_deltas_with_usage(
     OpenRouter includes a usage object by default (no ``stream_options``
     needed) -- callers that need to bill a streamed call for its real
     reported cost, not an estimate, should keep the last non-None usage
-    seen across the iteration.
+    seen across the iteration. Usage also carries ``model``: the model
+    that served the reply, which differs after a platform-credits fallback.
     """
+    async for pair in _stream_with_platform_fallback(
+        _iter_chat_deltas,
+        body,
+        api_key=api_key,
+        http_timeout=http_timeout,
+        is_credits_error=lambda error: isinstance(
+            error, OpenRouterCreditsExhaustedError
+        ),
+    ):
+        yield pair
+
+
+async def _stream_with_platform_fallback[T](
+    open_stream: Callable[..., AsyncIterator[T]],
+    body: dict,
+    *,
+    api_key: str | None,
+    http_timeout: float,
+    is_credits_error: Callable[[Exception], bool],
+) -> AsyncIterator[T]:
+    """
+    Stream ``body``; on a credits error, stream the first free model that works.
+
+    Status errors arrive before the first item, so a reply that started
+    is never restarted on another model.
+    """
+    started = False
+    try:
+        async for item in open_stream(
+            body,
+            url=chat_completions_url(),
+            headers=build_headers(api_key=api_key),
+            http_timeout=http_timeout,
+        ):
+            started = True
+            yield item
+    except (OpenRouterError, OpenRouterRequestError) as error:
+        fallbacks = (
+            []
+            if started or not is_credits_error(error)
+            else platform_fallback_bodies(body, api_key=api_key)
+        )
+        if not fallbacks:
+            raise
+        credits_error = error
+    else:
+        return
+    report_platform_credits_exhausted(body, fallbacks)
+    for fallback in fallbacks:
+        fb_model = fallback.get("model")
+        url, headers = fallback_target_for_model(fb_model)
+        started = False
+        try:
+            async for item in open_stream(
+                fallback, url=url, headers=headers, http_timeout=http_timeout
+            ):
+                started = True
+                yield item
+        except (OpenRouterError, OpenRouterRequestError) as error:
+            if started:
+                raise
+            _report_fallback_model_failed(fallback, error)
+        else:
+            return
+    _report_fallback_exhausted(body)
+    raise credits_error
+
+
+async def _iter_chat_deltas(
+    body: dict, *, url: str, headers: dict[str, str], http_timeout: float
+) -> AsyncIterator[tuple[str, dict | None]]:
+    """Yield ``(text_delta, usage)`` from one streaming request."""
     try:
         async for chunk_data in _iter_chat_chunks(
-            body, api_key=api_key, http_timeout=http_timeout
+            body, url=url, headers=headers, http_timeout=http_timeout
         ):
             usage = chunk_data.get("usage")
             usage = usage if isinstance(usage, dict) else None
@@ -210,6 +419,9 @@ async def stream_chat_deltas_with_usage(
             content = ""
             if choices:
                 content = (choices[0].get("delta") or {}).get("content") or ""
+            if usage:
+                # Name the model that served the call, so callers bill it.
+                usage = {**usage, "model": body.get("model")}
             if content or usage:
                 yield content, usage
     except httpx.HTTPStatusError as e:
@@ -227,12 +439,35 @@ async def post_chat_completion_unchecked(
 ) -> httpx.Response:
     """POST chat/completions without raising on non-2xx (for proxies)."""
     async with httpx.AsyncClient() as client:
-        return await client.post(
+        resp = await client.post(
             chat_completions_url(),
             json=body,
             headers=build_headers(api_key=api_key),
             timeout=http_timeout,
         )
+        if resp.status_code != 402:
+            return resp
+        fallbacks = platform_fallback_bodies(body, api_key=api_key)
+        if not fallbacks:
+            return resp
+        report_platform_credits_exhausted(body, fallbacks)
+        for fallback in fallbacks:
+            fb_model = fallback.get("model")
+            fb_url, fb_headers = fallback_target_for_model(fb_model)
+            try:
+                free = await client.post(
+                    fb_url, json=fallback, headers=fb_headers, timeout=http_timeout
+                )
+            except httpx.RequestError as error:
+                _report_fallback_model_failed(fallback, error)
+                continue
+            if free.is_success:
+                return free
+            _report_fallback_model_failed(
+                fallback, OpenRouterError(free.status_code, free.text)
+            )
+        _report_fallback_exhausted(body)
+        return resp
 
 
 async def stream_chat_completion_bytes(
@@ -242,6 +477,20 @@ async def stream_chat_completion_bytes(
     http_timeout: float = 120.0,
 ) -> AsyncIterator[bytes]:
     """Stream raw SSE bytes; raises OpenRouterError if the status is not OK."""
+    async for chunk in _stream_with_platform_fallback(
+        _iter_completion_bytes,
+        body,
+        api_key=api_key,
+        http_timeout=http_timeout,
+        is_credits_error=lambda error: getattr(error, "status_code", None) == 402,
+    ):
+        yield chunk
+
+
+async def _iter_completion_bytes(
+    body: dict, *, url: str, headers: dict[str, str], http_timeout: float
+) -> AsyncIterator[bytes]:
+    """Stream raw SSE bytes from one request."""
     queue: Queue[bytes | Exception | None] = Queue()
 
     async def produce() -> None:
@@ -250,9 +499,9 @@ async def stream_chat_completion_bytes(
                 httpx.AsyncClient(timeout=http_timeout) as client,
                 client.stream(
                     "POST",
-                    chat_completions_url(),
+                    url,
                     json={**body, "stream": True},
-                    headers=build_headers(api_key=api_key),
+                    headers=headers,
                 ) as resp,
             ):
                 if resp.status_code >= 400:

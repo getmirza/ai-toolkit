@@ -93,6 +93,15 @@ def bind_instance[RouterT: HasRouter](router_cls: type[RouterT]) -> RouterT:
     return router_cls()
 
 
+def _fallback_denied_fields(
+    model: type[BaseEntity], request: Request, user: object
+) -> dict[str, bool]:
+    """Record on fallback-capable tasks that the free tier is off-limits."""
+    if "fallback_denied" not in model.model_fields:
+        return {}
+    return {"fallback_denied": auth.is_free_fallback_denied(request=request, user=user)}
+
+
 async def create_and_start_task(
     router: AbstractTaskUSSORouter,
     request: Request,
@@ -113,6 +122,7 @@ async def create_and_start_task(
         "user_id": owner_id,
         "workspace_id": getattr(data, "workspace_id", None),
         **(extra or {}),
+        **_fallback_denied_fields(router.model, request, user),
     })
     if blocking:
         await item.start_processing()

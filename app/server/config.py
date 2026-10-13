@@ -62,7 +62,8 @@ class Settings(config.Settings):
     xai_api_key: str | None = os.getenv("XAI_API_KEY")
     xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
     default_model: str = os.getenv("DEFAULT_MODEL", "openai/gpt-5.6-luna")
-    title_model: str = os.getenv("TITLE_MODEL", "openai/gpt-5.6-terra")
+    title_model: str = os.getenv("TITLE_MODEL", "openai/gpt-5.6-luna")
+    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-luna")
     soniox_api_key: str | None = os.getenv("SONIOX_API_KEY")
     soniox_webhook_secret: str | None = os.getenv("SONIOX_WEBHOOK_SECRET")
     soniox_ws_url: str = os.getenv(
@@ -112,7 +113,7 @@ class Settings(config.Settings):
     # Unset disables routing entirely (legacy behavior; rollback = unset env).
     ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-terra")
+    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-luna")
     ocr_refine_briefing_max_chars: int = int(
         os.getenv("OCR_REFINE_BRIEFING_MAX_CHARS", "24000")
     )
@@ -140,6 +141,56 @@ class Settings(config.Settings):
     )
     ocr_di_output_debug: bool = (
         os.getenv("OCR_DI_OUTPUT_DEBUG", "false").lower() == "true"
+    )
+
+    # Free / grace tier fallback (docs/free-fallback.md, SPEC_FREE_FALLBACK).
+    # Off by default; rollback = unset FREE_FALLBACK_ENABLED. A capability
+    # only falls back when its free engine is also configured.
+    free_fallback_enabled: bool = (
+        os.getenv("FREE_FALLBACK_ENABLED", "false").lower() == "true"
+    )
+    free_fallback_capabilities: str = os.getenv(
+        "FREE_FALLBACK_CAPABILITIES", "chat,tts,stt,ocr"
+    )
+    # Free jobs (TTS/STT/OCR) share this many server-wide slots; clamped to 1..5.
+    free_fallback_max_workers: int = int(os.getenv("FREE_FALLBACK_MAX_WORKERS", "5"))
+    # Warning thresholds (log only, never reject): shared queue depth, and
+    # tasks of one workspace (or user) waiting behind its active task.
+    free_fallback_queue_depth_warn: int = int(
+        os.getenv("FREE_FALLBACK_QUEUE_DEPTH_WARN", "20")
+    )
+    free_fallback_scope_backlog_warn: int = int(
+        os.getenv("FREE_FALLBACK_SCOPE_BACKLOG_WARN", "10")
+    )
+    free_fallback_job_timeout_seconds: float = float(
+        os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
+    )
+    free_chat_model: str = os.getenv("FREE_CHAT_MODEL", "google/gemma-4-31b-it:free")
+    free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
+    # Platform credits empty (upstream HTTP 402): serve LLM calls with
+    # free models and log platform_credits.exhausted at CRITICAL.
+    # Independent of FREE_FALLBACK_ENABLED. Rollback: set to false.
+    platform_credits_fallback_enabled: bool = (
+        os.getenv("PLATFORM_CREDITS_FALLBACK_ENABLED", "true").lower() == "true"
+    )
+    # Tried in order after FREE_CHAT_MODEL when it is rate-limited or down.
+    # openrouter/free routes to any available free model.
+    platform_credits_fallback_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "PLATFORM_CREDITS_FALLBACK_MODELS",
+            "google/gemma-4-26b-a4b-it:free,openrouter/free",
+        ).split(",")
+        if model.strip()
+    ]
+    # Sidecar engines expose OpenAI-compatible audio endpoints so the
+    # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
+    free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
+    free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
+    free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
+    free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
+    free_stt_model: str = os.getenv(
+        "FREE_STT_MODEL", "mehdi-hf/nemotron-asr-streaming-farsi"
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))

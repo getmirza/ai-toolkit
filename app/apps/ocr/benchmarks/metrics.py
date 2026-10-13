@@ -54,9 +54,7 @@ _CHAR_FOLD = str.maketrans({
 
 # Persian / Arabic-Indic / extended digits -> ASCII.
 _DIGIT_FOLD = str.maketrans(
-    "۰۱۲۳۴۵۶۷۸۹"
-    "٠١٢٣٤٥٦٧٨٩"
-    "０１２３４５６７８９",
+    "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩０１２３４５６７８９",
     "0123456789" * 3,
 )
 

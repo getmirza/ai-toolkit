@@ -102,9 +102,7 @@ async def _run_option(
             try:
                 result = await engine.run_page(page.image_bytes, model)
             except Exception as exc:
-                result = EngineRunResult(
-                    text="", error=f"{type(exc).__name__}: {exc}"
-                )
+                result = EngineRunResult(text="", error=f"{type(exc).__name__}: {exc}")
             elapsed = time.perf_counter() - started
             record = _score_page(page, result)
             record["engine"] = engine_name

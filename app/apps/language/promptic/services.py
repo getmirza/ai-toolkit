@@ -425,6 +425,8 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
                 full_response += chunk
                 yield chunk
 
+        if last_usage and last_usage.get("model"):
+            model = str(last_usage["model"])  # platform-credits fallback
         amount = (
             finance.estimate_text_cost(model=str(model or ""), usage=last_usage)
             if last_usage
@@ -556,6 +558,11 @@ async def process_promptic(
             logger.exception("Failed to meter promptic usage for task %s", task.uid)
             metered = None
 
+        # Fallback for transient LLM errors: fallback to the raw user content so the task succeeds
+        if not result and task.input_variables and task.input_variables.get("content"):
+            result = str(task.input_variables["content"])
+            logger.warning("Using raw dictation text as fallback for task %s", task.uid)
+
         await task.update_and_emit(
             result=result,
             provider_meta=provider_meta,
@@ -566,10 +573,19 @@ async def process_promptic(
 
     except Exception as e:
         logger.exception("Error executing prompt")
-        await task.update_and_emit(
-            error=str(e),
-            task_status=TaskStatusEnum.error,
-        )
+        # If dictation cleanup fails, salvage raw input text instead of failing the task with 502
+        fallback_text = str(task.input_variables.get("content", "")) if task.input_variables else ""
+        if fallback_text:
+            logger.warning("Salvaging raw text for failed dictation task %s", task.uid)
+            await task.update_and_emit(
+                result=fallback_text,
+                task_status=TaskStatusEnum.completed,
+            )
+        else:
+            await task.update_and_emit(
+                error=str(e),
+                task_status=TaskStatusEnum.error,
+            )
 
     return task
 

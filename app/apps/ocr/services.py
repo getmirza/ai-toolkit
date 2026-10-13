@@ -10,7 +10,7 @@ from typing import Protocol
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
-from utils import texttools
+from utils import free_fallback, texttools
 from utils.billing import finance
 from utils.billing.saas import UsageSchema
 from utils.files import mime
@@ -266,7 +266,9 @@ async def _process_fast_single_page(
         )
         if quota < len(pages):
             logging.error("Insufficient quota for task %s", task.uid)
-            return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+            return await _route_unfunded(
+                task, f"insufficient_quota:{quota}:{len(pages)}"
+            )
 
         text_pages = await process_pages_batch(pages, max_concurrent=10, model=model)
         result = "\n\n".join([t for t in text_pages if t])
@@ -331,7 +333,7 @@ async def _run_legacy_engine_ocr(
     )
     if quota < len(pages):
         logging.error("Insufficient quota for task %s", task.uid)
-        return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{len(pages)}")
 
     if engine in (OcrEngineType.paddle, OcrEngineType.paddleocr_vl_1_5):
         text_pages: list[str] | list[str | None] = await process_pages_with_paddle(
@@ -440,8 +442,10 @@ async def resume_stuck_ocr_tasks() -> None:
     need per-instance task ownership to avoid two processes resuming (and
     double-billing) the same task concurrently.
     """
+    # Grace-tier tasks are recovered by the free fallback queue instead.
     stuck_tasks = await OcrTask.find({
-        "task_status": TaskStatusEnum.processing.value
+        "task_status": TaskStatusEnum.processing.value,
+        "is_free_fallback": {"$ne": True},
     }).to_list()
     for task in stuck_tasks:
         logger.warning(
@@ -589,7 +593,7 @@ async def _process_with_pipeline(
         workspace_id=task.workspace_id,
     )
     if quota < page_count:
-        return await save_error(task, f"insufficient_quota:{quota}:{page_count}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     pipeline = DocumentPipeline(
         dpi=getattr(Settings, "ocr_pipeline_dpi", 300),
@@ -702,7 +706,7 @@ async def _process_with_document_intelligence(
         workspace_id=task.workspace_id,
     )
     if quota < page_count:
-        return await save_error(task, f"insufficient_quota:{quota}:{page_count}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
     di_pipeline = DocumentIntelligencePipeline()
@@ -817,6 +821,14 @@ async def _process_with_document_intelligence(
         usage_id=usage.uid if usage else None,
         provider_meta=provider_meta,
     )
+
+
+async def _route_unfunded(task: OcrTask, report: str) -> OcrTask:
+    """Queue an unfunded task on the free tier, else keep the quota error."""
+    routed = await free_fallback.route_task(task, free_fallback.Capability.ocr)
+    if routed is free_fallback.RouteResult.queued:
+        return task
+    return await save_error(task, report)
 
 
 async def save_error(task: OcrTask, message: str) -> OcrTask:

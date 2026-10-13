@@ -86,9 +86,9 @@ def _blocks_to_markdown(blocks: list[dict]) -> str:
         elif kind == "bullet_list":
             blocks_lines.append([f"- {item}" for item in block["items"]])
         elif kind == "numbered_list":
-            blocks_lines.append(
-                [f"{i}. {item}" for i, item in enumerate(block["items"], 1)]
-            )
+            blocks_lines.append([
+                f"{i}. {item}" for i, item in enumerate(block["items"], 1)
+            ])
         elif kind == "table":
             rows = block["rows"]
             header = rows[0]
@@ -162,8 +162,7 @@ def _render_block_html(block: dict) -> str:
         rows = block["rows"]
         head = "".join(f"<th>{c}</th>" for c in rows[0])
         body = "".join(
-            "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>"
-            for row in rows[1:]
+            "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows[1:]
         )
         return f"<table><tr>{head}</tr>{body}</table>"
     return ""
@@ -175,11 +174,9 @@ def _wrap_columns(body_html: str, body_blocks: list[dict]) -> str:
         return body_html
     if body_blocks[0]["kind"] == "heading1":
         title_html = _render_block_html(body_blocks[0])
-        rest_html = "\n".join(
-            _render_block_html(b) for b in body_blocks[1:]
-        )
-        return f"{title_html}\n<div class=\"cols\">{rest_html}</div>"
-    return f"<div class=\"cols\">{body_html}</div>"
+        rest_html = "\n".join(_render_block_html(b) for b in body_blocks[1:])
+        return f'{title_html}\n<div class="cols">{rest_html}</div>'
+    return f'<div class="cols">{body_html}</div>'
 
 
 def _render_blocks_html(blocks: list[dict], *, direction: str, columns: bool) -> str:
@@ -196,12 +193,12 @@ def _render_blocks_html(blocks: list[dict], *, direction: str, columns: bool) ->
 
     parts.append(body_html)
     if footer_block:
-        parts.append(f"<div class=\"footer\">{footer_block['text']}</div>")
+        parts.append(f'<div class="footer">{footer_block["text"]}</div>')
 
     css = _BASE_CSS % {"fonts": FONT_DIR}
     direction_attr = f'lang="{"fa" if direction == "rtl" else "en"}" dir="{direction}"'
     return (
-        f"<!DOCTYPE html><html {direction_attr}><head><meta charset=\"utf-8\">"
+        f'<!DOCTYPE html><html {direction_attr}><head><meta charset="utf-8">'
         f"<style>{css}</style></head><body>{''.join(parts)}</body></html>"
     )
 
@@ -212,16 +209,12 @@ def _scan_degrade(image: Image.Image, seed: int) -> bytes:
 
     rng = np.random.default_rng(seed)
     gray = image.convert("L")
-    small = gray.resize(
-        (gray.width // 2, gray.height // 2), Image.Resampling.LANCZOS
-    )
+    small = gray.resize((gray.width // 2, gray.height // 2), Image.Resampling.LANCZOS)
     arr = np.asarray(small).astype(np.int16)
     noise = rng.normal(0, 9, arr.shape)
     arr = np.clip(arr + noise, 0, 255)
     degraded = Image.fromarray(arr.astype("uint8"))
-    degraded = degraded.rotate(
-        0.45, resample=Image.Resampling.BICUBIC, fillcolor=235
-    )
+    degraded = degraded.rotate(0.45, resample=Image.Resampling.BICUBIC, fillcolor=235)
     degraded = Image.eval(degraded, lambda v: 235 - (235 - v) * 0.92)
     buf = io.BytesIO()
     degraded.save(buf, format="JPEG", quality=48)
@@ -276,9 +269,7 @@ def build_synthetic_corpus() -> None:
             clean = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
             if item["kind"] == "scanned":
-                seed = int(
-                    hashlib.sha256(item_id.encode()).hexdigest()[:8], 16
-                )
+                seed = int(hashlib.sha256(item_id.encode()).hexdigest()[:8], 16)
                 jpeg = _scan_degrade(clean, seed=seed)
                 pdf_bytes = _jpeg_bytes_to_pdf(
                     jpeg, (page.rect.width, page.rect.height)
@@ -304,8 +295,7 @@ def build_synthetic_corpus() -> None:
             "source": "synthetic",
             "files": sorted(p.name for p in item_dir.glob("*.pdf")),
             "sha256": {
-                p.name: _sha256(p.read_bytes())
-                for p in sorted(item_dir.glob("*.pdf"))
+                p.name: _sha256(p.read_bytes()) for p in sorted(item_dir.glob("*.pdf"))
             },
         })
 
@@ -448,9 +438,7 @@ def register_real_pdf_fetch() -> None:
     real["digital_pages"] = [
         e["page_number"] for e in selected if e["text"] is not None
     ]
-    real["scan_pages"] = [
-        e["page_number"] for e in selected if e["text"] is None
-    ]
+    real["scan_pages"] = [e["page_number"] for e in selected if e["text"] is None]
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
 
 
@@ -463,10 +451,7 @@ def verify_real_pdf_checksum() -> None:
     if expected and pdf_path.exists():
         actual = _sha256(pdf_path.read_bytes())
         if actual != expected:
-            msg = (
-                "cached real PDF sha256 changed; delete "
-                f"{pdf_path} and re-fetch"
-            )
+            msg = f"cached real PDF sha256 changed; delete {pdf_path} and re-fetch"
             raise RuntimeError(msg)
 
 
@@ -478,9 +463,7 @@ def load_corpus(include_real: bool = True) -> Corpus:
 
     for item in manifest["items"]:
         item_id = item["id"]
-        gt_pages = {
-            p["page_number"]: p for p in ground_truth[item_id]["pages"]
-        }
+        gt_pages = {p["page_number"]: p for p in ground_truth[item_id]["pages"]}
         for pdf_name in item["files"]:
             pdf_path = CORPUS_DIR / item_id / pdf_name
             page_number = int(pdf_name.replace("page", "").replace(".pdf", ""))

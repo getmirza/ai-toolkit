@@ -129,9 +129,7 @@ def render_markdown(tags: list[str]) -> str:
     lines.append("")
     breakdown = kind_breakdown(records)
     kinds = sorted({k for values in breakdown.values() for k in values})
-    lines.append(
-        "| option | " + " | ".join(kinds) + " |"
-    )
+    lines.append("| option | " + " | ".join(kinds) + " |")
     lines.append("|" + "---|" * (len(kinds) + 1))
     for option, values in breakdown.items():
         cells = [option] + [_fmt(values.get(k)) for k in kinds]

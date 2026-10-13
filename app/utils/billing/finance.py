@@ -155,6 +155,11 @@ def estimate_text_cost(
     raw_cost: float | int | str | None = None,
 ) -> float:
     """Estimate text model cost from provider usage metadata."""
+    # OpenRouter ``:free`` models cost the platform nothing; replies served
+    # by the platform-credits fallback (utils/integrations/openrouter.py)
+    # are not billed, like the grace tier.
+    if (model or "").endswith(":free") or model == "openrouter/free":
+        return 0.0
     pricing = pricing_config()["text"]
     markup = _as_float(pricing.get("markup"), 1.0)
     if raw_cost is not None:

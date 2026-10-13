@@ -27,6 +27,7 @@ from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
+from utils.free_fallback.worker import run_free_fallback_worker
 from utils.sentry_filters import install_http_402_filter
 
 from . import config
@@ -35,6 +36,7 @@ _settings = config.get_settings()
 app = app_factory.create_app(
     settings=_settings,
     origins=[],
+    worker=run_free_fallback_worker,
     init_functions=[resume_stuck_ocr_tasks],
 )
 
