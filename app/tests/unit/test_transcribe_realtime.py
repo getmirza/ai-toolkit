@@ -351,10 +351,8 @@ class TestHandleRealtimeSession:
         websocket.accept = AsyncMock()
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
-        websocket.receive_text = AsyncMock(
-            return_value='{"audio_format":"webm","model":"stt-rt-v5"}',
-        )
         websocket.receive = _queued_receive(
+            {"type": "websocket.receive", "text": '{"audio_format":"webm","model":"stt-rt-v5"}'},
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
@@ -419,3 +417,49 @@ class TestHandleRealtimeSession:
         assert any('"type": "final"' in p or '"type":"final"' in p for p in payloads)
         assert any("task-99" in p for p in payloads)
         assert any("finished" in p for p in payloads)
+
+
+@pytest.mark.unit
+class TestSpeechmaticsFallback:
+    """The Speechmatics branch runs when the circuit breaker trips Soniox."""
+
+    @pytest.mark.asyncio
+    async def test_fallback_buffers_audio_and_finishes(self) -> None:
+        """Audio must reach Speechmatics and the buffer; the session must finish."""
+        websocket = MagicMock()
+        websocket.accept = AsyncMock()
+        websocket.close = AsyncMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive = _queued_receive(
+            {"type": "websocket.receive", "text": '{"audio_format":"pcm_s16le"}'},
+            {"type": "websocket.receive", "bytes": b"\x01\x02"},
+            {"type": "websocket.receive", "text": '{"type":"end"}'},
+        )
+        fake_sm = _FakeSonioxWs([
+            '{"message":"RecognitionStarted"}',
+            '{"message":"AddTranscript","metadata":{"transcript":"salam"}}',
+            '{"message":"EndOfTranscript"}',
+        ])
+        user = SimpleNamespace(uid="user-1", tenant_id="tenant-1", workspace_id=None)
+        persist = AsyncMock(return_value=(SimpleNamespace(uid="task-7"), None, None))
+
+        with (
+            patch("apps.transcribe.realtime.authenticate_websocket", return_value=user),
+            patch.object(realtime.Settings, "soniox_api_key", "sk-test"),
+            patch.object(realtime.Settings, "speechmatics_api_key", "sm-test"),
+            patch.object(realtime.Settings, "soniox_rt_max_buffer_bytes", 1024),
+            patch(
+                "apps.transcribe.circuit_breaker.stt_circuit_breaker.get_active_provider",
+                return_value="speechmatics",
+            ),
+            patch("apps.transcribe.realtime.websockets.connect", return_value=fake_sm),
+            patch("apps.transcribe.realtime.persist_realtime_session", persist),
+            patch("apps.transcribe.realtime.meter_realtime_session", new_callable=AsyncMock),
+        ):
+            await realtime.handle_realtime_session(websocket)
+
+        assert b"\x01\x02" in fake_sm.sent
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+        payloads = [call.args[0] for call in websocket.send_text.await_args_list]
+        assert not any("Realtime session failed" in p for p in payloads)
+        assert any("task-7" in p for p in payloads)

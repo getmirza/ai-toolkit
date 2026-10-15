@@ -180,8 +180,8 @@ class AudioBuffer:
 
 async def _encode_pcm_to_ogg_opus(pcm_data: bytes, sample_rate: int = 16000) -> bytes:
     """Compress raw PCM 16-bit mono audio into ultra-compact OGG Opus format."""
-    import tempfile
     import os
+    import tempfile
     if not pcm_data:
         return b""
     with tempfile.NamedTemporaryFile(suffix=".pcm", delete=False) as f_in:
@@ -652,11 +652,17 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
     from .circuit_breaker import stt_circuit_breaker
 
     active_provider = stt_circuit_breaker.get_active_provider()
+    # Only the Soniox branch reports a finished payload; others leave None.
+    finished_payload: dict[str, Any] | None = None
     logger.info("Realtime session routing to provider: %s (user=%s)", active_provider, user.uid)
 
     try:
         if active_provider == "speechmatics" and Settings.speechmatics_api_key:
-            from .speechmatics_rt import SPEECHMATICS_RT_URL, build_speechmatics_start_config, normalize_speechmatics_message
+            from .speechmatics_rt import (
+                SPEECHMATICS_RT_URL,
+                build_speechmatics_start_config,
+                normalize_speechmatics_message,
+            )
             sm_headers = {"Authorization": f"Bearer {Settings.speechmatics_api_key}"}
             async with websockets.connect(SPEECHMATICS_RT_URL, additional_headers=sm_headers) as sm_ws:
                 await sm_ws.send(json.dumps(build_speechmatics_start_config(language="fa")))
@@ -671,10 +677,10 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
                         msg = await websocket.receive()
                         if msg["type"] == "websocket.disconnect":
                             break
-                        if "bytes" in msg and msg["bytes"]:
-                            audio_buffer.write(msg["bytes"])
+                        if msg.get("bytes"):
+                            audio_buffer.append(msg["bytes"])
                             await sm_ws.send(msg["bytes"])
-                        elif "text" in msg and msg["text"]:
+                        elif msg.get("text"):
                             data = json.loads(msg["text"])
                             if data.get("type") == "end":
                                 await sm_ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": 0}))
