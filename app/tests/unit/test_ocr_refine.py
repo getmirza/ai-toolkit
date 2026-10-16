@@ -176,7 +176,7 @@ async def test_success_stitches_chunks_and_meters_separately() -> None:
 
     assert text == "first-refined\n\nsecond-refined"
     assert meta["enabled"] is True
-    assert meta["model"] == "openai/gpt-5.6-terra"
+    assert meta["model"] == Settings.ocr_refine_model
     assert meta["chunk_count"] == 2
     assert meta["briefing"] == "A short topic."
     assert isinstance(meta["duration_ms"], int)

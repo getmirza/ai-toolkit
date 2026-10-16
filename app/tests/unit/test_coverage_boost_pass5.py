@@ -110,11 +110,11 @@ class TestRealtimePass5:
         ):
             await rt.handle_realtime_session(ws)
 
-        ws.receive_text = AsyncMock(return_value="{bad")
+        ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": "{bad"})
         assert await rt._read_client_config(ws) is None
-        ws.receive_text = AsyncMock(return_value="[]")
+        ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": "[]"})
         assert await rt._read_client_config(ws) is None
-        ws.receive_text = AsyncMock(return_value='{"a":1}')
+        ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": '{"a":1}'})
         assert await rt._read_client_config(ws) == {"a": 1}
 
         soniox_ws = AsyncMock()
@@ -127,7 +127,7 @@ class TestRealtimePass5:
             data=b"",
             stop=stop,
         )
-        soniox_ws.send.assert_awaited_with(b"")
+        soniox_ws.send.assert_awaited_with("")
         await rt._forward_audio_frame(
             websocket=ws,
             soniox_ws=soniox_ws,

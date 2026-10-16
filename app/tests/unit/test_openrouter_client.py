@@ -42,6 +42,8 @@ class TestOpenRouterHelpers:
         assert headers == {
             "Authorization": "Bearer secret",
             "Content-Type": "application/json",
+            "HTTP-Referer": "https://getmirza.ir",
+            "X-Title": "Mirza",
         }
 
     def test_extract_provider_meta(self) -> None:
@@ -185,10 +187,11 @@ def platform_fallback():
     """Platform fallback on, free model and direct OpenRouter key configured."""
     with (
         patch.object(or_client.Settings, "platform_credits_fallback_enabled", True),
-        patch.object(or_client.Settings, "free_chat_model", "free/model:free"),
+        patch.object(or_client.Settings, "free_chat_model", "google/free:free"),
         patch.object(
-            or_client.Settings, "platform_credits_fallback_models", ["openrouter/free"]
+            or_client.Settings, "platform_credits_fallback_models", ["google/second:free"]
         ),
+        patch.object(or_client.Settings, "default_model", "omni/model"),
         patch.object(or_client.Settings, "openai_api_key", "gateway-key"),
         patch.object(or_client.Settings, "openai_base_url", "https://gw/v1"),
         patch.object(or_client.Settings, "openrouter_api_key", "or-key"),
@@ -204,7 +207,7 @@ class TestPlatformCreditsFallback:
 
     async def test_complete_chat_json_402_recovers_with_free_model(self) -> None:
         ok = MagicMock()
-        ok.json.return_value = {"model": "free/model:free", "choices": []}
+        ok.json.return_value = {"model": "omni/model", "choices": []}
         ok.raise_for_status = MagicMock()
         post = AsyncMock(side_effect=[_status_error(402, "no credits"), ok])
 
@@ -219,22 +222,23 @@ class TestPlatformCreditsFallback:
                 "temperature": 0.2,
             })
 
-        assert data["model"] == "free/model:free"
+        # The Omniroute default model is tried first, through the gateway.
+        assert data["model"] == "omni/model"
         retry = post.await_args_list[1]
-        assert retry.args[0] == "https://or/v1/chat/completions"
-        assert retry.kwargs["json"]["model"] == "free/model:free"
+        assert retry.args[0] == "https://gw/v1/chat/completions"
+        assert retry.kwargs["json"]["model"] == "omni/model"
         assert retry.kwargs["json"]["temperature"] == pytest.approx(0.2)
-        assert retry.kwargs["headers"]["Authorization"] == "Bearer or-key"
+        assert retry.kwargs["headers"]["Authorization"] == "Bearer gateway-key"
         # CRITICAL alert without exc_info, so the Sentry 402 filter keeps it.
         logger.critical.assert_called_once()
         message, *args = logger.critical.call_args.args
         assert message.startswith("platform_credits.exhausted")
-        assert args == ["paid/model", "free/model:free,openrouter/free"]
+        assert args == ["paid/model", "omni/model,google/free:free,google/second:free"]
         assert "exc_info" not in logger.critical.call_args.kwargs
 
     async def test_gateway_used_when_no_direct_openrouter_key(self) -> None:
         ok = MagicMock()
-        ok.json.return_value = {"model": "free/model:free"}
+        ok.json.return_value = {"model": "google/free:free"}
         ok.raise_for_status = MagicMock()
         post = AsyncMock(side_effect=[_status_error(402), ok])
 
@@ -287,7 +291,7 @@ class TestPlatformCreditsFallback:
 
         assert data["model"] == "some/model:free"
         tried = [c.kwargs["json"]["model"] for c in post.await_args_list]
-        assert tried == ["paid/model", "free/model:free", "openrouter/free"]
+        assert tried == ["paid/model", "omni/model", "google/free:free"]
         logger.warning.assert_called_once()
         assert "fallback_model_failed" in logger.warning.call_args.args[0]
 
@@ -295,15 +299,21 @@ class TestPlatformCreditsFallback:
         ok = MagicMock()
         ok.json.return_value = {"model": "x:free"}
         ok.raise_for_status = MagicMock()
-        post = AsyncMock(side_effect=[_status_error(402), ok])
+        post = AsyncMock(side_effect=[_status_error(402), _status_error(429), ok])
         with patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls:
             _mock_client(client_cls, post)
-            await or_client.complete_chat_json({"model": "free/model:free"})
-        assert post.await_args_list[1].kwargs["json"]["model"] == "openrouter/free"
+            await or_client.complete_chat_json({"model": "google/free:free"})
+        tried = [c.kwargs["json"]["model"] for c in post.await_args_list]
+        assert tried == ["google/free:free", "omni/model", "google/second:free"]
 
     async def test_all_free_models_fail_raises_credits_exhausted(self) -> None:
         post = AsyncMock(
-            side_effect=[_status_error(402), _status_error(429), _status_error(402)]
+            side_effect=[
+                _status_error(402),
+                _status_error(429),
+                _status_error(429),
+                _status_error(402),
+            ]
         )
         with (
             patch.object(or_client, "logger") as logger,
@@ -312,7 +322,7 @@ class TestPlatformCreditsFallback:
         ):
             _mock_client(client_cls, post)
             await or_client.complete_chat_json({"model": "paid/model"})
-        assert post.await_count == 3
+        assert post.await_count == 4
         messages = [c.args[0] for c in logger.critical.call_args_list]
         assert messages[0].startswith("platform_credits.exhausted")
         assert messages[1].startswith("platform_credits.fallback_failed")
@@ -334,7 +344,7 @@ class TestPlatformCreditsFallback:
             calls.append((body["model"], url))
             if body["model"] == "paid/model":
                 raise _status_error(402)
-            if body["model"] == "free/model:free":
+            if body["model"] in {"omni/model", "google/free:free"}:
                 raise _status_error(429)
             yield {"choices": [{"delta": {"content": "hello"}}]}
             yield {"choices": [{"delta": {}}], "usage": {"total_tokens": 5}}
@@ -352,12 +362,13 @@ class TestPlatformCreditsFallback:
         # Terminal usage names the serving model, so callers bill it at 0.
         assert pairs == [
             ("hello", None),
-            ("", {"total_tokens": 5, "model": "openrouter/free"}),
+            ("", {"total_tokens": 5, "model": "google/second:free"}),
         ]
         assert calls == [
             ("paid/model", "https://gw/v1/chat/completions"),
-            ("free/model:free", "https://or/v1/chat/completions"),
-            ("openrouter/free", "https://or/v1/chat/completions"),
+            ("omni/model", "https://gw/v1/chat/completions"),
+            ("google/free:free", "https://or/v1/chat/completions"),
+            ("google/second:free", "https://or/v1/chat/completions"),
         ]
 
     async def test_stream_error_after_first_chunk_is_not_retried(self) -> None:
@@ -387,7 +398,7 @@ class TestPlatformCreditsFallback:
             _mock_client(client_cls, post)
             resp = await or_client.post_chat_completion_unchecked({"model": "paid"})
         assert resp is free
-        assert post.await_args_list[2].kwargs["json"]["model"] == "openrouter/free"
+        assert post.await_args_list[2].kwargs["json"]["model"] == "google/free:free"
 
     async def test_proxy_byte_stream_402_recovers_with_free_model(self) -> None:
         async def fake_bytes(body, *, url, headers, http_timeout):
@@ -411,7 +422,7 @@ class TestPlatformCreditsFallback:
 
         ok = MagicMock()
         ok.json.return_value = {
-            "model": "free/model:free",
+            "model": "omni/model",
             "choices": [{"message": {"content": " summary "}}],
         }
         ok.raise_for_status = MagicMock()
@@ -422,7 +433,7 @@ class TestPlatformCreditsFallback:
                 "system", "user", model="paid/model", return_meta=True
             )
         assert content == "summary"
-        assert meta["model"] == "free/model:free"
+        assert meta["model"] == "omni/model"
 
 
 @pytest.mark.unit

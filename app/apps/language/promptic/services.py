@@ -478,6 +478,7 @@ async def process_promptic(
         )
         return task
 
+    chunked = False
     try:
         engine = PromptEngine(base_dir=prompts_dir)
         model_cfg = engine.load_model_config(prompt_path)
@@ -511,6 +512,7 @@ async def process_promptic(
             # Output must scale with input (translation, study notes, ...) --
             # a single completion call has an output ceiling far below what a
             # whole long document needs, so split and stitch chunks together.
+            chunked = True
             result, provider_meta = await _process_chunked(
                 engine, prompt_path, task, model_cfg, content
             )
@@ -569,8 +571,13 @@ async def process_promptic(
 
     except Exception as e:
         logger.exception("Error executing prompt")
-        # If dictation cleanup fails, salvage raw input text instead of failing the task with 502
-        fallback_text = str(task.input_variables.get("content", "")) if task.input_variables else ""
+        # If dictation cleanup fails, salvage raw input text instead of failing the task with 502.
+        # Never for chunked jobs: untranslated source as completed hides the failure.
+        fallback_text = (
+            str(task.input_variables.get("content", ""))
+            if task.input_variables and not chunked
+            else ""
+        )
         if fallback_text:
             logger.warning("Salvaging raw text for failed dictation task %s", task.uid)
             await task.update_and_emit(
