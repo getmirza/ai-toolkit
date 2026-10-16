@@ -82,18 +82,24 @@ async def _queue_wait_seconds() -> float:
     return wait or 0.0
 
 
-async def attach(task: object, *, now: datetime | None = None) -> None:
-    """Set the estimate fields on a new task; never fails task creation."""
+async def estimate_now(duration_s: float = 0.0, source_url: str | None = None) -> Estimate:
+    """Estimate for a request with the current queue; never raises."""
     try:
         wait = await _queue_wait_seconds()
     except Exception:
         logger.exception("transcribe.eta_queue_wait_failed")
         wait = 0.0
-    url = getattr(task, "file_url", "")
-    value = estimate(
-        duration_s=float(getattr(task, "audio_duration", 0) or 0),
-        social=isinstance(url, str) and is_social_video_url(url),
+    return estimate(
+        duration_s=duration_s,
+        social=isinstance(source_url, str) and is_social_video_url(source_url),
         queue_wait_s=wait,
+    )
+
+
+async def attach(task: object, *, now: datetime | None = None) -> None:
+    """Set the estimate fields on a new task; never fails task creation."""
+    value = await estimate_now(
+        float(getattr(task, "audio_duration", 0) or 0), getattr(task, "file_url", None)
     )
     now = now or datetime.now(UTC)
     task.estimated_seconds = value.seconds

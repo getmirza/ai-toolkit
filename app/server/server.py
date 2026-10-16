@@ -22,6 +22,7 @@ from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
+from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
@@ -83,6 +84,7 @@ for router in [
     artifact_convert_router,
     conversions_router,
     dictation_router,
+    estimates_router,
     prompts_router,
     promptic_router,
     chat_router,
