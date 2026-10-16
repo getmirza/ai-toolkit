@@ -151,6 +151,29 @@ class TestRealtimeHelpers:
         assert duration_seconds_from_proc_ms(500, None) == pytest.approx(1.0)
         assert duration_seconds_from_proc_ms(2500, 3000) == pytest.approx(2.5)
 
+    def test_save_audio_flag_parsing(self) -> None:
+        """Only an explicit boolean false disables saving; absent or odd values save."""
+        assert realtime.parse_save_audio({}) is True
+        assert realtime.parse_save_audio({"save_audio": True}) is True
+        assert realtime.parse_save_audio({"save_audio": False}) is False
+        assert realtime.parse_save_audio({"save_audio": "false"}) is True
+        assert realtime.parse_save_audio({"save_audio": None}) is True
+
+    def test_save_audio_never_reaches_upstream_config(self) -> None:
+        """save_audio is ours; Soniox must never receive it."""
+        cfg = build_soniox_config(
+            {"save_audio": False, "model": "stt-rt-v5"},
+            api_key="k",
+            client_reference_id="u",
+        )
+        assert "save_audio" not in cfg
+
+    def test_disabled_audio_buffer_keeps_nothing(self) -> None:
+        """A disabled buffer ignores frames and never hits the size ceiling."""
+        buf = AudioBuffer(4, enabled=False)
+        buf.append(b"abcdefgh")
+        assert buf.getvalue() == b""
+
     def test_audio_buffer_limit(self) -> None:
         """Buffer must reject frames that exceed the configured ceiling."""
         buf = AudioBuffer(4)
@@ -201,6 +224,72 @@ class TestPersistAndMeter:
         assert kwargs["meta_data"]["realtime"] is True
         assert kwargs["result"] == "hello"
         assert kwargs["file_url"] == url
+
+    @pytest.mark.asyncio
+    async def test_persist_without_audio_creates_text_only_task(self) -> None:
+        """save_audio=False skips upload and stores a completed text-only task."""
+        user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        task = SimpleNamespace(uid="task-2")
+
+        with (
+            patch(
+                "apps.transcribe.realtime.media.upload_file",
+                new_callable=AsyncMock,
+            ) as upload,
+            patch(
+                "apps.transcribe.realtime.TranscribeTask.create_item",
+                new_callable=AsyncMock,
+                return_value=task,
+            ) as create,
+        ):
+            result, url, err = await persist_realtime_session(
+                user=user,
+                audio=b"",
+                audio_format="pcm_s16le",
+                model="stt-rt-v5",
+                transcript="salam",
+                final_audio_proc_ms=2000,
+                total_audio_proc_ms=2100,
+                save_audio=False,
+            )
+
+        assert result is task
+        assert url is None
+        assert err is None
+        upload.assert_not_awaited()
+        data = create.await_args.args[0]
+        assert data["file_url"].startswith("realtime://")
+        assert data["task_status"] == realtime.TaskStatusEnum.completed
+        assert data["result"] == "salam"
+        assert data["meta_data"]["realtime"] is True
+        assert data["meta_data"]["audio_saved"] is False
+
+    @pytest.mark.asyncio
+    async def test_persist_with_audio_marks_audio_saved(self) -> None:
+        """Default path records audio_saved true."""
+        user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        with (
+            patch(
+                "apps.transcribe.realtime.media.upload_file",
+                new_callable=AsyncMock,
+                return_value="https://media.example/a.ogg",
+            ),
+            patch(
+                "apps.transcribe.realtime.TranscribeTask.create_item",
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(uid="t"),
+            ) as create,
+        ):
+            await persist_realtime_session(
+                user=user,
+                audio=b"x",
+                audio_format="webm",
+                model=None,
+                transcript="a",
+                final_audio_proc_ms=1,
+                total_audio_proc_ms=1,
+            )
+        assert create.await_args.args[0]["meta_data"]["audio_saved"] is True
 
     @pytest.mark.asyncio
     async def test_persist_upload_failure(self) -> None:
@@ -417,6 +506,64 @@ class TestHandleRealtimeSession:
         assert any('"type": "final"' in p or '"type":"final"' in p for p in payloads)
         assert any("task-99" in p for p in payloads)
         assert any("finished" in p for p in payloads)
+
+
+@pytest.mark.unit
+class TestSaveAudioFlagEndToEnd:
+    """The first-message save_audio flag controls persistence, not upstream."""
+
+    @staticmethod
+    async def _run(first_message: str) -> tuple[AsyncMock, _FakeSonioxWs]:
+        websocket = MagicMock()
+        websocket.accept = AsyncMock()
+        websocket.close = AsyncMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive = _queued_receive(
+            {"type": "websocket.receive", "text": first_message},
+            {"type": "websocket.receive", "bytes": b"\x01\x02"},
+            {"type": "websocket.receive", "text": '{"type":"end"}'},
+        )
+        fake = _FakeSonioxWs([
+            '{"tokens":[{"text":"hi","is_final":true}]}',
+            '{"finished":true,"final_audio_proc_ms":1,"total_audio_proc_ms":1}',
+        ])
+        user = SimpleNamespace(uid="u", tenant_id="t", workspace_id=None)
+        persist = AsyncMock(return_value=(SimpleNamespace(uid="task-1"), None, None))
+        meter = AsyncMock()
+        with (
+            patch("apps.transcribe.realtime.authenticate_websocket", return_value=user),
+            patch.object(realtime.Settings, "soniox_api_key", "sk-test"),
+            patch.object(realtime.Settings, "soniox_ws_url", "wss://example/ws"),
+            patch.object(realtime.Settings, "soniox_rt_max_buffer_bytes", 1024),
+            patch("apps.transcribe.realtime.websockets.connect", return_value=fake),
+            patch("apps.transcribe.realtime.persist_realtime_session", persist),
+            patch("apps.transcribe.realtime.meter_realtime_session", meter),
+        ):
+            await realtime.handle_realtime_session(websocket)
+        meter.assert_awaited_once()
+        return persist, fake
+
+    @pytest.mark.asyncio
+    async def test_absent_flag_saves_audio(self) -> None:
+        persist, _ = await self._run('{"audio_format":"pcm_s16le"}')
+        assert persist.await_args.kwargs["save_audio"] is True
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+
+    @pytest.mark.asyncio
+    async def test_true_flag_saves_audio(self) -> None:
+        persist, _ = await self._run('{"audio_format":"pcm_s16le","save_audio":true}')
+        assert persist.await_args.kwargs["save_audio"] is True
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+
+    @pytest.mark.asyncio
+    async def test_false_flag_skips_audio_and_hides_key_upstream(self) -> None:
+        persist, fake = await self._run('{"audio_format":"pcm_s16le","save_audio":false}')
+        assert persist.await_args.kwargs["save_audio"] is False
+        assert persist.await_args.kwargs["audio"] == b""
+        sent_text = [m for m in fake.sent if isinstance(m, str)]
+        assert sent_text
+        assert not any("save_audio" in m for m in sent_text)
+        assert b"\x01\x02" in fake.sent  # transcription still gets the audio
 
 
 @pytest.mark.unit
