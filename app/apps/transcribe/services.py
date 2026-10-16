@@ -22,7 +22,7 @@ from soniox.types import (
 )
 
 from server.config import Settings
-from utils import conditions, texttools
+from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
@@ -204,6 +204,16 @@ async def _prepare_social_video_or_finish(
     return None
 
 
+async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
+    """Queue an unfunded task on the free tier, else keep the quota error."""
+    routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    if routed is free_fallback.RouteResult.queued:
+        # Wake blocking callers so they get the queued status and notice.
+        await conditions.get_conditions().release_condition(task.uid)
+        return task
+    return await save_error(task, "insufficient_quota")
+
+
 async def process_transcribe(
     task: TranscribeTask,
     *,
@@ -246,7 +256,7 @@ async def process_transcribe(
         workspace_id=task.workspace_id,
     )
     if quota < estimated_cost:
-        return await save_error(task, "insufficient_quota")
+        return await _route_unfunded(task)
     if is_social_video:
         finished = await _prepare_social_video_or_finish(task, x_post)
         if finished is not None:
@@ -284,10 +294,14 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
             tmp_file.flush()
             job = await soniox.transcribe_file_async(tmp_file.name, config)
     else:
-        job = await soniox.transcribe_url_async(task.file_url, config)
+        file_url = task.file_url
+        if "getmirza.ir" in file_url and Settings.root_url:
+            file_url = file_url.replace("getmirza.ir", Settings.root_url)
+        job = await soniox.transcribe_url_async(file_url, config)
 
     task.transcription_job_id = job.id
     task.task_status = TaskStatusEnum.processing
+    task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
     if not sync:
         return task
@@ -349,6 +363,7 @@ async def _process_chunked_transcribe(
         )
         for chunk in chunk_plan.chunks
     ]
+    task_metrics.mark_started(task, provider=_task_provider(task))
     await task.update_and_emit(
         task_report=f"Chunked into {len(chunk_plan.chunks)} segments",
     )

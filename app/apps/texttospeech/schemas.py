@@ -5,6 +5,7 @@ from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import Field
 
 from server.config import Settings
+from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -19,7 +20,9 @@ class TextToSpeechTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema)
     speed: float = 1.0
 
 
-class TextToSpeechTaskSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema):
+class TextToSpeechTaskSchema(
+    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+):
     """Full text-to-speech task schema, including provider result fields."""
 
     user_id: str

@@ -10,10 +10,11 @@ from typing import Protocol
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
-from utils import texttools
+from utils import free_fallback, texttools
 from utils.billing import finance
 from utils.billing.saas import UsageSchema
 from utils.files import mime
+from utils.tracing import trace_scope
 
 from . import checkpoint_store
 from .archive_services import process_compressed_archive
@@ -266,7 +267,9 @@ async def _process_fast_single_page(
         )
         if quota < len(pages):
             logging.error("Insufficient quota for task %s", task.uid)
-            return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+            return await _route_unfunded(
+                task, f"insufficient_quota:{quota}:{len(pages)}"
+            )
 
         text_pages = await process_pages_batch(pages, max_concurrent=10, model=model)
         result = "\n\n".join([t for t in text_pages if t])
@@ -331,7 +334,7 @@ async def _run_legacy_engine_ocr(
     )
     if quota < len(pages):
         logging.error("Insufficient quota for task %s", task.uid)
-        return await save_error(task, f"insufficient_quota:{quota}:{len(pages)}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{len(pages)}")
 
     if engine in (OcrEngineType.paddle, OcrEngineType.paddleocr_vl_1_5):
         text_pages: list[str] | list[str | None] = await process_pages_with_paddle(
@@ -424,6 +427,12 @@ async def process_ocr(task: OcrTask) -> OcrTask:
 _background_tasks: set[asyncio.Task] = set()
 
 
+async def _process_under_task_trace(task: OcrTask) -> None:
+    """Resume a task under the trace it was created with (no request is active)."""
+    with trace_scope((task.meta_data or {}).get("trace_id")):
+        await process_ocr(task)
+
+
 async def resume_stuck_ocr_tasks() -> None:
     """
     Resume OCR tasks left mid-flight by a previous crash.
@@ -440,14 +449,16 @@ async def resume_stuck_ocr_tasks() -> None:
     need per-instance task ownership to avoid two processes resuming (and
     double-billing) the same task concurrently.
     """
+    # Grace-tier tasks are recovered by the free fallback queue instead.
     stuck_tasks = await OcrTask.find({
-        "task_status": TaskStatusEnum.processing.value
+        "task_status": TaskStatusEnum.processing.value,
+        "is_free_fallback": {"$ne": True},
     }).to_list()
     for task in stuck_tasks:
         logger.warning(
             "Resuming OCR task %s stuck in 'processing' after restart", task.uid
         )
-        bg_task = asyncio.create_task(process_ocr(task))
+        bg_task = asyncio.create_task(_process_under_task_trace(task))
         _background_tasks.add(bg_task)
         bg_task.add_done_callback(_background_tasks.discard)
 
@@ -589,7 +600,7 @@ async def _process_with_pipeline(
         workspace_id=task.workspace_id,
     )
     if quota < page_count:
-        return await save_error(task, f"insufficient_quota:{quota}:{page_count}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     pipeline = DocumentPipeline(
         dpi=getattr(Settings, "ocr_pipeline_dpi", 300),
@@ -702,7 +713,7 @@ async def _process_with_document_intelligence(
         workspace_id=task.workspace_id,
     )
     if quota < page_count:
-        return await save_error(task, f"insufficient_quota:{quota}:{page_count}")
+        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
     di_pipeline = DocumentIntelligencePipeline()
@@ -817,6 +828,14 @@ async def _process_with_document_intelligence(
         usage_id=usage.uid if usage else None,
         provider_meta=provider_meta,
     )
+
+
+async def _route_unfunded(task: OcrTask, report: str) -> OcrTask:
+    """Queue an unfunded task on the free tier, else keep the quota error."""
+    routed = await free_fallback.route_task(task, free_fallback.Capability.ocr)
+    if routed is free_fallback.RouteResult.queued:
+        return task
+    return await save_error(task, report)
 
 
 async def save_error(task: OcrTask, message: str) -> OcrTask:

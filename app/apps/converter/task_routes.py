@@ -17,6 +17,7 @@ from fastapi_mongo_base.schemas import BaseEntitySchema
 
 from utils.auth import authorize_create_on_behalf, require_tenant_id, require_user_id
 from utils.task_routes import AbstractTaskUSSORouter, bind_router
+from utils.tracing import stamp_meta
 
 from . import registry
 from .media_source import normalize_media_source_uri
@@ -87,8 +88,11 @@ class ConversionTaskRouter(AbstractTaskUSSORouter):
                 },
             )
 
+        item_data = data.model_dump(exclude_none=True)
+        if meta_data := stamp_meta(item_data.get("meta_data")):
+            item_data["meta_data"] = meta_data
         item = await self.model.create_item({
-            **data.model_dump(exclude_none=True),
+            **item_data,
             "tenant_id": require_tenant_id(user),
             "user_id": data.user_id or require_user_id(user),
             "workspace_id": data.workspace_id,

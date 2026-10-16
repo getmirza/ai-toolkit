@@ -6,13 +6,16 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
+from apps.language.chat import free_engine
 from server.config import Settings
 from utils.billing import finance
+from utils.free_fallback import FREE_FALLBACK_NOTICE, FREE_FALLBACK_TIER
 from utils.integrations.openrouter import (
     OpenRouterError,
     extract_provider_meta,
@@ -135,6 +138,93 @@ async def meter_chat_usage(
     )
 
 
+def grace_fields() -> dict[str, object]:
+    """Grace-tier markers for the JSON body of a free-fallback reply."""
+    return {
+        "is_free_fallback": True,
+        "fallback_tier": FREE_FALLBACK_TIER,
+        "fallback_notice": FREE_FALLBACK_NOTICE,
+    }
+
+
+def grace_headers() -> dict[str, str]:
+    """Grace-tier markers as headers (notice is percent-encoded: it is Persian)."""
+    return {
+        "X-Mirza-Free-Fallback": "true",
+        "X-Mirza-Fallback-Tier": FREE_FALLBACK_TIER,
+        "X-Mirza-Fallback-Notice": quote(FREE_FALLBACK_NOTICE, safe=""),
+    }
+
+
+async def _free_reply_text(body: dict) -> tuple[str, str]:
+    """Run the free engine; return (content, model)."""
+    engine = free_engine.get_engine()
+    data = await engine.complete(body["messages"])
+    choices = data.get("choices") or []
+    content = (choices[0].get("message") or {}).get("content") or "" if choices else ""
+    return content, str(data.get("model") or engine.model)
+
+
+async def _grace_chat_response(
+    body: dict, *, stream: bool
+) -> JSONResponse | StreamingResponse:
+    """Answer an unfunded chat call on the free model, unmetered, with markers."""
+    content, model = await _free_reply_text(body)
+    resp_id, created = openai_chat_id(), int(time.time())
+    if not stream:
+        return JSONResponse(
+            content={
+                "id": resp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+                **grace_fields(),
+            },
+            headers=grace_headers(),
+        )
+
+    def _chunk(delta: dict, finish: str | None) -> bytes:
+        payload = {
+            "id": resp_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            **grace_fields(),
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+
+    async def _events() -> AsyncIterator[bytes]:  # ruff: ignore[unused-async]
+        yield _chunk({"role": "assistant"}, None)
+        if content:
+            yield _chunk({"content": content}, None)
+        yield _chunk({}, "stop")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            **grace_headers(),
+        },
+    )
+
+
 async def handle_non_stream_chat(
     body: dict,
     *,
@@ -142,9 +232,14 @@ async def handle_non_stream_chat(
     model: str,
     service: str = "openai_compat",
     workspace_id: str | None = None,
+    allow_free_fallback: bool = True,
 ) -> JSONResponse:
     """Non-streaming completion with quota check + metering."""
     estimated = estimate_chat_cost(body)
+    if allow_free_fallback and await free_engine.should_fallback(
+        user_id, estimated, workspace_id=workspace_id
+    ):
+        return await _grace_chat_response(body, stream=False)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
     resp = await post_chat_completion_unchecked(body)
@@ -384,9 +479,14 @@ async def handle_stream_chat(
     user_id: str,
     service: str = "openai_compat",
     workspace_id: str | None = None,
+    allow_free_fallback: bool = True,
 ) -> StreamingResponse:
     """Streaming completion with quota pre-check and post-stream metering."""
     estimated = estimate_chat_cost(body)
+    if allow_free_fallback and await free_engine.should_fallback(
+        user_id, estimated, workspace_id=workspace_id
+    ):
+        return await _grace_chat_response(body, stream=True)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
     return StreamingResponse(
         _stream_chat_events(

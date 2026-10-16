@@ -20,6 +20,7 @@ from utils.billing import finance
 from utils.integrations import openrouter as openrouter_client
 from utils.integrations.openrouter import OpenRouterCreditsExhaustedError
 
+from . import free_engine
 from .models import ChatMessage, ChatSession, ChatThread
 
 logger = logging.getLogger(__name__)
@@ -394,6 +395,8 @@ async def iter_billed_reply_stream(
     finally:
         # A billing-recording failure must never discard an
         # already-streamed reply -- see complete_assistant_message.
+        if last_usage and last_usage.get("model"):
+            model = str(last_usage["model"])  # platform-credits fallback
         amount = (
             finance.estimate_text_cost(model=model, usage=last_usage)
             if last_usage
@@ -434,6 +437,7 @@ async def complete_assistant_message(
     *,
     thread: ChatThread,
     user_id: str,
+    allow_free_fallback: bool = True,
 ) -> ChatMessage:
     """Call OpenRouter (non-stream), persist assistant reply."""
     msgs = await messages_as_openrouter(thread)
@@ -448,6 +452,12 @@ async def complete_assistant_message(
     }
 
     estimated = _estimate_reply_cost(msgs, model)
+    if allow_free_fallback and await free_engine.should_fallback(
+        user_id, estimated, workspace_id=thread.workspace_id
+    ):
+        return await free_engine.complete_free_reply(
+            thread=thread, user_id=user_id, msgs=msgs
+        )
     await finance.check_quota_or_error(
         user_id, estimated, workspace_id=thread.workspace_id
     )

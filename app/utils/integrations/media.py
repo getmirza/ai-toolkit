@@ -51,12 +51,19 @@ def media_storage_uri(file_uid: str) -> str:
 
 def media_https_url(file_uid: str, filename: str | None = None) -> str:
     """Build a Media-service HTTPS URL (never raw S3/RFS)."""
-    base = (Settings.media_base_url or "https://getmirza.ir/api/media/v1/").rstrip(
-        "/"
-    )
+    base = (Settings.media_base_url or "https://getmirza.ir/api/media/v1/").rstrip("/")
     if filename:
         return f"{base}/f/{file_uid}/{filename}"
     return f"{base}/f/{file_uid}"
+
+
+def public_media_url(url: str | None) -> str | None:
+    """Rewrite an internal Media base (e.g. ``http://media:8000``) to the public one."""
+    internal = (Settings.media_base_url or "").rstrip("/")
+    if not url or not internal or not url.startswith(internal + "/"):
+        return url
+    public = Settings.media_public_base_url.rstrip("/")
+    return public + url[len(internal) :]
 
 
 def parse_media_uid(storage_uri: str) -> str:

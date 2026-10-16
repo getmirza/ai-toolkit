@@ -51,6 +51,10 @@ class CleanupRequest(BaseModel):
 
     text: str = Field(..., min_length=1, max_length=MAX_CLEANUP_CHARS)
     transcribe_task_uid: str | None = None
+    mode: Literal["speed", "accuracy"] | None = Field(
+        default="speed",
+        description="Cleanup mode: 'speed' uses ultra-fast LLM; 'accuracy' uses deeper model",
+    )
 
 
 class CleanupResponse(BaseModel):
@@ -59,6 +63,24 @@ class CleanupResponse(BaseModel):
     uid: str
     text: str
     raw_text: str
+
+
+class MeetingProcessRequest(BaseModel):
+    """Process raw text into meeting minutes, study notes, or summary."""
+
+    text: str = Field(..., min_length=1)
+    template: Literal["minutes", "pamphlet", "summary"] = Field(
+        default="minutes",
+        description="Target structure: 'minutes' (صورت‌جلسه), 'pamphlet' (جزوه درسی), 'summary' (خلاصه مدیریتی)",
+    )
+
+
+class MeetingProcessResponse(BaseModel):
+    """Structured markdown result."""
+
+    uid: str
+    template: str
+    result: str
 
 
 class FeedbackRequest(BaseModel):

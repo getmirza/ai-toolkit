@@ -62,6 +62,9 @@ def should_auto_structure(task: object, transcript: str) -> bool:
     """Return whether a completed transcript should become structured notes."""
     if not transcript.strip():
         return False
+    # Grace-tier transcripts must not trigger a paid structure LLM call.
+    if getattr(task, "is_free_fallback", False) is True:
+        return False
     if _has_user_prompt(task):
         return False
     return known_duration_seconds(task) >= AUTO_STRUCTURE_MIN_SECONDS

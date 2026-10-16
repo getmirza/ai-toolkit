@@ -97,7 +97,7 @@ class TestOpenAICompatibleEndpoint:
         response = await client.post(
             "/openai/v1/chat/completions",
             json={
-                "model": "openai/gpt-5.6-luna",
+                "model": "codex/gpt-6-luna",
                 "messages": [{"role": "user", "content": "Hello"}],
             },
         )

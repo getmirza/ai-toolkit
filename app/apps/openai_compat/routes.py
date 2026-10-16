@@ -10,7 +10,11 @@ from fastapi.responses import PlainTextResponse, Response
 from usso import UserData
 
 from server.config import Settings
-from utils.auth import require_user_id, resolve_on_behalf_ids
+from utils.auth import (
+    is_free_fallback_denied,
+    require_user_id,
+    resolve_on_behalf_ids,
+)
 from utils.usso import get_usso
 
 from . import audio as audio_api
@@ -196,13 +200,21 @@ async def chat_completions(
         override_workspace_id=_optional_str(body.get("workspace_id")),
     )
 
+    allow_fallback = not is_free_fallback_denied(request=request, user=user)
     if stream:
         return await services.handle_stream_chat(
-            or_body, user_id=user_id, workspace_id=workspace_id
+            or_body,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            allow_free_fallback=allow_fallback,
         )
 
     return await services.handle_non_stream_chat(
-        or_body, user_id=user_id, model=model, workspace_id=workspace_id
+        or_body,
+        user_id=user_id,
+        model=model,
+        workspace_id=workspace_id,
+        allow_free_fallback=allow_fallback,
     )
 
 

@@ -104,7 +104,7 @@ uv run pytest
 | `OCR_VLM_MODEL` | `qwen/qwen3-vl-235b-a22b-instruct` | مدل VLM برای OCR |
 | `OCR_FAST_LANG_ENGINE` | — (خاموش) | مسیریابی سریع فارسی‌محور برای ورودی تک‌صفحه‌ای بدون `ocr_engine` (مثل ربات). قالب `llm:<model>` یا فقط `<model>`. سهم فارسی/عربیِ خروجی OCR در `provider_meta.script_routing` ثبت می‌شود؛ خطا → موتور پیش‌فرض |
 | `OCR_PIPELINE_DPI` | `300` | رزولوشن صفحات PDF |
-| `DEFAULT_MODEL` | `openai/gpt-5.6-luna` | مدل پیش‌فرض Chat |
+| `DEFAULT_MODEL` | `codex/gpt-6.1-sol` | مدل پیش‌فرض Chat |
 | `DEFAULT_TTS_MODEL` | `google/gemini-3.1-flash-tts-preview` | مدل TTS برای `/openai/v1/audio/speech` |
 | `OPENAI_COMPAT_MODELS` | — | لیست مدل‌های اضافه برای `/openai/v1/models` (با کاما) |
 | `OPENAI_API_KEY` | — | کلید API برای upstream سازگار با OpenAI |

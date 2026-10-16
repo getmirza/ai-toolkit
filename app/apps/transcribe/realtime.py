@@ -80,9 +80,25 @@ def build_soniox_config(
     return cfg
 
 
+def _clean_soniox_text(text: str) -> str:
+    """Strip Soniox internal control tokens like <end>, <eol>, [end], or trailing 'end'."""
+    if not text:
+        return ""
+    import re
+    cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]", "", text)
+    cleaned = re.sub(r"(?i)\b(?:end)\b[.\s]*$", "", cleaned)
+    return cleaned
+
+
 def normalize_soniox_message(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Map one Soniox JSON message to zero or more client-facing messages."""
     if payload.get("error_code") is not None:
+        logger.warning(
+            "Soniox returned error_code=%s: %s (payload=%s)",
+            payload.get("error_code"),
+            payload.get("error_message"),
+            payload,
+        )
         detail = (
             f"{payload.get('error_code')}: "
             f"{payload.get('error_message') or 'unknown error'}"
@@ -95,17 +111,21 @@ def normalize_soniox_message(payload: dict[str, Any]) -> list[dict[str, Any]]:
     partials = [t for t in tokens if not t.get("is_final") and t.get("text")]
 
     if finals:
-        messages.append({
-            "type": "final",
-            "text": "".join(str(t["text"]) for t in finals),
-            "tokens": finals,
-        })
+        final_text = _clean_soniox_text("".join(str(t["text"]) for t in finals))
+        if final_text:
+            messages.append({
+                "type": "final",
+                "text": final_text,
+                "tokens": finals,
+            })
     if partials:
-        messages.append({
-            "type": "partial",
-            "text": "".join(str(t["text"]) for t in partials),
-            "tokens": partials,
-        })
+        partial_text = _clean_soniox_text("".join(str(t["text"]) for t in partials))
+        if partial_text:
+            messages.append({
+                "type": "partial",
+                "text": partial_text,
+                "tokens": partials,
+            })
     if payload.get("finished"):
         messages.append({
             "type": "finished",
@@ -158,6 +178,42 @@ class AudioBuffer:
         return b"".join(self._chunks)
 
 
+async def _encode_pcm_to_ogg_opus(pcm_data: bytes, sample_rate: int = 16000) -> bytes:
+    """Compress raw PCM 16-bit mono audio into ultra-compact OGG Opus format."""
+    import os
+    import tempfile
+    if not pcm_data:
+        return b""
+    with tempfile.NamedTemporaryFile(suffix=".pcm", delete=False) as f_in:
+        f_in.write(pcm_data)
+        in_path = f_in.name
+    out_path = in_path.replace(".pcm", ".ogg")
+    try:
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", in_path,
+            "-c:a", "libopus", "-b:a", "16k",
+            out_path,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        await proc.communicate()
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as f_out:
+                return f_out.read()
+    except Exception:
+        logger.exception("Failed to encode PCM to OGG Opus via ffmpeg")
+    finally:
+        for p in (in_path, out_path):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    return pcm_data
+
+
 async def persist_realtime_session(
     *,
     user: UserData,
@@ -176,8 +232,10 @@ async def persist_realtime_session(
     """
     file_url: str | None = None
     if audio:
-        buf = BytesIO(audio)
-        buf.name = audio_filename_for_format(audio_format)
+        # High compression OGG Opus encoding for dictation audio
+        ogg_bytes = await _encode_pcm_to_ogg_opus(audio)
+        buf = BytesIO(ogg_bytes)
+        buf.name = "realtime.ogg"
         try:
             file_url = await media.upload_file(
                 buf,
@@ -301,7 +359,16 @@ async def handle_realtime_session(websocket: WebSocket) -> None:
 
 
 async def _read_client_config(websocket: WebSocket) -> dict[str, Any] | None:
-    raw_config = await websocket.receive_text()
+    # Handle case where initial audio bytes arrived before or instead of text frame
+    while True:
+        msg = await websocket.receive()
+        if msg["type"] == "websocket.disconnect":
+            return None
+        text = msg.get("text")
+        if text is not None:
+            raw_config = text
+            break
+        # ignore leading binary/ping frames if any
     try:
         client_config = json.loads(raw_config)
     except json.JSONDecodeError:
@@ -327,7 +394,7 @@ async def _forward_audio_frame(
     stop: asyncio.Event,
 ) -> None:
     if len(data) == 0:
-        await soniox_ws.send(b"")
+        await soniox_ws.send("")
         return
     try:
         audio_buffer.append(data)
@@ -366,7 +433,7 @@ async def _forward_control_message(
         return
     control_type = control.get("type")
     if control_type == "end":
-        await soniox_ws.send(b"")
+        await soniox_ws.send("")
     elif control_type in {"finalize", "keepalive"}:
         await soniox_ws.send(json.dumps({"type": control_type}))
     else:
@@ -381,6 +448,14 @@ def _update_progress(progress: dict[str, Any], payload: dict[str, Any]) -> None:
         progress["final"] = payload["final_audio_proc_ms"]
     if payload.get("total_audio_proc_ms") is not None:
         progress["total"] = payload["total_audio_proc_ms"]
+
+    # Calculate latency lag for Circuit Breaker
+    final_ms = progress.get("final")
+    total_ms = progress.get("total")
+    if total_ms is not None and final_ms is not None:
+        lag_ms = max(0.0, float(total_ms) - float(final_ms))
+        from .circuit_breaker import stt_circuit_breaker
+        stt_circuit_breaker.record_latency_lag("soniox", lag_ms)
 
 
 async def _emit_soniox_messages(
@@ -573,15 +648,73 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
     final_text_parts: list[str] = []
     progress: dict[str, Any] = {"final": None, "total": None}
 
-    async with websockets.connect(Settings.soniox_ws_url) as soniox_ws:
-        await soniox_ws.send(json.dumps(soniox_config))
-        finished_payload = await _bridge_loops(
-            websocket=websocket,
-            soniox_ws=soniox_ws,
-            audio_buffer=audio_buffer,
-            final_text_parts=final_text_parts,
-            progress=progress,
-        )
+    headers = {"Authorization": f"Bearer {Settings.soniox_api_key}"}
+    from .circuit_breaker import stt_circuit_breaker
+
+    active_provider = stt_circuit_breaker.get_active_provider()
+    # Only the Soniox branch reports a finished payload; others leave None.
+    finished_payload: dict[str, Any] | None = None
+    logger.info("Realtime session routing to provider: %s (user=%s)", active_provider, user.uid)
+
+    try:
+        if active_provider == "speechmatics" and Settings.speechmatics_api_key:
+            from .speechmatics_rt import (
+                SPEECHMATICS_RT_URL,
+                build_speechmatics_start_config,
+                normalize_speechmatics_message,
+            )
+            sm_headers = {"Authorization": f"Bearer {Settings.speechmatics_api_key}"}
+            async with websockets.connect(SPEECHMATICS_RT_URL, additional_headers=sm_headers) as sm_ws:
+                await sm_ws.send(json.dumps(build_speechmatics_start_config(language="fa")))
+                # wait for RecognitionStarted
+                async for init_raw in sm_ws:
+                    init_data = json.loads(init_raw) if isinstance(init_raw, str) else {}
+                    if init_data.get("message") == "RecognitionStarted":
+                        break
+
+                async def _sm_client_to_upstream():
+                    while True:
+                        msg = await websocket.receive()
+                        if msg["type"] == "websocket.disconnect":
+                            break
+                        if msg.get("bytes"):
+                            audio_buffer.append(msg["bytes"])
+                            await sm_ws.send(msg["bytes"])
+                        elif msg.get("text"):
+                            data = json.loads(msg["text"])
+                            if data.get("type") == "end":
+                                await sm_ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": 0}))
+                                break
+
+                async def _sm_upstream_to_client():
+                    async for raw in sm_ws:
+                        if isinstance(raw, str):
+                            payload = json.loads(raw)
+                            for out_msg in normalize_speechmatics_message(payload):
+                                if out_msg["type"] == "final":
+                                    final_text_parts.append(str(out_msg.get("text") or ""))
+                                if out_msg["type"] == "finished":
+                                    return
+                                await _send_json(websocket, out_msg)
+
+                await asyncio.gather(_sm_client_to_upstream(), _sm_upstream_to_client())
+            stt_circuit_breaker.record_success("speechmatics")
+        else:
+            async with websockets.connect(
+                Settings.soniox_ws_url, additional_headers=headers
+            ) as soniox_ws:
+                await soniox_ws.send(json.dumps(soniox_config))
+                finished_payload = await _bridge_loops(
+                    websocket=websocket,
+                    soniox_ws=soniox_ws,
+                    audio_buffer=audio_buffer,
+                    final_text_parts=final_text_parts,
+                    progress=progress,
+                )
+            stt_circuit_breaker.record_success("soniox")
+    except Exception as exc:
+        stt_circuit_breaker.record_error(active_provider)
+        raise exc
 
     finished = finished_payload or {}
     progress_final = finished.get("final_audio_proc_ms", progress["final"])

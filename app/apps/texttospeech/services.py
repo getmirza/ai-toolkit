@@ -7,6 +7,7 @@ import httpx
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
+from utils import free_fallback
 from utils.billing import finance
 from utils.integrations.openrouter import build_headers, resolve_api_key
 
@@ -31,6 +32,9 @@ async def process_tts(task: TextToSpeechTask) -> TextToSpeechTask:
         task.user_id, amount, raise_exception=False, workspace_id=task.workspace_id
     )
     if quota < amount:
+        routed = await free_fallback.route_task(task, free_fallback.Capability.tts)
+        if routed is free_fallback.RouteResult.queued:
+            return task
         task.task_status = TaskStatusEnum.error
         await task.save_report("insufficient_quota")
         return task

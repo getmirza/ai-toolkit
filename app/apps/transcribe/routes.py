@@ -22,6 +22,7 @@ from utils.task_routes import (
     bind_router,
     create_and_start_task,
 )
+from utils.tracing import adopt_trace_id
 
 from . import services
 from .models import TranscribeTask
@@ -32,6 +33,7 @@ from .schemas import (
     TranscribeTaskSchemaCreate,
     TranscribeTaskUploadFormSchema,
 )
+from .subtitles import format_srt, format_vtt, parse_timestamped_transcript
 from .webhook_auth import verify_webhook_request
 
 
@@ -48,6 +50,8 @@ async def _get_task_for_webhook(uid: str) -> TranscribeTask:
     item = await TranscribeTask.find_one({"uid": uid, "is_deleted": False})
     if item is None:
         raise NotFoundError()
+    # Soniox cannot send X-Trace-ID: continue the trace the task was created under.
+    adopt_trace_id((item.meta_data or {}).get("trace_id"))
     return item
 
 
@@ -102,6 +106,12 @@ class TranscribeRouter(AbstractTaskUSSORouter):
             self.get_result,
             methods=["GET"],
         )
+        self.router.add_api_route(
+            "/{uid}/subtitles/{format}",
+            self.get_subtitles,
+            methods=["GET"],
+            name="get_transcription_subtitles",
+        )
         self.router.add_api_websocket_route("/realtime", self.realtime)
 
     async def realtime(self, websocket: WebSocket) -> None:
@@ -136,6 +146,41 @@ class TranscribeRouter(AbstractTaskUSSORouter):
             BytesIO((task.result or "").encode("utf-8")),
             media_type="text/plain",
             headers={"Content-Disposition": 'attachment; filename="result.txt"'},
+        )
+
+    async def get_subtitles(
+        self, request: Request, uid: str, subtitle_format: str
+    ) -> Response:
+        """Download a completed transcription as SRT or WebVTT subtitles."""
+        normalized_format = subtitle_format.lower()
+        if normalized_format not in {"srt", "vtt"}:
+            return PlainTextResponse("Unsupported subtitle format.", status_code=400)
+
+        task: TranscribeTask = await self.retrieve_item(request, uid)
+        if task.task_status != "completed":
+            return PlainTextResponse(
+                "No subtitles available until transcription is complete.",
+                status_code=409,
+            )
+
+        cues = parse_timestamped_transcript(task.result or "")
+        if not cues:
+            return PlainTextResponse(
+                "This transcription has no word-level timestamps for subtitles.",
+                status_code=422,
+            )
+        body = format_srt(cues) if normalized_format == "srt" else format_vtt(cues)
+        media_type = (
+            "application/x-subrip" if normalized_format == "srt" else "text/vtt"
+        )
+        return StreamingResponse(
+            BytesIO(body.encode("utf-8")),
+            media_type=media_type,
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{uid}.{normalized_format}"'
+                )
+            },
         )
 
     async def create_item_with_upload(

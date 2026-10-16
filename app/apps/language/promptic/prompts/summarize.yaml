@@ -1,7 +1,7 @@
 name: summarize
 # model: openai/gpt-6-astra
 # model: openai/gpt-5.6-terra
-model: anthropic/claude-5-sonnet
+model: cc/claude-sonnet-5-5
 # model: google/gemini-3.5-flash
 # model: anthropic/claude-5.1-fable
 temperature: 0.2

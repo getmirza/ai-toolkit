@@ -70,20 +70,29 @@ async def cleanup_dictation(
     user_id: str,
     workspace_id: str | None,
     transcribe_task_uid: str | None = None,
+    mode: str = "speed",
 ) -> PrompticTask:
     """Run the ``cleanup`` prompt synchronously with the user's vocabulary."""
+    # Strip trailing transcription artifacts such as end tokens
+    import re
+    cleaned_input = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text).strip()
+    if not cleaned_input:
+        cleaned_input = text
+
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
     input_variables: dict[str, object] = {
-        "content": text,
+        "content": cleaned_input,
         # PromptEngine stringifies lists as JSON, so pass a ready bullet list.
         "terms": "\n".join(f"- {term}" for term in terms),
         "language": "Persian",
     }
     idempotency_key = hashlib.sha256(
-        f"{CLEANUP_PROMPT}:{user_id}:{text}:{','.join(terms)}".encode()
+        f"{CLEANUP_PROMPT}:{user_id}:{mode}:{text}:{','.join(terms)}".encode()
     ).hexdigest()
+
+    prompt_name = "cleanup_accuracy" if mode == "accuracy" else CLEANUP_PROMPT
     task = await PrompticTask.create_item({
-        "prompt_name": CLEANUP_PROMPT,
+        "prompt_name": prompt_name,
         "input_variables": input_variables,
         "idempotency_key": idempotency_key,
         "tenant_id": tenant_id,
@@ -91,6 +100,7 @@ async def cleanup_dictation(
         "workspace_id": workspace_id,
         "meta_data": {
             "source": "dictation",
+            "mode": mode,
             "transcribe_task_uid": transcribe_task_uid,
         },
     })

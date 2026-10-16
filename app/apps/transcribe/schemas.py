@@ -12,6 +12,7 @@ from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import BaseModel, Field
 
 from utils.downloaders import download_bytes
+from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -136,7 +137,9 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
         )
 
 
-class TranscribeTaskSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema):
+class TranscribeTaskSchema(
+    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+):
     """Complete transcription task schema including result and chunk metadata."""
 
     user_id: str

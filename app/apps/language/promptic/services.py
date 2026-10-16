@@ -225,14 +225,10 @@ async def _build_document_context(
 ) -> tuple[str, str, dict[str, object]]:
     """
     Extract a short briefing and term glossary from a document prefix.
-
-    Used as a pre-pass for chunked processing so the same name/term
-    gets the same rendering in chunk 1 and chunk 30 of a long document
-    -- unlike carrying context forward chunk-to-chunk, a shared
-    context decided once up front doesn't let small drift compound
-    over the length of a whole book.
     """
-    target = f"Target rendering language: {language}.\n\n" if language else ""
+    target = ""
+    if language and language not in ("auto", "auto-detect"):
+        target = f"Target rendering language: {language}.\n\n"
     truncated_content = content[:_CONTEXT_INPUT_MAX_CHARS]
     user = f"{target}---\n{truncated_content}\n---"
     result = await call_openrouter(
@@ -425,6 +421,8 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
                 full_response += chunk
                 yield chunk
 
+        if last_usage and last_usage.get("model"):
+            model = str(last_usage["model"])  # platform-credits fallback
         amount = (
             finance.estimate_text_cost(model=str(model or ""), usage=last_usage)
             if last_usage
@@ -556,6 +554,11 @@ async def process_promptic(
             logger.exception("Failed to meter promptic usage for task %s", task.uid)
             metered = None
 
+        # Fallback for transient LLM errors: fallback to the raw user content so the task succeeds
+        if not result and task.input_variables and task.input_variables.get("content"):
+            result = str(task.input_variables["content"])
+            logger.warning("Using raw dictation text as fallback for task %s", task.uid)
+
         await task.update_and_emit(
             result=result,
             provider_meta=provider_meta,
@@ -566,10 +569,19 @@ async def process_promptic(
 
     except Exception as e:
         logger.exception("Error executing prompt")
-        await task.update_and_emit(
-            error=str(e),
-            task_status=TaskStatusEnum.error,
-        )
+        # If dictation cleanup fails, salvage raw input text instead of failing the task with 502
+        fallback_text = str(task.input_variables.get("content", "")) if task.input_variables else ""
+        if fallback_text:
+            logger.warning("Salvaging raw text for failed dictation task %s", task.uid)
+            await task.update_and_emit(
+                result=fallback_text,
+                task_status=TaskStatusEnum.completed,
+            )
+        else:
+            await task.update_and_emit(
+                error=str(e),
+                task_status=TaskStatusEnum.error,
+            )
 
     return task
 

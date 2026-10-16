@@ -299,3 +299,38 @@ class TestRealtimeVocabulary:
         ):
             await realtime._apply_vocabulary(cfg, _user())
         assert "context" not in cfg
+
+
+class TestHistoryPublicAudioUrl:
+    """Regression: history must not leak the internal Docker Media address."""
+
+    @pytest.mark.asyncio
+    async def test_history_audio_url_uses_public_base(self, monkeypatch) -> None:
+        from apps.transcribe.models import TranscribeTask
+        from server.config import Settings
+
+        monkeypatch.setattr(Settings, "media_base_url", "http://media:8000/api/media/v1/")
+        monkeypatch.setattr(
+            Settings, "media_public_base_url", "https://getmirza.ir/api/media/v1/"
+        )
+        tr = SimpleNamespace(
+            uid="t1",
+            result="hello",
+            file_url="http://media:8000/api/media/v1/f/abc123",
+            audio_duration_seconds=3.0,
+            created_at=None,
+        )
+        query = MagicMock()
+        query.sort.return_value.limit.return_value.to_list = AsyncMock(return_value=[tr])
+        monkeypatch.setattr(TranscribeTask, "find", MagicMock(return_value=query))
+
+        user = SimpleNamespace(tenant_id="ten", user_id="usr")
+        with (
+            patch.object(routes, "require_tenant_id", return_value="ten"),
+            patch.object(routes, "require_user_id", return_value="usr"),
+        ):
+            items = await routes.get_dictation_history(
+                limit=5, q=None, scope="transcribe", user=user
+            )
+
+        assert items[0]["audio_url"] == "https://getmirza.ir/api/media/v1/f/abc123"

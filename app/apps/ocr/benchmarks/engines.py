@@ -144,10 +144,7 @@ class UsageRecorder:
         pricing = FALLBACK_USD_PER_MTOK.get(model)
         if not pricing:
             return 0.0
-        return (
-            prompt_tokens / 1e6 * pricing[0]
-            + completion_tokens / 1e6 * pricing[1]
-        )
+        return prompt_tokens / 1e6 * pricing[0] + completion_tokens / 1e6 * pricing[1]
 
 
 class _PatchedChat:
@@ -203,9 +200,7 @@ class LlmFullPageEngine:
         from apps.ocr import ocr_services
 
         with _PatchedChat(self._recorder):
-            text = await ocr_services.ocr_to_text(
-                _png_bytes(image_bytes), model=model
-            )
+            text = await ocr_services.ocr_to_text(_png_bytes(image_bytes), model=model)
             enhanced = await ocr_services.text_enhancement(text)
         return EngineRunResult(text=enhanced, calls=self._recorder.calls)
 

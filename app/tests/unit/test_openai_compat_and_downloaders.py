@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import zipfile
 from decimal import Decimal
 from io import BytesIO
@@ -23,9 +24,7 @@ from utils.files import archive_utils
 class TestYoutubeDuration:
     def test_prefers_microformat_length_seconds(self) -> None:
         item = {
-            "microformat": {
-                "playerMicroformatRenderer": {"lengthSeconds": "612"}
-            },
+            "microformat": {"playerMicroformatRenderer": {"lengthSeconds": "612"}},
             "tracks": [
                 {"transcript": [{"text": "hi", "start": 0, "dur": 2}]},
             ],
@@ -56,7 +55,7 @@ class TestOpenAICompatServices:
         assert err.error_code == "bad"
 
     def test_estimate_chat_cost_uses_model_pricing(self) -> None:
-        body = {"model": "openai/gpt-5.6-luna", "messages": [{"content": "hello"}]}
+        body = {"model": "codex/gpt-6-luna", "messages": [{"content": "hello"}]}
         cost = openai_services.estimate_chat_cost(body)
         assert cost > 0
 
@@ -194,7 +193,9 @@ class TestOpenAICompatServices:
             413, "prompt is too long for this model"
         )
         assert not openai_services.is_context_length_error(400, "invalid_request")
-        assert not openai_services.is_context_length_error(500, "context_length_exceeded")
+        assert not openai_services.is_context_length_error(
+            500, "context_length_exceeded"
+        )
 
     async def test_list_models_requires_auth(self, client: httpx.AsyncClient) -> None:
         response = await client.get("/openai/v1/models")
@@ -439,7 +440,8 @@ class TestWebDownloader:
         assert mock_client.get.await_count == 3
 
     async def test_download_bytes_keeps_retrying_404_past_old_window(self) -> None:
-        """Production evidence 2026-09-29: media object stayed 404 for >8s.
+        """
+        Production evidence 2026-09-29: media object stayed 404 for >8s.
 
         The old 4-fetch window (sleeps 1+2+4 = 7s) gave up before the object
         appeared; the retry schedule must keep polling for ~90s.
@@ -480,8 +482,10 @@ class TestWebDownloader:
 
     async def test_fetch_with_404_retries_window_at_least_90s(self) -> None:
         """The total 404 retry window must cover ~90s of storage lag."""
-        total = sum(min(2**attempt, web_downloader._404_RETRY_MAX_SLEEP_SECONDS)
-                    for attempt in range(web_downloader._404_RETRY_ATTEMPTS))
+        total = sum(
+            min(2**attempt, web_downloader._404_RETRY_MAX_SLEEP_SECONDS)
+            for attempt in range(web_downloader._404_RETRY_ATTEMPTS)
+        )
         assert total >= 90
 
 
@@ -693,3 +697,92 @@ class TestYoutubeServices:
         assert kwargs["task_status"].value == "completed"
         assert kwargs["result"] == "hello world"
         assert kwargs["usage_id"] is None
+
+
+_GRACE_BODY = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+_GRACE_FREE_JSON = {
+    "model": "google/gemma-4-31b-it:free",
+    "choices": [{"message": {"content": "سلام"}}],
+}
+
+
+@pytest.mark.unit
+class TestOpenAICompatGraceTier:
+    """Unfunded chat answers on the free model and carries grace markers."""
+
+    def _patches(self, *, fallback: bool = True):
+        engine = MagicMock()
+        engine.model = "google/gemma-4-31b-it:free"
+        engine.complete = AsyncMock(return_value=_GRACE_FREE_JSON)
+        return (
+            patch(
+                "apps.openai_compat.services.free_engine.should_fallback",
+                AsyncMock(return_value=fallback),
+            ),
+            patch(
+                "apps.openai_compat.services.free_engine.get_engine",
+                return_value=engine,
+            ),
+            patch(
+                "apps.openai_compat.services.finance.meter_cost",
+                new_callable=AsyncMock,
+            ),
+        )
+
+    async def test_non_stream_has_json_fields_and_headers(self) -> None:
+        from urllib.parse import unquote
+
+        p1, p2, p3 = self._patches()
+        with p1, p2, p3 as meter:
+            result = await openai_services.handle_non_stream_chat(
+                _GRACE_BODY, user_id="u1", model="m"
+            )
+        data = json.loads(result.body)
+        assert data["is_free_fallback"] is True
+        assert data["fallback_tier"] == "grace"
+        assert data["fallback_notice"]
+        assert data["choices"][0]["message"]["content"] == "سلام"
+        assert result.headers["x-mirza-fallback-tier"] == "grace"
+        assert result.headers["x-mirza-free-fallback"] == "true"
+        assert (
+            unquote(result.headers["x-mirza-fallback-notice"])
+            == (data["fallback_notice"])
+        )
+        meter.assert_not_called()
+
+    async def test_stream_has_markers_and_done(self) -> None:
+        p1, p2, p3 = self._patches()
+        with p1, p2, p3:
+            result = await openai_services.handle_stream_chat(_GRACE_BODY, user_id="u1")
+            raw = b"".join([c async for c in result.body_iterator]).decode()
+        assert result.headers["x-mirza-fallback-tier"] == "grace"
+        assert "سلام" in raw
+        assert '"fallback_tier": "grace"' in raw
+        assert raw.endswith("data: [DONE]\n\n")
+
+    async def test_paid_reply_has_no_markers(self) -> None:
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": "hi"}}],
+            "usage": {},
+        }
+        p1, p2, p3 = self._patches(fallback=False)
+        with (
+            p1,
+            p2,
+            p3,
+            patch(
+                "apps.openai_compat.services.finance.check_quota",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "apps.openai_compat.services.post_chat_completion_unchecked",
+                new_callable=AsyncMock,
+                return_value=mock_resp,
+            ),
+        ):
+            result = await openai_services.handle_non_stream_chat(
+                _GRACE_BODY, user_id="u1", model="m"
+            )
+        assert "is_free_fallback" not in json.loads(result.body)
+        assert "x-mirza-fallback-tier" not in result.headers

@@ -38,6 +38,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.39.0",
     # "beanie<2",
     "hypothesis>=6.156.6",
     "ipython>=9.15.0",

@@ -1,5 +1,5 @@
 name: ocr_cleanup
-model: openai/gpt-5.6-luna
+model: codex/gpt-6.1-sol
 temperature: 0.2
 system: |
   You are an OCR post-processing expert. You receive raw text extracted from scanned
