@@ -600,6 +600,9 @@ async def process_transcription_webhook(
 
     soniox = get_soniox_client()
     job_result = await soniox.get_transcription_job_async(task.transcription_job_id)
+    # Fetch the transcript before metering: if this raises, the reconciler retries
+    # the task and nothing has been billed yet (no double charge on retry).
+    result = await soniox.get_transcription_result_async(task.transcription_job_id)
 
     transcription_cost = finance.estimate_transcribe_cost(
         minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
@@ -634,8 +637,6 @@ async def process_transcription_webhook(
         total_cost,
         transcription_cost,
     )
-
-    result = await soniox.get_transcription_result_async(task.transcription_job_id)
 
     duration_ms = job_result.audio_duration_ms
     if isinstance(duration_ms, int | float) and duration_ms > 0:

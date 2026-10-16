@@ -23,6 +23,7 @@ from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
+from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
@@ -40,8 +41,12 @@ _settings = config.get_settings()
 
 
 async def run_background_workers() -> None:
-    """Run the free-fallback and transcription queue consumers together."""
-    await asyncio.gather(run_free_fallback_worker(), run_transcribe_queue_worker())
+    """Run the free-fallback, transcription queue and reconciler workers together."""
+    await asyncio.gather(
+        run_free_fallback_worker(),
+        run_transcribe_queue_worker(),
+        run_transcribe_reconciler(),
+    )
 
 
 app = app_factory.create_app(

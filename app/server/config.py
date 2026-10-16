@@ -230,6 +230,19 @@ class Settings(config.Settings):
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
+    # Settle tasks whose Soniox webhook never arrived by polling the job instead.
+    transcribe_reconcile_enabled: bool = (
+        os.getenv("TRANSCRIBE_RECONCILE_ENABLED", "1") == "1"
+    )
+    transcribe_reconcile_interval_seconds: float = float(
+        os.getenv("TRANSCRIBE_RECONCILE_INTERVAL_SECONDS", 60)
+    )
+    transcribe_reconcile_stale_seconds: int = int(
+        os.getenv("TRANSCRIBE_RECONCILE_STALE_SECONDS", 180)
+    )
+    transcribe_reconcile_max_age_seconds: int = int(
+        os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
+    )
 
     @classmethod
     def get_log_config(
