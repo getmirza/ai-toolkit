@@ -1268,3 +1268,50 @@ class TestStartProcessingFailure:
         mock_save_error.assert_awaited_once()
         assert mock_save_error.await_args.args[0] is task
         assert "RuntimeError" in mock_save_error.await_args.args[1]
+
+
+@pytest.mark.unit
+class TestWebhookIdempotency:
+    """
+    Source: 2026-10 DB task logs, completed tasks received late or duplicate
+    webhooks ("job ID does not match", repeated "Task processed successfully").
+    A finished task must never be re-billed or flipped back to error.
+    """
+
+    @pytest.mark.parametrize("webhook_status", ["completed", "error"])
+    @pytest.mark.parametrize("webhook_job_id", ["job_123", "other_job"])
+    async def test_completed_task_ignores_later_webhooks(
+        self, webhook_status: str, webhook_job_id: str
+    ) -> None:
+        from soniox.types import TranscriptionJobStatus
+
+        from apps.transcribe.services import process_transcription_webhook
+
+        task = MagicMock()
+        task.uid = "task_123"
+        task.transcription_job_id = "job_123"
+        task.task_status = TaskStatusEnum.completed
+        task.result = "done"
+        task.update_and_emit = AsyncMock()
+
+        data = MagicMock()
+        data.id = webhook_job_id
+        data.status = TranscriptionJobStatus(webhook_status)
+
+        with (
+            patch(
+                "apps.transcribe.services.finance.meter_cost",
+                new_callable=AsyncMock,
+            ) as mock_meter,
+            patch(
+                "apps.transcribe.services.soniox.get_transcription_job_async",
+                new_callable=AsyncMock,
+            ) as mock_get_job,
+        ):
+            result = await process_transcription_webhook(task, data)
+
+        assert result.task_status == TaskStatusEnum.completed
+        assert result.result == "done"
+        mock_meter.assert_not_awaited()
+        mock_get_job.assert_not_awaited()
+        task.update_and_emit.assert_not_awaited()

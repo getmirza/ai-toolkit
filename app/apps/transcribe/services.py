@@ -584,6 +584,11 @@ async def process_transcription_webhook(
     """Process transcription completion webhook and save results."""
     translation_cost = 0
 
+    if task.task_status == TaskStatusEnum.completed:
+        # Source: 2026-10 task logs. Soniox retries / stale jobs delivered
+        # webhooks after completion, which re-billed or flipped results to error.
+        logging.info("Ignoring webhook for completed task %s", task.uid)
+        return task
     if not task.transcription_job_id or task.transcription_job_id != data.id:
         return await process_error_webhook(task, "Transcription job ID does not match")
     if data.status != TranscriptionJobStatus.COMPLETED:
