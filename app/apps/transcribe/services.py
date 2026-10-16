@@ -22,7 +22,7 @@ from soniox.types import (
 )
 
 from server.config import Settings
-from utils import conditions, free_fallback, texttools
+from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
@@ -301,6 +301,7 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
 
     task.transcription_job_id = job.id
     task.task_status = TaskStatusEnum.processing
+    task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
     if not sync:
         return task
@@ -362,6 +363,7 @@ async def _process_chunked_transcribe(
         )
         for chunk in chunk_plan.chunks
     ]
+    task_metrics.mark_started(task, provider=_task_provider(task))
     await task.update_and_emit(
         task_report=f"Chunked into {len(chunk_plan.chunks)} segments",
     )

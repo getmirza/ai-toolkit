@@ -44,6 +44,7 @@ async def get_dictation_history(
     """Return unified history / search results across dictations, transcriptions, and OCR."""
     from apps.transcribe.models import TranscribeTask
     from apps.ocr.models import OcrTask
+    from utils.integrations.media import public_media_url
     import re
     tenant_id = require_tenant_id(user)
     user_id = require_user_id(user)
@@ -87,7 +88,7 @@ async def get_dictation_history(
                 try:
                     tr = await TranscribeTask.get_item(tr_task_uid, tenant_id=tenant_id, user_id=user_id)
                     if tr and tr.file_url and not tr.file_url.startswith("realtime://"):
-                        audio_url = tr.file_url
+                        audio_url = public_media_url(tr.file_url)
                         duration_s = tr.audio_duration_seconds
                 except Exception:
                     pass
@@ -111,7 +112,7 @@ async def get_dictation_history(
             "is_deleted": False,
         }
         if regex_pattern:
-            tr_query["text"] = regex_pattern
+            tr_query["result"] = regex_pattern
         tr_tasks = (
             await TranscribeTask.find(tr_query)
             .sort("-created_at")
@@ -119,15 +120,15 @@ async def get_dictation_history(
             .to_list()
         )
         for tr in tr_tasks:
-            if not tr.text:
+            if not tr.result:
                 continue
             items.append({
                 "uid": str(tr.uid),
                 "type": "transcribe",
                 "title": "صوت / جلسه پیاده‌شده",
-                "text": tr.text,
+                "text": tr.result,
                 "raw_text": None,
-                "audio_url": tr.file_url if (tr.file_url and not tr.file_url.startswith("realtime://")) else None,
+                "audio_url": public_media_url(tr.file_url) if (tr.file_url and not tr.file_url.startswith("realtime://")) else None,
                 "duration_seconds": tr.audio_duration_seconds,
                 "created_at": tr.created_at.isoformat() if tr.created_at else None,
             })

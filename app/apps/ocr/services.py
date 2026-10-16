@@ -14,6 +14,7 @@ from utils import free_fallback, texttools
 from utils.billing import finance
 from utils.billing.saas import UsageSchema
 from utils.files import mime
+from utils.tracing import trace_scope
 
 from . import checkpoint_store
 from .archive_services import process_compressed_archive
@@ -426,6 +427,12 @@ async def process_ocr(task: OcrTask) -> OcrTask:
 _background_tasks: set[asyncio.Task] = set()
 
 
+async def _process_under_task_trace(task: OcrTask) -> None:
+    """Resume a task under the trace it was created with (no request is active)."""
+    with trace_scope((task.meta_data or {}).get("trace_id")):
+        await process_ocr(task)
+
+
 async def resume_stuck_ocr_tasks() -> None:
     """
     Resume OCR tasks left mid-flight by a previous crash.
@@ -451,7 +458,7 @@ async def resume_stuck_ocr_tasks() -> None:
         logger.warning(
             "Resuming OCR task %s stuck in 'processing' after restart", task.uid
         )
-        bg_task = asyncio.create_task(process_ocr(task))
+        bg_task = asyncio.create_task(_process_under_task_trace(task))
         _background_tasks.add(bg_task)
         bg_task.add_done_callback(_background_tasks.discard)
 

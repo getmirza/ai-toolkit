@@ -55,7 +55,7 @@ class TestOpenAICompatServices:
         assert err.error_code == "bad"
 
     def test_estimate_chat_cost_uses_model_pricing(self) -> None:
-        body = {"model": "openai/gpt-5.6-luna", "messages": [{"content": "hello"}]}
+        body = {"model": "codex/gpt-6-luna", "messages": [{"content": "hello"}]}
         cost = openai_services.estimate_chat_cost(body)
         assert cost > 0
 

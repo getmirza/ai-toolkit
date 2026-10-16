@@ -7,6 +7,7 @@ use this mixin instead of ``TaskMixin`` so Beanie models can still inherit
 ``TenantUserEntity``. Runtime methods delegate to ``TaskMixin``.
 """
 
+import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import cast
@@ -19,6 +20,8 @@ from fastapi_mongo_base.tasks import (
     TaskStatusEnum,
 )
 from pydantic import BaseModel, Field, field_serializer, field_validator
+
+from utils import task_metrics
 
 
 def _as_task(task: object) -> TaskMixin:
@@ -50,6 +53,9 @@ class StoredTaskMixin(BaseModel):
     task_start_at: datetime | None = None
     task_end_at: datetime | None = None
     task_order_score: int = 0
+    # UTC timestamps, trace ID and attempt per lifecycle boundary
+    # (see utils/task_metrics.py); written by save_and_emit.
+    task_timeline: dict[str, str] | None = None
 
     @property
     def webhook_exclude_fields(self) -> set[str] | None:
@@ -123,9 +129,16 @@ class StoredTaskMixin(BaseModel):
     ) -> None:
         """Emit all registered signals for the task instance."""
         method = TaskMixin.__dict__["emit_signals"]
+        timed = task_metrics.is_terminal(task_instance)
+        errors_before = task_metrics.webhook_errors(task_instance)
+        start = time.monotonic()
         await method.__func__(
             _as_task_cls(cls), _as_task(task_instance), sync=sync, **kwargs
         )
+        if timed:
+            task_metrics.record_webhook(
+                task_instance, time.monotonic() - start, errors_before
+            )
 
     async def save_status(self, status: TaskStatusEnum, **kwargs: object) -> None:
         """Save task status and log the change."""
@@ -155,6 +168,7 @@ class StoredTaskMixin(BaseModel):
 
     async def save_and_emit(self, **kwargs: object) -> None:
         """Save task and emit signals."""
+        task_metrics.on_transition(self)
         await TaskMixin.save_and_emit(_as_task(self), **kwargs)
 
     async def update_and_emit(self, **kwargs: object) -> None:

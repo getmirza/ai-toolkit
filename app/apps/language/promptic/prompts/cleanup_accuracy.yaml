@@ -1,5 +1,5 @@
 name: cleanup_accuracy
-model: google/gemini-2.5-flash
+model: codex/gpt-6.1-sol
 temperature: 0.2
 max_tokens: 1500
 system: |

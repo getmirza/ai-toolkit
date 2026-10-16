@@ -426,7 +426,7 @@ class TestServiceInterception:
         from apps.language.chat import services
 
         thread = MagicMock(
-            uid="th", chat_model="openai/gpt-5.6-luna", workspace_id=None
+            uid="th", chat_model="codex/gpt-6-luna", workspace_id=None
         )
         reply = MagicMock()
         with (

@@ -57,6 +57,15 @@ def media_https_url(file_uid: str, filename: str | None = None) -> str:
     return f"{base}/f/{file_uid}"
 
 
+def public_media_url(url: str | None) -> str | None:
+    """Rewrite an internal Media base (e.g. ``http://media:8000``) to the public one."""
+    internal = (Settings.media_base_url or "").rstrip("/")
+    if not url or not internal or not url.startswith(internal + "/"):
+        return url
+    public = Settings.media_public_base_url.rstrip("/")
+    return public + url[len(internal) :]
+
+
 def parse_media_uid(storage_uri: str) -> str:
     """Extract the Media file uid from a durable ``media:{uid}`` URI."""
     if not storage_uri.startswith(MEDIA_URI_PREFIX):

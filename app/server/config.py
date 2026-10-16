@@ -36,6 +36,10 @@ class Settings(config.Settings):
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")
     media_base_url: str | None = os.getenv("MEDIA_BASE_URL")
+    # Client-facing Media base; MEDIA_BASE_URL stays for server-to-server calls.
+    media_public_base_url: str = os.getenv(
+        "MEDIA_PUBLIC_BASE_URL", "https://getmirza.ir/api/media/v1/"
+    )
     cobalt_api_url: str = os.getenv("COBALT_API_URL", "")
     # Shared secret for internal event producers (mirza-bot and support-bot).
     # Leave unset to keep the Insights API closed rather than accepting events
@@ -62,9 +66,8 @@ class Settings(config.Settings):
     )
     xai_api_key: str | None = os.getenv("XAI_API_KEY")
     xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
-    default_model: str = os.getenv("DEFAULT_MODEL", "openai/gpt-5.6-luna")
-    title_model: str = os.getenv("TITLE_MODEL", "openai/gpt-5.6-luna")
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-luna")
+    default_model: str = os.getenv("DEFAULT_MODEL", "codex/gpt-6.1-sol")
+    title_model: str = os.getenv("TITLE_MODEL", "codex/gpt-6.1-sol")
     soniox_api_key: str | None = os.getenv("SONIOX_API_KEY")
     soniox_webhook_secret: str | None = os.getenv("SONIOX_WEBHOOK_SECRET")
     soniox_ws_url: str = os.getenv(
@@ -114,7 +117,7 @@ class Settings(config.Settings):
     # Unset disables routing entirely (legacy behavior; rollback = unset env).
     ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "openai/gpt-5.6-luna")
+    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "codex/gpt-6.1-sol")
     ocr_refine_briefing_max_chars: int = int(
         os.getenv("OCR_REFINE_BRIEFING_MAX_CHARS", "24000")
     )

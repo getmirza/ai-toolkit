@@ -22,6 +22,8 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
+from utils.tracing import get_trace_id
+
 from .policy import Capability
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,8 @@ class FreeFallbackJob(BaseModel):
     task_uid: str
     scope: str | None = None  # None: legacy or in-process job, no slot
     enqueued_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # Trace of the request that created the job; None for jobs queued before it existed.
+    trace_id: str | None = Field(default_factory=get_trace_id)
 
 
 @dataclass(frozen=True)

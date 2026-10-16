@@ -14,6 +14,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from server.config import Settings
 from utils.auth import authorize_create_on_behalf, require_tenant_id, require_user_id
 from utils.task_routes import AbstractTaskUSSORouter, bind_router
+from utils.tracing import stamp_meta
 
 from . import services
 from .models import PrompticTask
@@ -89,6 +90,8 @@ class PrompticRouter(AbstractTaskUSSORouter):
         data.input_variables.setdefault("language", "Persian")
 
         item_data = data.model_dump(exclude_none=True)
+        if meta_data := stamp_meta(item_data.get("meta_data")):
+            item_data["meta_data"] = meta_data
         item_data.setdefault(
             "idempotency_key",
             hashlib.sha256(

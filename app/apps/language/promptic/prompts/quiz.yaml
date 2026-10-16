@@ -1,5 +1,5 @@
 name: quiz
-model: openai/gpt-5.6-luna
+model: codex/gpt-6.1-sol
 temperature: 0.4
 max_tokens: 6000
 system: |

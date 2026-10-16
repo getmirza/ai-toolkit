@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from server.config import Settings
 from utils import auth
 from utils.auth import require_tenant_id, require_user_id
+from utils.tracing import stamp_meta
 
 
 class HasRouter(Protocol):
@@ -116,8 +117,11 @@ async def create_and_start_task(
     await auth.authorize_create_on_behalf(router, request, user, data)
     tenant_id = require_tenant_id(user)
     owner_id = getattr(data, "user_id", None) or require_user_id(user)
+    item_data = data.model_dump(exclude_none=True)
+    if meta_data := stamp_meta(item_data.get("meta_data")):
+        item_data["meta_data"] = meta_data
     item = await router.model.create_item({
-        **data.model_dump(exclude_none=True),
+        **item_data,
         "tenant_id": tenant_id,
         "user_id": owner_id,
         "workspace_id": getattr(data, "workspace_id", None),

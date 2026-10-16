@@ -1,5 +1,5 @@
 name: transcribe_cleanup
-model: openai/gpt-5.6-luna
+model: codex/gpt-6.1-sol
 temperature: 0.3
 system: |
   You are a transcription editor. You receive raw speech-to-text output which may contain:

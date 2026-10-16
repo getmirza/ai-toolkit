@@ -18,6 +18,7 @@ from redis.asyncio import Redis
 
 from server.config import Settings
 from utils.redis_client import get_redis
+from utils.tracing import trace_scope
 
 from . import queue
 from .policy import Capability, max_workers
@@ -99,7 +100,8 @@ class FreeFallbackWorker:
         job = queue.parse_job(raw)
         try:
             if job is not None:
-                await self._dispatch(job)
+                with trace_scope(job.trace_id):
+                    await self._dispatch(job)
         finally:
             self._slots.release()
             await self._ack(redis, raw, job.scope if job else None)
