@@ -1297,7 +1297,7 @@ class TestStartProcessingFailure:
                 new_callable=AsyncMock,
             ) as mock_save_error,
         ):
-            await TranscribeTask.start_processing(task)
+            await TranscribeTask.start_now(task)
 
         mock_save_error.assert_awaited_once()
         assert mock_save_error.await_args.args[0] is task

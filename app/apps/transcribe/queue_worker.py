@@ -163,7 +163,9 @@ class TranscribeQueueWorker:
             try:
                 return await job_queue.enqueue(redis, job)
             except Exception:
-                logger.exception("transcribe_queue.enqueue_failed task=%s", job.task_uid)
+                logger.exception(
+                    "transcribe_queue.enqueue_failed task=%s", job.task_uid
+                )
         self._spawn(self.run_local(job))
         return None
 

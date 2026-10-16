@@ -129,7 +129,9 @@ async def create_and_start_task(
         **_fallback_denied_fields(router.model, request, user),
     })
     if blocking:
-        hint = {"blocking": True} if getattr(item, "accepts_blocking_hint", False) else {}
+        hint = (
+            {"blocking": True} if getattr(item, "accepts_blocking_hint", False) else {}
+        )
         await item.start_processing(**hint)
     else:
         background_tasks.add_task(item.start_processing)

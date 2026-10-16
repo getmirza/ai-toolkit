@@ -61,7 +61,9 @@ class TestPriorityScore:
     def test_unknown_duration_is_treated_as_default(self) -> None:
         assert job_queue.priority_score(
             _job("a", duration_s=0)
-        ) == job_queue.priority_score(_job("b", duration_s=job_queue.UNKNOWN_DURATION_S))
+        ) == job_queue.priority_score(
+            _job("b", duration_s=job_queue.UNKNOWN_DURATION_S)
+        )
 
     def test_duration_penalty_is_capped(self) -> None:
         assert job_queue.priority_score(
