@@ -1,4 +1,4 @@
-"""Unit tests for Mirza Flow dictation (vocabulary, cleanup, feedback)."""
+"""Unit tests for Mirza Qalam dictation (vocabulary, cleanup, feedback)."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -180,6 +180,7 @@ class TestCleanupService:
         assert payload["meta_data"] == {
             "source": "dictation",
             "transcribe_task_uid": "tr1",
+            "mode": "speed",
         }
         process.assert_awaited_once_with(task, sync=True)
 

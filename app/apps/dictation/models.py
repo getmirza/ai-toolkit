@@ -1,4 +1,4 @@
-"""Beanie models for Mirza Flow dictation."""
+"""Beanie models for Mirza Qalam dictation."""
 
 from typing import ClassVar
 

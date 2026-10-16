@@ -1,4 +1,4 @@
-"""USSO-authenticated Mirza Flow dictation API."""
+"""USSO-authenticated Mirza Qalam dictation API."""
 
 import json
 import logging

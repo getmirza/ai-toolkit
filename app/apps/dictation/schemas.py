@@ -1,4 +1,4 @@
-"""Schemas for Mirza Flow dictation: vocabulary, cleanup, and feedback."""
+"""Schemas for Mirza Qalam dictation: vocabulary, cleanup, and feedback."""
 
 from typing import Literal
 

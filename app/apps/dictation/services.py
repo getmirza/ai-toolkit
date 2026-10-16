@@ -1,4 +1,4 @@
-"""Mirza Flow dictation services: vocabulary, cleanup, and feedback."""
+"""Mirza Qalam dictation services: vocabulary, cleanup, and feedback."""
 
 from __future__ import annotations
 

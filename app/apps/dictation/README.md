@@ -1,4 +1,4 @@
-# Dictation (Mirza Flow)
+# Dictation (Mirza Qalam)
 
 Hold-to-talk dictation: live audio goes through the realtime transcribe
 socket, then the raw transcript is turned into typed text.
