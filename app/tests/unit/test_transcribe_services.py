@@ -91,11 +91,77 @@ class TestXVideoPreparation:
                 "apps.transcribe.services.upload_file",
                 new=AsyncMock(return_value="https://media.test/f/audio-1"),
             ) as upload,
+            patch(
+                "apps.transcribe.services._wait_until_readable",
+                new=AsyncMock(),
+            ) as wait_readable,
         ):
             await _prepare_x_video(task)
 
         assert task.file_url == "https://media.test/f/audio-1"
         upload.assert_awaited_once()
+        wait_readable.assert_awaited_once_with("https://media.test/f/audio-1")
+
+
+def _http_client(statuses: list[int | Exception]) -> MagicMock:
+    """Fake httpx.AsyncClient context manager answering ``statuses`` in order."""
+    responses = iter(statuses)
+
+    async def get(*_args: object, **_kwargs: object) -> MagicMock:
+        status = next(responses)
+        if isinstance(status, Exception):
+            raise status
+        return MagicMock(status_code=status)
+
+    client = MagicMock()
+    client.get = get
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return client
+
+
+@pytest.mark.unit
+class TestWaitUntilReadable:
+    """
+    Source: 2026-10-16 Media log. Soniox's first GET of a just-uploaded X audio
+    got 404 ("File download failed"); the same URL answered 200 seconds later.
+    """
+
+    async def test_waits_for_a_404_to_clear_before_returning(self) -> None:
+        import httpx
+
+        from apps.transcribe.services import _wait_until_readable
+
+        client = _http_client([404, httpx.ConnectError("x"), 200])
+        with (
+            patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
+            patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()) as sleep,
+        ):
+            await _wait_until_readable("http://media:8000/f/1")
+
+        assert sleep.await_count == 2
+
+    async def test_gives_up_quietly_after_all_attempts(self) -> None:
+        from apps.transcribe.services import _wait_until_readable
+
+        client = _http_client([404] * 3)
+        with (
+            patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
+            patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()),
+        ):
+            await _wait_until_readable("http://media:8000/f/1", attempts=3)
+
+    async def test_readable_file_returns_without_sleeping(self) -> None:
+        from apps.transcribe.services import _wait_until_readable
+
+        client = _http_client([206])
+        with (
+            patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
+            patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()) as sleep,
+        ):
+            await _wait_until_readable("http://media:8000/f/1")
+
+        sleep.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -439,9 +505,9 @@ class TestTranscriptionQuotaAndMetering:
 
     async def test_unknown_duration_reserves_one_minute_for_quota(self) -> None:
         """
-        Source: 2026-10 DB, audio_duration was never supplied, so the pre-flight
-        quota check estimated 0 and every user passed it. Unknown duration
-        must reserve one minute.
+        Source: 2026-10 DB, 164 of 699 tasks carry no audio_duration_seconds, so
+        their pre-flight quota check estimated 0 and always passed. Unknown
+        duration must reserve one minute.
         """
         from apps.transcribe.services import process_transcribe
 

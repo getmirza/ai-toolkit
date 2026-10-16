@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from beanie.exceptions import CollectionWasNotInitialized
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from soniox import SonioxClient
@@ -107,6 +108,29 @@ def _task_provider(task: TranscribeTask) -> str:
     return provider if isinstance(provider, str) else "soniox"
 
 
+async def _wait_until_readable(
+    url: str, *, attempts: int = 15, delay: float = 2.0
+) -> None:
+    """
+    Wait until Media serves a just-uploaded file.
+
+    Source: 2026-10-16 Media log. Soniox's first GET of a fresh upload got 404
+    and the job failed with "File download failed"; seconds later the same URL
+    answered 200. Never raises: after the last attempt the caller goes on.
+    """
+    for attempt in range(attempts):
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.get(url, headers={"Range": "bytes=0-0"})
+            if response.status_code < 400:
+                return
+        except httpx.HTTPError:
+            logging.debug("Media not reachable yet for %s", url)
+        if attempt < attempts - 1:
+            await asyncio.sleep(delay)
+    logging.warning("Media file still unreadable after %s attempts: %s", attempts, url)
+
+
 async def _prepare_x_video(task: TranscribeTask) -> None:
     """Resolve an X URL and replace it with an owned Media URL."""
     audio = await download_x_audio(
@@ -120,6 +144,7 @@ async def _prepare_x_video(task: TranscribeTask) -> None:
         filename=audio.filename,
         content_type="audio/mpeg",
     )
+    await _wait_until_readable(task.file_url)
 
 
 async def _read_x_post(task: TranscribeTask) -> XPost | None:
@@ -244,8 +269,8 @@ async def process_transcribe(
         return await _complete_with_x_post(task, x_post)
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
-        # Unknown duration (clients rarely send it): reserve one minute so the
-        # pre-flight quota check is not vacuous. Final cost uses Soniox's duration.
+        # Unknown duration (about 1 in 4 tasks carries none): reserve one minute so
+        # the pre-flight quota check is not vacuous. Final cost uses Soniox's.
         estimated_minutes = 1
     estimated_cost = finance.estimate_transcribe_cost(
         minutes=estimated_minutes,
