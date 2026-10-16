@@ -437,6 +437,40 @@ class TestTranscriptionQuotaAndMetering:
             workspace_id=task.workspace_id,
         )
 
+    async def test_unknown_duration_reserves_one_minute_for_quota(self) -> None:
+        """
+        Source: 2026-10 DB, audio_duration was never supplied, so the pre-flight
+        quota check estimated 0 and every user passed it. Unknown duration
+        must reserve one minute.
+        """
+        from apps.transcribe.services import process_transcribe
+
+        task = MagicMock()
+        task.uid = "task_123"
+        task.user_id = "user_123"
+        task.audio_duration = 0.0
+        task.file_url = "https://example.com/a.mp3"
+        task.update_and_emit = AsyncMock()
+
+        with (
+            patch(
+                "apps.transcribe.services.finance.check_quota",
+                new_callable=AsyncMock,
+                return_value=100,
+            ) as mock_check_quota,
+            patch("apps.transcribe.services.Settings") as mock_settings,
+            patch(
+                "apps.transcribe.services._process_single_job",
+                new_callable=AsyncMock,
+                return_value=task,
+            ),
+        ):
+            mock_settings.transcribe_enable_chunking = False
+
+            await process_transcribe(task)
+
+        assert mock_check_quota.call_args.args[1] == pytest.approx(1.2)
+
     async def test_meters_usage_after_chunked_transcription(self) -> None:
         """Chunked transcription should meter usage after completion."""
         from pathlib import Path

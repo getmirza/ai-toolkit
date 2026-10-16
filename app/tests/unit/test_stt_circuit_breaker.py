@@ -44,6 +44,21 @@ class TestCircuitBreaker:
         # streak was reset, so 1 error now does not trip
         assert cb.get_active_provider() == "soniox"
 
+    def test_events_while_tripped_do_not_extend_cooldown(self):
+        """
+        Source: 2026-10-16 logs showed 4-5 TRIPPED lines within seconds: sessions
+        still on the tripped provider kept re-tripping it, pushing recovery out.
+        """
+        cb = CircuitBreaker(lag_threshold_ms=2500, error_threshold=2, cooldown_seconds=60)
+        cb.record_error("soniox")
+        cb.record_error("soniox")
+        tripped_at = cb.providers["soniox"].last_tripped_at
+        cb.providers["soniox"].last_tripped_at = tripped_at - 30
+        cb.record_error("soniox")
+        cb.record_latency_lag("soniox", 4000)
+        cb.record_latency_lag("soniox", 4000)
+        assert cb.providers["soniox"].last_tripped_at == tripped_at - 30
+
     def test_cooldown_recovery_attempt(self):
         cb = CircuitBreaker(lag_threshold_ms=2500, error_threshold=2, cooldown_seconds=0.1)
         cb.record_error("soniox")

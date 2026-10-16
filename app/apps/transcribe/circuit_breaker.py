@@ -89,6 +89,11 @@ class CircuitBreaker:
 
     def _trip(self, provider: str, reason: str) -> None:
         health = self.providers[provider]
+        if (
+            health.last_tripped_at > 0
+            and time.time() - health.last_tripped_at < self.cooldown_seconds
+        ):
+            return  # already open: late events must not restart the cooldown
         health.last_tripped_at = time.time()
         logger.error(
             "CircuitBreaker: TRIPPED for %s (reason=%s). Failing over to backup provider.",

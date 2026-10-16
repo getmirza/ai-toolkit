@@ -243,7 +243,9 @@ async def process_transcribe(
     if x_post is not None and not x_post.has_video:
         return await _complete_with_x_post(task, x_post)
     estimated_minutes = task.audio_duration / 60
-    if is_social_video and estimated_minutes <= 0:
+    if estimated_minutes <= 0:
+        # Unknown duration (clients rarely send it): reserve one minute so the
+        # pre-flight quota check is not vacuous. Final cost uses Soniox's duration.
         estimated_minutes = 1
     estimated_cost = finance.estimate_transcribe_cost(
         minutes=estimated_minutes,
