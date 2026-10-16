@@ -71,7 +71,7 @@ def estimate(
 
 
 async def _queue_wait_seconds() -> float:
-    """Expected wait before this task is submitted, from queue depth and run times."""
+    """Return the expected wait before submission, from queue depth and run times."""
     if not Settings.transcribe_queue_enabled:
         return 0.0
     redis = get_redis()

@@ -119,7 +119,7 @@ class TestAttach:
 class TestQueueWait:
     async def test_zero_when_queue_is_off(self) -> None:
         with patch.object(eta.Settings, "transcribe_queue_enabled", False):
-            assert await eta._queue_wait_seconds() == 0.0
+            assert await eta._queue_wait_seconds() == pytest.approx(0.0)
 
     async def test_uses_depth_and_recent_run_time(self) -> None:
         worker = MagicMock()
@@ -131,7 +131,7 @@ class TestQueueWait:
             patch.object(eta.job_queue, "depth", AsyncMock(return_value=7)),
             patch.object(eta.queue_worker, "get_worker", return_value=worker),
         ):
-            assert await eta._queue_wait_seconds() == 12.0
+            assert await eta._queue_wait_seconds() == pytest.approx(12.0)
 
         worker.estimate_wait_seconds.assert_called_once_with(8)
 
@@ -145,31 +145,34 @@ class TestQueueWait:
             patch.object(eta.job_queue, "depth", AsyncMock(return_value=3)),
             patch.object(eta.queue_worker, "get_worker", return_value=worker),
         ):
-            assert await eta._queue_wait_seconds() == 0.0
+            assert await eta._queue_wait_seconds() == pytest.approx(0.0)
 
 
 @pytest.mark.unit
 class TestLogAccuracy:
-    def test_logs_estimate_next_to_real_time(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_logs_estimate_next_to_real_time(self) -> None:
         task = MagicMock()
         task.uid = "t1"
         task.estimated_seconds = 30
         task.estimate_basis = "duration"
         task.created_at = datetime(2026, 10, 16, 11, 59, 0, tzinfo=UTC)
 
-        with caplog.at_level("INFO", logger=eta.logger.name):
+        with patch.object(eta.logger, "info") as info:
             eta.log_accuracy(task, now=NOW)
 
-        assert "estimated_s=30 actual_s=60" in caplog.text
+        info.assert_called_once()
+        template, *args = info.call_args.args
+        assert "estimated_s=%s actual_s=%.0f" in template
+        assert args[-2:] == [30, 60.0] or tuple(args[-2:]) == (30, 60.0)
 
-    def test_silent_without_an_estimate(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_silent_without_an_estimate(self) -> None:
         task = MagicMock()
         task.estimated_seconds = None
 
-        with caplog.at_level("INFO", logger=eta.logger.name):
+        with patch.object(eta.logger, "info") as info:
             eta.log_accuracy(task, now=NOW)
 
-        assert caplog.text == ""
+        info.assert_not_called()
 
 
 def test_estimate_is_a_frozen_value() -> None:
