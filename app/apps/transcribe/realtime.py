@@ -58,6 +58,15 @@ class AudioBufferError(BufferError):
     """Raised when the live audio buffer exceeds its configured limit."""
 
 
+def parse_save_audio(client_config: dict[str, Any]) -> bool:
+    """Read the client's ``save_audio`` flag; only an explicit ``false`` opts out.
+
+    Missing or non-boolean values keep the historical behaviour (save), so
+    older clients such as the dashboard dictation page are unaffected.
+    """
+    return client_config.get("save_audio") is not False
+
+
 def build_soniox_config(
     client_config: dict[str, Any],
     *,
@@ -155,11 +164,16 @@ def duration_seconds_from_proc_ms(
 class AudioBuffer:
     """In-memory audio buffer with a hard size ceiling."""
 
-    def __init__(self, max_bytes: int) -> None:
-        """Initialize an empty buffer capped at ``max_bytes``."""
+    def __init__(self, max_bytes: int, *, enabled: bool = True) -> None:
+        """Initialize an empty buffer capped at ``max_bytes``.
+
+        A disabled buffer drops every frame, so audio that is not saved is
+        neither held in memory nor counted against the size ceiling.
+        """
         self._chunks: list[bytes] = []
         self._size = 0
         self.max_bytes = max_bytes
+        self.enabled = enabled
 
     @property
     def size(self) -> int:
@@ -168,6 +182,8 @@ class AudioBuffer:
 
     def append(self, data: bytes) -> None:
         """Append a frame or raise ``AudioBufferError`` if over limit."""
+        if not self.enabled:
+            return
         if self._size + len(data) > self.max_bytes:
             raise AudioBufferError
         self._chunks.append(data)
@@ -223,15 +239,19 @@ async def persist_realtime_session(
     transcript: str,
     final_audio_proc_ms: int | float | None,
     total_audio_proc_ms: int | float | None,
+    save_audio: bool = True,
 ) -> tuple[TranscribeTask | None, str | None, str | None]:
     """
-    Upload recording and create a ``TranscribeTask``.
+    Upload recording (unless ``save_audio`` is false) and create a ``TranscribeTask``.
+
+    With ``save_audio`` false nothing is uploaded; the task is a completed
+    text-only task whose ``file_url`` is a ``realtime://`` placeholder.
 
     Returns:
         (task, file_url, error_detail)
     """
     file_url: str | None = None
-    if audio:
+    if save_audio and audio:
         # High compression OGG Opus encoding for dictation audio
         ogg_bytes = await _encode_pcm_to_ogg_opus(audio)
         buf = BytesIO(ogg_bytes)
@@ -252,7 +272,8 @@ async def persist_realtime_session(
     )
     try:
         task = await TranscribeTask.create_item({
-            "file_url": file_url or "realtime://missing-audio",
+            "file_url": file_url
+            or ("realtime://audio-not-saved" if not save_audio else "realtime://missing-audio"),
             "tenant_id": user.tenant_id,
             "user_id": str(user.uid),
             "workspace_id": user.workspace_id,
@@ -261,10 +282,13 @@ async def persist_realtime_session(
             "result": transcript or None,
             "audio_duration_seconds": duration_s,
             "task_status": (
-                TaskStatusEnum.completed if file_url else TaskStatusEnum.error
+                TaskStatusEnum.completed
+                if file_url or not save_audio
+                else TaskStatusEnum.error
             ),
             "meta_data": {
                 "realtime": True,
+                "audio_saved": bool(file_url),
                 "audio_format": audio_format,
                 "final_audio_proc_ms": final_audio_proc_ms,
                 "total_audio_proc_ms": total_audio_proc_ms,
@@ -280,7 +304,9 @@ async def persist_realtime_session(
         logger.exception("Failed to persist realtime TranscribeTask")
         return None, file_url, "Failed to save transcription task"
 
-    return task, file_url, None if file_url else "Recorded audio was empty"
+    if file_url or not save_audio:
+        return task, file_url, None
+    return task, file_url, "Recorded audio was empty"
 
 
 async def meter_realtime_session(
@@ -634,6 +660,8 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
     if client_config is None:
         return
 
+    # Read before build_soniox_config filters the client config; never forwarded.
+    save_audio = parse_save_audio(client_config)
     soniox_config = build_soniox_config(
         client_config,
         api_key=Settings.soniox_api_key or "",
@@ -644,7 +672,9 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
     model = soniox_config.get("model")
     model_str = str(model) if model is not None else None
 
-    audio_buffer = AudioBuffer(Settings.soniox_rt_max_buffer_bytes)
+    audio_buffer = AudioBuffer(
+        Settings.soniox_rt_max_buffer_bytes, enabled=save_audio
+    )
     final_text_parts: list[str] = []
     progress: dict[str, Any] = {"final": None, "total": None}
 
@@ -728,6 +758,7 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
         transcript="".join(final_text_parts),
         final_audio_proc_ms=progress_final,
         total_audio_proc_ms=progress_total,
+        save_audio=save_audio,
     )
 
     await meter_realtime_session(
