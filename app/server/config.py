@@ -225,6 +225,11 @@ class Settings(config.Settings):
     transcribe_chunking_fallback_single: bool = (
         os.getenv("TRANSCRIBE_CHUNKING_FALLBACK_SINGLE", "1") == "1"
     )
+    # Redis priority queue in front of transcription submission. Off by default;
+    # enable per environment after the staging check.
+    transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
+    transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
+    transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
 
     @classmethod
     def get_log_config(

@@ -1,5 +1,6 @@
 """FastAPI application server setup."""
 
+import asyncio
 import os
 
 from fastapi import APIRouter, Response
@@ -21,6 +22,7 @@ from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
+from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.routes import router as transcribe_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
@@ -35,10 +37,17 @@ from utils.tracing import install_tracing
 from . import config
 
 _settings = config.get_settings()
+
+
+async def run_background_workers() -> None:
+    """Run the free-fallback and transcription queue consumers together."""
+    await asyncio.gather(run_free_fallback_worker(), run_transcribe_queue_worker())
+
+
 app = app_factory.create_app(
     settings=_settings,
     origins=[],
-    worker=run_free_fallback_worker,
+    worker=run_background_workers,
     init_functions=[resume_stuck_ocr_tasks],
 )
 install_tracing(app)

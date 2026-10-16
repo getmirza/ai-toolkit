@@ -1,9 +1,12 @@
 """Transcribe task model definition."""
 
 import logging
+from typing import ClassVar
 
 from fastapi_mongo_base.models import TenantUserEntity
 from fastapi_mongo_base.tasks import TaskStatusEnum
+
+from server.config import Settings
 
 from .schemas import TranscribeTaskSchema
 
@@ -11,16 +14,35 @@ from .schemas import TranscribeTaskSchema
 class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
     """Transcription task entity for converting audio to text."""
 
-    async def start_processing(self, **_kwargs: object) -> None:
-        """Start processing the transcription task asynchronously."""
+    # create_and_start_task passes ``blocking=True`` only to models that opt in.
+    accepts_blocking_hint: ClassVar[bool] = True
+
+    async def start_processing(self, **kwargs: object) -> None:
+        """Queue the task for submission, or start it now when the queue is off."""
+        if kwargs.get("sync") or not Settings.transcribe_queue_enabled:
+            await self.start_now(**kwargs)
+            return
+        from . import queue_worker
+
+        # Persist the state before enqueueing: a worker may claim the job at once.
+        self.task_status = TaskStatusEnum.init
+        await self.update_and_emit(task_report="Queued for transcription")
+        worker = queue_worker.get_worker()
+        blocking = bool(kwargs.get("blocking"))
+        await worker.submit(queue_worker.make_job(self, blocking=blocking))
+        if blocking:
+            await worker.wait_submitted(self.uid)
+
+    async def start_now(self, **kwargs: object) -> None:
+        """Start processing the transcription task immediately."""
         from . import services
 
         self.task_status = TaskStatusEnum.processing
         try:
             await services.process_transcribe(
                 self,
-                force_restart=bool(_kwargs.get("force_restart")),
-                sync=bool(_kwargs.get("sync")),
+                force_restart=bool(kwargs.get("force_restart")),
+                sync=bool(kwargs.get("sync")),
             )
         except Exception as exc:
             # Source: 2026-10-16 logs/DB, 15 tasks stuck in "draft" after a start
