@@ -44,7 +44,24 @@ async def get_dictation_history(
     """Return unified history / search results across dictations, transcriptions, and OCR."""
     from apps.transcribe.models import TranscribeTask
     from apps.ocr.models import OcrTask
-    from utils.integrations.media import public_media_url
+    def public_media_url(url: str | None) -> str | None:
+        """Rewrite internal Media URLs using the helper available in this image."""
+        if not url:
+            return url
+        try:
+            from utils.integrations.media import public_media_url as rewrite_public_url
+        except ImportError as exc:
+            if "public_media_url" not in str(exc):
+                raise
+            # Dictation routes can be bind-mounted ahead of the app image.
+            # Older images still expose media_https_url and the same setting.
+            internal = (services.Settings.media_base_url or "").rstrip("/")
+            if not internal or not url.startswith(internal + "/"):
+                return url
+            public = getattr(services.Settings, "media_public_base_url", "https://getmirza.ir/api/media/v1/")
+            return public.rstrip("/") + url[len(internal):]
+        return rewrite_public_url(url)
+
     import re
     tenant_id = require_tenant_id(user)
     user_id = require_user_id(user)
