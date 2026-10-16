@@ -5,7 +5,6 @@ import logging
 import math
 import mimetypes
 import tempfile
-from urllib.parse import urlparse
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -27,7 +26,7 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
-from utils.integrations.media import upload_file
+from utils.integrations.media import public_media_url, upload_file
 
 from . import chunker_ffmpeg as chunker
 from .auto_structure import maybe_structure_long_transcript
@@ -276,28 +275,11 @@ async def process_transcribe(
     return await _process_single_job(task, sync=sync)
 
 
-def _is_internal_url(url: str) -> bool:
-    """
-    Return True for URLs only reachable inside our network.
-
-    Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
-    (X/Instagram audio re-hosted on Media). A dotless host such as ``media``
-    or ``localhost`` cannot be fetched by Soniox, so the bytes are uploaded.
-    """
-    host = urlparse(url).hostname or ""
-    return bool(host) and (host == "localhost" or "." not in host)
-
-
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
     soniox = get_soniox_client()
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
     is_gdrive = is_gdrive_url(task.file_url)
-    needs_upload = (
-        task.file_url.startswith("data:")
-        or is_gdrive
-        or _is_internal_url(task.file_url)
-    )
-    if needs_upload:
+    if task.file_url.startswith("data:") or is_gdrive:
         # Soniox fetches file_url itself in the URL branch below; it has no
         # way to get past Drive's "too large to scan" HTML interstitial the
         # way download_bytes() does, so gdrive links must be downloaded here
@@ -312,7 +294,11 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
             tmp_file.flush()
             job = await soniox.transcribe_file_async(tmp_file.name, config)
     else:
-        file_url = task.file_url
+        # Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
+        # (X/Instagram audio re-hosted on Media). Only the configured internal
+        # Media base is rewritten to its public URL; no server-side fetch of
+        # user-supplied hosts is added (SSRF).
+        file_url = public_media_url(task.file_url) or task.file_url
         if "getmirza.ir" in file_url and Settings.root_url:
             file_url = file_url.replace("getmirza.ir", Settings.root_url)
         job = await soniox.transcribe_url_async(file_url, config)

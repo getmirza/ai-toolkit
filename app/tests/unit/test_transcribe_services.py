@@ -735,20 +735,32 @@ class TestTranscriptionErrorHandling:
         assert mock_transcribe_file.await_args.args[0].endswith(".mp4")
         assert result.transcription_job_id == "job_123"
 
-    async def test_internal_media_url_is_downloaded_and_uploaded(self) -> None:
+    @pytest.mark.parametrize(
+        ("file_url", "submitted"),
+        [
+            (
+                "http://media:8000/api/media/v1/f/abc123",
+                "https://pub.example.com/api/media/v1/f/abc123",
+            ),
+            # Not our Media base: never rewritten, never fetched server-side.
+            ("http://redis:6379/x", "http://redis:6379/x"),
+        ],
+    )
+    async def test_internal_media_url_is_rewritten_to_public(
+        self, file_url: str, submitted: str
+    ) -> None:
         """
         Regression test: social-video tasks replace file_url with the internal
         Media URL (http://media:8000/...), which Soniox rejects with
-        "Invalid url". Hosts that are not public must be uploaded as bytes.
+        "Invalid url". Only the configured Media base is rewritten to its
+        public URL; other hosts are passed through, never downloaded here (SSRF).
         """
-        from io import BytesIO
-
         from apps.transcribe.services import _process_single_job
 
         task = MagicMock()
         task.uid = "task_123"
-        task.file_url = "http://media:8000/api/media/v1/f/abc123"
-        task.file_content = AsyncMock(return_value=BytesIO(b"fake-audio"))
+        task.file_url = file_url
+        task.file_content = AsyncMock()
         task.save = AsyncMock(return_value=task)
 
         mock_job = MagicMock()
@@ -756,19 +768,28 @@ class TestTranscriptionErrorHandling:
 
         with (
             patch(
+                "utils.integrations.media.Settings.media_base_url",
+                "http://media:8000/api/media/v1",
+            ),
+            patch(
+                "utils.integrations.media.Settings.media_public_base_url",
+                "https://pub.example.com/api/media/v1/",
+            ),
+            patch(
                 "apps.transcribe.services.soniox.transcribe_file_async",
                 new_callable=AsyncMock,
-                return_value=mock_job,
             ) as mock_transcribe_file,
             patch(
                 "apps.transcribe.services.soniox.transcribe_url_async",
                 new_callable=AsyncMock,
+                return_value=mock_job,
             ) as mock_transcribe_url,
         ):
             result = await _process_single_job(task, sync=False)
 
-        mock_transcribe_file.assert_awaited_once()
-        mock_transcribe_url.assert_not_awaited()
+        assert mock_transcribe_url.await_args.args[0] == submitted
+        mock_transcribe_file.assert_not_awaited()
+        task.file_content.assert_not_awaited()
         assert result.transcription_job_id == "job_internal"
 
     async def test_public_url_is_still_submitted_by_url(self) -> None:
