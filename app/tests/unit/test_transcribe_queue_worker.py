@@ -52,12 +52,14 @@ class TestWorkerLimits:
         for index in range(4):
             await job_queue.enqueue(redis, _job(f"t{index}", scope=f"user:{index}"))
 
-        results = [await worker.poll_once(redis) for _ in range(4)]
+        assert [await worker.poll_once(redis) for _ in range(2)] == [True, True]
+        third = asyncio.ensure_future(worker.poll_once(redis))
         await _settle()
 
-        assert results == [True, True, False, False]
+        assert not third.done()  # waits for a free slot
         assert gate.max_active == 2
         assert await job_queue.depth(redis) == 2
+        third.cancel()
 
     async def test_per_scope_cap_lets_other_users_run(self) -> None:
         redis, gate = _redis(), _Gate()
@@ -79,13 +81,14 @@ class TestWorkerLimits:
         await job_queue.enqueue(redis, _job("a1"))
         await job_queue.enqueue(redis, _job("a2"))
         await worker.poll_once(redis)
+        second = asyncio.ensure_future(worker.poll_once(redis))
         await _settle()
-        assert await worker.poll_once(redis) is False
+        assert not second.done()
+        assert gate.started == ["a1"]
 
         gate.release.set()
+        assert await asyncio.wait_for(second, 1) is True
         await asyncio.gather(*worker._running)
-        assert await worker.poll_once(redis) is True
-        await _settle()
 
         assert gate.started == ["a1", "a2"]
         assert await redis.hget(job_queue.JOBS_KEY, "a1") is None
