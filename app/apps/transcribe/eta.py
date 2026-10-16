@@ -82,7 +82,9 @@ async def _queue_wait_seconds() -> float:
     return wait or 0.0
 
 
-async def estimate_now(duration_s: float = 0.0, source_url: str | None = None) -> Estimate:
+async def estimate_now(
+    duration_s: float = 0.0, source_url: str | None = None
+) -> Estimate:
     """Estimate for a request with the current queue; never raises."""
     try:
         wait = await _queue_wait_seconds()

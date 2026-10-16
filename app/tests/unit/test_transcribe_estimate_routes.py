@@ -42,16 +42,22 @@ class TestTranscribeEstimateRoute:
 
     def test_social_link_adds_download_time(self) -> None:
         with patch.object(eta, "_queue_wait_seconds", AsyncMock(return_value=0.0)):
-            plain = _client().get(
-                "/estimates/transcribe", params={"audio_seconds": 4500}
-            ).json()
-            social = _client().get(
-                "/estimates/transcribe",
-                params={
-                    "audio_seconds": 4500,
-                    "source_url": "https://x.com/someone/status/123456",
-                },
-            ).json()
+            plain = (
+                _client()
+                .get("/estimates/transcribe", params={"audio_seconds": 4500})
+                .json()
+            )
+            social = (
+                _client()
+                .get(
+                    "/estimates/transcribe",
+                    params={
+                        "audio_seconds": 4500,
+                        "source_url": "https://x.com/someone/status/123456",
+                    },
+                )
+                .json()
+            )
 
         assert social["estimated_seconds"] > plain["estimated_seconds"]
         assert social["basis"] == "duration+social"
@@ -78,6 +84,8 @@ class TestTranscribeEstimateRoute:
 
     @pytest.mark.parametrize("value", ["-1", "abc", "999999999"])
     def test_rejects_invalid_duration(self, value: str) -> None:
-        response = _client().get("/estimates/transcribe", params={"audio_seconds": value})
+        response = _client().get(
+            "/estimates/transcribe", params={"audio_seconds": value}
+        )
 
         assert response.status_code == 422
