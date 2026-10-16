@@ -24,7 +24,7 @@ from utils.task_routes import (
 )
 from utils.tracing import adopt_trace_id
 
-from . import services
+from . import eta, services
 from .models import TranscribeTask
 from .realtime import handle_realtime_session
 from .schemas import (
@@ -129,7 +129,11 @@ class TranscribeRouter(AbstractTaskUSSORouter):
         item = await create_and_start_task(
             self, request, data, background_tasks, blocking=blocking
         )
-        return cast(TranscribeTask, item)
+        task = cast(TranscribeTask, item)
+        # Same object the background start saves later, so the estimate is stored
+        # and also returned in this response.
+        await eta.attach(task)
+        return task
 
     async def get_result(self, request: Request, uid: str) -> Response:
         """Retrieve the result of a completed transcription task."""

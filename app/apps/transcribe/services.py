@@ -30,6 +30,7 @@ from utils.files.mime import check_file_type
 from utils.integrations.media import public_media_url, upload_file
 
 from . import chunker_ffmpeg as chunker
+from . import eta
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -601,6 +602,7 @@ async def save_result(
         provider_meta.update(extras)
     task.provider_meta = provider_meta
     await task.update_and_emit(task_report="Task processed successfully")
+    eta.log_accuracy(task)
     return task
 
 

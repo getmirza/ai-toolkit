@@ -3,6 +3,7 @@
 import base64
 import binascii
 import json
+from datetime import datetime
 from io import BytesIO
 
 from fastapi import Form
@@ -154,6 +155,11 @@ class TranscribeTaskSchema(
     provider_meta: dict | None = None
     transcription_job_id: str | None = None
     chunks: list[ChunkMetadata] | None = None
+    # Shown to the user when the task is accepted (see eta.py for the model).
+    estimated_seconds: int | None = None
+    estimated_range_seconds: list[int] | None = None
+    estimated_completion_at: datetime | None = None
+    estimate_basis: str | None = None
 
     async def file_content(self) -> BytesIO:
         """Fetch and return audio file content from URL."""
