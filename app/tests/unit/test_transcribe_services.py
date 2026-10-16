@@ -735,6 +735,68 @@ class TestTranscriptionErrorHandling:
         assert mock_transcribe_file.await_args.args[0].endswith(".mp4")
         assert result.transcription_job_id == "job_123"
 
+    async def test_internal_media_url_is_downloaded_and_uploaded(self) -> None:
+        """
+        Regression test: social-video tasks replace file_url with the internal
+        Media URL (http://media:8000/...), which Soniox rejects with
+        "Invalid url". Hosts that are not public must be uploaded as bytes.
+        """
+        from io import BytesIO
+
+        from apps.transcribe.services import _process_single_job
+
+        task = MagicMock()
+        task.uid = "task_123"
+        task.file_url = "http://media:8000/api/media/v1/f/abc123"
+        task.file_content = AsyncMock(return_value=BytesIO(b"fake-audio"))
+        task.save = AsyncMock(return_value=task)
+
+        mock_job = MagicMock()
+        mock_job.id = "job_internal"
+
+        with (
+            patch(
+                "apps.transcribe.services.soniox.transcribe_file_async",
+                new_callable=AsyncMock,
+                return_value=mock_job,
+            ) as mock_transcribe_file,
+            patch(
+                "apps.transcribe.services.soniox.transcribe_url_async",
+                new_callable=AsyncMock,
+            ) as mock_transcribe_url,
+        ):
+            result = await _process_single_job(task, sync=False)
+
+        mock_transcribe_file.assert_awaited_once()
+        mock_transcribe_url.assert_not_awaited()
+        assert result.transcription_job_id == "job_internal"
+
+    async def test_public_url_is_still_submitted_by_url(self) -> None:
+        from apps.transcribe.services import _process_single_job
+
+        task = MagicMock()
+        task.uid = "task_123"
+        task.file_url = "https://example.com/audio.mp3"
+        task.save = AsyncMock(return_value=task)
+        mock_job = MagicMock()
+        mock_job.id = "job_public"
+
+        with (
+            patch(
+                "apps.transcribe.services.soniox.transcribe_file_async",
+                new_callable=AsyncMock,
+            ) as mock_transcribe_file,
+            patch(
+                "apps.transcribe.services.soniox.transcribe_url_async",
+                new_callable=AsyncMock,
+                return_value=mock_job,
+            ) as mock_transcribe_url,
+        ):
+            await _process_single_job(task, sync=False)
+
+        mock_transcribe_url.assert_awaited_once()
+        mock_transcribe_file.assert_not_awaited()
+
     async def test_handles_chunk_transcription_failure(self) -> None:
         """Chunked transcription should handle individual chunk failures."""
         from pathlib import Path
@@ -1155,3 +1217,33 @@ class TestGetTaskForWebhook:
             pytest.raises(NotFoundError),
         ):
             await _get_task_for_webhook("missing-task")
+
+
+@pytest.mark.unit
+class TestStartProcessingFailure:
+    async def test_unexpected_failure_is_saved_as_error_not_left_draft(self) -> None:
+        """
+        Regression: an exception raised while starting (e.g. Soniox 400) used to
+        escape start_processing, leaving the task in "draft" forever while the
+        client polled it.
+        """
+        from apps.transcribe.models import TranscribeTask
+
+        task = MagicMock()
+        task.uid = "task_123"
+        with (
+            patch(
+                "apps.transcribe.services.process_transcribe",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+            patch(
+                "apps.transcribe.services.save_error",
+                new_callable=AsyncMock,
+            ) as mock_save_error,
+        ):
+            await TranscribeTask.start_processing(task)
+
+        mock_save_error.assert_awaited_once()
+        assert mock_save_error.await_args.args[0] is task
+        assert "RuntimeError" in mock_save_error.await_args.args[1]
