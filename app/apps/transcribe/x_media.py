@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -100,6 +101,26 @@ async def _download_from_cobalt(url: str, cobalt_url: str) -> XAudio:
         media_response = await client.get(media_url)
         media_response.raise_for_status()
         return XAudio(content=media_response.content, filename="social_video.mp3")
+
+
+_YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+async def download_youtube_audio(video_id: str, *, cobalt_url: str) -> XAudio:
+    """Download the audio of one YouTube video through Cobalt, then yt-dlp."""
+    if not _YOUTUBE_ID.match(video_id):
+        raise XMediaDownloadError("invalid_video_id")
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    if cobalt_url:
+        try:
+            return await _download_from_cobalt(url, cobalt_url)
+        except (httpx.HTTPError, XMediaDownloadError) as exc:
+            logger.warning("Cobalt could not resolve YouTube audio: %s", exc)
+    try:
+        content = await run_sync(_download_with_yt_dlp, url)
+    except (DownloadError, OSError, RuntimeError) as exc:
+        raise XMediaDownloadError("youtube_unavailable") from exc
+    return XAudio(content=content, filename="youtube_audio.mp3")
 
 
 async def download_x_audio(url: str, *, cobalt_url: str) -> XAudio:

@@ -232,6 +232,11 @@ class Settings(config.Settings):
     transcribe_auto_structure_enabled: bool = (
         os.getenv("TRANSCRIBE_AUTO_STRUCTURE_ENABLED", "0") == "1"
     )
+    # Audio export for the "get audio" button; Telegram bots upload at most 50 MB.
+    audio_export_max_bytes: int = int(
+        os.getenv("AUDIO_EXPORT_MAX_BYTES", 40 * 1024 * 1024)
+    )
+    audio_export_per_hour: int = int(os.getenv("AUDIO_EXPORT_PER_HOUR", 10))
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
