@@ -24,6 +24,7 @@ from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
+from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
@@ -96,6 +97,8 @@ for router in [
     openai_router,
     ocr_router,
     texttospeech_router,
+    # Before transcribe_router: /transcribes/realtime must win over /transcribes/{uid}.
+    realtime_sessions_router,
     transcribe_router,
     translate_router,
     videogen_router,
