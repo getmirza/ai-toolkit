@@ -30,6 +30,7 @@ def _row(**kw: object) -> SimpleNamespace:
         "file_url": f"{INTERNAL}f/abc",
         "audio_duration_seconds": 12.5,
         "task_status": "completed",
+        "is_deleted": False,
         "meta_data": {"realtime": True, "audio_saved": True},
         "created_at": NOW,
     }
