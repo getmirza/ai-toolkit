@@ -26,6 +26,7 @@ from server.config import Settings
 from utils.integrations.media import upload_file
 from utils.redis_client import get_redis
 
+from .services import wait_until_readable
 from .x_media import XMediaDownloadError, download_youtube_audio
 
 logger = logging.getLogger(__name__)
@@ -225,6 +226,9 @@ async def export_task_audio(task_type: str, task: object) -> AudioExport:
         filename=filename,
         content_type="audio/mpeg",
     )
+    # Source: live check 2026-10-17. Media answered 404 for the first seconds after
+    # an upload, so the bot's immediate download failed. Return only a readable URL.
+    await wait_until_readable(url)
     export = AudioExport(
         url=url,
         size_bytes=len(data),

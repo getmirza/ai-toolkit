@@ -109,7 +109,7 @@ def _task_provider(task: TranscribeTask) -> str:
     return provider if isinstance(provider, str) else "soniox"
 
 
-async def _wait_until_readable(
+async def wait_until_readable(
     url: str, *, attempts: int = 15, delay: float = 2.0
 ) -> None:
     """
@@ -145,7 +145,7 @@ async def _prepare_x_video(task: TranscribeTask) -> None:
         filename=audio.filename,
         content_type="audio/mpeg",
     )
-    await _wait_until_readable(task.file_url)
+    await wait_until_readable(task.file_url)
 
 
 async def _read_x_post(task: TranscribeTask) -> XPost | None:

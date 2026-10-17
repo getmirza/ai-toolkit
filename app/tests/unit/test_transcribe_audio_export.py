@@ -131,9 +131,18 @@ class TestExportTaskAudio:
                 "upload_file",
                 AsyncMock(return_value="http://media:8000/api/media/v1/f/new"),
             ) as upload,
+            patch.object(audio_export, "wait_until_readable", AsyncMock()) as ready,
         ):
             export = await audio_export.export_task_audio(task_type, task)
+        self.ready = ready
         return export, upload
+
+    async def test_url_is_returned_only_after_it_is_readable(self) -> None:
+        task = _task()
+
+        export, _ = await self._run(task)
+
+        self.ready.assert_awaited_once_with(export.url)
 
     async def test_video_attachment_is_exported_and_cached_on_the_task(self) -> None:
         task = _task()

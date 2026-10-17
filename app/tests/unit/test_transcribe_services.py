@@ -92,7 +92,7 @@ class TestXVideoPreparation:
                 new=AsyncMock(return_value="https://media.test/f/audio-1"),
             ) as upload,
             patch(
-                "apps.transcribe.services._wait_until_readable",
+                "apps.transcribe.services.wait_until_readable",
                 new=AsyncMock(),
             ) as wait_readable,
         ):
@@ -130,36 +130,36 @@ class TestWaitUntilReadable:
     async def test_waits_for_a_404_to_clear_before_returning(self) -> None:
         import httpx
 
-        from apps.transcribe.services import _wait_until_readable
+        from apps.transcribe.services import wait_until_readable
 
         client = _http_client([404, httpx.ConnectError("x"), 200])
         with (
             patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
             patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()) as sleep,
         ):
-            await _wait_until_readable("http://media:8000/f/1")
+            await wait_until_readable("http://media:8000/f/1")
 
         assert sleep.await_count == 2
 
     async def test_gives_up_quietly_after_all_attempts(self) -> None:
-        from apps.transcribe.services import _wait_until_readable
+        from apps.transcribe.services import wait_until_readable
 
         client = _http_client([404] * 3)
         with (
             patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
             patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()),
         ):
-            await _wait_until_readable("http://media:8000/f/1", attempts=3)
+            await wait_until_readable("http://media:8000/f/1", attempts=3)
 
     async def test_readable_file_returns_without_sleeping(self) -> None:
-        from apps.transcribe.services import _wait_until_readable
+        from apps.transcribe.services import wait_until_readable
 
         client = _http_client([206])
         with (
             patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
             patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()) as sleep,
         ):
-            await _wait_until_readable("http://media:8000/f/1")
+            await wait_until_readable("http://media:8000/f/1")
 
         sleep.assert_not_awaited()
 
