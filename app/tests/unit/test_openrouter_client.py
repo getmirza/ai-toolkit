@@ -327,8 +327,36 @@ class TestPlatformCreditsFallback:
         assert messages[0].startswith("platform_credits.exhausted")
         assert messages[1].startswith("platform_credits.fallback_failed")
 
+    async def test_429_falls_back_to_platform_default(self) -> None:
+        success = MagicMock()
+        success.json.return_value = {"model": "openai/gpt-5.6-luna"}
+        success.raise_for_status = MagicMock()
+        post = AsyncMock(side_effect=[_status_error(429), success])
+        with (
+            patch.object(or_client.Settings, "default_model", "openai/gpt-5.6-luna"),
+            patch.object(or_client.Settings, "free_chat_model", "google/free:free"),
+            patch.object(or_client.Settings, "platform_credits_fallback_models", []),
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+        ):
+            _mock_client(client_cls, post)
+            result = await or_client.complete_chat_json({"model": "claude/sonnet"})
+        assert result["model"] == "openai/gpt-5.6-luna"
+        assert post.await_count == 2
+
+    async def test_429_does_not_fall_back_for_caller_api_key(self) -> None:
+        post = AsyncMock(side_effect=_status_error(429))
+        with (
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+            pytest.raises(or_client.OpenRouterRetryableError),
+        ):
+            _mock_client(client_cls, post)
+            await or_client.complete_chat_json(
+                {"model": "claude/sonnet"}, api_key="service-key"
+            )
+        assert post.await_count == 1
+
     async def test_other_errors_do_not_fall_back(self) -> None:
-        post = AsyncMock(side_effect=_status_error(500))
+        post = AsyncMock(side_effect=_status_error(418))
         with (
             patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
             pytest.raises(or_client.OpenRouterRequestError),

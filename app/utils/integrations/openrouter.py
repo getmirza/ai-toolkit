@@ -36,6 +36,14 @@ class OpenRouterCreditsExhaustedError(OpenRouterRequestError):
     """Raised when OpenRouter rejects a call for insufficient provider credits."""
 
 
+class OpenRouterRetryableError(OpenRouterRequestError):
+    """Raised for upstream statuses where retrying another platform route helps."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        super().__init__(detail)
+
+
 def _raise_openrouter_http_error(exc: httpx.HTTPStatusError) -> None:
     """Map an upstream HTTP error to the right OpenRouter exception type."""
     if exc.response.status_code == 402:
@@ -43,6 +51,11 @@ def _raise_openrouter_http_error(exc: httpx.HTTPStatusError) -> None:
             f"Upstream HTTP 402: {exc.response.text}"
         )
         raise credits_error from exc
+    if exc.response.status_code in {408, 429, 500, 502, 503, 504, 529}:
+        raise OpenRouterRetryableError(
+            exc.response.status_code,
+            f"Upstream HTTP {exc.response.status_code}: {exc.response.text}",
+        ) from exc
     request_error = OpenRouterRequestError(
         f"Upstream HTTP {exc.response.status_code}: {exc.response.text}"
     )
@@ -225,8 +238,10 @@ async def complete_chat_json(
     """
     POST chat/completions and return parsed JSON (raises on HTTP errors).
 
-    On HTTP 402 with platform credentials, the free models serve the
-    request instead (see platform_fallback_bodies).
+    On platform credentials only, exhausted credits or retryable upstream
+    failures can be served by the configured fallback route (see
+    platform_fallback_bodies). Explicit caller API keys never receive a free
+    platform fallback.
     """
     try:
         body_model = body.get("model")
@@ -236,12 +251,21 @@ async def complete_chat_json(
             headers=build_headers(api_key=api_key, model=body_model),
             http_timeout=http_timeout,
         )
-    except OpenRouterCreditsExhaustedError as error:
+    except (OpenRouterCreditsExhaustedError, OpenRouterRetryableError) as error:
         fallbacks = platform_fallback_bodies(body, api_key=api_key)
         if not fallbacks:
             raise
         credits_error = error
-    report_platform_credits_exhausted(body, fallbacks)
+    if isinstance(credits_error, OpenRouterCreditsExhaustedError):
+        report_platform_credits_exhausted(body, fallbacks)
+    else:
+        logger.warning(
+            "platform_provider.fallback_started requested_model=%s status=%s "
+            "fallback_models=%s",
+            body.get("model"),
+            credits_error.status_code,
+            ",".join(fallback["model"] for fallback in fallbacks),
+        )
     for fallback in fallbacks:
         fb_model = fallback.get("model")
         url, headers = fallback_target_for_model(fb_model)
