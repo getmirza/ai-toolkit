@@ -63,9 +63,10 @@ async def create_audio_export(
         override_user_id=body.user_id,
         override_workspace_id=None,
     )
-    task = await _MODELS[body.task_type].find_one(
-        {"uid": body.task_uid, "is_deleted": False}
-    )
+    task = await _MODELS[body.task_type].find_one({
+        "uid": body.task_uid,
+        "is_deleted": False,
+    })
     if task is None or task.user_id != owner_id:
         raise BaseHTTPException(
             status_code=404,

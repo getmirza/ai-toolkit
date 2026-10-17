@@ -138,7 +138,11 @@ class TestExportTaskAudio:
         export, upload = await self._run(task)
 
         assert export.url.endswith("/f/new")
-        assert (export.size_bytes, export.duration_s, export.bitrate_kbps) == (8, 125.4, 64)
+        assert (export.size_bytes, export.duration_s, export.bitrate_kbps) == (
+            8,
+            125.4,
+            64,
+        )
         assert export.filename == "audio_01a14662-9b4.mp3"
         assert upload.await_args.kwargs["user_id"] == "user-1"
         assert upload.await_args.kwargs["content_type"] == "audio/mpeg"
@@ -229,7 +233,9 @@ class TestCompress:
 
         with (
             patch.object(audio_export, "_run", fake_run),
-            patch.object(audio_export, "probe_duration_s", AsyncMock(return_value=3600.0)),
+            patch.object(
+                audio_export, "probe_duration_s", AsyncMock(return_value=3600.0)
+            ),
             patch.object(Settings, "audio_export_max_bytes", 40 * MB),
         ):
             data, duration, kbps = await audio_export.compress(b"video")
@@ -247,7 +253,9 @@ class TestCompress:
 
         with (
             patch.object(audio_export, "_run", fake_run),
-            patch.object(audio_export, "probe_duration_s", AsyncMock(return_value=60.0)),
+            patch.object(
+                audio_export, "probe_duration_s", AsyncMock(return_value=60.0)
+            ),
             patch.object(Settings, "audio_export_max_bytes", 1000),
             pytest.raises(AudioExportError) as error,
         ):
