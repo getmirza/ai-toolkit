@@ -1,6 +1,5 @@
 """Unit tests for exporting the audio of a video task."""
 
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -262,7 +261,9 @@ class TestFetchMediaBytes:
 
     async def test_declared_size_over_the_cap_is_refused_early(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"x" * 10, headers={"content-length": "9999"})
+            return httpx.Response(
+                200, content=b"x" * 10, headers={"content-length": "9999"}
+            )
 
         with (
             _mock_client(handler),
