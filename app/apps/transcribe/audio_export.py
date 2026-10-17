@@ -20,8 +20,9 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
 
+import httpx
+
 from server.config import Settings
-from utils.downloaders import download_bytes
 from utils.integrations.media import upload_file
 from utils.redis_client import get_redis
 
@@ -172,7 +173,38 @@ async def _source_bytes(task_type: str, task: object) -> bytes:
     url = str(getattr(task, "file_url", "") or "")
     if not is_media_url(url):
         raise AudioExportError("unsupported_source")
-    return (await download_bytes(url)).getvalue()
+    return await _fetch_media_bytes(url)
+
+
+async def _fetch_media_bytes(url: str) -> bytes:
+    """
+    Read one of our own Media files, however large, within the source cap.
+
+    The shared downloader refuses private addresses, which includes the internal
+    ``http://media:8000`` (live check 2026-10-17: ``unsafe_url``). ``is_media_url``
+    already limited ``url`` to our Media hosts, and redirects are not followed, so
+    nothing outside Media can be reached from here.
+    """
+    cap = Settings.audio_export_max_source_bytes
+    timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
+    try:
+        async with (
+            httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client,
+            client.stream("GET", url) as response,
+        ):
+            response.raise_for_status()
+            if int(response.headers.get("content-length") or 0) > cap:
+                raise AudioExportError("source_too_large")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > cap:
+                    raise AudioExportError("source_too_large")
+                chunks.append(chunk)
+    except httpx.HTTPError as exc:
+        raise AudioExportError("source_unavailable") from exc
+    return b"".join(chunks)
 
 
 async def export_task_audio(task_type: str, task: object) -> AudioExport:

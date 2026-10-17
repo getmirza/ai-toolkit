@@ -22,6 +22,7 @@ _STATUS = {
     "rate_limited": 429,
     "too_long": 422,
     "too_large": 422,
+    "source_too_large": 422,
     "unsupported_source": 422,
     "unknown_duration": 422,
     "source_unavailable": 502,

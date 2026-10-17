@@ -237,6 +237,9 @@ class Settings(config.Settings):
         os.getenv("AUDIO_EXPORT_MAX_BYTES", 40 * 1024 * 1024)
     )
     audio_export_per_hour: int = int(os.getenv("AUDIO_EXPORT_PER_HOUR", 10))
+    audio_export_max_source_bytes: int = int(
+        os.getenv("AUDIO_EXPORT_MAX_SOURCE_BYTES", 600 * 1024 * 1024)
+    )
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))

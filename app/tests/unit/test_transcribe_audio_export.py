@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -113,8 +114,8 @@ class TestExportTaskAudio:
             patch.object(audio_export, "get_redis", return_value=None),
             patch.object(
                 audio_export,
-                "download_bytes",
-                AsyncMock(return_value=BytesIO(b"video-bytes")),
+                "_fetch_media_bytes",
+                AsyncMock(return_value=b"video-bytes"),
             ),
             patch.object(
                 audio_export,
@@ -174,13 +175,13 @@ class TestExportTaskAudio:
 
         with (
             patch.object(audio_export, "get_redis", return_value=None),
-            patch.object(audio_export, "download_bytes", AsyncMock()) as download,
+            patch.object(audio_export, "_fetch_media_bytes", AsyncMock()) as fetch,
             pytest.raises(AudioExportError) as error,
         ):
             await audio_export.export_task_audio("transcribe", task)
 
         assert error.value.code == "unsupported_source"
-        download.assert_not_awaited()
+        fetch.assert_not_awaited()
 
     async def test_unavailable_youtube_audio_is_reported(self) -> None:
         task = _task()
@@ -197,6 +198,93 @@ class TestExportTaskAudio:
             await audio_export.export_task_audio("youtube", task)
 
         assert error.value.code == "source_unavailable"
+
+
+def _mock_client(handler):
+    """Make ``httpx.AsyncClient(...)`` talk to ``handler`` instead of the network."""
+    real = httpx.AsyncClient
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return real(transport=httpx.MockTransport(handler), **kwargs)
+
+    return patch.object(audio_export.httpx, "AsyncClient", factory)
+
+
+@pytest.mark.unit
+class TestFetchMediaBytes:
+    """
+    Source: 2026-10-17 first live call. The shared downloader refuses private
+    addresses, which includes our own http://media:8000, so Media is read directly.
+    """
+
+    async def test_reads_the_file_without_following_redirects(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, content=b"video-bytes")
+
+        with _mock_client(handler):
+            data = await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert data == b"video-bytes"
+        assert seen[0].url.host == "media"
+
+    async def test_redirect_is_not_followed(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/"})
+
+        with (
+            _mock_client(handler),
+            pytest.raises(AudioExportError) as error,
+        ):
+            await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert error.value.code == "source_unavailable"
+
+    async def test_http_error_is_reported(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404)
+
+        with _mock_client(handler), pytest.raises(AudioExportError) as error:
+            await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert error.value.code == "source_unavailable"
+
+    async def test_network_error_is_reported(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down")
+
+        with _mock_client(handler), pytest.raises(AudioExportError) as error:
+            await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert error.value.code == "source_unavailable"
+
+    async def test_declared_size_over_the_cap_is_refused_early(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * 10, headers={"content-length": "9999"})
+
+        with (
+            _mock_client(handler),
+            patch.object(Settings, "audio_export_max_source_bytes", 100),
+            pytest.raises(AudioExportError) as error,
+        ):
+            await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert error.value.code == "source_too_large"
+
+    async def test_streamed_size_over_the_cap_is_refused(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * 500)
+
+        with (
+            _mock_client(handler),
+            patch.object(Settings, "audio_export_max_source_bytes", 100),
+            pytest.raises(AudioExportError) as error,
+        ):
+            await audio_export._fetch_media_bytes("http://media:8000/f/1")
+
+        assert error.value.code == "source_too_large"
 
 
 @pytest.mark.unit
