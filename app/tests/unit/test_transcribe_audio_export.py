@@ -4,6 +4,8 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pathlib import Path
+
 import fakeredis
 import pytest
 from fastapi import FastAPI
@@ -137,7 +139,7 @@ class TestExportTaskAudio:
 
         assert export.url.endswith("/f/new")
         assert (export.size_bytes, export.duration_s, export.bitrate_kbps) == (8, 125.4, 64)
-        assert export.filename == "audio_01a146629b49.mp3"
+        assert export.filename == "audio_01a14662-9b4.mp3"
         assert upload.await_args.kwargs["user_id"] == "user-1"
         assert upload.await_args.kwargs["content_type"] == "audio/mpeg"
         assert task.meta_data["audio_export"]["url"] == export.url
@@ -222,8 +224,7 @@ class TestCompress:
         async def fake_run(*command: str) -> bytes:
             calls.append(command)
             if command[0] == "ffmpeg":
-                with open(command[-1], "wb") as out:
-                    out.write(b"x" * 1000)
+                Path(command[-1]).write_bytes(b"x" * 1000)
             return b""
 
         with (
@@ -241,8 +242,7 @@ class TestCompress:
     async def test_output_over_the_cap_is_refused(self) -> None:
         async def fake_run(*command: str) -> bytes:
             if command[0] == "ffmpeg":
-                with open(command[-1], "wb") as out:
-                    out.write(b"x" * 2000)
+                Path(command[-1]).write_bytes(b"x" * 2000)
             return b""
 
         with (
