@@ -71,3 +71,19 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    | `{"type":"error","detail":...}` | failure (bad config, buffer overflow, upstream) |
 
    Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`.
+
+## Operations (2026-10)
+
+Failure and delay handling added after the 2026-10-16 audit. All values are
+environment variables read in `server/config.py`.
+
+| Feature | Variable (default) | Behavior |
+|---------|--------------------|----------|
+| Submission queue | `TRANSCRIBE_QUEUE_ENABLED` (0), `TRANSCRIBE_QUEUE_SLOTS` (4), `TRANSCRIBE_QUEUE_PER_SCOPE` (2) | Redis priority queue in front of submission: blocking requests and short audio first, aging prevents starvation, restart recovers in-flight jobs. Falls back to a bounded in-process run when Redis is unusable. |
+| Reconciler | `TRANSCRIBE_RECONCILE_ENABLED` (1), `_INTERVAL_SECONDS` (60), `_STALE_SECONDS` (180), `_MAX_AGE_SECONDS` (21600) | Settles `processing` tasks from the Soniox job state when the webhook never arrived. Webhooks for completed tasks are ignored (no re-billing). |
+| Time estimate | none | New tasks carry `estimated_seconds`, `estimated_range_seconds`, `estimated_completion_at`, `estimate_basis`. `GET /estimates/transcribe?audio_seconds=N[&source_url=...]` answers before a task exists. Constants in `eta.py` come from 391 completed tasks; each finished task logs `transcribe.eta_accuracy` for re-fitting. |
+| Auto جزوه | `TRANSCRIBE_AUTO_STRUCTURE_ENABLED` (0) | Off: users must receive the original transcript. The bot has its own switch `AUTO_STRUCTURE_ENABLED`. To return per user. |
+| Audio export | `AUDIO_EXPORT_MAX_BYTES` (40 MiB), `AUDIO_EXPORT_MAX_SOURCE_BYTES` (600 MiB), `AUDIO_EXPORT_PER_HOUR` (10) | `POST /audio-exports` returns a mono mp3 of a video task, sized under the cap (bitrate 24-96 kbps from the duration). Free, cached on the task, our Media files only. YouTube is not available: the server is asked to sign in (Cobalt `error.api.youtube.login`, yt-dlp). |
+
+Social video links (X, Instagram): the audio is stored in Media first and the
+public Media URL is given to Soniox; the task waits until Media serves the file.
