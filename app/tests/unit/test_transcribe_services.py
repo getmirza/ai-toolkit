@@ -170,11 +170,13 @@ class TestRecoveryPlan:
         from apps.transcribe.recovery import _parse_plan
 
         plan = _parse_plan({
-            "choices": [{
-                "message": {
-                    "content": '{"providers":["unknown","yt-dlp"],"reason":"retry"}'
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"providers":["unknown","yt-dlp"],"reason":"retry"}'
+                    }
                 }
-            }]
+            ]
         })
 
         assert plan.providers == ("yt-dlp",)
