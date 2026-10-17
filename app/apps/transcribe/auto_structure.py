@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
+from server.config import Settings
+
 if TYPE_CHECKING:
     from apps.transcribe.models import TranscribeTask
 
@@ -60,6 +62,8 @@ def _has_user_prompt(task: object) -> bool:
 
 def should_auto_structure(task: object, transcript: str) -> bool:
     """Return whether a completed transcript should become structured notes."""
+    if not Settings.transcribe_auto_structure_enabled:
+        return False
     if not transcript.strip():
         return False
     # Grace-tier transcripts must not trigger a paid structure LLM call.

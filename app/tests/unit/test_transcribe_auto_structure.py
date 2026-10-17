@@ -13,6 +13,32 @@ from apps.transcribe.auto_structure import (
     should_auto_structure,
 )
 from apps.transcribe.services import save_result
+from server.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _auto_structure_on() -> object:
+    """The feature is off by default; these tests cover it when enabled."""
+    with patch.object(Settings, "transcribe_auto_structure_enabled", True):
+        yield
+
+
+@pytest.mark.unit
+class TestDisabledByDefault:
+    async def test_long_audio_is_not_structured_when_off(self) -> None:
+        task = _task(audio_duration=3600.0, audio_duration_seconds=3600.0)
+
+        with (
+            patch.object(Settings, "transcribe_auto_structure_enabled", False),
+            patch(
+                "apps.transcribe.auto_structure._run_structure_prompt",
+                new_callable=AsyncMock,
+            ) as run_prompt,
+        ):
+            assert should_auto_structure(task, "some transcript") is False
+            assert await maybe_structure_long_transcript(task, "some transcript") == {}
+
+        run_prompt.assert_not_awaited()
 
 
 def _task(**overrides: object) -> MagicMock:

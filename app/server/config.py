@@ -227,6 +227,11 @@ class Settings(config.Settings):
     )
     # Redis priority queue in front of transcription submission. Off by default;
     # enable per environment after the staging check.
+    # Auto جزوه for long audio. Off since 2026-10-17: users got Persian notes and
+    # never saw the original transcript. To return personalised per user.
+    transcribe_auto_structure_enabled: bool = (
+        os.getenv("TRANSCRIBE_AUTO_STRUCTURE_ENABLED", "0") == "1"
+    )
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
