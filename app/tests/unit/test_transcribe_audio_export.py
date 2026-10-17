@@ -1,10 +1,9 @@
 """Unit tests for exporting the audio of a video task."""
 
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-
-from pathlib import Path
 
 import fakeredis
 import pytest
@@ -17,6 +16,10 @@ from apps.transcribe.x_media import XAudio, XMediaDownloadError
 from server.config import Settings
 
 MB = 1024 * 1024
+
+
+def _write_file(path: str, size: int) -> None:
+    Path(path).write_bytes(b"x" * size)
 
 
 @pytest.mark.unit
@@ -228,7 +231,7 @@ class TestCompress:
         async def fake_run(*command: str) -> bytes:
             calls.append(command)
             if command[0] == "ffmpeg":
-                Path(command[-1]).write_bytes(b"x" * 1000)
+                _write_file(command[-1], 1000)
             return b""
 
         with (
@@ -248,7 +251,7 @@ class TestCompress:
     async def test_output_over_the_cap_is_refused(self) -> None:
         async def fake_run(*command: str) -> bytes:
             if command[0] == "ffmpeg":
-                Path(command[-1]).write_bytes(b"x" * 2000)
+                _write_file(command[-1], 2000)
             return b""
 
         with (
