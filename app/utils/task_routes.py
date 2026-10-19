@@ -111,6 +111,7 @@ async def create_and_start_task(
     *,
     blocking: bool = False,
     extra: dict[str, object] | None = None,
+    refresh: bool = False,
 ) -> BaseEntity:
     """Authorize, persist, and start a task from a create schema."""
     user = await router.get_user(request)
@@ -131,7 +132,7 @@ async def create_and_start_task(
     from utils import content_cache
 
     if await content_cache.reuse_or_register(
-        item, refresh=request.query_params.get("refresh", "false").lower() == "true"
+        item, refresh=refresh
     ):
         background_tasks.add_task(content_cache.resolve_follower, item)
         return item

@@ -80,10 +80,11 @@ class OCRRouter(AbstractTaskUSSORouter):
         data: OcrTaskSchemaCreate,
         background_tasks: BackgroundTasks,
         blocking: bool = False,
+        refresh: bool = False,
     ) -> OcrTask:
         """Create a new OCR task from a file URL."""
         item = await create_and_start_task(
-            self, request, data, background_tasks, blocking=blocking
+            self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         return cast(OcrTask, item)
 

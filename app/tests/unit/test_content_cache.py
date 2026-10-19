@@ -174,8 +174,7 @@ async def test_two_reconcilers_deliver_only_once(db, owner, signals):
     await content_cache.reuse_or_register(target)
     source.task_status, source.result = "completed", "done"
     await source.save()
-    results = await asyncio.gather(*(
-        content_cache.resolve_follower(await TranscribeTask.get(target.id)) for _ in range(2)
-    ))
+    copies = [await TranscribeTask.get(target.id) for _ in range(2)]
+    results = await asyncio.gather(*(content_cache.resolve_follower(t) for t in copies))
     assert results.count(True) == 1
     signals.assert_awaited_once()

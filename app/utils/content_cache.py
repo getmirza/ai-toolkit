@@ -13,15 +13,25 @@ import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from fastapi_mongo_base.models import BaseEntity
 from pymongo import ReturnDocument
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
 
 from server.config import Settings
 from utils.prom import REGISTRY, Counter
+
+if TYPE_CHECKING:
+    from apps.ocr.models import OcrTask
+    from apps.transcribe.models import TranscribeTask
+    from apps.webpage.models import WebpageTask
+    from apps.youtube.models import YoutubeTranscriptTask
+
+    type ExtractionTask = OcrTask | TranscribeTask | WebpageTask | YoutubeTranscriptTask
 
 logger = logging.getLogger(__name__)
 REVISION = 1
@@ -59,11 +69,11 @@ def canonical_source(url: str) -> str:
     return url
 
 
-def _scope(task: Any) -> dict[str, object]:
+def _scope(task: ExtractionTask) -> dict[str, object]:
     return {key: getattr(task, key, None) for key in ("tenant_id", "user_id", "workspace_id")}
 
 
-def cache_key(task: Any) -> str | None:
+def cache_key(task: ExtractionTask) -> str | None:
     """Hash the content identity, owner and effective processing options."""
     field = KINDS.get(type(task).__name__)
     if field is None:
@@ -77,9 +87,10 @@ def cache_key(task: Any) -> str | None:
         for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction")
     }
     if type(task).__name__ == "OcrTask":
+        ocr = cast("OcrTask", task)
         options.update({
-            "ocr_engine": task.ocr_engine or Settings.ocr_engine,
-            "ocr_refine": task.ocr_refine or ("on" if Settings.ocr_refine else "off"),
+            "ocr_engine": ocr.ocr_engine or Settings.ocr_engine,
+            "ocr_refine": ocr.ocr_refine or ("on" if Settings.ocr_refine else "off"),
             "vlm_model": Settings.ocr_vlm_model,
             "refine_model": Settings.ocr_refine_model,
             "fast_lang_engine": Settings.ocr_fast_lang_engine,
@@ -92,11 +103,11 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _lifetime(task: Any) -> timedelta:
+def _lifetime(task: ExtractionTask) -> timedelta:
     return timedelta(hours=1) if type(task).__name__ == "WebpageTask" else timedelta(days=30)
 
 
-def _usable(source: Any, now: datetime) -> bool:
+def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.is_deleted:
         return False
     age = now - _utc(source.created_at)
@@ -107,13 +118,17 @@ def _usable(source: Any, now: datetime) -> bool:
     } and age < WAIT_LIMIT
 
 
-def _registry(task: Any) -> Any:
+def _registry(task: ExtractionTask) -> AsyncCollection[dict[str, Any]]:
     return type(task).get_pymongo_collection().database["content_cache_sources"]
 
 
-async def _legacy_source(task: Any, key: str, now: datetime) -> Any:
+async def _legacy_source(task: ExtractionTask, key: str, now: datetime) -> ExtractionTask | None:
     """Reuse pre-cache successes only when their original URL is still known."""
     field = KINDS[type(task).__name__]
+    # Old OCR rows do not record effective server defaults; their compatibility
+    # cannot be proven after an engine/configuration change.
+    if type(task).__name__ == "OcrTask":
+        return None
     source = getattr(task, "content_source", None) or getattr(task, field)
     identity = canonical_source(source)
     lookup: object = source
@@ -130,9 +145,12 @@ async def _legacy_source(task: Any, key: str, now: datetime) -> Any:
 
 
 async def reuse_or_register(
-    task: Any, *, refresh: bool = False, now: datetime | None = None
+    item: BaseEntity, *, refresh: bool = False, now: datetime | None = None
 ) -> bool:
     """Elect a producer, or persist a follower and skip billable processing."""
+    if type(item).__name__ not in KINDS:
+        return False
+    task = cast("ExtractionTask", item)
     key = cache_key(task)
     if key is None:
         return False
@@ -143,7 +161,7 @@ async def reuse_or_register(
     registry = _registry(task)
     if refresh:
         await registry.update_one(
-            {"_id": key}, {"$set": {"source_uid": task.uid, "expires_at": now + _lifetime(task)}}, upsert=True
+            {"_id": key}, {"$set": {"source_uid": task.uid, "expires_at": now + max(WAIT_LIMIT, _lifetime(task))}}, upsert=True
         )
         EVENTS.inc(outcome="refresh")
         return False
@@ -155,7 +173,7 @@ async def reuse_or_register(
             try:
                 record = await registry.find_one_and_update(
                     {"_id": key},
-                    {"$setOnInsert": {"source_uid": source.uid, "expires_at": _utc(source.created_at) + _lifetime(source)}},
+                    {"$setOnInsert": {"source_uid": source.uid, "expires_at": _utc(source.created_at) + max(WAIT_LIMIT, _lifetime(source))}},
                     upsert=True, return_document=ReturnDocument.AFTER,
                 )
             except DuplicateKeyError:
@@ -177,7 +195,7 @@ async def reuse_or_register(
         await registry.delete_one({"_id": key, "source_uid": record["source_uid"]})
 
 
-async def resolve_follower(task: Any, *, now: datetime | None = None) -> bool:
+async def resolve_follower(task: ExtractionTask, *, now: datetime | None = None) -> bool:
     """Atomically finish a follower from its source; one worker emits the result."""
     if not task.cache_source_uid or task.task_status != TaskStatusEnum.init:
         return False
@@ -217,7 +235,7 @@ async def resolve_follower(task: Any, *, now: datetime | None = None) -> bool:
     return True
 
 
-def _models() -> tuple[type, ...]:
+def _models() -> tuple[type[ExtractionTask], ...]:
     from apps.ocr.models import OcrTask
     from apps.transcribe.models import TranscribeTask
     from apps.webpage.models import WebpageTask
