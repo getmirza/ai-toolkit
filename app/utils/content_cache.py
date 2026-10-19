@@ -44,13 +44,29 @@ KINDS = {
     "WebpageTask": "url",
     "YoutubeTranscriptTask": "video_id",
 }
-EVENTS = REGISTRY.register(Counter(
-    "mirza_toolkit_content_cache_total",
-    "Extraction cache decisions and follower outcomes.",
-    {"outcome": ("miss", "hit", "waiting", "completed", "failed", "refresh")},
-))
-_X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
-_SHARE_KEYS = {"s", "t", "ref_src", "ref_url", "utm_source", "utm_medium", "utm_campaign"}
+EVENTS = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_content_cache_total",
+        "Extraction cache decisions and follower outcomes.",
+        {"outcome": ("miss", "hit", "waiting", "completed", "failed", "refresh")},
+    )
+)
+_X_HOSTS = {
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+}
+_SHARE_KEYS = {
+    "s",
+    "t",
+    "ref_src",
+    "ref_url",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+}
 
 
 def canonical_source(url: str) -> str:
@@ -72,7 +88,10 @@ def canonical_source(url: str) -> str:
 
 
 def _scope(task: ExtractionTask) -> dict[str, object]:
-    return {key: getattr(task, key, None) for key in ("tenant_id", "user_id", "workspace_id")}
+    return {
+        key: getattr(task, key, None)
+        for key in ("tenant_id", "user_id", "workspace_id")
+    }
 
 
 async def _media_content_hash(source: str) -> str | None:
@@ -88,18 +107,24 @@ async def _media_content_hash(source: str) -> str | None:
         or not submitted.path.startswith(prefix)
     ):
         return None
-    file_uid = submitted.path[len(prefix):].split("/", 1)[0]
+    file_uid = submitted.path[len(prefix) :].split("/", 1)[0]
     if not file_uid or not re.fullmatch(r"[0-9a-fA-F-]{16,64}", file_uid):
         return None
     try:
         async with httpx.AsyncClient(
-            base_url=f"{base}/", headers={"x-api-key": Settings.media_api_key}, timeout=5
+            base_url=f"{base}/",
+            headers={"x-api-key": Settings.media_api_key},
+            timeout=5,
         ) as client:
             response = await client.head(f"f/{file_uid}", params={"details": "true"})
         if response.status_code != 200:
             return None
         etag = response.headers.get("etag", "").strip().removeprefix("W/").strip('"')
-        return f"media-sha256:{etag.lower()}" if re.fullmatch(r"[0-9a-f]{64}", etag) else None
+        return (
+            f"media-sha256:{etag.lower()}"
+            if re.fullmatch(r"[0-9a-f]{64}", etag)
+            else None
+        )
     except httpx.HTTPError:
         logger.info("content_cache.media_hash_unavailable")
         return None
@@ -154,7 +179,11 @@ def _utc(value: datetime) -> datetime:
 
 
 def _lifetime(task: ExtractionTask) -> timedelta:
-    return timedelta(hours=1) if type(task).__name__ == "WebpageTask" else timedelta(days=30)
+    return (
+        timedelta(hours=1)
+        if type(task).__name__ == "WebpageTask"
+        else timedelta(days=30)
+    )
 
 
 def _usable(source: ExtractionTask, now: datetime) -> bool:
@@ -163,16 +192,24 @@ def _usable(source: ExtractionTask, now: datetime) -> bool:
     age = now - _utc(source.created_at)
     if source.task_status == TaskStatusEnum.completed:
         return bool(source.result and source.result.strip()) and age < _lifetime(source)
-    return source.task_status in {
-        TaskStatusEnum.draft, TaskStatusEnum.init, TaskStatusEnum.processing,
-    } and age < WAIT_LIMIT
+    return (
+        source.task_status
+        in {
+            TaskStatusEnum.draft,
+            TaskStatusEnum.init,
+            TaskStatusEnum.processing,
+        }
+        and age < WAIT_LIMIT
+    )
 
 
 def _registry(task: ExtractionTask) -> AsyncCollection[dict[str, Any]]:
     return type(task).get_pymongo_collection().database["content_cache_sources"]
 
 
-async def _legacy_source(task: ExtractionTask, key: str, now: datetime) -> ExtractionTask | None:
+async def _legacy_source(
+    task: ExtractionTask, key: str, now: datetime
+) -> ExtractionTask | None:
     """Reuse pre-cache successes only when their original URL is still known."""
     field = KINDS[type(task).__name__]
     # Old OCR rows do not record effective server defaults; their compatibility
@@ -184,13 +221,24 @@ async def _legacy_source(task: ExtractionTask, key: str, now: datetime) -> Extra
     lookup: object = source
     if identity.startswith("x:"):
         post_id = identity.split(":", 1)[1]
-        lookup = {"$regex": rf"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/status/{post_id}/?(?:\?.*)?$"}
-    candidates = await type(task).find({
-        **_scope(task), "is_deleted": False,
-        "uid": {"$ne": task.uid}, "cache_source_uid": None,
-        "task_status": "completed", "created_at": {"$gt": now - _lifetime(task)},
-        field: lookup,
-    }).sort("-created_at").limit(20).to_list()
+        lookup = {
+            "$regex": rf"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/status/{post_id}/?(?:\?.*)?$"
+        }
+    candidates = (
+        await type(task)
+        .find({
+            **_scope(task),
+            "is_deleted": False,
+            "uid": {"$ne": task.uid},
+            "cache_source_uid": None,
+            "task_status": "completed",
+            "created_at": {"$gt": now - _lifetime(task)},
+            field: lookup,
+        })
+        .sort("-created_at")
+        .limit(20)
+        .to_list()
+    )
     for candidate in candidates:
         if await cache_key(candidate) == key and _usable(candidate, now):
             return candidate
@@ -214,7 +262,14 @@ async def reuse_or_register(
     registry = _registry(task)
     if refresh:
         await registry.update_one(
-            {"_id": key}, {"$set": {"source_uid": task.uid, "expires_at": now + max(WAIT_LIMIT, _lifetime(task))}}, upsert=True
+            {"_id": key},
+            {
+                "$set": {
+                    "source_uid": task.uid,
+                    "expires_at": now + max(WAIT_LIMIT, _lifetime(task)),
+                }
+            },
+            upsert=True,
         )
         EVENTS.inc(outcome="refresh")
         return False
@@ -226,8 +281,15 @@ async def reuse_or_register(
             try:
                 record = await registry.find_one_and_update(
                     {"_id": key},
-                    {"$setOnInsert": {"source_uid": source.uid, "expires_at": _utc(source.created_at) + max(WAIT_LIMIT, _lifetime(source))}},
-                    upsert=True, return_document=ReturnDocument.AFTER,
+                    {
+                        "$setOnInsert": {
+                            "source_uid": source.uid,
+                            "expires_at": _utc(source.created_at)
+                            + max(WAIT_LIMIT, _lifetime(source)),
+                        }
+                    },
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
                 )
             except DuplicateKeyError:
                 continue
@@ -236,39 +298,63 @@ async def reuse_or_register(
         if record["source_uid"] == task.uid:
             EVENTS.inc(outcome="miss")
             return False
-        source = await type(task).find_one({**_scope(task), "uid": record["source_uid"], "is_deleted": False})
-        source_key = (
-            getattr(source, "content_cache_key", None)
-            or (await cache_key(source) if source else None)
+        source = await type(task).find_one({
+            **_scope(task),
+            "uid": record["source_uid"],
+            "is_deleted": False,
+        })
+        source_key = getattr(source, "content_cache_key", None) or (
+            await cache_key(source) if source else None
         )
         if source and source_key == key and _usable(source, now):
             task.cache_source_uid = source.uid
             task.task_status = TaskStatusEnum.init
             task.task_report = "Waiting for existing content processing"
             await task.save()
-            outcome = "hit" if source.task_status == TaskStatusEnum.completed else "waiting"
+            outcome = (
+                "hit" if source.task_status == TaskStatusEnum.completed else "waiting"
+            )
             EVENTS.inc(outcome=outcome)
-            logger.info("content_cache.reuse task=%s source=%s outcome=%s", task.uid, source.uid, outcome)
+            logger.info(
+                "content_cache.reuse task=%s source=%s outcome=%s",
+                task.uid,
+                source.uid,
+                outcome,
+            )
             return True
         await registry.delete_one({"_id": key, "source_uid": record["source_uid"]})
 
 
-async def resolve_follower(task: ExtractionTask, *, now: datetime | None = None) -> bool:
+async def resolve_follower(
+    task: ExtractionTask, *, now: datetime | None = None
+) -> bool:
     """Atomically finish a follower from its source; one worker emits the result."""
     if not task.cache_source_uid or task.task_status != TaskStatusEnum.init:
         return False
     now = now or datetime.now(UTC)
     source = await type(task).find_one({
-        **_scope(task), "uid": task.cache_source_uid, "is_deleted": False,
+        **_scope(task),
+        "uid": task.cache_source_uid,
+        "is_deleted": False,
     })
-    success = bool(source and source.task_status == TaskStatusEnum.completed and source.result and source.result.strip())
-    failed = source is None or (source.task_status in {TaskStatusEnum.error, TaskStatusEnum.completed} and not success)
+    success = bool(
+        source
+        and source.task_status == TaskStatusEnum.completed
+        and source.result
+        and source.result.strip()
+    )
+    failed = source is None or (
+        source.task_status in {TaskStatusEnum.error, TaskStatusEnum.completed}
+        and not success
+    )
     expired = now - _utc(task.created_at) >= WAIT_LIMIT
     if not success and not failed and not expired:
         return False
     fields = {
         "task_status": "completed" if success else "error",
-        "task_report": "Reused previously processed content" if success else "Cached source processing failed; retry the request",
+        "task_report": "Reused previously processed content"
+        if success
+        else "Cached source processing failed; retry the request",
         "result": source.result if success else None,
         "usage_amount": 0.0,
         "usage_id": None,
@@ -277,9 +363,18 @@ async def resolve_follower(task: ExtractionTask, *, now: datetime | None = None)
         "task_end_at": now,
         "updated_at": now,
     }
-    doc = await type(task).get_pymongo_collection().find_one_and_update(
-        {"uid": task.uid, "task_status": "init", "cache_source_uid": task.cache_source_uid},
-        {"$set": fields}, return_document=ReturnDocument.AFTER,
+    doc = (
+        await type(task)
+        .get_pymongo_collection()
+        .find_one_and_update(
+            {
+                "uid": task.uid,
+                "task_status": "init",
+                "cache_source_uid": task.cache_source_uid,
+            },
+            {"$set": fields},
+            return_document=ReturnDocument.AFTER,
+        )
     )
     if doc is None:
         return False
@@ -310,22 +405,37 @@ async def init_indexes() -> None:
         collection = model.get_pymongo_collection()
         await collection.create_index([("task_status", 1), ("cache_source_uid", 1)])
         # file_url can be a large inline data URL; never put it in an index.
-        await collection.create_index([("tenant_id", 1), ("user_id", 1), ("created_at", -1)])
-        await collection.database["content_cache_sources"].create_index("expires_at", expireAfterSeconds=0)
+        await collection.create_index([
+            ("tenant_id", 1),
+            ("user_id", 1),
+            ("created_at", -1),
+        ])
+        await collection.database["content_cache_sources"].create_index(
+            "expires_at", expireAfterSeconds=0
+        )
 
 
 async def reconcile_once() -> None:
     """Resume followers from durable rows, including after process restarts."""
     for model in _models():
-        tasks = await model.find({
-            "is_deleted": False, "task_status": "init", "cache_source_uid": {"$nin": [None, ""]},
-        }).sort("updated_at").limit(100).to_list()
+        tasks = (
+            await model
+            .find({
+                "is_deleted": False,
+                "task_status": "init",
+                "cache_source_uid": {"$nin": [None, ""]},
+            })
+            .sort("updated_at")
+            .limit(100)
+            .to_list()
+        )
         for task in tasks:
             try:
                 await resolve_follower(task)
                 # Rotate pending rows so long jobs cannot starve ready followers.
                 await model.get_pymongo_collection().update_one(
-                    {"uid": task.uid, "task_status": "init"}, {"$set": {"updated_at": datetime.now(UTC)}}
+                    {"uid": task.uid, "task_status": "init"},
+                    {"$set": {"updated_at": datetime.now(UTC)}},
                 )
             except Exception:
                 logger.exception("content_cache.settle_failed task=%s", task.uid)
