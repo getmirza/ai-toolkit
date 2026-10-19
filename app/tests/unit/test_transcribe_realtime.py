@@ -570,16 +570,12 @@ class TestSaveAudioFlagEndToEnd:
 class TestSpeechmaticsFallback:
     """The Speechmatics branch runs when the circuit breaker trips Soniox."""
 
-    def test_fallback_start_config_declares_pcm_audio(self) -> None:
+    def test_fallback_start_config_declares_recorded_file_audio(self) -> None:
         from apps.transcribe.speechmatics_rt import build_speechmatics_start_config
 
         config = build_speechmatics_start_config(language="fa")
 
-        assert config["audio_format"] == {
-            "type": "raw",
-            "encoding": "pcm_s16le",
-            "sample_rate": 16000,
-        }
+        assert config["audio_format"] == {"type": "file"}
 
     @pytest.mark.asyncio
     async def test_fallback_buffers_audio_and_finishes(self) -> None:
@@ -589,8 +585,9 @@ class TestSpeechmaticsFallback:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"pcm_s16le"}'},
+            {"type": "websocket.receive", "text": '{"audio_format":"auto"}'},
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
+            {"type": "websocket.receive", "bytes": b"\x03\x04"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
         fake_sm = _FakeSonioxWs([
@@ -617,6 +614,13 @@ class TestSpeechmaticsFallback:
             await realtime.handle_realtime_session(websocket)
 
         assert b"\x01\x02" in fake_sm.sent
+        assert b"\x03\x04" in fake_sm.sent
+        eos = next(
+            json.loads(message)
+            for message in fake_sm.sent
+            if isinstance(message, str) and '"EndOfStream"' in message
+        )
+        assert eos["last_seq_no"] == 2
         assert persist.await_args.kwargs["audio"] == b"\x01\x02"
         payloads = [call.args[0] for call in websocket.send_text.await_args_list]
         assert not any("Realtime session failed" in p for p in payloads)
