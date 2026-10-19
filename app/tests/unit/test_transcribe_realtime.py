@@ -548,7 +548,7 @@ class TestSaveAudioFlagEndToEnd:
     async def test_absent_flag_saves_audio(self) -> None:
         persist, _ = await self._run('{"audio_format":"pcm_s16le"}')
         assert persist.await_args.kwargs["save_audio"] is True
-        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02\x03\x04"
 
     @pytest.mark.asyncio
     async def test_true_flag_saves_audio(self) -> None:
