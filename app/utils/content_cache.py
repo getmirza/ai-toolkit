@@ -178,6 +178,8 @@ async def reuse_or_register(
                 )
             except DuplicateKeyError:
                 continue
+        if record is None:
+            continue
         if record["source_uid"] == task.uid:
             EVENTS.inc(outcome="miss")
             return False
@@ -226,6 +228,8 @@ async def resolve_follower(task: ExtractionTask, *, now: datetime | None = None)
     if doc is None:
         return False
     finished = type(task).model_validate(doc)
+    for name in fields:
+        setattr(task, name, getattr(finished, name))
     # The result is durable before notification. Existing clients can still poll
     # if a callback is lost or this process stops after the atomic update.
     await finished.emit_signals(finished)

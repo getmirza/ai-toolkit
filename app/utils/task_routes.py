@@ -134,7 +134,10 @@ async def create_and_start_task(
     if await content_cache.reuse_or_register(
         item, refresh=refresh
     ):
-        background_tasks.add_task(content_cache.resolve_follower, item)
+        if blocking:
+            await content_cache.resolve_follower(item)
+        else:
+            background_tasks.add_task(content_cache.resolve_follower, item)
         return item
     if blocking:
         hint = (

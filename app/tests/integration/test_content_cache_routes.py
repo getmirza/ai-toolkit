@@ -52,6 +52,11 @@ async def test_duplicate_api_submission_preserves_each_callback(client, monkeypa
     assert cached.meta_data["user_prompt"] == "summarize differently"
     assert cached.usage_amount == 0
     emit.assert_awaited_once()
+    blocking = await client.post("/transcribes?blocking=true", json={"file_url": url})
+    assert blocking.status_code == 201, blocking.text
+    assert blocking.json()["task_status"] == "completed"
+    assert blocking.json()["result"] == "persisted transcript"
+    assert len(starts) == 1
     refreshed = await client.post("/transcribes?refresh=true", json={"file_url": url})
     assert refreshed.status_code == 201, refreshed.text
     assert len(starts) == 2
