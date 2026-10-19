@@ -128,6 +128,13 @@ async def create_and_start_task(
         **(extra or {}),
         **_fallback_denied_fields(router.model, request, user),
     })
+    from utils import content_cache
+
+    if await content_cache.reuse_or_register(
+        item, refresh=request.query_params.get("refresh", "false").lower() == "true"
+    ):
+        background_tasks.add_task(content_cache.resolve_follower, item)
+        return item
     if blocking:
         hint = (
             {"blocking": True} if getattr(item, "accepts_blocking_hint", False) else {}

@@ -34,6 +34,7 @@ from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils.free_fallback.worker import run_free_fallback_worker
+from utils import content_cache
 from utils.prom import CONTENT_TYPE, REGISTRY
 from utils.sentry_filters import install_http_402_filter
 from utils.tracing import install_tracing
@@ -49,6 +50,7 @@ async def run_background_workers() -> None:
         run_free_fallback_worker(),
         run_transcribe_queue_worker(),
         run_transcribe_reconciler(),
+        content_cache.run_reconciler(),
     )
 
 
@@ -56,7 +58,7 @@ app = app_factory.create_app(
     settings=_settings,
     origins=[],
     worker=run_background_workers,
-    init_functions=[resume_stuck_ocr_tasks],
+    init_functions=[content_cache.init_indexes, resume_stuck_ocr_tasks],
 )
 install_tracing(app)
 
