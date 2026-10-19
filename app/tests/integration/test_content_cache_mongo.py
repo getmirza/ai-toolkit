@@ -19,7 +19,7 @@ pytestmark = [
 ]
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def cache_database():
     client = AsyncMongoClient(os.environ["CONTENT_CACHE_TEST_MONGO"])
     name = f"content_cache_check_{uuid4().hex}"
