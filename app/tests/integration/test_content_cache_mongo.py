@@ -30,6 +30,7 @@ async def cache_database():
     await client.close()
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_real_mongo_elects_one_producer_and_completes_each_follower_once(
     cache_database, monkeypatch
 ):
