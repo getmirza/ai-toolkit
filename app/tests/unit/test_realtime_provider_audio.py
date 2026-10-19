@@ -7,16 +7,15 @@ from apps.transcribe.realtime import _update_progress
 
 
 @pytest.mark.parametrize(
-    ("encoding", "rate", "channels"),
-    [("pcm_s16le", 16000, 1), ("pcm_f32le", 48000, 2), ("mulaw", 8000, 1)],
+    ("encoding", "rate"),
+    [("pcm_s16le", 16000), ("pcm_f32le", 48000), ("mulaw", 8000)],
 )
-def test_speechmatics_preserves_raw_encoding_and_rate(encoding, rate, channels):
+def test_speechmatics_preserves_raw_encoding_and_rate(encoding, rate):
     config = build_speechmatics_start_config(
-        audio_format=encoding, sample_rate=rate, num_channels=channels
+        audio_format=encoding, sample_rate=rate, num_channels=1
     )
     assert config["audio_format"] == {
         "type": "raw", "encoding": encoding, "sample_rate": rate,
-        "channels": channels,
     }
 
 
@@ -32,6 +31,11 @@ def test_invalid_raw_sample_rate_is_rejected_before_provider_io(sample_rate):
         build_speechmatics_start_config(
             audio_format="pcm_s16le", sample_rate=sample_rate
         )
+
+
+def test_speechmatics_does_not_guess_default_webm_container():
+    with pytest.raises(ValueError, match="cannot safely detect"):
+        build_speechmatics_start_config(audio_format="auto")
 
 
 def test_finalization_delay_is_not_misreported_as_stream_backlog(monkeypatch):

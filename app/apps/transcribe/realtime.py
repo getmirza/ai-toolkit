@@ -418,6 +418,8 @@ async def _forward_audio_frame(
     audio_buffer: AudioBuffer,
     data: bytes,
     stop: asyncio.Event,
+    progress: dict[str, Any] | None = None,
+    bytes_per_second: float | None = None,
 ) -> None:
     if len(data) == 0:
         await soniox_ws.send("")
@@ -436,6 +438,8 @@ async def _forward_audio_frame(
         stop.set()
         return
     await soniox_ws.send(data)
+    if progress is not None and bytes_per_second:
+        progress["sent_audio_ms"] = progress.get("sent_audio_ms", 0.0) + len(data) * 1000 / bytes_per_second
 
 
 async def _forward_control_message(
@@ -475,13 +479,25 @@ def _update_progress(progress: dict[str, Any], payload: dict[str, Any]) -> None:
     if payload.get("total_audio_proc_ms") is not None:
         progress["total"] = payload["total_audio_proc_ms"]
 
-    # Calculate latency lag for Circuit Breaker
-    final_ms = progress.get("final")
+    # Compare processed duration with bytes actually sent, not with finalization.
     total_ms = progress.get("total")
-    if total_ms is not None and final_ms is not None:
-        lag_ms = max(0.0, float(total_ms) - float(final_ms))
+    sent_audio_ms = progress.get("sent_audio_ms")
+    if total_ms is not None and sent_audio_ms is not None:
+        lag_ms = max(0.0, float(sent_audio_ms) - float(total_ms))
         from .circuit_breaker import stt_circuit_breaker
         stt_circuit_breaker.record_latency_lag("soniox", lag_ms)
+
+
+def _raw_audio_bytes_per_second(config: dict[str, Any]) -> float | None:
+    encoding = config.get("audio_format")
+    bytes_per_sample = {"pcm_s16le": 2, "pcm_f32le": 4, "mulaw": 1}.get(encoding)
+    rate = config.get("sample_rate")
+    channels = config.get("num_channels", 1)
+    if bytes_per_sample is None or type(rate) is not int or rate <= 0:
+        return None
+    if type(channels) is not int or channels <= 0:
+        return None
+    return float(bytes_per_sample * rate * channels)
 
 
 async def _emit_soniox_messages(
@@ -529,6 +545,8 @@ async def _client_to_soniox(
     soniox_ws: ClientConnection,
     audio_buffer: AudioBuffer,
     stop: asyncio.Event,
+    progress: dict[str, Any],
+    bytes_per_second: float | None,
 ) -> None:
     while not stop.is_set():
         message = await websocket.receive()
@@ -543,6 +561,8 @@ async def _client_to_soniox(
                 audio_buffer=audio_buffer,
                 data=data,
                 stop=stop,
+                progress=progress,
+                bytes_per_second=bytes_per_second,
             )
             continue
         text = message.get("text")
@@ -596,6 +616,7 @@ async def _bridge_loops(
     audio_buffer: AudioBuffer,
     final_text_parts: list[str],
     progress: dict[str, Any],
+    bytes_per_second: float | None,
 ) -> dict[str, Any] | None:
     """Bidirectional proxy until Soniox finishes or client ends."""
     stop = asyncio.Event()
@@ -607,6 +628,8 @@ async def _bridge_loops(
             soniox_ws=soniox_ws,
             audio_buffer=audio_buffer,
             stop=stop,
+            progress=progress,
+            bytes_per_second=bytes_per_second,
         ),
     )
     soniox_task = asyncio.create_task(
@@ -693,9 +716,15 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
                 build_speechmatics_start_config,
                 normalize_speechmatics_message,
             )
+            sm_start = build_speechmatics_start_config(
+                language="fa",
+                audio_format=audio_format,
+                sample_rate=soniox_config.get("sample_rate"),
+                num_channels=soniox_config.get("num_channels", 1),
+            )
             sm_headers = {"Authorization": f"Bearer {Settings.speechmatics_api_key}"}
             async with websockets.connect(SPEECHMATICS_RT_URL, additional_headers=sm_headers) as sm_ws:
-                await sm_ws.send(json.dumps(build_speechmatics_start_config(language="fa")))
+                await sm_ws.send(json.dumps(sm_start))
                 # wait for RecognitionStarted
                 async for init_raw in sm_ws:
                     init_data = json.loads(init_raw) if isinstance(init_raw, str) else {}
@@ -740,6 +769,7 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
                     audio_buffer=audio_buffer,
                     final_text_parts=final_text_parts,
                     progress=progress,
+                    bytes_per_second=_raw_audio_bytes_per_second(soniox_config),
                 )
             stt_circuit_breaker.record_success("soniox")
     except Exception as exc:

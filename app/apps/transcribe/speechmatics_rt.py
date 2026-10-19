@@ -43,11 +43,31 @@ def normalize_speechmatics_message(payload: dict[str, Any]) -> list[dict[str, An
     return out
 
 
-def build_speechmatics_start_config(language: str = "fa") -> dict[str, Any]:
-    """Create StartRecognition payload for Speechmatics."""
+_RAW_ENCODINGS = {"pcm_f32le", "pcm_s16le", "mulaw"}
+_FILE_FORMATS = {"wav", "mp3", "aac", "ogg", "mpeg", "amr", "m4a", "mp4", "flac"}
+
+
+def build_speechmatics_start_config(
+    language: str = "fa", *, audio_format: str = "auto",
+    sample_rate: int | None = None, num_channels: int = 1,
+) -> dict[str, Any]:
+    """Create StartRecognition payload matching the actual client audio bytes."""
+    normalized = (audio_format or "auto").lower()
+    if normalized in _RAW_ENCODINGS:
+        if type(sample_rate) is not int or sample_rate <= 0:
+            raise ValueError("raw audio requires a valid sample_rate")
+        if type(num_channels) is not int or num_channels != 1:
+            raise ValueError("Speechmatics raw audio currently requires mono input")
+        audio = {"type": "raw", "encoding": normalized, "sample_rate": sample_rate}
+    elif normalized in _FILE_FORMATS:
+        audio = {"type": "file"}
+    elif normalized == "auto" or normalized == "webm":
+        raise ValueError("Speechmatics cannot safely detect auto or webm audio container")
+    else:
+        raise ValueError(f"unsupported raw audio format: {normalized}")
     return {
         "message": "StartRecognition",
-        "audio_format": {"type": "file"},
+        "audio_format": audio,
         "transcription_config": {
             "language": language,
             "operating_point": "enhanced",

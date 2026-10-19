@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -578,7 +579,7 @@ class TestSpeechmaticsFallback:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"pcm_s16le"}'},
+            {"type": "websocket.receive", "text": '{"audio_format":"pcm_s16le","sample_rate":16000}'},
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
@@ -606,6 +607,13 @@ class TestSpeechmaticsFallback:
             await realtime.handle_realtime_session(websocket)
 
         assert b"\x01\x02" in fake_sm.sent
+        start_payload = json.loads(next(
+            message for message in fake_sm.sent
+            if isinstance(message, str) and "StartRecognition" in message
+        ))
+        assert start_payload["audio_format"] == {
+            "type": "raw", "encoding": "pcm_s16le", "sample_rate": 16000,
+        }
         assert persist.await_args.kwargs["audio"] == b"\x01\x02"
         payloads = [call.args[0] for call in websocket.send_text.await_args_list]
         assert not any("Realtime session failed" in p for p in payloads)
