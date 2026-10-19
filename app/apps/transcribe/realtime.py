@@ -695,7 +695,12 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
             )
             sm_headers = {"Authorization": f"Bearer {Settings.speechmatics_api_key}"}
             async with websockets.connect(SPEECHMATICS_RT_URL, additional_headers=sm_headers) as sm_ws:
-                await sm_ws.send(json.dumps(build_speechmatics_start_config(language="fa")))
+                await sm_ws.send(json.dumps(build_speechmatics_start_config(
+                    language="fa",
+                    audio_format=audio_format,
+                    sample_rate=soniox_config.get("sample_rate"),
+                    num_channels=soniox_config.get("num_channels", 1),
+                )))
                 # wait for RecognitionStarted
                 async for init_raw in sm_ws:
                     init_data = json.loads(init_raw) if isinstance(init_raw, str) else {}
@@ -703,6 +708,7 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
                         break
 
                 async def _sm_client_to_upstream():
+                    last_seq_no = 0
                     while True:
                         msg = await websocket.receive()
                         if msg["type"] == "websocket.disconnect":
@@ -710,10 +716,14 @@ async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
                         if msg.get("bytes"):
                             audio_buffer.append(msg["bytes"])
                             await sm_ws.send(msg["bytes"])
+                            last_seq_no += 1
                         elif msg.get("text"):
                             data = json.loads(msg["text"])
                             if data.get("type") == "end":
-                                await sm_ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": 0}))
+                                await sm_ws.send(json.dumps({
+                                    "message": "EndOfStream",
+                                    "last_seq_no": last_seq_no,
+                                }))
                                 break
 
                 async def _sm_upstream_to_client():

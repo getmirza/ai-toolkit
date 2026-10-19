@@ -38,16 +38,32 @@ def normalize_speechmatics_message(payload: dict[str, Any]) -> list[dict[str, An
     return out
 
 
-def build_speechmatics_start_config(language: str = "fa") -> dict[str, Any]:
-    """Create StartRecognition payload for Speechmatics."""
+def build_speechmatics_start_config(
+    language: str = "fa",
+    *,
+    audio_format: str = "auto",
+    sample_rate: int | None = None,
+    num_channels: int = 1,
+) -> dict[str, Any]:
+    """Create a Speechmatics config that matches the incoming audio bytes."""
+    normalized = audio_format.lower()
+    if normalized in {"pcm_s16le", "pcm_f32le", "mulaw"}:
+        if type(sample_rate) is not int or sample_rate <= 0:
+            raise ValueError("raw audio requires a valid sample_rate")
+        if type(num_channels) is not int or num_channels != 1:
+            raise ValueError("Speechmatics raw audio requires mono input")
+        audio = {
+            "type": "raw",
+            "encoding": normalized,
+            "sample_rate": sample_rate,
+        }
+    elif normalized in {"auto", "webm", "wav", "mp3", "ogg", "flac", "aac", "m4a", "mp4", "mpeg", "amr"}:
+        audio = {"type": "file"}
+    else:
+        raise ValueError(f"unsupported Speechmatics audio format: {normalized}")
     return {
         "message": "StartRecognition",
-        # Mirza Qalam sends raw 16 kHz mono PCM frames, not a framed audio file.
-        "audio_format": {
-            "type": "raw",
-            "encoding": "pcm_s16le",
-            "sample_rate": 16000,
-        },
+        "audio_format": audio,
         "transcription_config": {
             "language": language,
             "operating_point": "enhanced",
