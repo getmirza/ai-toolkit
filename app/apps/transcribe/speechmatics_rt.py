@@ -1,12 +1,7 @@
 """Speechmatics Realtime WebSocket Bridge Adapter."""
 
-import json
 import logging
-from typing import Any, AsyncGenerator
-
-import websockets
-from websockets.asyncio.client import ClientConnection
-from server.config import Settings
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +42,12 @@ def build_speechmatics_start_config(language: str = "fa") -> dict[str, Any]:
     """Create StartRecognition payload for Speechmatics."""
     return {
         "message": "StartRecognition",
-        "audio_format": {"type": "file"},
+        # Mirza Qalam sends raw 16 kHz mono PCM frames, not a framed audio file.
+        "audio_format": {
+            "type": "raw",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+        },
         "transcription_config": {
             "language": language,
             "operating_point": "enhanced",

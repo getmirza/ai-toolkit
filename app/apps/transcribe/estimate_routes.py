@@ -20,6 +20,9 @@ async def transcribe_estimate(
     _user: UserData = Depends(auth),
 ) -> dict[str, object]:
     """Return the expected seconds until a transcript is ready, with a range."""
+    if audio_seconds <= 0:
+        return {"estimated_seconds": None, "estimated_range_seconds": None,
+                "basis": "unknown_duration"}
     value = await eta.estimate_now(audio_seconds, source_url)
     return {
         "estimated_seconds": value.seconds,

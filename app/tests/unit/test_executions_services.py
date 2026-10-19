@@ -709,6 +709,46 @@ class TestPrompticBillingGate:
         assert result.result == "translated"
         assert result.usage_id is None
 
+    async def test_empty_model_result_does_not_return_raw_source_as_summary(
+        self, tmp_path: Path
+    ) -> None:
+        prompt_file = tmp_path / "summarize.yaml"
+        prompt_file.write_text(
+            "model: openai/gpt-5.6-terra\n"
+            "task:\n  system:\n    persona: summarize\n  user: '{{ content }}'\n"
+        )
+        source = "This is source text, not a summary."
+        task = _task_mock(
+            prompt_name="summarize",
+            input_variables={"content": source},
+            user_id="user_123",
+        )
+
+        with (
+            patch("apps.language.promptic.services.Settings") as mock_settings,
+            patch(
+                "apps.language.promptic.services.finance.check_quota",
+                new_callable=AsyncMock,
+                return_value=Decimal("999999"),
+            ),
+            patch(
+                "apps.language.promptic.services.call_openrouter",
+                new_callable=AsyncMock,
+                return_value=("", {"model": "x", "usage": {}}),
+            ),
+            patch(
+                "apps.language.promptic.services.finance.meter_cost",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            mock_settings.prompts_dir = tmp_path
+            result = await process_execution_task(task)
+
+        assert result.task_status == TaskStatusEnum.error
+        assert result.result is None
+        assert source not in (result.error or "")
+
 
 @pytest.mark.unit
 class TestProcessExecutionTask:

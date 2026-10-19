@@ -169,7 +169,9 @@ class Settings(config.Settings):
     free_fallback_job_timeout_seconds: float = float(
         os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
     )
-    free_chat_model: str = os.getenv("FREE_CHAT_MODEL", "google/gemma-4-31b-it:free")
+    free_chat_model: str = os.getenv(
+        "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"
+    )
     free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
     # Platform credits empty (upstream HTTP 402): serve LLM calls with
     # free models and log platform_credits.exhausted at CRITICAL.
@@ -183,7 +185,7 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "PLATFORM_CREDITS_FALLBACK_MODELS",
-            "google/gemma-4-26b-a4b-it:free,openrouter/free",
+            "openrouter/free",
         ).split(",")
         if model.strip()
     ]

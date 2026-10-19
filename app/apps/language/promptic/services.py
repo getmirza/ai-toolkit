@@ -223,9 +223,7 @@ def _parse_document_context(raw: str) -> tuple[str, str]:
 async def _build_document_context(
     content: str, *, language: str | None, model: str | None
 ) -> tuple[str, str, dict[str, object]]:
-    """
-    Extract a short briefing and term glossary from a document prefix.
-    """
+    """Extract a short briefing and term glossary from a document prefix."""
     target = ""
     if language and language not in ("auto", "auto-detect"):
         target = f"Target rendering language: {language}.\n\n"
@@ -478,7 +476,6 @@ async def process_promptic(
         )
         return task
 
-    chunked = False
     try:
         engine = PromptEngine(base_dir=prompts_dir)
         model_cfg = engine.load_model_config(prompt_path)
@@ -512,7 +509,6 @@ async def process_promptic(
             # Output must scale with input (translation, study notes, ...) --
             # a single completion call has an output ceiling far below what a
             # whole long document needs, so split and stitch chunks together.
-            chunked = True
             result, provider_meta = await _process_chunked(
                 engine, prompt_path, task, model_cfg, content
             )
@@ -556,10 +552,8 @@ async def process_promptic(
             logger.exception("Failed to meter promptic usage for task %s", task.uid)
             metered = None
 
-        # Fallback for transient LLM errors: fallback to the raw user content so the task succeeds
-        if not result and task.input_variables and task.input_variables.get("content"):
-            result = str(task.input_variables["content"])
-            logger.warning("Using raw dictation text as fallback for task %s", task.uid)
+        if not result:
+            raise RuntimeError("Model returned an empty result")
 
         await task.update_and_emit(
             result=result,
@@ -571,24 +565,14 @@ async def process_promptic(
 
     except Exception as e:
         logger.exception("Error executing prompt")
-        # If dictation cleanup fails, salvage raw input text instead of failing the task with 502.
-        # Never for chunked jobs: untranslated source as completed hides the failure.
-        fallback_text = (
-            str(task.input_variables.get("content", ""))
-            if task.input_variables and not chunked
-            else ""
+        # Never represent source text as a successful synthesis result. A raw
+        # transcript is not a summary; keep the failed state so the caller can
+        # retry or clearly report that summarization did not complete.
+        await task.update_and_emit(
+            result=None,
+            error=str(e),
+            task_status=TaskStatusEnum.error,
         )
-        if fallback_text:
-            logger.warning("Salvaging raw text for failed dictation task %s", task.uid)
-            await task.update_and_emit(
-                result=fallback_text,
-                task_status=TaskStatusEnum.completed,
-            )
-        else:
-            await task.update_and_emit(
-                error=str(e),
-                task_status=TaskStatusEnum.error,
-            )
 
     return task
 

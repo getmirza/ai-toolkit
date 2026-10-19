@@ -100,8 +100,19 @@ async def estimate_now(
 
 async def attach(task: object, *, now: datetime | None = None) -> None:
     """Set the estimate fields on a new task; never fails task creation."""
+    duration = getattr(task, "audio_duration", 0)
+    if (
+        not isinstance(duration, int | float)
+        or isinstance(duration, bool)
+        or duration <= 0
+    ):
+        task.estimated_seconds = None
+        task.estimated_range_seconds = None
+        task.estimated_completion_at = None
+        task.estimate_basis = "unknown_duration"
+        return
     value = await estimate_now(
-        float(getattr(task, "audio_duration", 0) or 0), getattr(task, "file_url", None)
+        float(duration), getattr(task, "file_url", None)
     )
     now = now or datetime.now(UTC)
     task.estimated_seconds = value.seconds
