@@ -155,6 +155,7 @@ async def cache_key(task: ExtractionTask) -> str | None:
             "chunk_min_silence_ms": Settings.transcribe_chunk_min_silence_ms,
             "chunk_silence_threshold": Settings.transcribe_chunk_silence_threshold,
             "chunk_format": Settings.transcribe_chunk_format,
+            "chunking_fallback_single": Settings.transcribe_chunking_fallback_single,
         })
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
@@ -163,7 +164,16 @@ async def cache_key(task: ExtractionTask) -> str | None:
             "ocr_refine": ocr.ocr_refine or ("on" if Settings.ocr_refine else "off"),
             "vlm_model": Settings.ocr_vlm_model,
             "refine_model": Settings.ocr_refine_model,
+            "refine_briefing_max_chars": Settings.ocr_refine_briefing_max_chars,
+            "refine_chunk_max_chars": Settings.ocr_refine_chunk_max_chars,
             "fast_lang_engine": Settings.ocr_fast_lang_engine,
+            "pipeline_dpi": Settings.ocr_pipeline_dpi,
+            "pipeline_enable_layout": Settings.ocr_pipeline_enable_layout,
+            "pipeline_enable_preprocessing": Settings.ocr_pipeline_enable_preprocessing,
+            "layout_confidence_threshold": Settings.ocr_layout_confidence_threshold,
+            "di_crop_padding_ratio": Settings.ocr_di_crop_padding_ratio,
+            "di_iou_threshold": Settings.ocr_di_iou_threshold,
+            "di_output_debug": Settings.ocr_di_output_debug,
         })
     identity = await _media_content_hash(source)
     # Media URLs may name an owned upload that is unavailable to another
