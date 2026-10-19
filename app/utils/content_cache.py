@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
+import httpx
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from fastapi_mongo_base.models import BaseEntity
 from pymongo import ReturnDocument
@@ -73,7 +74,37 @@ def _scope(task: ExtractionTask) -> dict[str, object]:
     return {key: getattr(task, key, None) for key in ("tenant_id", "user_id", "workspace_id")}
 
 
-def cache_key(task: ExtractionTask) -> str | None:
+async def _media_content_hash(source: str) -> str | None:
+    """Read Media's authenticated SHA256 ETag without downloading the file."""
+    base = (Settings.media_base_url or "").rstrip("/")
+    if not base or not Settings.media_api_key:
+        return None
+    configured, submitted = urlsplit(base), urlsplit(source)
+    prefix = f"{configured.path.rstrip('/')}/f/"
+    if (
+        configured.scheme != submitted.scheme
+        or configured.netloc.lower() != submitted.netloc.lower()
+        or not submitted.path.startswith(prefix)
+    ):
+        return None
+    file_uid = submitted.path[len(prefix):].split("/", 1)[0]
+    if not file_uid or not re.fullmatch(r"[0-9a-fA-F-]{16,64}", file_uid):
+        return None
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"{base}/", headers={"x-api-key": Settings.media_api_key}, timeout=5
+        ) as client:
+            response = await client.head(f"f/{file_uid}", params={"details": "true"})
+        if response.status_code != 200:
+            return None
+        etag = response.headers.get("etag", "").strip().removeprefix("W/").strip('"')
+        return f"media-sha256:{etag.lower()}" if re.fullmatch(r"[0-9a-f]{64}", etag) else None
+    except httpx.HTTPError:
+        logger.info("content_cache.media_hash_unavailable")
+        return None
+
+
+async def cache_key(task: ExtractionTask) -> str | None:
     """Hash the content identity, owner and effective processing options."""
     field = KINDS.get(type(task).__name__)
     if field is None:
@@ -86,6 +117,19 @@ def cache_key(task: ExtractionTask) -> str | None:
         key: getattr(task, key, None)
         for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction")
     }
+    if type(task).__name__ == "TranscribeTask":
+        options.update({
+            "soniox_model": "stt-async-preview",
+            "language_hints": ("fa", "en"),
+            "language_identification": True,
+            "speaker_diarization": True,
+            "chunking": Settings.transcribe_enable_chunking,
+            "chunk_min_minutes": Settings.transcribe_chunk_min_minutes,
+            "chunk_max_minutes": Settings.transcribe_chunk_max_minutes,
+            "chunk_min_silence_ms": Settings.transcribe_chunk_min_silence_ms,
+            "chunk_silence_threshold": Settings.transcribe_chunk_silence_threshold,
+            "chunk_format": Settings.transcribe_chunk_format,
+        })
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
         options.update({
@@ -95,7 +139,12 @@ def cache_key(task: ExtractionTask) -> str | None:
             "refine_model": Settings.ocr_refine_model,
             "fast_lang_engine": Settings.ocr_fast_lang_engine,
         })
-    payload = [REVISION, type(task).__name__, _scope(task), canonical_source(source), options]
+    identity = await _media_content_hash(source)
+    # Media URLs may name an owned upload that is unavailable to another
+    # identity. Never key its hash outside the same owner/workspace scope.
+    if identity is None:
+        identity = canonical_source(source)
+    payload = [REVISION, type(task).__name__, _scope(task), identity, options]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -141,7 +190,10 @@ async def _legacy_source(task: ExtractionTask, key: str, now: datetime) -> Extra
         "task_status": "completed", "created_at": {"$gt": now - _lifetime(task)},
         field: lookup,
     }).sort("-created_at").limit(20).to_list()
-    return next((s for s in candidates if cache_key(s) == key and _usable(s, now)), None)
+    for candidate in candidates:
+        if await cache_key(candidate) == key and _usable(candidate, now):
+            return candidate
+    return None
 
 
 async def reuse_or_register(
@@ -151,7 +203,7 @@ async def reuse_or_register(
     if type(item).__name__ not in KINDS:
         return False
     task = cast("ExtractionTask", item)
-    key = cache_key(task)
+    key = await cache_key(task)
     if key is None:
         return False
     now = now or datetime.now(UTC)
@@ -184,7 +236,10 @@ async def reuse_or_register(
             EVENTS.inc(outcome="miss")
             return False
         source = await type(task).find_one({**_scope(task), "uid": record["source_uid"], "is_deleted": False})
-        source_key = getattr(source, "content_cache_key", None) or (cache_key(source) if source else None)
+        source_key = (
+            getattr(source, "content_cache_key", None)
+            or (await cache_key(source) if source else None)
+        )
         if source and source_key == key and _usable(source, now):
             task.cache_source_uid = source.uid
             task.task_status = TaskStatusEnum.init
@@ -253,7 +308,8 @@ async def init_indexes() -> None:
     for model in _models():
         collection = model.get_pymongo_collection()
         await collection.create_index([("task_status", 1), ("cache_source_uid", 1)])
-        await collection.create_index([("tenant_id", 1), ("user_id", 1), (KINDS[model.__name__], 1)])
+        # file_url can be a large inline data URL; never put it in an index.
+        await collection.create_index([("tenant_id", 1), ("user_id", 1), ("created_at", -1)])
         await collection.database["content_cache_sources"].create_index("expires_at", expireAfterSeconds=0)
 
 

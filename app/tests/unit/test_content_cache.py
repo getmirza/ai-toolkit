@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -166,6 +166,47 @@ async def test_webpage_expires_after_one_hour(db, owner):
     assert not await content_cache.reuse_or_register(
         target, now=datetime.now(UTC) + timedelta(hours=2)
     )
+
+
+async def test_media_file_ids_with_same_sha256_share_cache_identity(db, owner, monkeypatch):
+    monkeypatch.setattr(content_cache.Settings, "media_base_url", "http://media.test/api/media/v1/")
+    monkeypatch.setattr(content_cache.Settings, "media_api_key", "test-key")
+
+    class MediaHead:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def head(self, path, params):
+            assert params == {"details": "true"}
+            return MagicMock(status_code=200, headers={"etag": f'"{"a" * 64}"'})
+
+    monkeypatch.setattr(content_cache.httpx, "AsyncClient", lambda **kwargs: MediaHead())
+    first = await make_task(owner, file_url="http://media.test/api/media/v1/f/00000000-0000-0000-0000-000000000001/file.ogg")
+    second = await make_task(owner, file_url="http://media.test/api/media/v1/f/00000000-0000-0000-0000-000000000002/file.ogg")
+    assert await content_cache.cache_key(first) == await content_cache.cache_key(second)
+
+
+async def test_media_hash_lookup_fails_open_to_normal_url_identity(db, owner, monkeypatch):
+    monkeypatch.setattr(content_cache.Settings, "media_base_url", "http://media.test/api/media/v1/")
+    monkeypatch.setattr(content_cache.Settings, "media_api_key", "test-key")
+
+    class FailedHead:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def head(self, path, params):
+            return MagicMock(status_code=403, headers={})
+
+    monkeypatch.setattr(content_cache.httpx, "AsyncClient", lambda **kwargs: FailedHead())
+    first = await make_task(owner, file_url="http://media.test/api/media/v1/f/00000000-0000-0000-0000-000000000001/file.ogg")
+    second = await make_task(owner, file_url="http://media.test/api/media/v1/f/00000000-0000-0000-0000-000000000002/file.ogg")
+    assert await content_cache.cache_key(first) != await content_cache.cache_key(second)
 
 
 async def test_two_reconcilers_deliver_only_once(db, owner, signals):
