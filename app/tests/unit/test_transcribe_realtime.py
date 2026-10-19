@@ -442,7 +442,10 @@ class TestHandleRealtimeSession:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"webm","model":"stt-rt-v5"}'},
+            {
+                "type": "websocket.receive",
+                "text": '{"audio_format":"webm","model":"stt-rt-v5"}',
+            },
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
@@ -558,7 +561,9 @@ class TestSaveAudioFlagEndToEnd:
 
     @pytest.mark.asyncio
     async def test_false_flag_skips_audio_and_hides_key_upstream(self) -> None:
-        persist, fake = await self._run('{"audio_format":"pcm_s16le","save_audio":false}')
+        persist, fake = await self._run(
+            '{"audio_format":"pcm_s16le","save_audio":false}'
+        )
         assert persist.await_args.kwargs["save_audio"] is False
         assert persist.await_args.kwargs["audio"] == b""
         sent_text = [m for m in fake.sent if isinstance(m, str)]
@@ -610,7 +615,10 @@ class TestSpeechmaticsFallback:
             ),
             patch("apps.transcribe.realtime.websockets.connect", return_value=fake_sm),
             patch("apps.transcribe.realtime.persist_realtime_session", persist),
-            patch("apps.transcribe.realtime.meter_realtime_session", new_callable=AsyncMock),
+            patch(
+                "apps.transcribe.realtime.meter_realtime_session",
+                new_callable=AsyncMock,
+            ),
         ):
             await realtime.handle_realtime_session(websocket)
 
