@@ -1,4 +1,5 @@
-"""Persist scoped extraction reuse and single-flight followers in MongoDB.
+"""
+Persist scoped extraction reuse and single-flight followers in MongoDB.
 
 Every request owns its task, metadata and callback. A small registry elects one
 producer using Mongo's unique _id; followers are settled from durable task rows.
@@ -17,8 +18,8 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
-from fastapi_mongo_base.tasks import TaskStatusEnum
 from fastapi_mongo_base.models import BaseEntity
+from fastapi_mongo_base.tasks import TaskStatusEnum
 from pymongo import ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
