@@ -3,6 +3,7 @@
 import pytest
 
 from apps.transcribe.speechmatics_rt import build_speechmatics_start_config
+from apps.transcribe.realtime import _update_progress
 
 
 @pytest.mark.parametrize(
@@ -31,3 +32,39 @@ def test_invalid_raw_sample_rate_is_rejected_before_provider_io(sample_rate):
         build_speechmatics_start_config(
             audio_format="pcm_s16le", sample_rate=sample_rate
         )
+
+
+def test_finalization_delay_is_not_misreported_as_stream_backlog(monkeypatch):
+    class Breaker:
+        def __init__(self):
+            self.lags = []
+
+        def record_latency_lag(self, provider, lag):
+            self.lags.append((provider, lag))
+
+    breaker = Breaker()
+    monkeypatch.setattr("apps.transcribe.circuit_breaker.stt_circuit_breaker", breaker)
+    progress = {"sent_audio_ms": 10_000}
+
+    _update_progress(progress, {
+        "final_audio_proc_ms": 8_000, "total_audio_proc_ms": 10_000,
+    })
+
+    assert breaker.lags == [("soniox", 0)]
+
+
+def test_only_unprocessed_audio_backlog_counts_as_latency_lag(monkeypatch):
+    class Breaker:
+        def __init__(self):
+            self.lags = []
+
+        def record_latency_lag(self, provider, lag):
+            self.lags.append(lag)
+
+    breaker = Breaker()
+    monkeypatch.setattr("apps.transcribe.circuit_breaker.stt_circuit_breaker", breaker)
+    progress = {"sent_audio_ms": 12_000}
+
+    _update_progress(progress, {"total_audio_proc_ms": 8_000})
+
+    assert breaker.lags == [4_000]
