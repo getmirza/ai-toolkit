@@ -570,6 +570,17 @@ class TestSaveAudioFlagEndToEnd:
 class TestSpeechmaticsFallback:
     """The Speechmatics branch runs when the circuit breaker trips Soniox."""
 
+    def test_fallback_start_config_declares_pcm_audio(self) -> None:
+        from apps.transcribe.speechmatics_rt import build_speechmatics_start_config
+
+        config = build_speechmatics_start_config(language="fa")
+
+        assert config["audio_format"] == {
+            "type": "raw",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+        }
+
     @pytest.mark.asyncio
     async def test_fallback_buffers_audio_and_finishes(self) -> None:
         """Audio must reach Speechmatics and the buffer; the session must finish."""

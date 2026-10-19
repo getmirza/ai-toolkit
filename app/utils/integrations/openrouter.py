@@ -51,15 +51,20 @@ def _raise_openrouter_http_error(exc: httpx.HTTPStatusError) -> None:
             f"Upstream HTTP 402: {exc.response.text}"
         )
         raise credits_error from exc
-    if exc.response.status_code in {408, 429, 500, 502, 503, 504, 529}:
-        raise OpenRouterRetryableError(
-            exc.response.status_code,
-            f"Upstream HTTP {exc.response.status_code}: {exc.response.text}",
-        ) from exc
-    request_error = OpenRouterRequestError(
-        f"Upstream HTTP {exc.response.status_code}: {exc.response.text}"
+
+    status = exc.response.status_code
+    detail = exc.response.text
+    identity_verification_required = status == 400 and (
+        "identity verification is required" in detail.casefold()
     )
-    raise request_error from exc
+    retryable_status = status in {408, 429, 500, 502, 503, 504, 529}
+    if retryable_status or identity_verification_required:
+        raise OpenRouterRetryableError(
+            status,
+            f"Upstream HTTP {status}: {detail}",
+        ) from exc
+
+    raise OpenRouterRequestError(f"Upstream HTTP {status}: {detail}") from exc
 
 
 def chat_completions_url(*, model: str | None = None) -> str:
@@ -69,6 +74,7 @@ def chat_completions_url(*, model: str | None = None) -> str:
         model.startswith("google/")
         or model.startswith("meta-")
         or model.startswith("deepseek/")
+        or model.startswith("openrouter/")
     ):
         return f"{Settings.openrouter_base_url}/chat/completions"
     return f"{Settings.openai_base_url}/chat/completions"
@@ -82,6 +88,7 @@ def resolve_api_key(explicit: str | None = None, *, model: str | None = None) ->
         model.startswith("google/")
         or model.startswith("meta-")
         or model.startswith("deepseek/")
+        or model.startswith("openrouter/")
     ):
         if Settings.openrouter_api_key:
             return Settings.openrouter_api_key
@@ -107,14 +114,19 @@ def platform_fallback_bodies(body: dict, *, api_key: str | None) -> list[dict]:
     Return ``body`` re-targeted at fallbacks to try in order.
 
     Order of defense:
-    1. First try Omniroute tier (openai/gpt-5.6-luna) if the failed request was OpenRouter direct.
-    2. Only if Omniroute fails or is not available, try free-tier models (Gemma / free models).
+    1. First try Omniroute default tier (mirza-chat) if the primary model fails.
+    2. DeepSeek v4.1 Flash (opencode-go/deepseek-v4.1-flash).
+    3. Final free fallback on OpenRouter (openrouter/free).
     """
     if not Settings.platform_credits_fallback_enabled or api_key is not None:
         return []
 
-    omni_fallback = Settings.default_model or "openai/gpt-5.6-luna"
-    candidates = [omni_fallback, Settings.free_chat_model, *Settings.platform_credits_fallback_models]
+    omni_fallback = Settings.default_model or "mirza-chat"
+    candidates = [
+        omni_fallback,
+        Settings.free_chat_model,
+        *Settings.platform_credits_fallback_models,
+    ]
     seen = {body.get("model")}
     bodies = []
     for model in candidates:
@@ -222,10 +234,10 @@ async def _post_chat_json(
                 )
                 await asyncio.sleep(0.3 * (attempt + 1))
                 continue
-            error = OpenRouterRequestError(f"Upstream request failed after retries: {e}")
+            error = OpenRouterRetryableError(503, f"Upstream connection failed: {e}")
             raise error from e
         except httpx.RequestError as e:
-            error = OpenRouterRequestError(f"Upstream request failed: {e}")
+            error = OpenRouterRetryableError(503, f"Upstream request failed: {e}")
             raise error from e
 
 
@@ -239,7 +251,8 @@ async def complete_chat_json(
     POST chat/completions and return parsed JSON (raises on HTTP errors).
 
     On platform credentials only, exhausted credits or retryable upstream
-    failures can be served by the configured fallback route (see
+    failures (including provider account/identity errors returned as HTTP 400)
+    can be served by the configured fallback route (see
     platform_fallback_bodies). Explicit caller API keys never receive a free
     platform fallback.
     """
