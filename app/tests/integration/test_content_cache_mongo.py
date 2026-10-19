@@ -20,19 +20,21 @@ pytestmark = [
 
 
 @pytest_asyncio.fixture
-async def cache_database(monkeypatch):
+async def cache_database():
     client = AsyncMongoClient(os.environ["CONTENT_CACHE_TEST_MONGO"])
     name = f"content_cache_check_{uuid4().hex}"
     await init_beanie(database=client[name], document_models=list(content_cache._models()))
     await content_cache.init_indexes()
-    emit = AsyncMock()
-    monkeypatch.setattr(TranscribeTask, "emit_signals", emit)
-    yield emit
+    yield name
     await client.drop_database(name)
     await client.close()
 
 
-async def test_real_mongo_elects_one_producer_and_completes_each_follower_once(cache_database):
+async def test_real_mongo_elects_one_producer_and_completes_each_follower_once(
+    cache_database, monkeypatch
+):
+    emit = AsyncMock()
+    monkeypatch.setattr(TranscribeTask, "emit_signals", emit)
     tasks = await asyncio.gather(*(
         TranscribeTask.create_item({
             "tenant_id": "test", "user_id": "owner", "workspace_id": "workspace",
@@ -46,7 +48,7 @@ async def test_real_mongo_elects_one_producer_and_completes_each_follower_once(c
     source.task_status, source.result = "completed", "shared content"
     await source.save()
     await asyncio.gather(content_cache.reconcile_once(), content_cache.reconcile_once())
-    assert cache_database.await_count == 31
+    assert emit.await_count == 31
     for task in tasks:
         saved = await TranscribeTask.get(task.id)
         assert saved.result == "shared content"
