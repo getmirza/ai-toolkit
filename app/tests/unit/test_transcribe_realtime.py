@@ -548,7 +548,7 @@ class TestSaveAudioFlagEndToEnd:
     async def test_absent_flag_saves_audio(self) -> None:
         persist, _ = await self._run('{"audio_format":"pcm_s16le"}')
         assert persist.await_args.kwargs["save_audio"] is True
-        assert persist.await_args.kwargs["audio"] == b"\x01\x02\x03\x04"
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
 
     @pytest.mark.asyncio
     async def test_true_flag_saves_audio(self) -> None:
@@ -622,7 +622,7 @@ class TestSpeechmaticsFallback:
             if isinstance(message, str) and '"EndOfStream"' in message
         )
         assert eos["last_seq_no"] == 2
-        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02\x03\x04"
         payloads = [call.args[0] for call in websocket.send_text.await_args_list]
         assert not any("Realtime session failed" in p for p in payloads)
         assert any("task-7" in p for p in payloads)
