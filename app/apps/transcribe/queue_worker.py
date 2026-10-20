@@ -171,14 +171,17 @@ class TranscribeQueueWorker:
 
 
 async def _run_task(task_uid: str) -> None:
-    """Load a queued task and start it unless it already finished."""
+    """Load and start a queued task unless it already reached a final state."""
     from fastapi_mongo_base.tasks import TaskStatusEnum
+
+    from utils.tracing import adopt_trace_id
 
     from .models import TranscribeTask
 
     task = await TranscribeTask.find_one({"uid": task_uid, "is_deleted": False})
     if task is None or task.task_status in TaskStatusEnum.finishes():
         return
+    adopt_trace_id((task.meta_data or {}).get("trace_id"))
     await task.start_now()
 
 

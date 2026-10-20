@@ -6,8 +6,10 @@ import math
 import mimetypes
 import tempfile
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from beanie.exceptions import CollectionWasNotInitialized
@@ -132,6 +134,118 @@ async def wait_until_readable(
     logging.warning("Media file still unreadable after %s attempts: %s", attempts, url)
 
 
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".avi",
+    ".webm",
+    ".flv",
+    ".wmv",
+    ".m4v",
+    ".3gp",
+    ".ts",
+}
+
+
+def is_video_file_url(url: str | None, meta: dict[str, object] | None = None) -> bool:
+    """Return whether url or task metadata indicates a video file."""
+    if meta:
+        ct = str(meta.get("content_type") or "").lower()
+        if ct == "video":
+            return True
+        st = str(meta.get("source_type") or "").lower()
+        if any(ext.lstrip(".") in st for ext in VIDEO_EXTENSIONS):
+            return True
+        hint = str(meta.get("file_name_hint") or "").lower()
+        if any(hint.endswith(ext) for ext in VIDEO_EXTENSIONS):
+            return True
+    if not url:
+        return False
+    parsed = urlparse(url)
+    suffix = Path(parsed.path).suffix.lower()
+    return suffix in VIDEO_EXTENSIONS
+
+
+async def extract_audio_from_video_bytes(video_bytes: bytes) -> bytes:
+    """Extract audio stream from video using ffmpeg without re-encoding."""
+    with tempfile.TemporaryDirectory(prefix="mirza-extract-audio-") as tmpdir:
+        src = Path(tmpdir) / "input.video"
+        dst = Path(tmpdir) / "output.m4a"
+        src.write_bytes(video_bytes)
+
+        # 1. Try fast stream copy (-c:a copy) without re-encoding
+        cmd_copy = ["ffmpeg", "-y", "-i", str(src), "-vn", "-c:a", "copy", str(dst)]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_copy,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.communicate()
+
+        if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            return dst.read_bytes()
+
+        # 2. Fallback to re-encoding audio to mono 64k mp3 if codec incompatible
+        dst_mp3 = Path(tmpdir) / "output.mp3"
+        cmd_transcode = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-vn",
+            "-ac",
+            "1",
+            "-b:a",
+            "64k",
+            str(dst_mp3),
+        ]
+        proc_trans = await asyncio.create_subprocess_exec(
+            *cmd_transcode,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await proc_trans.communicate()
+        if (
+            proc_trans.returncode == 0
+            and dst_mp3.exists()
+            and dst_mp3.stat().st_size > 0
+        ):
+            return dst_mp3.read_bytes()
+
+    raise RuntimeError("audio_extraction_failed")
+
+
+async def _prepare_video_audio(task: TranscribeTask) -> None:
+    """If task is a video, extract its audio, upload to media, and replace file_url."""
+    if not is_video_file_url(task.file_url, getattr(task, "meta_data", None)):
+        return
+    task.processing_phase = "video_audio_extraction"
+    await task.update_and_emit(processing_phase=task.processing_phase)
+    logging.info("Task %s is video, extracting audio stream...", task.uid)
+    content = await task.file_content()
+    video_bytes = content.getvalue()
+    if not video_bytes:
+        return
+    audio_bytes = await extract_audio_from_video_bytes(video_bytes)
+    base_name = "audio"
+    if task.meta_data and task.meta_data.get("file_name_hint"):
+        base_name = Path(str(task.meta_data["file_name_hint"])).stem
+    audio_filename = f"{base_name}.m4a"
+
+    audio_url = await upload_file(
+        BytesIO(audio_bytes),
+        user_id=task.user_id,
+        workspace_id=task.workspace_id,
+        filename=audio_filename,
+        content_type="audio/mp4",
+    )
+    task.file_url = audio_url
+    await wait_until_readable(task.file_url)
+    task._file_content = BytesIO(audio_bytes)
+    logging.info("Task %s video audio extracted -> %s", task.uid, audio_url)
+
+
 async def _prepare_x_video(task: TranscribeTask) -> None:
     """Resolve an X URL and replace it with an owned Media URL."""
     audio = await download_x_audio(
@@ -240,6 +354,24 @@ async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
     return await save_error(task, "insufficient_quota")
 
 
+async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
+    """Pre-flight quota deduction for transcribe."""
+    estimated_minutes = task.audio_duration / 60
+    if estimated_minutes <= 0:
+        estimated_minutes = 1
+    estimated_cost = finance.estimate_transcribe_cost(
+        minutes=estimated_minutes,
+        provider=provider,
+    )
+    quota = await finance.check_quota(
+        task.user_id,
+        estimated_cost,
+        raise_exception=False,
+        workspace_id=task.workspace_id,
+    )
+    return quota >= estimated_cost
+
+
 async def process_transcribe(
     task: TranscribeTask,
     *,
@@ -256,40 +388,41 @@ async def process_transcribe(
     is_social_video = isinstance(task.file_url, str) and is_social_video_url(
         task.file_url
     )
+    task.attempt_count = int((task.meta_data or {}).get("task_attempt") or 1)
+    task.failure_stage = None
+    task.failure_code = None
+    task.failure_detail = None
     provider = _task_provider(task)
     if provider != "soniox":
         return await save_error(
             task,
             f"Unsupported transcribe provider: {provider}",
         )
-    # X posts: read the text first. Posts without video (plain text, threads,
-    # X Articles) are answered from text; video posts still go to Cobalt,
-    # and fall back to the text if the audio cannot be fetched.
     x_post = await _read_x_post(task) if is_social_video else None
     if x_post is not None and not x_post.has_video:
         return await _complete_with_x_post(task, x_post)
-    estimated_minutes = task.audio_duration / 60
-    if estimated_minutes <= 0:
-        # Unknown duration (about 1 in 4 tasks carries none): reserve one minute so
-        # the pre-flight quota check is not vacuous. Final cost uses Soniox's.
-        estimated_minutes = 1
-    estimated_cost = finance.estimate_transcribe_cost(
-        minutes=estimated_minutes,
-        provider=provider,
-    )
-    quota = await finance.check_quota(
-        task.user_id,
-        estimated_cost,
-        raise_exception=False,
-        workspace_id=task.workspace_id,
-    )
-    if quota < estimated_cost:
+
+    if not await _check_and_deduct_quota(task, provider):
         return await _route_unfunded(task)
     if is_social_video:
+        task.processing_phase = "video_audio_extraction"
+        await task.update_and_emit(processing_phase=task.processing_phase)
         finished = await _prepare_social_video_or_finish(task, x_post)
         if finished is not None:
             return finished
+    else:
+        # For uploaded direct videos (Telegram/Bale/Web), strip video and extract
+        # lightweight audio before handing to Soniox / chunking.
+        try:
+            await _prepare_video_audio(task)
+        except Exception:
+            logging.exception(
+                "Failed to prepare video audio for %s, keeping original URL",
+                task.uid,
+            )
 
+    task.processing_phase = "soniox_transcription"
+    await task.update_and_emit(processing_phase=task.processing_phase)
     if Settings.transcribe_enable_chunking:
         logging.info("Chunked transcription enabled for task %s", task.uid)
         try:
@@ -329,6 +462,7 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         file_url = public_media_url(task.file_url) or task.file_url
         if "getmirza.ir" in file_url and Settings.root_url:
             file_url = file_url.replace("getmirza.ir", Settings.root_url)
+        await wait_until_readable(file_url, attempts=5, delay=1.0)
         job = await soniox.transcribe_url_async(file_url, config)
 
     task.transcription_job_id = job.id
@@ -570,13 +704,47 @@ def _build_transcription_config(
 async def save_error(
     task: TranscribeTask, message: str, **kwargs: object
 ) -> TranscribeTask:
-    """Save error result for a transcription task."""
+    """Persist a terminal error with structured provider diagnostics."""
     task.task_status = TaskStatusEnum.error
+    try:
+        attempt = int(getattr(task, "attempt_count", 0) or 0)
+    except (TypeError, ValueError):
+        attempt = 0
+    if attempt <= 0:
+        try:
+            attempt = int(
+                (getattr(task, "meta_data", None) or {}).get("task_attempt") or 1
+            )
+        except (TypeError, ValueError):
+            attempt = 1
+    task.attempt_count = attempt
+    task.failure_stage = str(kwargs.get("failure_stage") or "transcription")
+    task.failure_code = str(kwargs.get("failure_code") or message)
+    detail = kwargs.get("error_message")
+    task.failure_detail = str(detail) if detail else None
+    task.provider_meta = {
+        **(task.provider_meta or {}),
+        "failure": {
+            "stage": task.failure_stage,
+            "code": task.failure_code,
+            "detail": task.failure_detail,
+            "attempt": task.attempt_count or 1,
+            "provider": task.provider,
+            "job_id": task.transcription_job_id,
+            "recorded_at": datetime.now(UTC).isoformat(),
+        },
+    }
     await task.update_and_emit(
         task_report=message, log_type=kwargs.get("log_type", "error")
     )
     await conditions.get_conditions().release_condition(task.uid)
-    logging.warning("Transcription rejected %s", f"{message}\n\n{kwargs}")
+    logging.warning(
+        "Transcription terminal failure uid=%s stage=%s code=%s attempt=%s",
+        task.uid,
+        task.failure_stage,
+        task.failure_code,
+        task.attempt_count or 1,
+    )
     return task
 
 
@@ -589,7 +757,6 @@ async def save_result(
     """Save successful result for a transcription task."""
     transcript = texttools.normalize_text(result)
     task.result = transcript
-    task.task_status = TaskStatusEnum.completed
     task.usage_amount = usage_amount
     task.usage_id = usage_id
     provider_meta: dict[str, object] = {
@@ -597,10 +764,17 @@ async def save_result(
         "model": task.model,
         "usage": {"audio_duration_seconds": task.audio_duration},
     }
+    from .auto_structure import should_auto_structure
+
+    if should_auto_structure(task, transcript):
+        task.processing_phase = "structuring"
+        await task.update_and_emit(processing_phase=task.processing_phase)
     extras = await maybe_structure_long_transcript(task, transcript)
     if extras:
         provider_meta.update(extras)
     task.provider_meta = provider_meta
+    task.processing_phase = "completed"
+    task.task_status = TaskStatusEnum.completed
     await task.update_and_emit(task_report="Task processed successfully")
     eta.log_accuracy(task)
     return task
@@ -683,8 +857,22 @@ async def process_error_webhook(
 ) -> TranscribeTask:
     """Process error webhook for a failed transcription task."""
     if not task.transcription_job_id:
-        return await save_error(task, "Transcription job ID is required")
+        return await save_error(
+            task,
+            "Transcription job ID is required",
+            failure_stage="provider_webhook",
+        )
     soniox = get_soniox_client()
     job = await soniox.get_transcription_job_async(task.transcription_job_id)
 
-    return await save_error(task, message, error_message=job.error_message)
+    return await save_error(
+        task,
+        message or "transcription_provider_failed",
+        error_message=job.error_message,
+        failure_stage="provider_download_or_transcription",
+        failure_code=(
+            "soniox_file_download_failed"
+            if "download failed" in (job.error_message or "").lower()
+            else "soniox_job_failed"
+        ),
+    )

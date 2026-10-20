@@ -102,6 +102,44 @@ class TestXVideoPreparation:
         upload.assert_awaited_once()
         wait_readable.assert_awaited_once_with("https://media.test/f/audio-1")
 
+    async def test_extract_video_audio_before_soniox(self) -> None:
+        from io import BytesIO
+
+        from apps.transcribe.services import _prepare_video_audio
+
+        task = MagicMock()
+        task.uid = "task_video_1"
+        task.file_url = "https://media.test/f/sample.mp4"
+        task.user_id = "user-1"
+        task.workspace_id = "workspace-1"
+        task.meta_data = {"content_type": "video", "file_name_hint": "sample.mp4"}
+        task.file_content = AsyncMock(return_value=BytesIO(b"fake-video-bytes"))
+        task.update_and_emit = AsyncMock()
+
+        with (
+            patch(
+                "apps.transcribe.services.extract_audio_from_video_bytes",
+                new=AsyncMock(return_value=b"fake-audio-bytes"),
+            ),
+            patch(
+                "apps.transcribe.services.upload_file",
+                new=AsyncMock(return_value="https://media.test/f/extracted-audio.m4a"),
+            ) as upload,
+            patch(
+                "apps.transcribe.services.wait_until_readable",
+                new=AsyncMock(),
+            ) as wait_readable,
+        ):
+            await _prepare_video_audio(task)
+
+        assert task.file_url == "https://media.test/f/extracted-audio.m4a"
+        assert task.processing_phase == "video_audio_extraction"
+        task.update_and_emit.assert_awaited_once_with(
+            processing_phase="video_audio_extraction"
+        )
+        upload.assert_awaited_once()
+        wait_readable.assert_awaited_once_with("https://media.test/f/extracted-audio.m4a")
+
 
 def _http_client(statuses: list[int | Exception]) -> MagicMock:
     """Fake httpx.AsyncClient context manager answering ``statuses`` in order."""
@@ -298,6 +336,38 @@ class TestSaveError:
             task_report="transcription failed",
             log_type="error",
         )
+        assert task.failure_stage == "transcription"
+        assert task.failure_code == "transcription failed"
+        assert task.provider_meta["failure"]["attempt"] == 1
+
+    async def test_persists_soniox_404_as_structured_terminal_failure(self) -> None:
+        task = MagicMock()
+        task.uid = "404-task"
+        task.meta_data = {"task_attempt": 2}
+        task.provider = "soniox"
+        task.transcription_job_id = "job-404"
+        task.attempt_count = 2
+        task.provider_meta = {}
+        task.update_and_emit = AsyncMock()
+
+        with patch("apps.transcribe.services.conditions.Conditions") as conditions_cls:
+            conditions = MagicMock()
+            conditions.release_condition = AsyncMock()
+            conditions_cls.return_value = conditions
+            await save_error(
+                task,
+                "Transcription job status is error",
+                failure_stage="provider_download_or_transcription",
+                failure_code="soniox_file_download_failed",
+                error_message="File download failed: 404 Not Found",
+            )
+
+        assert task.task_status == TaskStatusEnum.error
+        detail = task.provider_meta["failure"]
+        assert detail["stage"] == "provider_download_or_transcription"
+        assert detail["code"] == "soniox_file_download_failed"
+        assert detail["detail"] == "File download failed: 404 Not Found"
+        assert detail["attempt"] == 2
 
     async def test_releases_condition(self) -> None:
         """save_error should release the condition for the task."""
