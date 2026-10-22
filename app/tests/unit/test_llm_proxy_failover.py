@@ -618,6 +618,42 @@ async def test_stream_deltas_fail_over_before_first_chunk(routes, failure) -> No
     assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
 
 
+class _UnreadBody(httpx.AsyncByteStream):
+    """A network-like body: nothing is read until the client asks for it."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self):
+        yield self._data
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.unit
+async def test_stream_error_body_is_read_before_it_is_classified(routes) -> None:
+    # A real streamed 400 arrives unread; without reading it, the account
+    # error in its body cannot be told apart from a bad request.
+    body = json.dumps(IDENTITY_400[1]).encode()
+    router = Router({
+        "cc/claude-sonnet-5-5": lambda _request: httpx.Response(
+            400, stream=_UnreadBody(body), headers={"Content-Type": "application/json"}
+        ),
+        "mirza-chat": _sse("kr/claude-sonnet-4.5", "ok"),
+    })
+    with _serve(router):
+        deltas = [
+            delta
+            async for delta in or_client.stream_chat_deltas(
+                _body("cc/claude-sonnet-5-5")
+            )
+        ]
+
+    assert deltas == ["ok"]
+    assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
+
+
 @pytest.mark.unit
 async def test_stream_deltas_connection_error_falls_back(routes) -> None:
     router = Router({
