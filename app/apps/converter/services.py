@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 from fastapi_mongo_base.errors import BadRequestError
@@ -15,16 +19,30 @@ from apps.artifacts.services import (
     get_artifact_for_user,
     read_artifact_bytes,
 )
-from utils.integrations.media import MediaDownloadError, MediaUploadError
+from utils.integrations.media import (
+    MediaDownloadError,
+    MediaUploadError,
+    is_transient_media_failure,
+)
 
 from . import registry
 from .errors import (
     ArtifactContentUnavailableError,
+    ArtifactContentUnreadableError,
+    ArtifactStorageRejectedError,
     ArtifactStorageUnavailableError,
     ConversionFailedError,
 )
 
 logger = logging.getLogger(__name__)
+
+# Strategies are synchronous: CPU work plus blocking Markdown image fetches of
+# up to 15 s each. They get their own small pool, so a few slow conversions
+# cannot use up the loop's default executor, which also resolves DNS for httpx.
+CONVERT_MAX_WORKERS = 4
+_convert_executor = ThreadPoolExecutor(
+    max_workers=CONVERT_MAX_WORKERS, thread_name_prefix="convert"
+)
 
 
 def _output_filename(source: Artifact, target_format: ArtifactFormat) -> str:
@@ -38,20 +56,35 @@ def _output_filename(source: Artifact, target_format: ArtifactFormat) -> str:
     return f"{stem}{EXTENSION_BY_FORMAT[target_format]}"
 
 
+async def _run_strategy(
+    strategy: Callable[..., bytes], source_bytes: bytes, *, title: str
+) -> bytes:
+    """Run a conversion strategy on the conversion pool, off the event loop."""
+    call = functools.partial(
+        contextvars.copy_context().run, strategy, source_bytes, title=title
+    )
+    return await asyncio.get_running_loop().run_in_executor(_convert_executor, call)
+
+
 async def _read_source_bytes(source: Artifact) -> bytes:
-    """Read the source Artifact, mapping a Media failure to a typed 503."""
+    """Read the source Artifact; a Media failure becomes a typed 503 or 502."""
     try:
         return await read_artifact_bytes(source)
     except MediaDownloadError as exc:
         # Recorded once: here for the log context, and by whoever handles the
-        # typed error (Sentry for the HTTP 503, ``logger.exception`` in tasks).
+        # typed error (Sentry for the HTTP 5xx, ``logger.exception`` in tasks).
         logger.warning(
             "convert.source_unavailable source_id=%s storage_uri=%s error=%s",
             source.uid,
             source.storage_uri,
             exc,
         )
-        raise ArtifactContentUnavailableError(
+        error_class = (
+            ArtifactContentUnavailableError
+            if exc.retryable
+            else ArtifactContentUnreadableError
+        )
+        raise error_class(
             artifact_id=str(source.uid),
             reason=exc.code,
             media_status=exc.status,
@@ -70,9 +103,12 @@ async def convert_artifact(
     Convert a source Artifact into a derived Artifact of ``target_format``.
 
     Looks up a direct registry edge; unsupported pairs raise 400. Failures are
-    typed: unreadable source content 503 ``artifact_content_unavailable``, a
-    strategy error 422 ``conversion_failed``, an output Media could not store
-    503 ``artifact_storage_unavailable`` (both 503s carry ``Retry-After``).
+    typed: source content Media could not serve yet is 503
+    ``artifact_content_unavailable``, a strategy error 422 ``conversion_failed``,
+    an output Media could not store yet 503 ``artifact_storage_unavailable``
+    (both 503s carry ``Retry-After``). When Media refuses for good (bad URI,
+    unknown uid, 4xx) the answer is 502 ``artifact_content_unreadable`` or
+    ``artifact_storage_rejected``, without ``Retry-After``.
     """
     registry.ensure_builtin_strategies()
     source = await get_artifact_for_user(
@@ -106,9 +142,7 @@ async def convert_artifact(
 
     source_bytes = await _read_source_bytes(source)
     try:
-        # Strategies are synchronous and CPU bound, and they fetch Markdown
-        # images with blocking HTTP (up to 15 s each): keep them off the loop.
-        out_bytes = await asyncio.to_thread(
+        out_bytes = await _run_strategy(
             edge.strategy, source_bytes, title=source.title or ""
         )
     except Exception as exc:
@@ -149,8 +183,18 @@ async def convert_artifact(
             target_format.value,
             exc,
         )
-        raise ArtifactStorageUnavailableError(
-            artifact_id=str(source.uid), reason=type(exc).__name__
+        if is_transient_media_failure(exc):
+            raise ArtifactStorageUnavailableError(
+                artifact_id=str(source.uid), reason=type(exc).__name__
+            ) from exc
+        raise ArtifactStorageRejectedError(
+            artifact_id=str(source.uid),
+            reason=type(exc).__name__,
+            media_status=(
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError)
+                else None
+            ),
         ) from exc
     logger.info(
         "convert.manual_verify source_id=%s source_format=%s "

@@ -35,7 +35,7 @@ def fetch_http_image_bytes(
     Return safe HTTP image bytes, or ``None`` for any rejected fetch.
 
     Blocks the calling thread for up to ``timeout``: call it from a worker
-    thread (``convert_artifact`` runs strategies via ``asyncio.to_thread``).
+    thread (``convert_artifact`` runs strategies on its conversion pool).
     A rejected image is left out of the document, so every rejection is
     logged as a warning with the URL minus its query string.
     """

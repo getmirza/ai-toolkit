@@ -32,6 +32,8 @@ from apps.artifacts.services import create_artifact_from_bytes
 from apps.converter import routes as convert_routes
 from apps.converter.errors import (
     ArtifactContentUnavailableError,
+    ArtifactContentUnreadableError,
+    ArtifactStorageRejectedError,
     ArtifactStorageUnavailableError,
     ConversionFailedError,
     RetryableConversionError,
@@ -47,6 +49,8 @@ UPLOAD_URL = f"{MEDIA_BASE}f/upload"
 SOURCE_UID = "src-uid"
 SIGN_URL = f"{MEDIA_BASE}f/{SOURCE_UID}?signed_url=true"
 STORAGE_KEY = "bucket/media/u1/hash"
+# Captured before the autouse fixture zeroes them for speed.
+REAL_RETRY_DELAYS = media.DOWNLOAD_RETRY_DELAYS
 
 
 def _signed(n: int) -> str:
@@ -223,6 +227,49 @@ class TestDownloadRetries:
         assert len(retries) == 4
         assert all(_no_secret(r.getMessage()) for r in caplog.records)
 
+    def test_retries_are_spaced_so_each_gets_a_new_signature(self) -> None:
+        """
+        Media signs with ``Expires`` in whole seconds: two signatures made in
+        the same second are the same URL, which an edge may answer with its
+        cached 404. At least 1 s between attempts makes each URL new.
+        """
+        assert all(delay >= 1.0 for delay in REAL_RETRY_DELAYS)
+        assert sum(REAL_RETRY_DELAYS) < media.DOWNLOAD_RETRY_DEADLINE_S
+
+    async def test_no_retry_starts_after_the_deadline(self) -> None:
+        """A hung storage read is not multiplied by the remaining attempts."""
+        failure = media.MediaDownloadError(
+            "media_object_unavailable", stage="fetch", retryable=True
+        )
+        once = AsyncMock(side_effect=failure)
+        with (
+            patch.object(media, "_download_once", once),
+            patch.object(media, "_clock", side_effect=[0.0, 130.0]),
+            pytest.raises(media.MediaDownloadError) as error,
+        ):
+            await media.download_by_storage_uri(f"media:{SOURCE_UID}")
+
+        assert once.await_count == 1
+        assert error.value.attempts == 1
+
+    async def test_other_httpx_errors_are_typed_without_the_signed_url(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        """A DecodingError used to escape raw, with the URL in Sentry frames."""
+        for n in range(1, 6):
+            _expect_sign(httpx_mock, n)
+            httpx_mock.add_exception(
+                httpx.DecodingError(f"bad gzip from {_signed(n)}"), url=_signed(n)
+            )
+
+        with pytest.raises(media.MediaDownloadError) as error:
+            await media.download_by_storage_uri(f"media:{SOURCE_UID}")
+
+        assert error.value.error_type == "DecodingError"
+        assert error.value.attempts == 5
+        assert error.value.__cause__ is None
+        assert _no_secret(str(error.value))
+
     async def test_unknown_uid_is_not_retried(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(method="GET", url=SIGN_URL, status_code=404)
 
@@ -292,9 +339,11 @@ class TestConvertArtifactRaceEndToEnd:
     async def test_strategy_runs_off_the_event_loop(self) -> None:
         loop_thread = threading.get_ident()
         seen: list[int] = []
+        names: list[str] = []
 
         def strategy(data: bytes, *, title: str = "") -> bytes:
             seen.append(threading.get_ident())
+            names.append(threading.current_thread().name.split("_")[0])
             return b"PK"
 
         with (
@@ -324,6 +373,8 @@ class TestConvertArtifactRaceEndToEnd:
 
         assert seen
         assert seen[0] != loop_thread
+        # Its own pool, not the loop's default executor (DNS lookups use that).
+        assert names == ["convert"]
 
     async def test_unreadable_source_is_typed_503(self) -> None:
         failure = media.MediaDownloadError(
@@ -332,6 +383,7 @@ class TestConvertArtifactRaceEndToEnd:
             file_uid="src-uid",
             status=404,
             stage="fetch",
+            retryable=True,
         )
         with (
             patch(
@@ -355,6 +407,74 @@ class TestConvertArtifactRaceEndToEnd:
         assert error.value.error_code == "artifact_content_unavailable"
         assert error.value.headers == {"Retry-After": "5"}
         assert error.value.data["media_status"] == 404
+        assert error.value.__cause__ is failure
+
+    async def test_permanent_media_refusal_is_502_without_retry_after(self) -> None:
+        """A 403 or an unknown uid will not heal: no retryable 503 for it."""
+        failure = media.MediaDownloadError(
+            "media_object_unavailable", status=403, stage="fetch", retryable=False
+        )
+        with (
+            patch(
+                "apps.converter.services.get_artifact_for_user",
+                AsyncMock(return_value=_source()),
+            ),
+            patch(
+                "apps.converter.services.read_artifact_bytes",
+                AsyncMock(side_effect=failure),
+            ),
+            pytest.raises(ArtifactContentUnreadableError) as error,
+        ):
+            await convert_artifact(
+                artifact_id="src-1",
+                target_format=ArtifactFormat.docx,
+                user_id="u1",
+                tenant_id="t1",
+            )
+
+        assert error.value.status_code == 502
+        assert error.value.error_code == "artifact_content_unreadable"
+        assert not isinstance(error.value, RetryableConversionError)
+        assert not getattr(error.value, "headers", None)
+        assert error.value.data["media_status"] == 403
+        assert error.value.__cause__ is failure
+
+    async def test_output_rejected_by_media_is_502(self) -> None:
+        request = httpx.Request("POST", UPLOAD_URL)
+        failure = httpx.HTTPStatusError(
+            "too large", request=request, response=httpx.Response(413, request=request)
+        )
+        with (
+            patch(
+                "apps.converter.services.get_artifact_for_user",
+                AsyncMock(return_value=_source()),
+            ),
+            patch(
+                "apps.converter.services.read_artifact_bytes",
+                AsyncMock(return_value=b"# x"),
+            ),
+            patch(
+                "apps.converter.services.create_artifact_from_bytes",
+                AsyncMock(side_effect=failure),
+            ),
+            patch(
+                "apps.converter.registry.get_edge",
+                return_value=SimpleNamespace(
+                    name="markdown_docx", strategy=lambda data, title="": b"PK"
+                ),
+            ),
+            pytest.raises(ArtifactStorageRejectedError) as error,
+        ):
+            await convert_artifact(
+                artifact_id="src-1",
+                target_format=ArtifactFormat.docx,
+                user_id="u1",
+                tenant_id="t1",
+            )
+
+        assert error.value.status_code == 502
+        assert error.value.error_code == "artifact_storage_rejected"
+        assert error.value.data["media_status"] == 413
         assert error.value.__cause__ is failure
 
     async def test_output_store_failure_is_typed_503(self) -> None:
@@ -666,3 +786,71 @@ class TestRedaction:
         assert _no_secret(json.dumps(scrubbed))
         crumb = scrubbed["breadcrumbs"]["values"][0]["data"]
         assert crumb["url"] == f"https://rfs.test/{STORAGE_KEY}"
+
+
+@pytest.mark.unit
+class TestInternalMediaUrl:
+    """The readiness probe must reach Media directly, never a caching edge."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "https://mirza.uln.me/api/media/v1/f/abc/a.mp3",
+                f"{MEDIA_BASE}f/abc/a.mp3",
+            ),
+            ("https://getmirza.ir/api/media/v1/f/abc?x=1", f"{MEDIA_BASE}f/abc?x=1"),
+            (f"{MEDIA_BASE}f/abc", f"{MEDIA_BASE}f/abc"),
+            # Not one of our hosts: never probed server-side (SSRF).
+            ("https://evil.example/api/media/v1/f/abc", None),
+            # Our host, but the path would leave /f/ on the internal host.
+            ("https://getmirza.ir/api/media/v1/f/../../admin", None),
+            ("https://getmirza.ir/api/media/v1/f/%2e%2e/admin", None),
+            (None, None),
+        ],
+    )
+    def test_maps_only_our_media_files(
+        self, url: str | None, expected: str | None
+    ) -> None:
+        with patch.object(Settings, "root_url", "mirza.uln.me"):
+            assert media.internal_media_url(url) == expected
+
+
+@pytest.mark.unit
+class TestConversionTaskReport:
+    async def test_media_failure_is_reported_by_code_without_the_storage_key(
+        self,
+    ) -> None:
+        from apps.converter.task_services import process_conversion_from_media
+
+        task = MagicMock()
+        task.uid = "task-media"
+        task.source_uri = f"media:{SOURCE_UID}"
+        task.source_format = ArtifactFormat.markdown
+        task.target_format = ArtifactFormat.docx
+        task.save_status = AsyncMock()
+        task.update_and_emit = AsyncMock()
+        failure = media.MediaDownloadError(
+            "media_object_unavailable",
+            file_uid=SOURCE_UID,
+            storage_key=STORAGE_KEY,
+            status=404,
+            stage="fetch",
+        )
+
+        with (
+            patch(
+                "apps.converter.task_services.download_by_storage_uri",
+                AsyncMock(side_effect=failure),
+            ),
+            patch("apps.converter.task_services.registry.ensure_builtin_strategies"),
+            patch(
+                "apps.converter.task_services.registry.get_edge",
+                return_value=SimpleNamespace(name="markdown_docx"),
+            ),
+        ):
+            await process_conversion_from_media(task)
+
+        report = task.update_and_emit.await_args.kwargs["task_report"]
+        assert report == "media_object_unavailable status=404"
+        assert STORAGE_KEY not in report

@@ -29,7 +29,7 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
-from utils.integrations.media import is_media_file_url, public_media_url, upload_file
+from utils.integrations.media import internal_media_url, public_media_url, upload_file
 from utils.redaction import redact_url
 
 from . import chunker_ffmpeg as chunker
@@ -110,6 +110,14 @@ def _task_provider(task: TranscribeTask) -> str:
     """Return a valid provider value from persisted tasks or loose test doubles."""
     provider = getattr(task, "provider", "soniox")
     return provider if isinstance(provider, str) else "soniox"
+
+
+# Readiness budget for a source file someone else uploaded to Media. mirza-bot
+# uploads do not block. On 2026-10-20 three of its mp3s were still unreadable
+# after a 5 x 1 s probe, yet Soniox read each of them with 200 about 6 s after
+# the upload.
+SOURCE_READY_ATTEMPTS = 15
+SOURCE_READY_DELAY_S = 2.0
 
 
 class MediaNotReadableError(RuntimeError):
@@ -497,11 +505,18 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         file_url = public_media_url(task.file_url) or task.file_url
         if "getmirza.ir" in file_url and Settings.root_url:
             file_url = file_url.replace("getmirza.ir", Settings.root_url)
-        if is_media_file_url(file_url):
-            # Only our own uploads can race Media's storage write; a third-party
-            # URL is fetched by the provider as is.
+        # Only our own uploads can race Media's storage write; a third-party
+        # URL is fetched by the provider as is. The probe goes to the internal
+        # Media base, never through the caching edge, while Soniox still gets
+        # the public URL.
+        probe_url = internal_media_url(task.file_url)
+        if probe_url:
             try:
-                await wait_until_readable(file_url, attempts=5, delay=1.0)
+                await wait_until_readable(
+                    probe_url,
+                    attempts=SOURCE_READY_ATTEMPTS,
+                    delay=SOURCE_READY_DELAY_S,
+                )
             except MediaNotReadableError as exc:
                 logging.exception("Transcription source unreadable for %s", task.uid)
                 return await save_error(

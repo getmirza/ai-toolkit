@@ -88,6 +88,82 @@ class ArtifactStorageUnavailableError(RetryableConversionError):
         )
 
 
+class MediaRejectedError(BaseHTTPException):
+    """
+    502 without ``Retry-After``: Media refused for good.
+
+    Examples: a malformed storage URI, an unknown uid, a 401/403 or a 413.
+    Retrying will not help, so this is not a 503.
+    """
+
+    def __init__(
+        self,
+        *,
+        error_code: str,
+        detail: str,
+        message: dict[str, str],
+        **data: object,
+    ) -> None:
+        """Build a 502 with a stable error code."""
+        super().__init__(
+            status_code=502,
+            error_code=error_code,
+            detail=detail,
+            message=message,
+            **data,
+        )
+
+
+class ArtifactContentUnreadableError(MediaRejectedError):
+    """502: Media permanently refused the source Artifact's bytes."""
+
+    def __init__(
+        self,
+        *,
+        artifact_id: str,
+        reason: str,
+        media_status: int | None,
+    ) -> None:
+        """Name the Artifact and the Media failure code (never a signed URL)."""
+        super().__init__(
+            error_code="artifact_content_unreadable",
+            detail=(
+                f"Content of artifact {artifact_id} was refused by Media "
+                f"({reason}, status={media_status})"
+            ),
+            message={
+                "en": "This file could not be read.",
+                "fa": "خواندن این فایل ممکن نشد.",
+            },
+            artifact_id=artifact_id,
+            reason=reason,
+            media_status=media_status,
+        )
+
+
+class ArtifactStorageRejectedError(MediaRejectedError):
+    """502: Media permanently refused to store the converted file."""
+
+    def __init__(
+        self, *, artifact_id: str, reason: str, media_status: int | None
+    ) -> None:
+        """Name the source Artifact, the failure type and Media's status."""
+        super().__init__(
+            error_code="artifact_storage_rejected",
+            detail=(
+                f"Converted output of artifact {artifact_id} was refused by Media "
+                f"({reason}, status={media_status})"
+            ),
+            message={
+                "en": "Could not store the converted file.",
+                "fa": "ذخیرهٔ فایل تبدیل‌شده ممکن نشد.",
+            },
+            artifact_id=artifact_id,
+            reason=reason,
+            media_status=media_status,
+        )
+
+
 class ConversionFailedError(BaseHTTPException):
     """422: the conversion strategy could not render this document."""
 
