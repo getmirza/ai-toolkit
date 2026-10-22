@@ -140,6 +140,45 @@ class TestXVideoPreparation:
         upload.assert_awaited_once()
         wait_readable.assert_awaited_once_with("https://media.test/f/extracted-audio.m4a")
 
+    async def test_unreadable_extracted_audio_keeps_the_original_url(self) -> None:
+        from io import BytesIO
+
+        from apps.transcribe.services import MediaNotReadableError, _prepare_video_audio
+
+        task = MagicMock()
+        task.uid = "task_video_2"
+        task.file_url = "https://media.test/f/sample.mp4"
+        task.user_id = "user-1"
+        task.workspace_id = None
+        task.meta_data = {"content_type": "video"}
+        task.file_content = AsyncMock(return_value=BytesIO(b"fake-video-bytes"))
+        task.update_and_emit = AsyncMock()
+        unreadable = MediaNotReadableError(
+            "https://media.test/f/audio.m4a",
+            attempts=15,
+            last_status=404,
+            last_error=None,
+        )
+
+        with (
+            patch(
+                "apps.transcribe.services.extract_audio_from_video_bytes",
+                new=AsyncMock(return_value=b"fake-audio-bytes"),
+            ),
+            patch(
+                "apps.transcribe.services.upload_file",
+                new=AsyncMock(return_value="https://media.test/f/audio.m4a"),
+            ),
+            patch(
+                "apps.transcribe.services.wait_until_readable",
+                new=AsyncMock(side_effect=unreadable),
+            ),
+            pytest.raises(MediaNotReadableError),
+        ):
+            await _prepare_video_audio(task)
+
+        assert task.file_url == "https://media.test/f/sample.mp4"
+
 
 def _http_client(statuses: list[int | Exception]) -> MagicMock:
     """Fake httpx.AsyncClient context manager answering ``statuses`` in order."""
@@ -179,15 +218,41 @@ class TestWaitUntilReadable:
 
         assert sleep.await_count == 2
 
-    async def test_gives_up_quietly_after_all_attempts(self) -> None:
-        from apps.transcribe.services import wait_until_readable
+    async def test_fails_closed_after_all_attempts(self) -> None:
+        """
+        Source: 2026-10-20 logs. After 5 failed reads it only warned and the
+        unreadable URL still went to the STT provider (3 times that day).
+        """
+        from apps.transcribe.services import MediaNotReadableError, wait_until_readable
 
         client = _http_client([404] * 3)
         with (
             patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
             patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()),
+            pytest.raises(MediaNotReadableError) as error,
         ):
-            await wait_until_readable("http://media:8000/f/1", attempts=3)
+            await wait_until_readable("http://media:8000/f/1?token=hide-me", attempts=3)
+
+        assert error.value.attempts == 3
+        assert error.value.last_status == 404
+        assert error.value.url == "http://media:8000/f/1?<redacted>"
+        assert "hide-me" not in str(error.value)
+
+    async def test_fail_closed_reports_the_last_transport_error(self) -> None:
+        import httpx
+
+        from apps.transcribe.services import MediaNotReadableError, wait_until_readable
+
+        client = _http_client([404, httpx.ConnectError("x")])
+        with (
+            patch("apps.transcribe.services.httpx.AsyncClient", return_value=client),
+            patch("apps.transcribe.services.asyncio.sleep", new=AsyncMock()),
+            pytest.raises(MediaNotReadableError) as error,
+        ):
+            await wait_until_readable("http://media:8000/f/1", attempts=2)
+
+        assert error.value.last_status is None
+        assert error.value.last_error == "ConnectError"
 
     async def test_readable_file_returns_without_sleeping(self) -> None:
         from apps.transcribe.services import wait_until_readable
@@ -956,6 +1021,9 @@ class TestTranscriptionErrorHandling:
                 new_callable=AsyncMock,
                 return_value=mock_job,
             ) as mock_transcribe_url,
+            patch(
+                "apps.transcribe.services.wait_until_readable", new=AsyncMock()
+            ) as wait_readable,
         ):
             result = await _process_single_job(task, sync=False)
 
@@ -963,6 +1031,44 @@ class TestTranscriptionErrorHandling:
         mock_transcribe_file.assert_not_awaited()
         task.file_content.assert_not_awaited()
         assert result.transcription_job_id == "job_internal"
+        # Only our own Media uploads are probed before the provider gets them.
+        if "/api/media/v1/f/" in submitted:
+            wait_readable.assert_awaited_once_with(submitted, attempts=5, delay=1.0)
+        else:
+            wait_readable.assert_not_awaited()
+
+    async def test_unreadable_media_url_is_never_sent_to_soniox(self) -> None:
+        from apps.transcribe.services import MediaNotReadableError, _process_single_job
+
+        task = MagicMock()
+        task.uid = "task_unreadable"
+        task.file_url = "https://getmirza.ir/api/media/v1/f/abc123"
+        unreadable = MediaNotReadableError(
+            task.file_url, attempts=5, last_status=404, last_error=None
+        )
+
+        with (
+            patch(
+                "apps.transcribe.services.wait_until_readable",
+                new=AsyncMock(side_effect=unreadable),
+            ),
+            patch(
+                "apps.transcribe.services.soniox.transcribe_url_async",
+                new_callable=AsyncMock,
+            ) as mock_transcribe_url,
+            patch(
+                "apps.transcribe.services.save_error",
+                new=AsyncMock(return_value=task),
+            ) as save_error,
+        ):
+            result = await _process_single_job(task, sync=False)
+
+        assert result is task
+        mock_transcribe_url.assert_not_awaited()
+        save_error.assert_awaited_once()
+        assert save_error.await_args.args[1] == "media_unreadable"
+        assert save_error.await_args.kwargs["failure_stage"] == "media"
+        assert "last_status=404" in save_error.await_args.kwargs["error_message"]
 
     async def test_public_url_is_still_submitted_by_url(self) -> None:
         from apps.transcribe.services import _process_single_job

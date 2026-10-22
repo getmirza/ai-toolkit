@@ -26,6 +26,7 @@ _STATUS = {
     "unsupported_source": 422,
     "unknown_duration": 422,
     "source_unavailable": 502,
+    "media_unreadable": 503,
     "transcode_failed": 502,
     "transcode_timeout": 504,
 }

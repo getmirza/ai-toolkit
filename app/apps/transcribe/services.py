@@ -29,7 +29,8 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
-from utils.integrations.media import public_media_url, upload_file
+from utils.integrations.media import is_media_file_url, public_media_url, upload_file
+from utils.redaction import redact_url
 
 from . import chunker_ffmpeg as chunker
 from . import eta
@@ -111,27 +112,59 @@ def _task_provider(task: TranscribeTask) -> str:
     return provider if isinstance(provider, str) else "soniox"
 
 
+class MediaNotReadableError(RuntimeError):
+    """A just-uploaded Media file never became readable; do not hand it on."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        attempts: int,
+        last_status: int | None,
+        last_error: str | None,
+    ) -> None:
+        """Keep the redacted URL and the last observed answer."""
+        self.url = redact_url(url)
+        self.attempts = attempts
+        self.last_status = last_status
+        self.last_error = last_error
+        super().__init__(
+            f"media_unreadable url={self.url} attempts={attempts} "
+            f"last_status={last_status} last_error={last_error}"
+        )
+
+
 async def wait_until_readable(
     url: str, *, attempts: int = 15, delay: float = 2.0
 ) -> None:
     """
-    Wait until Media serves a just-uploaded file.
+    Wait until Media serves a just-uploaded file, or raise.
 
     Source: 2026-10-16 Media log. Soniox's first GET of a fresh upload got 404
     and the job failed with "File download failed"; seconds later the same URL
-    answered 200. Never raises: after the last attempt the caller goes on.
+    answered 200. Until 2026-10-22 this gave up with a warning and the caller
+    handed the unreadable URL to the STT provider anyway (3 times on 10-20).
+
+    Raises:
+        MediaNotReadableError: no attempt got a status below 400.
     """
+    last_status: int | None = None
+    last_error: str | None = None
     for attempt in range(attempts):
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 response = await client.get(url, headers={"Range": "bytes=0-0"})
             if response.status_code < 400:
                 return
-        except httpx.HTTPError:
-            logging.debug("Media not reachable yet for %s", url)
+            last_status, last_error = response.status_code, None
+        except httpx.HTTPError as exc:
+            last_status, last_error = None, type(exc).__name__
+            logging.debug("Media not reachable yet for %s", redact_url(url))
         if attempt < attempts - 1:
             await asyncio.sleep(delay)
-    logging.warning("Media file still unreadable after %s attempts: %s", attempts, url)
+    raise MediaNotReadableError(
+        url, attempts=attempts, last_status=last_status, last_error=last_error
+    )
 
 
 VIDEO_EXTENSIONS = {
@@ -240,8 +273,10 @@ async def _prepare_video_audio(task: TranscribeTask) -> None:
         filename=audio_filename,
         content_type="audio/mp4",
     )
+    # Switch to the extracted audio only once it is readable; on failure the
+    # caller logs it and keeps the original video URL.
+    await wait_until_readable(audio_url)
     task.file_url = audio_url
-    await wait_until_readable(task.file_url)
     task._file_content = BytesIO(audio_bytes)
     logging.info("Task %s video audio extracted -> %s", task.uid, audio_url)
 
@@ -462,7 +497,19 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         file_url = public_media_url(task.file_url) or task.file_url
         if "getmirza.ir" in file_url and Settings.root_url:
             file_url = file_url.replace("getmirza.ir", Settings.root_url)
-        await wait_until_readable(file_url, attempts=5, delay=1.0)
+        if is_media_file_url(file_url):
+            # Only our own uploads can race Media's storage write; a third-party
+            # URL is fetched by the provider as is.
+            try:
+                await wait_until_readable(file_url, attempts=5, delay=1.0)
+            except MediaNotReadableError as exc:
+                logging.exception("Transcription source unreadable for %s", task.uid)
+                return await save_error(
+                    task,
+                    "media_unreadable",
+                    failure_stage="media",
+                    error_message=str(exc),
+                )
         job = await soniox.transcribe_url_async(file_url, config)
 
     task.transcription_job_id = job.id

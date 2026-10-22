@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
+import httpx
 from fastapi_mongo_base.errors import BadRequestError
 
 from apps.artifacts.enums import EXTENSION_BY_FORMAT, MIME_BY_FORMAT, ArtifactFormat
@@ -13,8 +15,14 @@ from apps.artifacts.services import (
     get_artifact_for_user,
     read_artifact_bytes,
 )
+from utils.integrations.media import MediaDownloadError, MediaUploadError
 
 from . import registry
+from .errors import (
+    ArtifactContentUnavailableError,
+    ArtifactStorageUnavailableError,
+    ConversionFailedError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +38,26 @@ def _output_filename(source: Artifact, target_format: ArtifactFormat) -> str:
     return f"{stem}{EXTENSION_BY_FORMAT[target_format]}"
 
 
+async def _read_source_bytes(source: Artifact) -> bytes:
+    """Read the source Artifact, mapping a Media failure to a typed 503."""
+    try:
+        return await read_artifact_bytes(source)
+    except MediaDownloadError as exc:
+        # Recorded once: here for the log context, and by whoever handles the
+        # typed error (Sentry for the HTTP 503, ``logger.exception`` in tasks).
+        logger.warning(
+            "convert.source_unavailable source_id=%s storage_uri=%s error=%s",
+            source.uid,
+            source.storage_uri,
+            exc,
+        )
+        raise ArtifactContentUnavailableError(
+            artifact_id=str(source.uid),
+            reason=exc.code,
+            media_status=exc.status,
+        ) from exc
+
+
 async def convert_artifact(
     *,
     artifact_id: str,
@@ -41,7 +69,10 @@ async def convert_artifact(
     """
     Convert a source Artifact into a derived Artifact of ``target_format``.
 
-    Looks up a direct registry edge; unsupported pairs raise 400.
+    Looks up a direct registry edge; unsupported pairs raise 400. Failures are
+    typed: unreadable source content 503 ``artifact_content_unavailable``, a
+    strategy error 422 ``conversion_failed``, an output Media could not store
+    503 ``artifact_storage_unavailable`` (both 503s carry ``Retry-After``).
     """
     registry.ensure_builtin_strategies()
     source = await get_artifact_for_user(
@@ -73,33 +104,54 @@ async def convert_artifact(
             },
         )
 
-    source_bytes = await read_artifact_bytes(source)
-    title = source.title or ""
-    out_bytes = edge.strategy(source_bytes, title=title)
+    source_bytes = await _read_source_bytes(source)
+    try:
+        # Strategies are synchronous and CPU bound, and they fetch Markdown
+        # images with blocking HTTP (up to 15 s each): keep them off the loop.
+        out_bytes = await asyncio.to_thread(
+            edge.strategy, source_bytes, title=source.title or ""
+        )
+    except Exception as exc:
+        raise ConversionFailedError(
+            artifact_id=str(source.uid),
+            strategy=edge.name,
+            reason=type(exc).__name__,
+        ) from exc
     filename = _output_filename(source, target_format)
 
-    derived = await create_artifact_from_bytes(
-        data=out_bytes,
-        filename=filename,
-        content_type=MIME_BY_FORMAT[target_format],
-        artifact_format=target_format,
-        user_id=user_id,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id or source.workspace_id,
-        artifact_type=source.type,
-        title=source.title,
-        original_name=filename,
-        language=source.language,
-        source="converter",
-        parent_artifact_id=str(source.uid),
-        meta_data={
-            "conversion": {
-                "source_format": source.format.value,
-                "target_format": target_format.value,
-                "strategy": edge.name,
-            }
-        },
-    )
+    try:
+        derived = await create_artifact_from_bytes(
+            data=out_bytes,
+            filename=filename,
+            content_type=MIME_BY_FORMAT[target_format],
+            artifact_format=target_format,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id or source.workspace_id,
+            artifact_type=source.type,
+            title=source.title,
+            original_name=filename,
+            language=source.language,
+            source="converter",
+            parent_artifact_id=str(source.uid),
+            meta_data={
+                "conversion": {
+                    "source_format": source.format.value,
+                    "target_format": target_format.value,
+                    "strategy": edge.name,
+                }
+            },
+        )
+    except (httpx.HTTPError, MediaUploadError) as exc:
+        logger.warning(
+            "convert.output_store_failed source_id=%s target_format=%s error=%s",
+            source.uid,
+            target_format.value,
+            exc,
+        )
+        raise ArtifactStorageUnavailableError(
+            artifact_id=str(source.uid), reason=type(exc).__name__
+        ) from exc
     logger.info(
         "convert.manual_verify source_id=%s source_format=%s "
         "target_format=%s derived_id=%s output_bytes=%d",

@@ -8,6 +8,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.artifacts.routes import router as artifacts_router
+from apps.converter.errors import (
+    RetryableConversionError,
+    retryable_conversion_error_handler,
+)
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
 from apps.dictation.routes import router as dictation_router
@@ -35,6 +39,7 @@ from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils.free_fallback.worker import run_free_fallback_worker
 from utils.prom import CONTENT_TYPE, REGISTRY
+from utils.redaction import install_presigned_url_redaction
 from utils.sentry_filters import install_http_402_filter
 from utils.tracing import install_tracing
 
@@ -59,6 +64,9 @@ app = app_factory.create_app(
     init_functions=[resume_stuck_ocr_tasks],
 )
 install_tracing(app)
+# Typed /convert 503s keep the library's JSON body and add Retry-After.
+app.add_exception_handler(RetryableConversionError, retryable_conversion_error_handler)
+install_presigned_url_redaction()
 
 _cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = _settings.cors_origins or ["http://localhost:8000"]

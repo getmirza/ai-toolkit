@@ -18,15 +18,14 @@ import tempfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlparse
 
 import httpx
 
 from server.config import Settings
-from utils.integrations.media import upload_file
+from utils.integrations.media import is_media_file_url, upload_file
 from utils.redis_client import get_redis
 
-from .services import wait_until_readable
+from .services import MediaNotReadableError, wait_until_readable
 from .x_media import XMediaDownloadError, download_youtube_audio
 
 logger = logging.getLogger(__name__)
@@ -37,7 +36,6 @@ SIZE_MARGIN = 0.92  # container overhead and rate-control drift
 FFMPEG_TIMEOUT_SECONDS = 900
 RATE_WINDOW_SECONDS = 3600
 CACHE_KEY = "audio_export"
-MEDIA_PATH_MARKER = "/api/media/v1/f/"
 _FFMPEG_SLOTS = asyncio.Semaphore(2)
 
 
@@ -83,16 +81,7 @@ def choose_bitrate_kbps(duration_s: float, max_bytes: int) -> int:
 
 def is_media_url(url: str) -> bool:
     """Return whether ``url`` points at our own Media service."""
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or MEDIA_PATH_MARKER not in parsed.path:
-        return False
-    hosts = {
-        urlparse(Settings.media_base_url or "").hostname,
-        urlparse(Settings.media_public_base_url or "").hostname,
-        Settings.root_url,
-        "getmirza.ir",
-    }
-    return (parsed.hostname or "") in {host for host in hosts if host}
+    return is_media_file_url(url)
 
 
 async def _run(*command: str) -> bytes:
@@ -228,7 +217,12 @@ async def export_task_audio(task_type: str, task: object) -> AudioExport:
     )
     # Source: live check 2026-10-17. Media answered 404 for the first seconds after
     # an upload, so the bot's immediate download failed. Return only a readable URL.
-    await wait_until_readable(url)
+    try:
+        await wait_until_readable(url)
+    except MediaNotReadableError as exc:
+        # The route answers 503 (recorded by Sentry with this cause).
+        logger.warning("audio_export.media_unreadable task=%s %s", task.uid, exc)
+        raise AudioExportError("media_unreadable") from exc
     export = AudioExport(
         url=url,
         size_bytes=len(data),
