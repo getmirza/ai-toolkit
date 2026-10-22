@@ -879,8 +879,10 @@ async def _collect_bytes(model: str) -> list[bytes]:
         (IN_BAND_IDENTITY_400, "error=in_band invalid_request_error Identity"),
         (
             IN_BAND_AUTH_EXPIRED_401,
-            "error=in_band authentication_error invalid_api_key "
-            "(authentication expired; please reconnect)",
+            (
+                "error=in_band authentication_error invalid_api_key "
+                "(authentication expired; please reconnect)"
+            ),
         ),
     ],
     ids=["stream-error", "bad-gateway", "identity-400", "auth-expired-401"],
@@ -935,6 +937,7 @@ async def test_slow_stream_in_band_error_fails_over_bytes(routes) -> None:
     assert level0 == or_client.logging.WARNING
     assert "served_model=- status=200" in line0
     assert "outcome=error error=in_band stream_error" in line0
+    assert level1 == or_client.logging.INFO
     assert "served_model=kr/claude-sonnet-4.5" in line1
     assert "outcome=ok" in line1
 
@@ -971,14 +974,12 @@ async def test_slow_stream_error_after_content_is_raised_not_restarted(
         with pytest.raises(or_client.OpenRouterRetryableError):
             await anext(deltas)
 
-        received: list[bytes] = []
+        raw = or_client.stream_chat_completion_bytes(_body("mirza-chat"))
+        first = await anext(raw)
         with pytest.raises(or_client.OpenRouterError) as exc:
-            async for chunk in or_client.stream_chat_completion_bytes(
-                _body("mirza-chat")
-            ):
-                received.append(chunk)
+            await anext(raw)
 
-    assert b'"content": "part"' in b"".join(received)
+    assert first == OMNIROUTE_KEEPALIVE * 2 + content
     assert exc.value.status_code == 502
     assert "stream_error" in exc.value.detail
     assert router.models == ["mirza-chat", "mirza-chat"]
@@ -1060,7 +1061,12 @@ def test_sse_relay_stops_at_an_in_band_error() -> None:
             True,
             "server_error",
         ),
-        ({"error": {"code": 403, "message": "Your input was flagged"}}, 403, True, None),
+        (
+            {"error": {"code": 403, "message": "Your input was flagged"}},
+            403,
+            True,
+            None,
+        ),
         (IDENTITY_400[1], 400, False, "account"),
         (
             {"error": {"code": "context_length_exceeded", "message": "too long"}},

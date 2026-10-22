@@ -109,9 +109,12 @@ async def test_one_model_refusing_our_key_does_not_mark_the_provider(clean_catal
     assert rows == []
     assert catalog.provider_auth_failure("openrouter") is None
     logger.log.assert_not_called()
-    assert [call.args[0] % call.args[1:] for call in logger.info.call_args_list] == [
-        f"model_catalog.model_rejected provider=openrouter key={model_key} "
-        "status=403 action=model_hidden"
+    logged = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
+    assert logged == [
+        (
+            f"model_catalog.model_rejected provider=openrouter key={model_key} "
+            "status=403 action=model_hidden"
+        )
     ]
 
 
