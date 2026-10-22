@@ -217,10 +217,35 @@ def test_failover_failures_are_classified(status, body, headers, reason) -> None
 @pytest.mark.parametrize(
     ("status", "body"),
     [
-        (400, {"error": {"message": "Invalid request body", "type": "invalid_request_error"}}),
-        (400, {"error": {"message": "maximum context length is 128000 tokens", "code": "context_length_exceeded"}}),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Invalid request body",
+                    "type": "invalid_request_error",
+                }
+            },
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "maximum context length is 128000 tokens",
+                    "code": "context_length_exceeded",
+                }
+            },
+        ),
         (404, {"error": {"message": "Model not found"}}),
-        (403, {"error": {"code": 403, "message": "Your input was flagged", "metadata": {"reasons": ["x"]}}}),
+        (
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Your input was flagged",
+                    "metadata": {"reasons": ["x"]},
+                }
+            },
+        ),
         (413, "Stream response exceeded 10 bytes"),
         (200, ""),
     ],
@@ -289,7 +314,9 @@ async def test_proxy_cooldown_429_is_served_by_default_combo(routes) -> None:
         "mirza-chat": _ok("kr/claude-sonnet-4.5"),
     })
     with _serve(router):
-        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("codex/gpt-6.1-sol")
+        )
 
     assert resp.status_code == 200
     assert resp.json()["model"] == "kr/claude-sonnet-4.5"
@@ -313,7 +340,9 @@ async def test_proxy_server_error_does_not_retry_failed_model_via_combo(routes) 
         "opencode-go/deepseek-v4.1-flash": _ok("opencode-go/deepseek-v4.1-flash"),
     })
     with _serve(router):
-        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("codex/gpt-6.1-sol")
+        )
 
     assert resp.status_code == 200
     # mirza-chat starts with codex/gpt-6.1-sol, which just failed: skipped.
@@ -345,14 +374,26 @@ async def test_proxy_account_and_server_errors_fail_over(routes, failure) -> Non
     ("status", "body"),
     [
         (400, {"error": {"message": "Invalid request body"}}),
-        (400, {"error": {"message": "maximum context length exceeded", "code": "context_length_exceeded"}}),
+        (
+            400,
+            {
+                "error": {
+                    "message": "maximum context length exceeded",
+                    "code": "context_length_exceeded",
+                }
+            },
+        ),
         (404, {"error": {"message": "Model not found"}}),
     ],
 )
-async def test_proxy_request_errors_are_returned_unchanged(routes, status, body) -> None:
+async def test_proxy_request_errors_are_returned_unchanged(
+    routes, status, body
+) -> None:
     router = Router({"codex/gpt-6.1-sol": (status, body, {})})
     with _serve(router):
-        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("codex/gpt-6.1-sol")
+        )
 
     assert resp.status_code == status
     assert router.models == ["codex/gpt-6.1-sol"]
@@ -459,7 +500,10 @@ async def test_openrouter_models_use_gateway_without_openrouter_key(routes) -> N
 async def test_each_attempt_logs_one_llm_call_line(routes) -> None:
     _, call_logger = routes
     router = Router({
-        "codex/gpt-6.1-sol": (*COOLDOWN_429[:2], {**COOLDOWN_429[2], "X-Correlation-Id": "corr-429"}),
+        "codex/gpt-6.1-sol": (
+            *COOLDOWN_429[:2],
+            {**COOLDOWN_429[2], "X-Correlation-Id": "corr-429"},
+        ),
         "mirza-chat": _ok("kr/claude-sonnet-4.5"),
     })
     token = bind_trace_id("01a15441-6b25-7298-9090-43a7133b0d26")
@@ -476,9 +520,14 @@ async def test_each_attempt_logs_one_llm_call_line(routes) -> None:
         "requested_model=codex/gpt-6.1-sol served_model=- status=429 latency_ms="
     )
     assert "host=omniroute.test router_request_id=corr-429" in line0
-    assert "outcome=error error=rate_limit_error model_cooldown All credentials" in line0
+    assert (
+        "outcome=error error=rate_limit_error model_cooldown All credentials" in line0
+    )
     assert level1 == or_client.logging.INFO
-    assert "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5 status=200" in line1
+    assert (
+        "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5 status=200"
+        in line1
+    )
     assert "router_request_id=corr-kr/claude-sonnet-4.5" in line1
     assert "response_id=chatcmpl-kr-claude-sonnet-4.5 outcome=ok error=-" in line1
     assert all(PROMPT not in line for _, line in _call_lines(call_logger))
@@ -499,7 +548,10 @@ async def test_complete_chat_json_logs_attempts_and_served_fallback(routes) -> N
     assert "step=0 requested_model=cc/claude-sonnet-5-5" in lines[0]
     assert "status=401" in lines[0]
     assert "authentication expired" in lines[0]
-    assert "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5" in lines[1]
+    assert (
+        "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5"
+        in lines[1]
+    )
     info = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
     assert (
         "platform_provider.fallback_served requested_model=cc/claude-sonnet-5-5 "
@@ -515,7 +567,11 @@ async def test_complete_chat_json_logs_attempts_and_served_fallback(routes) -> N
 def _sse(model: str, *contents: str) -> Callable[[httpx.Request], httpx.Response]:
     def reply(_request: httpx.Request) -> httpx.Response:
         events = [
-            {"id": f"gen-{model}", "model": model, "choices": [{"delta": {"content": text}}]}
+            {
+                "id": f"gen-{model}",
+                "model": model,
+                "choices": [{"delta": {"content": text}}],
+            }
             for text in contents
         ]
         events.append({
@@ -528,7 +584,10 @@ def _sse(model: str, *contents: str) -> Callable[[httpx.Request], httpx.Response
         return httpx.Response(
             200,
             content=(payload + "data: [DONE]\n\n").encode(),
-            headers={"Content-Type": "text/event-stream", "X-Correlation-Id": "corr-sse"},
+            headers={
+                "Content-Type": "text/event-stream",
+                "X-Correlation-Id": "corr-sse",
+            },
         )
 
     return reply
@@ -619,7 +678,9 @@ async def test_stream_bytes_fail_over_and_log_served_model(routes) -> None:
         "step=1 requested_model=opencode-go/deepseek-v4.1-flash "
         "served_model=deepseek-v4.1-flash status=200"
     ) in lines[1][1]
-    assert "router_request_id=corr-sse response_id=gen-deepseek-v4.1-flash" in lines[1][1]
+    assert (
+        "router_request_id=corr-sse response_id=gen-deepseek-v4.1-flash" in lines[1][1]
+    )
 
 
 @pytest.mark.unit

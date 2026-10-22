@@ -259,7 +259,9 @@ def resolve_api_key(explicit: str | None = None, *, model: str | None = None) ->
     return key
 
 
-def build_headers(*, api_key: str | None = None, model: str | None = None) -> dict[str, str]:
+def build_headers(
+    *, api_key: str | None = None, model: str | None = None
+) -> dict[str, str]:
     """Build authorization and JSON headers for OpenRouter."""
     return {
         "Authorization": f"Bearer {resolve_api_key(api_key, model=model)}",
@@ -269,7 +271,9 @@ def build_headers(*, api_key: str | None = None, model: str | None = None) -> di
     }
 
 
-def _skipped_combo(model: str, failed_model: object, failure: UpstreamFailure | None) -> bool:
+def _skipped_combo(
+    model: str, failed_model: object, failure: UpstreamFailure | None
+) -> bool:
     """
     Return True when fallback ``model`` would only retry the model that failed.
 
@@ -663,7 +667,7 @@ async def _iter_chat_chunks(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncGenerator[dict, None]:
+) -> AsyncGenerator[dict]:
     """Yield parsed JSON chunks from a successful OpenRouter streaming request."""
     queue: Queue[dict | Exception | None] = Queue()
 
@@ -714,7 +718,7 @@ async def stream_chat_deltas(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Stream chat/completions and yield text content deltas."""
     pairs = stream_chat_deltas_with_usage(
         body, api_key=api_key, http_timeout=http_timeout
@@ -732,7 +736,7 @@ async def stream_chat_deltas_with_usage(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncGenerator[tuple[str, dict | None], None]:
+) -> AsyncGenerator[tuple[str, dict | None]]:
     """
     Stream chat/completions, yielding ``(text_delta, usage)`` per chunk.
 
@@ -756,14 +760,14 @@ async def stream_chat_deltas_with_usage(
 
 
 async def _logged_stream[T](
-    open_stream: Callable[..., AsyncGenerator[T, None]],
+    open_stream: Callable[..., AsyncGenerator[T]],
     body: dict,
     *,
     url: str,
     headers: dict[str, str],
     http_timeout: float,
     step: int,
-) -> AsyncGenerator[T, None]:
+) -> AsyncGenerator[T]:
     """Relay one streaming attempt and log it as one ``llm.call`` line."""
     call = _LlmCall(body.get("model"), url, step=step, stream=True)
     items = open_stream(
@@ -784,12 +788,12 @@ async def _logged_stream[T](
 
 
 async def _stream_with_platform_fallback[T](
-    open_stream: Callable[..., AsyncGenerator[T, None]],
+    open_stream: Callable[..., AsyncGenerator[T]],
     body: dict,
     *,
     api_key: str | None,
     http_timeout: float,
-) -> AsyncGenerator[T, None]:
+) -> AsyncGenerator[T]:
     """
     Stream ``body``; on a failover error, stream the first fallback that works.
 
@@ -855,9 +859,7 @@ async def _stream_with_platform_fallback[T](
     raise primary_error
 
 
-def _delta_and_usage(
-    chunk_data: dict, body: dict
-) -> tuple[str, dict | None]:
+def _delta_and_usage(chunk_data: dict, body: dict) -> tuple[str, dict | None]:
     """Return the text delta and terminal usage of one parsed stream chunk."""
     usage = chunk_data.get("usage")
     usage = usage if isinstance(usage, dict) else None
@@ -878,7 +880,7 @@ async def _iter_chat_deltas(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncGenerator[tuple[str, dict | None], None]:
+) -> AsyncGenerator[tuple[str, dict | None]]:
     """Yield ``(text_delta, usage)`` from one streaming request."""
     chunks = _iter_chat_chunks(
         body, url=url, headers=headers, http_timeout=http_timeout, call=call
@@ -1015,7 +1017,7 @@ async def stream_chat_completion_bytes(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncGenerator[bytes, None]:
+) -> AsyncGenerator[bytes]:
     """Stream raw SSE bytes; raises OpenRouterError if the status is not OK."""
     chunks = _stream_with_platform_fallback(
         _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
@@ -1068,7 +1070,7 @@ async def _iter_completion_bytes(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncGenerator[bytes, None]:
+) -> AsyncGenerator[bytes]:
     """Stream raw SSE bytes from one request."""
     queue: Queue[bytes | Exception | None] = Queue()
 
