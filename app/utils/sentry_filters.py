@@ -1,11 +1,54 @@
-"""Drop expected HTTP 402 events so Sentry only records real failures."""
+"""
+Sentry event hygiene: drop noise and duplicates, tag, scrub and size events.
+
+Kept: HTTP 402 events (expected quota responses) are dropped by a scope event
+processor. ``before_send`` then, in order:
+
+* drops the lifespan ``CancelledError`` that uvicorn/starlette log while the
+  process is *stopping* (never while starting: a cancelled startup is a real
+  failure);
+* drops the two log lines fastapi-mongo-base's ``general_exception_handler``
+  writes for every unhandled request error (the traceback as plain text and
+  "Exception on request: <url>"). The ASGI integration already reports the
+  exception itself, with frames, so each failure becomes one issue;
+* tags the event with the app trace ID (``app_trace_id``), the UUID7 that
+  logs and Loki use;
+* removes credentials (presigned URLs, bot tokens, Authorization values);
+* strips local variables when an event would be too large for GlitchTip
+  (it rejects envelopes over 2.5 MB with HTTP 413).
+"""
 
 from __future__ import annotations
 
-from sentry_sdk.types import Event, Hint
+import asyncio
+import json
+import logging
+
+from sentry_sdk.types import Breadcrumb, BreadcrumbHint, Event, Hint
+
+from utils.lifecycle import LifespanPhase, lifespan_phase
+from utils.secret_scrub import scrub_data
+from utils.tracing import get_trace_id, sanitize_trace_id
 
 _INSTALLED = False
 _HTTP_402 = 402
+
+APP_TRACE_TAG = "app_trace_id"
+TRIMMED_TAG = "event_trimmed"
+# GlitchTip rejects decompressed envelopes above 2_621_440 bytes; stay well below.
+MAX_EVENT_CHARS = 1_000_000
+_KEPT_BREADCRUMBS = 30
+
+# fastapi_mongo_base.errors.handlers.general_exception_handler logs these two
+# templates for every unhandled exception, without exc_info. Its other lines
+# (MongoDB, Redis, request validation) are not duplicates and stay.
+HANDLER_LOGGER = "fastapi_mongo_base.errors.handlers"
+DUPLICATE_HANDLER_TEMPLATES = frozenset({
+    "Exception: %s %s",
+    "Exception on request: %s",
+})
+# The same lines once formatted (the log scrubber may have replaced the template).
+_DUPLICATE_HANDLER_PREFIXES = ('Exception:   File "', "Exception on request: ")
 
 
 def _status_code(exc: BaseException | None) -> int | None:
@@ -65,6 +108,219 @@ def drop_http_402_event(event: Event, hint: Hint) -> Event | None:
     if event_is_http_402(event, hint):
         return None
     return event
+
+
+# ------------------------------------------------------------ lifespan noise
+
+
+def _event_text(event: Event) -> str:
+    """Message, log entry, exception and frame-function text of an event."""
+    parts: list[str] = []
+    message = event.get("message")
+    if isinstance(message, str):
+        parts.append(message)
+    logentry = event.get("logentry")
+    if isinstance(logentry, dict):
+        parts.extend(
+            logentry[key]
+            for key in ("message", "formatted")
+            if isinstance(logentry.get(key), str)
+        )
+    exception = event.get("exception")
+    values = exception.get("values") if isinstance(exception, dict) else None
+    for value in values or []:
+        if not isinstance(value, dict):
+            continue
+        parts.append(f"{value.get('type') or ''} {value.get('value') or ''}")
+        stacktrace = value.get("stacktrace")
+        frames = stacktrace.get("frames") if isinstance(stacktrace, dict) else None
+        parts.extend(
+            str(frame.get("function") or "")
+            for frame in frames or []
+            if isinstance(frame, dict)
+        )
+    return " ".join(parts)
+
+
+def event_is_lifespan_shutdown_cancel(event: Event, hint: Hint | None) -> bool:
+    """
+    True for the lifespan ``CancelledError`` logged while the app stops.
+
+    All three must hold: the process is in the STOPPING lifespan phase, the
+    event is a ``CancelledError``, and it comes from the ASGI lifespan. A
+    cancel during startup, a cancelled request, or a real error that only
+    mentions "lifespan" is kept.
+    """
+    if lifespan_phase() is not LifespanPhase.STOPPING:
+        return False
+    cancelled = False
+    seen: set[int] = set()
+    exc = _exception_from_hint(hint)
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        cancelled = cancelled or isinstance(exc, asyncio.CancelledError)
+        exc = exc.__cause__ or exc.__context__
+    text = _event_text(event)
+    cancelled = cancelled or "CancelledError" in text
+    return cancelled and "lifespan" in text.lower()
+
+
+# --------------------------------------------------- duplicate handler logs
+
+
+def _is_duplicate_handler_text(template: object, formatted: object) -> bool:
+    if template in DUPLICATE_HANDLER_TEMPLATES:
+        return True
+    return isinstance(formatted, str) and formatted.startswith(
+        _DUPLICATE_HANDLER_PREFIXES
+    )
+
+
+def event_is_duplicate_handler_log(event: Event, hint: Hint | None) -> bool:
+    """True for general_exception_handler's two duplicate message events."""
+    record = (hint or {}).get("log_record")
+    if isinstance(record, logging.LogRecord):
+        if record.name != HANDLER_LOGGER or record.exc_info:
+            return False
+        try:
+            formatted: object = record.getMessage()
+        except Exception:  # a record logging cannot format is never a duplicate
+            formatted = None
+        return _is_duplicate_handler_text(record.msg, formatted)
+    if event.get("logger") != HANDLER_LOGGER or event.get("exception"):
+        return False
+    logentry = event.get("logentry")
+    if not isinstance(logentry, dict):
+        return False
+    return _is_duplicate_handler_text(logentry.get("message"), logentry.get("formatted"))
+
+
+# ---------------------------------------------------------- trace ID tag
+
+
+def _header(headers: object, name: str) -> object:
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == name:
+                return value
+    elif isinstance(headers, list):
+        for pair in headers:
+            if (
+                isinstance(pair, (list, tuple))
+                and len(pair) == 2
+                and str(pair[0]).lower() == name
+            ):
+                return pair[1]
+    return None
+
+
+def event_trace_id(event: Event) -> str | None:
+    """
+    Return the app trace ID for an event.
+
+    Order: the active trace context (log events and errors captured inside a
+    request or a traced job), the ``trace_id`` log-record extra, then the
+    request's ``X-Trace-ID`` header (the ASGI integration captures request
+    errors after the trace middleware has returned).
+    """
+    trace_id = get_trace_id()
+    if trace_id:
+        return trace_id
+    extra = event.get("extra")
+    if isinstance(extra, dict):
+        trace_id = sanitize_trace_id(extra.get("trace_id"))
+        if trace_id:
+            return trace_id
+    request = event.get("request")
+    if isinstance(request, dict):
+        return sanitize_trace_id(_header(request.get("headers"), "x-trace-id"))
+    return None
+
+
+def _set_tag(event: Event, key: str, value: str) -> None:
+    tags = event.get("tags")
+    if isinstance(tags, list):
+        tags.append([key, value])
+    elif isinstance(tags, dict):
+        tags[key] = value
+    else:
+        event["tags"] = {key: value}
+
+
+def tag_app_trace_id(event: Event) -> None:
+    """Add the ``app_trace_id`` tag so GlitchTip can be searched by Loki's ID."""
+    trace_id = event_trace_id(event)
+    if trace_id:
+        _set_tag(event, APP_TRACE_TAG, trace_id)
+
+
+# ------------------------------------------------------------ size guard
+
+
+def _size(event: Event) -> int:
+    return len(json.dumps(event, default=str))
+
+
+def _frames(event: Event) -> list[dict]:
+    frames: list[dict] = []
+    for key in ("exception", "threads"):
+        container = event.get(key)
+        values = container.get("values") if isinstance(container, dict) else None
+        for value in values or []:
+            stacktrace = value.get("stacktrace") if isinstance(value, dict) else None
+            found = stacktrace.get("frames") if isinstance(stacktrace, dict) else None
+            frames.extend(frame for frame in found or [] if isinstance(frame, dict))
+    return frames
+
+
+def shrink_oversized_event(event: Event, limit: int = MAX_EVENT_CHARS) -> None:
+    """
+    Make an event small enough to be accepted, keeping exception and frames.
+
+    First drops frame local variables, then keeps only the last breadcrumbs.
+    The ``event_trimmed`` tag says what was removed.
+    """
+    if _size(event) <= limit:
+        return
+    removed = []
+    for frame in _frames(event):
+        frame.pop("vars", None)
+    removed.append("local_vars")
+    breadcrumbs = event.get("breadcrumbs")
+    values = breadcrumbs.get("values") if isinstance(breadcrumbs, dict) else None
+    if isinstance(values, list) and _size(event) > limit:
+        breadcrumbs["values"] = values[-_KEPT_BREADCRUMBS:]
+        removed.append("breadcrumbs")
+    _set_tag(event, TRIMMED_TAG, ",".join(removed))
+
+
+# ---------------------------------------------------------------- hooks
+
+
+def before_send(event: Event, hint: Hint) -> Event | None:
+    """Sentry ``before_send``: drop noise and duplicates, tag, scrub, size."""
+    if event_is_lifespan_shutdown_cancel(event, hint):
+        return None
+    if event_is_duplicate_handler_log(event, hint):
+        return None
+    tag_app_trace_id(event)
+    scrub_data(event)
+    shrink_oversized_event(event)
+    return event
+
+
+def before_send_transaction(event: Event, hint: Hint) -> Event | None:
+    """Sentry ``before_send_transaction``: scrub span URLs and descriptions."""
+    del hint
+    scrub_data(event)
+    return event
+
+
+def before_breadcrumb(crumb: Breadcrumb, hint: BreadcrumbHint) -> Breadcrumb | None:
+    """Sentry ``before_breadcrumb``: never store credentials in breadcrumbs."""
+    del hint
+    scrub_data(crumb)
+    return crumb
 
 
 def install_http_402_filter() -> bool:

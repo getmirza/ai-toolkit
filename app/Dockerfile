@@ -43,4 +43,10 @@ RUN mkdir -p /tmp/mitex-pin \
 # Copy application code
 COPY --chown=user:user . .
 
+# Commit the image is built from (compose passes GIT_SHA): logged at startup
+# and part of the Sentry release. Declared last so it does not bust the cache.
+ARG GIT_SHA=""
+ENV APP_GIT_SHA=${GIT_SHA}
+LABEL org.opencontainers.image.revision=${GIT_SHA}
+
 CMD [ "python", "main.py" ]

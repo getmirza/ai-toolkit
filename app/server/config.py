@@ -31,6 +31,10 @@ class Settings(config.Settings):
 
     coverage_dir: Path = base_dir / "htmlcov"
     currency: str = "IRR"
+    # Sentry is initialised by utils.sentry_setup.init_sentry (server process
+    # only, release from the code, scrubbing). No DSN here keeps the
+    # fastapi-mongo-base setup_sentry, which create_app calls, switched off.
+    sentry_dsn: str | None = None
 
     finance_api_key: str | None = os.getenv("FINANCE_API_KEY")
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")

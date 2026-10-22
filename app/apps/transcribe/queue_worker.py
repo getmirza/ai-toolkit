@@ -18,6 +18,7 @@ from redis.asyncio import Redis
 
 from server.config import Settings
 from utils.free_fallback.policy import admission_scope
+from utils.lifecycle import shutdown_requested, wait_for_shutdown
 from utils.redis_client import get_redis
 from utils.tracing import trace_scope
 
@@ -75,6 +76,15 @@ class TranscribeQueueWorker:
         try:
             with trace_scope(job.trace_id):
                 await self._runner(job.task_uid)
+        except asyncio.CancelledError:
+            logger.warning(
+                "transcribe_queue.job_interrupted task=%s scope=%s run_s=%.1f "
+                "reason=cancelled",
+                job.task_uid,
+                job.scope,
+                time.monotonic() - started,
+            )
+            raise
         except Exception:
             logger.exception("transcribe_queue.job_failed task=%s", job.task_uid)
         elapsed = time.monotonic() - started
@@ -121,17 +131,23 @@ class TranscribeQueueWorker:
         return True
 
     async def run(self, redis: Redis) -> None:
-        """Recover in-flight jobs, then consume the queue until cancelled."""
+        """Recover in-flight jobs, consume the queue until shutdown, then drain."""
         await job_queue.recover_inflight(redis)
-        while True:
+        while not shutdown_requested():
             try:
                 started = await self.poll_once(redis)
             except Exception:
                 logger.exception("transcribe_queue.poll_failed")
-                await asyncio.sleep(self._error_backoff)
+                await wait_for_shutdown(self._error_backoff)
                 continue
             if not started:
-                await asyncio.sleep(self._poll_interval)
+                await wait_for_shutdown(self._poll_interval)
+        await self.drain()
+
+    async def drain(self) -> None:
+        """Wait for the jobs already started (the lifespan bounds the wait)."""
+        if self._running:
+            await asyncio.gather(*list(self._running), return_exceptions=True)
 
     async def run_local(self, job: TranscribeJob) -> None:
         """Run a job in-process under the same slot limit (Redis unusable)."""
