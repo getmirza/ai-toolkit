@@ -110,11 +110,11 @@ def resolve_release(
 
 
 def init_sentry(
-    settings: Any,
+    settings: object,
     *,
     argv: Sequence[str] | None = None,
     environ: Mapping[str, str] | None = None,
-    **overrides: Any,
+    **overrides: object,
 ) -> SentryState:
     """
     Initialise Sentry for the server process and return the decision.

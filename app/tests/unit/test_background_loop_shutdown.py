@@ -38,8 +38,8 @@ class TestReconciler:
         waits = iter([False, False, True])
         calls: list[float] = []
 
-        async def fake_wait(timeout: float) -> bool:
-            calls.append(timeout)
+        async def fake_wait(seconds: float) -> bool:
+            calls.append(seconds)
             return next(waits)
 
         reconcile = AsyncMock(side_effect=[RuntimeError("soniox down"), {"pending": 1}])
@@ -75,7 +75,7 @@ class TestTranscribeQueueWorker:
                 pool._spawn(pool._execute(TranscribeJob(task_uid="t1", scope="user:a")))
                 return True
             if polls == 2:
-                raise ConnectionError("redis blip")
+                raise ConnectionError
             request_shutdown()
             return False
 

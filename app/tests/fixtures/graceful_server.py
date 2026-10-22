@@ -25,23 +25,25 @@ def make_app(slow_seconds: float) -> FastAPI:
     async def background_loop() -> None:
         while not await wait_for_shutdown(0.1):
             pass
-        print("background-stopped", flush=True)  # noqa: T201
+        print("background-stopped", flush=True)  # ruff: ignore[print]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        print("lifespan-startup", flush=True)  # noqa: T201
+        print("lifespan-startup", flush=True)  # ruff: ignore[print]
         app.state.worker = asyncio.create_task(background_loop())
-        yield
-        app.state.worker.cancel()
-        print("lifespan-shutdown", flush=True)  # noqa: T201
+        try:
+            yield
+        finally:
+            app.state.worker.cancel()
+            print("lifespan-shutdown", flush=True)  # ruff: ignore[print]
 
     app = FastAPI(lifespan=lifespan)
 
     @app.get("/slow")
     async def slow() -> dict[str, bool]:
-        print("slow-start", flush=True)  # noqa: T201
+        print("slow-start", flush=True)  # ruff: ignore[print]
         await asyncio.sleep(slow_seconds)
-        print("slow-end", flush=True)  # noqa: T201
+        print("slow-end", flush=True)  # ruff: ignore[print]
         return {"done": True}
 
     track_lifespan(app)

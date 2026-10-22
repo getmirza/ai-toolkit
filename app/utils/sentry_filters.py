@@ -144,7 +144,7 @@ def _event_text(event: Event) -> str:
 
 def event_is_lifespan_shutdown_cancel(event: Event, hint: Hint | None) -> bool:
     """
-    True for the lifespan ``CancelledError`` logged while the app stops.
+    Tell whether this is the lifespan ``CancelledError`` logged while stopping.
 
     All three must hold: the process is in the STOPPING lifespan phase, the
     event is a ``CancelledError``, and it comes from the ASGI lifespan. A
@@ -177,7 +177,7 @@ def _is_duplicate_handler_text(template: object, formatted: object) -> bool:
 
 
 def event_is_duplicate_handler_log(event: Event, hint: Hint | None) -> bool:
-    """True for general_exception_handler's two duplicate message events."""
+    """Tell whether this is one of general_exception_handler's duplicate logs."""
     record = (hint or {}).get("log_record")
     if isinstance(record, logging.LogRecord):
         if record.name != HANDLER_LOGGER or record.exc_info:
@@ -192,7 +192,9 @@ def event_is_duplicate_handler_log(event: Event, hint: Hint | None) -> bool:
     logentry = event.get("logentry")
     if not isinstance(logentry, dict):
         return False
-    return _is_duplicate_handler_text(logentry.get("message"), logentry.get("formatted"))
+    return _is_duplicate_handler_text(
+        logentry.get("message"), logentry.get("formatted")
+    )
 
 
 # ---------------------------------------------------------- trace ID tag

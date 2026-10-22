@@ -143,7 +143,7 @@ class TestLifespanShutdownNoise:
 
 
 def _handler_records(exc: Exception) -> list[logging.LogRecord]:
-    """The two records general_exception_handler logs for one failure."""
+    """Build the two records general_exception_handler logs for one failure."""
     tb = "".join(traceback.format_tb(exc.__traceback__))
     return [
         logging.LogRecord(

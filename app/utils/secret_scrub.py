@@ -18,12 +18,12 @@ from collections.abc import Iterable
 REDACTED = "[REDACTED]"
 
 # Query parameters whose values are credentials. Matched as whole names only.
-_SECRET_PARAMS = (
+_SENSITIVE_QUERY_PARAMS = (
     r"X-Amz-[A-Za-z-]+|AWSAccessKeyId|Signature|sig|token|access_token|"
     r"refresh_token|id_token|api_key|apikey|key|secret|client_secret|password"
 )
 _QUERY_SECRET_RE = re.compile(
-    rf"(?:(?<=[?&;])|^)({_SECRET_PARAMS})=([^&#\s'\"<>\\]+)",
+    rf"(?:(?<=[?&;])|^)({_SENSITIVE_QUERY_PARAMS})=([^&#\s'\"<>\\]+)",
     re.IGNORECASE,
 )
 _BOT_TOKEN_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")

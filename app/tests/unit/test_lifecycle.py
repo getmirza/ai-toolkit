@@ -79,7 +79,7 @@ class TestStopBackgroundWork:
         worker = asyncio.create_task(_cooperative_loop(ticks))
         await asyncio.sleep(0.12)
         app = SimpleNamespace(state=SimpleNamespace(worker=worker))
-        assert await stop_background_work(app, timeout=2) is True
+        assert await stop_background_work(app, limit=2) is True
         assert worker.done() and not worker.cancelled()
         assert ticks
         assert "Background workers stopped" in caplog.text
@@ -90,7 +90,7 @@ class TestStopBackgroundWork:
         worker = asyncio.create_task(asyncio.sleep(30))
         app = SimpleNamespace(state=SimpleNamespace(worker=worker))
         try:
-            assert await stop_background_work(app, timeout=0.05) is False
+            assert await stop_background_work(app, limit=0.05) is False
             assert "still running after 0s; cancelling" in caplog.text
         finally:
             worker.cancel()

@@ -138,7 +138,7 @@ class TestRelease:
 
 
 def _app() -> FastAPI:
-    """A route that fails like /convert did (presigned URL, big locals)."""
+    """Build an app whose route fails like /convert did (presigned URL, big locals)."""
     app = FastAPI()
     setup_exception_handlers(app=app)  # fastapi-mongo-base's general handler
     tracing.install_tracing(app)

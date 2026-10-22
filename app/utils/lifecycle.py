@@ -18,7 +18,10 @@ import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from starlette.applications import Starlette
 
 logger = logging.getLogger(__name__)
 
@@ -67,15 +70,15 @@ def reset_shutdown() -> None:
     _shutdown_requested = False
 
 
-async def wait_for_shutdown(timeout: float) -> bool:
+async def wait_for_shutdown(seconds: float) -> bool:
     """
-    Sleep up to ``timeout`` seconds, waking early on shutdown.
+    Sleep up to ``seconds``, waking early on shutdown.
 
     Drop-in for ``asyncio.sleep`` in background loops: returns True when
-    shutdown was requested, False when the full timeout elapsed. Always yields
+    shutdown was requested, False when the full time elapsed. Always yields
     to the event loop at least once.
     """
-    deadline = time.monotonic() + max(0.0, timeout)
+    deadline = time.monotonic() + max(0.0, seconds)
     while True:
         await asyncio.sleep(min(max(0.0, deadline - time.monotonic()), _POLL_SECONDS))
         if _shutdown_requested:
@@ -100,9 +103,9 @@ def background_stop_seconds() -> float:
         return DEFAULT_BACKGROUND_STOP_SECONDS
 
 
-async def stop_background_work(app: Any, timeout: float | None = None) -> bool:
+async def stop_background_work(app: object, limit: float | None = None) -> bool:
     """
-    Request shutdown and wait up to ``timeout`` for ``app.state.worker``.
+    Request shutdown and wait up to ``limit`` seconds for ``app.state.worker``.
 
     Returns True when the worker finished in time. Otherwise logs a warning;
     the caller (fastapi-mongo-base's lifespan) then cancels it, and every
@@ -112,7 +115,8 @@ async def stop_background_work(app: Any, timeout: float | None = None) -> bool:
     worker = getattr(getattr(app, "state", None), "worker", None)
     if not isinstance(worker, asyncio.Task) or worker.done():
         return True
-    limit = background_stop_seconds() if timeout is None else timeout
+    if limit is None:
+        limit = background_stop_seconds()
     started = time.monotonic()
     logger.info("Stopping background workers (waiting up to %.0fs)", limit)
     done, _pending = await asyncio.wait({worker}, timeout=limit)
@@ -129,7 +133,7 @@ async def stop_background_work(app: Any, timeout: float | None = None) -> bool:
     return False
 
 
-def track_lifespan(app: Any) -> None:
+def track_lifespan(app: Starlette) -> None:
     """
     Wrap ``app.router.lifespan_context`` to record the phase (idempotent).
 
@@ -137,12 +141,14 @@ def track_lifespan(app: Any) -> None:
     into ``lifespan_context`` on ``include_router``.
     """
     router = app.router
-    inner: Callable[[Any], AbstractAsyncContextManager[Any]] = router.lifespan_context
+    inner: Callable[[Any], AbstractAsyncContextManager[Any]] = (
+        router.lifespan_context
+    )
     if getattr(inner, _SENTINEL, False):
         return
 
     @asynccontextmanager
-    async def tracked(app_: Any) -> AsyncIterator[Any]:
+    async def tracked(app_: Starlette) -> AsyncIterator[object]:
         reset_shutdown()
         _set_phase(LifespanPhase.STARTING)
         async with inner(app_) as state:

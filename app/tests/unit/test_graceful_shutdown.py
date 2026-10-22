@@ -13,7 +13,7 @@ import logging
 import os
 import signal
 import socket
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 import threading
 import time
@@ -69,7 +69,7 @@ class TestConfig:
         calls: list[bool] = []
         monkeypatch.setattr(runner, "install_log_scrubbing", lambda: calls.append(True))
         config = runner.build_config("main:app", port=8123, log_config=None)
-        assert (config.host, config.port, config.workers) == ("0.0.0.0", 8123, 1)
+        assert (config.host, config.port, config.workers) == ("0.0.0.0", 8123, 1)  # ruff: ignore[hardcoded-bind-all-interfaces]
         assert config.access_log is True
         assert config.timeout_graceful_shutdown == 12
         assert calls == [True]  # uvicorn's own handlers get scrubbed too
@@ -79,8 +79,10 @@ def _slow_app(events: list[str]) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         events.append("startup")
-        yield
-        events.append("shutdown")
+        try:
+            yield
+        finally:
+            events.append("shutdown")
 
     app = FastAPI(lifespan=lifespan)
 
@@ -95,8 +97,8 @@ def _slow_app(events: list[str]) -> FastAPI:
     return app
 
 
-async def _wait_for(predicate, timeout: float = 10) -> None:
-    deadline = time.monotonic() + timeout
+async def _wait_for(predicate, within: float = 10) -> None:
+    deadline = time.monotonic() + within
     while not predicate():
         assert time.monotonic() < deadline, "timed out"
         await asyncio.sleep(0.02)
@@ -162,7 +164,7 @@ def test_signal_drains_and_exits_cleanly_as_a_process(sig: signal.Signals) -> No
         if not key.startswith(("SENTRY_", "COV_CORE"))
     }
     env.update(PYTHONPATH=str(APP_DIR), GRACEFUL_SHUTDOWN_SECONDS="10")
-    process = subprocess.Popen(  # noqa: S603 - fixed argv, test-only server
+    process = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
         [sys.executable, "tests/fixtures/graceful_server.py", str(port), "1.5"],
         cwd=APP_DIR,
         env=env,

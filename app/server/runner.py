@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+from collections.abc import Callable
 from typing import Any
 
 import uvicorn
@@ -45,7 +46,9 @@ def graceful_shutdown_seconds() -> int:
         return DEFAULT_GRACEFUL_SHUTDOWN_SECONDS
 
 
-def build_config(app: Any, *, port: int, **kwargs: Any) -> uvicorn.Config:
+def build_config(
+    app: str | Callable[..., Any], *, port: int, **kwargs: object
+) -> uvicorn.Config:
     """Return the uvicorn config used in production (one worker, access log)."""
     options: dict[str, Any] = {
         "host": "0.0.0.0",  # ruff: ignore[hardcoded-bind-all-interfaces]
