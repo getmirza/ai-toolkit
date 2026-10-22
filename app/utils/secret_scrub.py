@@ -66,9 +66,7 @@ def scrub_text(text: str) -> str:
 
 
 def _is_sensitive_key(key: object) -> bool:
-    return (
-        isinstance(key, str) and key.lower().replace("_", "-") in SENSITIVE_HEADERS
-    )
+    return isinstance(key, str) and key.lower().replace("_", "-") in SENSITIVE_HEADERS
 
 
 def scrub_data(value: object, *, depth: int = 0) -> object:

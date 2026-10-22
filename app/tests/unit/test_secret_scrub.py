@@ -69,7 +69,9 @@ class TestScrubText:
     def test_sigv4_presigned_url(self) -> None:
         out = scrub_text(SIGV4_URL)
         assert _leaks(out) == []
-        assert out.startswith("https://s3.eu-central-1.amazonaws.com/media/report.docx?")
+        assert out.startswith(
+            "https://s3.eu-central-1.amazonaws.com/media/report.docx?"
+        )
         assert f"X-Amz-Signature={REDACTED}" in out
 
     def test_httpx_info_line(self) -> None:
@@ -196,7 +198,13 @@ def _record(
     msg: object, args: object = (), name: str = "httpx", exc_info: object = None
 ) -> logging.LogRecord:
     return logging.LogRecord(
-        name, logging.INFO, __file__, 1, msg, args, exc_info  # type: ignore[arg-type]
+        name,
+        logging.INFO,
+        __file__,
+        1,
+        msg,
+        args,
+        exc_info,  # type: ignore[arg-type]
     )
 
 
@@ -250,7 +258,9 @@ class TestFormatterAndInstall:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError:
-            record = _record("Converter DOCX dual-write failed", exc_info=sys.exc_info())
+            record = _record(
+                "Converter DOCX dual-write failed", exc_info=sys.exc_info()
+            )
         out = ScrubbingFormatter(None).format(record)
         assert "HTTPStatusError" in out
         assert _leaks(out) == []

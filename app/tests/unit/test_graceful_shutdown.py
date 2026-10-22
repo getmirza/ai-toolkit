@@ -185,7 +185,9 @@ def test_signal_drains_and_exits_cleanly_as_a_process(sig: signal.Signals) -> No
 
         def call() -> None:
             try:
-                response = httpx.get(f"http://127.0.0.1:{port}/slow", timeout=20, trust_env=False)
+                response = httpx.get(
+                    f"http://127.0.0.1:{port}/slow", timeout=20, trust_env=False
+                )
                 result["status"], result["body"] = response.status_code, response.json()
             except httpx.HTTPError as exc:
                 result["error"] = repr(exc)

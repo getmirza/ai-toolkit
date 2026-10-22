@@ -59,9 +59,12 @@ class TestWaitForShutdown:
 
 class TestStopSeconds:
     @pytest.mark.parametrize(
-        ("raw", "expected"), [(None, 5.0), ("", 5.0), ("2.5", 2.5), ("-1", 0.0), ("soon", 5.0)]
+        ("raw", "expected"),
+        [(None, 5.0), ("", 5.0), ("2.5", 2.5), ("-1", 0.0), ("soon", 5.0)],
     )
-    def test_env(self, raw: str | None, expected: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_env(
+        self, raw: str | None, expected: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         if raw is None:
             monkeypatch.delenv("BACKGROUND_STOP_SECONDS", raising=False)
         else:
@@ -74,7 +77,9 @@ class TestStopBackgroundWork:
         assert await stop_background_work(SimpleNamespace()) is True
         assert shutdown_requested()
 
-    async def test_cooperative_worker_stops_in_time(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_cooperative_worker_stops_in_time(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         ticks: list[int] = []
         worker = asyncio.create_task(_cooperative_loop(ticks))
         await asyncio.sleep(0.12)

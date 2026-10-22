@@ -193,11 +193,15 @@ class TestInitSentry:
             transport=httpx.ASGITransport(app=_app(), raise_app_exceptions=False),
             base_url="http://ai-toolkit:8000",
         ) as http:
-            response = await http.post("/api/ai/v1/convert", headers={"X-Trace-ID": TRACE})
+            response = await http.post(
+                "/api/ai/v1/convert", headers={"X-Trace-ID": TRACE}
+            )
         assert response.status_code == 500
 
         # The library still logs its two ERROR lines (Loki keeps them) ...
-        handler_lines = [r for r in caplog.records if r.name == sentry_filters.HANDLER_LOGGER]
+        handler_lines = [
+            r for r in caplog.records if r.name == sentry_filters.HANDLER_LOGGER
+        ]
         assert [r.msg for r in handler_lines] == [
             "Exception: %s %s",
             "Exception on request: %s",
@@ -224,11 +228,18 @@ class TestInitSentry:
         monkeypatch.setattr(
             sentry_setup,
             "_state",
-            sentry_setup.SentryState(True, "entrypoint=main.py", "0.1.85+abc1234", "production", "0.1.83"),
+            sentry_setup.SentryState(
+                True, "entrypoint=main.py", "0.1.85+abc1234", "production", "0.1.83"
+            ),
         )
         log_startup_identity()
         messages = [r.getMessage() for r in caplog.records]
-        assert any("starting" in m and "sentry=off: not initialised" in m for m in messages)
-        assert any("release=0.1.85+abc1234 sentry=on: entrypoint=main.py" in m for m in messages)
+        assert any(
+            "starting" in m and "sentry=off: not initialised" in m for m in messages
+        )
+        assert any(
+            "release=0.1.85+abc1234 sentry=on: entrypoint=main.py" in m
+            for m in messages
+        )
         assert any("SENTRY_RELEASE=0.1.83 does not match" in m for m in messages)
         assert sentry_setup.sentry_state() is sentry_setup._state

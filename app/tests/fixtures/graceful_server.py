@@ -52,7 +52,9 @@ def make_app(slow_seconds: float) -> FastAPI:
 
 if __name__ == "__main__":
     logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s %(message)s", stream=sys.stdout
+        level=logging.INFO,
+        format="%(levelname)s %(name)s %(message)s",
+        stream=sys.stdout,
     )
     config = runner.build_config(
         make_app(float(sys.argv[2])), port=int(sys.argv[1]), host="127.0.0.1"

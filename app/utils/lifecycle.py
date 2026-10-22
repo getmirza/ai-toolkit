@@ -121,9 +121,7 @@ async def stop_background_work(app: object, limit: float | None = None) -> bool:
     logger.info("Stopping background workers (waiting up to %.0fs)", limit)
     done, _pending = await asyncio.wait({worker}, timeout=limit)
     if done:
-        logger.info(
-            "Background workers stopped in %.1fs", time.monotonic() - started
-        )
+        logger.info("Background workers stopped in %.1fs", time.monotonic() - started)
         return True
     logger.warning(
         "Background workers still running after %.0fs; cancelling them "
@@ -141,9 +139,7 @@ def track_lifespan(app: Starlette) -> None:
     into ``lifespan_context`` on ``include_router``.
     """
     router = app.router
-    inner: Callable[[Any], AbstractAsyncContextManager[Any]] = (
-        router.lifespan_context
-    )
+    inner: Callable[[Any], AbstractAsyncContextManager[Any]] = router.lifespan_context
     if getattr(inner, _SENTINEL, False):
         return
 

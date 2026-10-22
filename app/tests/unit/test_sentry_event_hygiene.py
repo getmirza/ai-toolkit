@@ -119,7 +119,9 @@ class TestLifespanShutdownNoise:
 
     def test_real_error_mentioning_lifespan_is_kept(self) -> None:
         lifecycle._set_phase(LifespanPhase.STOPPING)
-        event = _log_event("RuntimeError: lifespan shutdown failed: mongo close timed out")
+        event = _log_event(
+            "RuntimeError: lifespan shutdown failed: mongo close timed out"
+        )
         assert before_send(event, {}) is event
 
     def test_exception_frames_form(self) -> None:
@@ -139,7 +141,9 @@ class TestLifespanShutdownNoise:
             "message": 42,
             "logentry": "not-a-dict",
         }
-        assert event_is_lifespan_shutdown_cancel(event, {"exc_info": (type(exc), exc, None)})
+        assert event_is_lifespan_shutdown_cancel(
+            event, {"exc_info": (type(exc), exc, None)}
+        )
 
 
 def _handler_records(exc: Exception) -> list[logging.LogRecord]:
@@ -147,7 +151,13 @@ def _handler_records(exc: Exception) -> list[logging.LogRecord]:
     tb = "".join(traceback.format_tb(exc.__traceback__))
     return [
         logging.LogRecord(
-            HANDLER_LOGGER, logging.ERROR, "handlers.py", 216, "Exception: %s %s", (tb, exc), None
+            HANDLER_LOGGER,
+            logging.ERROR,
+            "handlers.py",
+            216,
+            "Exception: %s %s",
+            (tb, exc),
+            None,
         ),
         logging.LogRecord(
             HANDLER_LOGGER,
@@ -280,7 +290,10 @@ class TestAppTraceTag:
 
     @pytest.mark.parametrize(
         "headers",
-        [{"X-Trace-ID": TRACE, "accept": "*/*"}, [["accept", "*/*"], ["x-trace-id", TRACE]]],
+        [
+            {"X-Trace-ID": TRACE, "accept": "*/*"},
+            [["accept", "*/*"], ["x-trace-id", TRACE]],
+        ],
     )
     def test_request_header_after_middleware_returned(self, headers: object) -> None:
         event = {"extra": {"trace_id": "-"}, "request": {"headers": headers}}
@@ -288,10 +301,15 @@ class TestAppTraceTag:
         assert event["tags"][APP_TRACE_TAG] == TRACE
 
     def test_list_tags_and_missing_or_invalid_ids(self) -> None:
-        event = {"tags": [["release", "x"]], "request": {"headers": {"x-trace-id": TRACE}}}
+        event = {
+            "tags": [["release", "x"]],
+            "request": {"headers": {"x-trace-id": TRACE}},
+        }
         before_send(event, {})
         assert event["tags"] == [["release", "x"], [APP_TRACE_TAG, TRACE]]
-        assert event_trace_id({"request": {"headers": {"x-trace-id": "evil\r\n"}}}) is None
+        assert (
+            event_trace_id({"request": {"headers": {"x-trace-id": "evil\r\n"}}}) is None
+        )
         assert event_trace_id({"request": {"headers": "garbage"}}) is None
         assert event_trace_id({}) is None
         untagged: dict = {"tags": "odd"}
@@ -315,7 +333,9 @@ class TestScrubAndSize:
                                     "function": "download_by_storage_uri",
                                     "vars": {
                                         "url": f"'{PRESIGNED}'",
-                                        "headers": {"authorization": "Bearer AAH3xY_example-TokenValue987"},
+                                        "headers": {
+                                            "authorization": "Bearer AAH3xY_example-TokenValue987"
+                                        },
                                     },
                                 }
                             ]
@@ -362,7 +382,12 @@ class TestScrubAndSize:
                         "type": "HTTPStatusError",
                         "value": "404",
                         "stacktrace": {
-                            "frames": [{"function": "convert", "vars": {"body": "x" * 2_000_000}}]
+                            "frames": [
+                                {
+                                    "function": "convert",
+                                    "vars": {"body": "x" * 2_000_000},
+                                }
+                            ]
                         },
                     },
                     "skip",

@@ -45,7 +45,9 @@ class TestReconciler:
         reconcile = AsyncMock(side_effect=[RuntimeError("soniox down"), {"pending": 1}])
         with (
             patch.object(reconciler.Settings, "transcribe_reconcile_enabled", True),
-            patch.object(reconciler.Settings, "transcribe_reconcile_interval_seconds", 60),
+            patch.object(
+                reconciler.Settings, "transcribe_reconcile_interval_seconds", 60
+            ),
             patch.object(reconciler, "wait_for_shutdown", fake_wait),
             patch.object(reconciler, "reconcile_once", reconcile),
         ):
@@ -95,7 +97,9 @@ class TestTranscribeQueueWorker:
             await asyncio.sleep(30)
 
         pool = TranscribeQueueWorker(runner=runner, slots=1, per_scope=1)
-        job = asyncio.create_task(pool._execute(TranscribeJob(task_uid="t9", scope="user:a")))
+        job = asyncio.create_task(
+            pool._execute(TranscribeJob(task_uid="t9", scope="user:a"))
+        )
         await started.wait()
         job.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -133,7 +137,9 @@ class TestFreeFallbackWorker:
             await asyncio.sleep(30)
 
         pool = worker.FreeFallbackWorker(slots=1)
-        job = queue.FreeFallbackJob(capability=Capability.ocr, task_uid="f1", scope="workspace:w1")
+        job = queue.FreeFallbackJob(
+            capability=Capability.ocr, task_uid="f1", scope="workspace:w1"
+        )
         with patch.object(worker, "resolve_handler", return_value=handler):
             task = asyncio.create_task(pool._dispatch(job))
             await started.wait()
