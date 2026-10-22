@@ -1239,7 +1239,7 @@ async def test_soniox_stream_measures_backlog_not_finalization_window(caplog) ->
 @pytest.mark.unit
 def test_finish_timeout_grows_with_backlog_and_is_capped(monkeypatch) -> None:
     monkeypatch.setattr(realtime, "FINISH_TIMEOUT_SECONDS", 15.0)
-    session = _session()
+    session = _session(audio_buffer=realtime.AudioBuffer(10_000_000))
     session.record_audio(b"\0" * 32000 * 40)  # 40 s received
     session.provider_audio_ms = 10_000.0
     assert realtime._finish_timeout(session) == pytest.approx(45.0)
