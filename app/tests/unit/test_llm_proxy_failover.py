@@ -772,16 +772,462 @@ async def test_stream_closed_by_consumer_logs_aborted_attempt(routes) -> None:
     assert "served_model=kr/claude-sonnet-4.5" in line
 
 
-@pytest.mark.unit
-def test_sse_sniffing_is_bounded_and_handles_split_lines() -> None:
-    call = or_client._LlmCall("m", "http://gw/v1/chat/completions", stream=True)
-    call.observe_sse_bytes(b'data: {"id": "gen-1", "mod')
-    assert call.served_model is None
-    call.observe_sse_bytes(b'el": "served/model"}\n\n')
-    assert call.served_model == "served/model"
-    assert call.response_id == "gen-1"
+# --------------------------------------------------------------------------
+# Omniroute's slow stream path: HTTP 200, keepalives, then an in-band error
+# --------------------------------------------------------------------------
 
-    unbounded = or_client._LlmCall("m", "http://gw", stream=True)
-    unbounded.observe_sse_bytes(b"data: {}\n" * 10_000)
-    unbounded.observe_sse_bytes(b'data: {"model": "late"}\n')
-    assert unbounded.served_model is None
+# open-sse/utils/earlyStreamKeepalive.ts (Omniroute 3.8.52): a stream without
+# a first byte after ~1 s is committed to HTTP 200 and starts with this frame
+# (OPENAI_KEEPALIVE_FRAME), repeated until the handler answers.
+OMNIROUTE_KEEPALIVE = (
+    b'data: {"id":"chatcmpl-keepalive","object":"chat.completion.chunk",'
+    b'"created":0,"model":"keepalive","choices":[{"index":0,"delta":{},'
+    b'"finish_reason":null}]}\n\n'
+)
+# A handler that then rejects sends OPENAI_CHAT_ERROR_FRAME ...
+OMNIROUTE_STREAM_ERROR = (
+    b'data: {"error":{"message":"Upstream stream failed before completion.",'
+    b'"type":"stream_error"}}\n\n'
+)
+
+
+def _in_band(body: dict) -> bytes:
+    """... and a handler error response is framed in-band as its JSON body."""
+    return b"data: " + json.dumps(body, separators=(",", ":")).encode() + b"\n\n"
+
+
+IN_BAND_502 = _in_band({
+    "error": {"message": "Bad gateway", "type": "server_error", "code": "bad_gateway"}
+})
+IN_BAND_IDENTITY_400 = _in_band(IDENTITY_400[1])
+IN_BAND_AUTH_EXPIRED_401 = _in_band(AUTH_EXPIRED_401[1])
+IN_BAND_CONTEXT_400 = _in_band({
+    "error": {
+        "message": "maximum context length is 128000 tokens",
+        "type": "invalid_request_error",
+        "code": "context_length_exceeded",
+    }
+})
+
+
+class _ChunkedBody(httpx.AsyncByteStream):
+    """A network body that arrives in pieces of ``size`` bytes."""
+
+    def __init__(self, data: bytes, size: int) -> None:
+        self._data = data
+        self._size = size
+
+    async def __aiter__(self):
+        for start in range(0, len(self._data), self._size):
+            yield self._data[start : start + self._size]
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _sse_events(model: str, *contents: str) -> bytes:
+    events = [
+        {"id": f"gen-{model}", "model": model, "choices": [{"delta": {"content": c}}]}
+        for c in contents
+    ]
+    return b"".join(
+        b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n"
+        for event in events
+    )
+
+
+def _slow_stream(
+    *frames: bytes, size: int = 1 << 20
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Omniroute's slow path: HTTP 200, two keepalives, then ``frames``."""
+
+    def reply(_request: httpx.Request) -> httpx.Response:
+        payload = OMNIROUTE_KEEPALIVE * 2 + b"".join(frames)
+        return httpx.Response(
+            200,
+            stream=_ChunkedBody(payload, size),
+            headers={
+                "Content-Type": "text/event-stream",
+                "X-Correlation-Id": "corr-slow",
+            },
+        )
+
+    return reply
+
+
+async def _collect_deltas(model: str) -> list[tuple[str, dict | None]]:
+    return [
+        pair async for pair in or_client.stream_chat_deltas_with_usage(_body(model))
+    ]
+
+
+async def _collect_bytes(model: str) -> list[bytes]:
+    return [
+        chunk async for chunk in or_client.stream_chat_completion_bytes(_body(model))
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("in_band", "logged_error"),
+    [
+        (
+            OMNIROUTE_STREAM_ERROR,
+            "error=in_band stream_error Upstream stream failed before completion.",
+        ),
+        (IN_BAND_502, "error=in_band server_error bad_gateway Bad gateway"),
+        (IN_BAND_IDENTITY_400, "error=in_band invalid_request_error Identity"),
+        (
+            IN_BAND_AUTH_EXPIRED_401,
+            "error=in_band authentication_error invalid_api_key "
+            "(authentication expired; please reconnect)",
+        ),
+    ],
+    ids=["stream-error", "bad-gateway", "identity-400", "auth-expired-401"],
+)
+async def test_slow_stream_in_band_error_fails_over_deltas(
+    routes, in_band, logged_error
+) -> None:
+    _, call_logger = routes
+    router = Router({
+        "cc/claude-sonnet-5-5": _slow_stream(in_band),
+        "mirza-chat": _slow_stream(_sse_events("kr/claude-sonnet-4.5", "ok")),
+    })
+    with _serve(router):
+        pairs = await _collect_deltas("cc/claude-sonnet-5-5")
+
+    # Before: no exception and pairs == [], a silently empty reply.
+    assert pairs == [("ok", None)]
+    assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
+    (level0, line0), (level1, line1) = _call_lines(call_logger)
+    assert level0 == or_client.logging.WARNING
+    assert "step=0 requested_model=cc/claude-sonnet-5-5 served_model=-" in line0
+    assert "status=200" in line0
+    assert "router_request_id=corr-slow response_id=- outcome=error" in line0
+    assert logged_error in line0
+    assert level1 == or_client.logging.INFO
+    # The keepalive frame never names the served model.
+    assert "served_model=kr/claude-sonnet-4.5 status=200" in line1
+    assert "response_id=gen-kr/claude-sonnet-4.5 outcome=ok" in line1
+
+
+@pytest.mark.unit
+async def test_slow_stream_in_band_error_fails_over_bytes(routes) -> None:
+    _, call_logger = routes
+    router = Router({
+        "cc/claude-sonnet-5-5": _slow_stream(OMNIROUTE_STREAM_ERROR),
+        "mirza-chat": _slow_stream(_sse_events("kr/claude-sonnet-4.5", "a", "b")),
+    })
+    with _serve(router):
+        chunks = await _collect_bytes("cc/claude-sonnet-5-5")
+
+    joined = b"".join(chunks)
+    # Before: the keepalive counted as a started reply, so the error frame was
+    # forwarded and the proxy dropped it: an empty "successful" completion.
+    assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
+    assert b'"content": "a"' in joined
+    assert b'"content": "b"' in joined
+    assert b"stream_error" not in joined
+    # Keepalives are still relayed (as plain bytes) to keep the client alive.
+    assert OMNIROUTE_KEEPALIVE in joined
+    assert all(type(chunk) is bytes for chunk in chunks)
+    (level0, line0), (level1, line1) = _call_lines(call_logger)
+    assert level0 == or_client.logging.WARNING
+    assert "served_model=- status=200" in line0
+    assert "outcome=error error=in_band stream_error" in line0
+    assert "served_model=kr/claude-sonnet-4.5" in line1
+    assert "outcome=ok" in line1
+
+
+@pytest.mark.unit
+async def test_slow_stream_request_error_is_raised_not_empty(routes) -> None:
+    router = Router({"cc/claude-sonnet-5-5": _slow_stream(IN_BAND_CONTEXT_400)})
+    with _serve(router):
+        with pytest.raises(or_client.OpenRouterRequestError) as deltas_error:
+            await _collect_deltas("cc/claude-sonnet-5-5")
+        with pytest.raises(or_client.OpenRouterError) as bytes_error:
+            await _collect_bytes("cc/claude-sonnet-5-5")
+
+    # A bad request of ours is not retried on another model, but surfaced.
+    assert not isinstance(deltas_error.value, or_client.OpenRouterRetryableError)
+    assert "context_length_exceeded" in str(deltas_error.value)
+    assert bytes_error.value.status_code == 400
+    assert bytes_error.value.failure is None
+    assert router.models == ["cc/claude-sonnet-5-5", "cc/claude-sonnet-5-5"]
+
+
+@pytest.mark.unit
+async def test_slow_stream_error_after_content_is_raised_not_restarted(
+    routes,
+) -> None:
+    content = _sse_events("kr/claude-sonnet-4.5", "part")
+    router = Router({
+        "mirza-chat": _slow_stream(content, OMNIROUTE_STREAM_ERROR),
+        "opencode-go/deepseek-v4.1-flash": _sse("deepseek-v4.1-flash", "x"),
+    })
+    with _serve(router):
+        deltas = or_client.stream_chat_deltas_with_usage(_body("mirza-chat"))
+        assert await anext(deltas) == ("part", None)
+        with pytest.raises(or_client.OpenRouterRetryableError):
+            await anext(deltas)
+
+        received: list[bytes] = []
+        with pytest.raises(or_client.OpenRouterError) as exc:
+            async for chunk in or_client.stream_chat_completion_bytes(
+                _body("mirza-chat")
+            ):
+                received.append(chunk)
+
+    assert b'"content": "part"' in b"".join(received)
+    assert exc.value.status_code == 502
+    assert "stream_error" in exc.value.detail
+    assert router.models == ["mirza-chat", "mirza-chat"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["deltas", "bytes"])
+async def test_keepalive_prefixed_stream_logs_real_served_model(routes, path) -> None:
+    _, call_logger = routes
+    events = _sse_events("kr/claude-sonnet-4.5", "سلام", " دنیا")
+    router = Router({"mirza-chat": _slow_stream(events, size=7)})
+    with _serve(router):
+        if path == "deltas":
+            pairs = await _collect_deltas("mirza-chat")
+            assert "".join(delta for delta, _ in pairs) == "سلام دنیا"
+        else:
+            chunks = await _collect_bytes("mirza-chat")
+            assert b"".join(chunks) == OMNIROUTE_KEEPALIVE * 2 + events
+
+    ((level, line),) = _call_lines(call_logger)
+    assert level == or_client.logging.INFO
+    assert "served_model=kr/claude-sonnet-4.5 status=200" in line
+    assert "response_id=gen-kr/claude-sonnet-4.5 outcome=ok error=-" in line
+    assert "keepalive" not in line
+
+
+@pytest.mark.unit
+def test_sse_relay_reframes_split_events_and_marks_keepalives() -> None:
+    call = or_client._LlmCall("m", "http://gw/v1/chat/completions", stream=True)
+    relay = or_client._SseEventRelay(call)
+    content = _sse_events("served/model", "hi")
+    stream = b": comment\n\n" + OMNIROUTE_KEEPALIVE + content + b"data: [DONE]\n\n"
+
+    items = []
+    for start in range(0, len(stream), 5):
+        items.extend(relay.feed(stream[start : start + 5]))
+    items.extend(relay.flush())
+
+    assert b"".join(items) == stream
+    # Every item is a run of whole events.
+    assert all(item.endswith(b"\n\n") for item in items)
+    replies = [item for item in items if or_client._opens_reply(item)]
+    assert replies == [content]
+    assert call.served_model == "served/model"
+    assert call.response_id == "gen-served/model"
+
+
+@pytest.mark.unit
+def test_sse_relay_stops_at_an_in_band_error() -> None:
+    relay = or_client._SseEventRelay(None)
+    items = relay.feed(OMNIROUTE_KEEPALIVE + OMNIROUTE_STREAM_ERROR + b"data: x\n\n")
+
+    keepalive, error = items
+    assert isinstance(keepalive, or_client.KeepaliveBytes)
+    assert isinstance(error, or_client.OpenRouterError)
+    assert error.status_code == 502
+    assert error.failure == or_client.UpstreamFailure(502, "server_error")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("chunk", "status", "stated", "reason"),
+    [
+        ({"error": {"type": "stream_error"}}, 502, False, "server_error"),
+        ({"error": "socket hang up"}, 502, False, "server_error"),
+        (
+            {"error": {"type": "rate_limit_error", "code": "model_cooldown"}},
+            429,
+            False,
+            "rate_limited",
+        ),
+        # OpenRouter mid-stream error (numeric code), with finish_reason error.
+        (
+            {
+                "error": {"code": 502, "message": "Provider returned error"},
+                "choices": [{"delta": {"content": ""}, "finish_reason": "error"}],
+            },
+            502,
+            True,
+            "server_error",
+        ),
+        ({"error": {"code": 403, "message": "Your input was flagged"}}, 403, True, None),
+        (IDENTITY_400[1], 400, False, "account"),
+        (
+            {"error": {"code": "context_length_exceeded", "message": "too long"}},
+            400,
+            False,
+            None,
+        ),
+    ],
+)
+def test_in_band_errors_are_classified(chunk, status, stated, reason) -> None:
+    in_band = or_client._in_band_error(chunk)
+
+    assert in_band is not None
+    assert (in_band.status, in_band.stated) == (status, stated)
+    failure = or_client.classify_upstream_failure(in_band.status, in_band.body)
+    assert (failure.reason if failure else None) == reason
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        json.loads(OMNIROUTE_KEEPALIVE[len(b"data: ") :]),
+        {"choices": [{"delta": {"content": "hi"}}]},
+        {"error": None, "choices": []},
+    ],
+)
+def test_chunks_without_error_are_not_in_band_errors(chunk) -> None:
+    assert or_client._in_band_error(chunk) is None
+
+
+@pytest.mark.unit
+def test_keepalive_chunk_is_not_a_served_model() -> None:
+    keepalive = json.loads(OMNIROUTE_KEEPALIVE[len(b"data: ") :])
+    call = or_client._LlmCall("mirza-chat", "http://gw", stream=True)
+
+    call.observe_payload(keepalive)
+    assert (call.served_model, call.response_id) == (None, None)
+    call.observe_payload({"id": "gen-1", "model": "kr/claude-sonnet-4.5"})
+    assert (call.served_model, call.response_id) == ("kr/claude-sonnet-4.5", "gen-1")
+    # A keepalive that carries content or usage is not a keepalive.
+    assert not or_client._is_keepalive_chunk({**keepalive, "usage": {"x": 1}})
+
+
+@pytest.mark.unit
+async def test_openai_compat_proxy_surfaces_in_band_error(routes) -> None:
+    from apps.openai_compat import services
+
+    async def collect(model: str) -> list[bytes]:
+        return [
+            out
+            async for out, _usage, _meta in services._iter_openai_sse_bytes(
+                _body(model),
+                resp_id="chatcmpl-test",
+                created=0,
+                model=model,
+                full_content=[],
+            )
+        ]
+
+    events = _sse_events("kr/claude-sonnet-4.5", "سلام", " دنیا")
+    router = Router({
+        "mirza-chat": _slow_stream(OMNIROUTE_STREAM_ERROR),
+        "cc/claude-sonnet-5-5": _slow_stream(events, size=5),
+    })
+    with (
+        patch.object(or_client.Settings, "platform_credits_fallback_enabled", False),
+        _serve(router),
+    ):
+        # Before: an empty "successful" completion; now the caller's error path
+        # (_stream_chat_events) turns it into an SSE error chunk.
+        with pytest.raises(or_client.OpenRouterError):
+            await collect("mirza-chat")
+        # Events split across network chunks reach the proxy whole.
+        outs = await collect("cc/claude-sonnet-5-5")
+
+    content = "".join(
+        json.loads(out[len(b"data: ") :])["choices"][0]["delta"].get("content", "")
+        for out in outs
+    )
+    assert content == "سلام دنیا"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["deltas", "bytes"])
+async def test_stream_transport_error_is_logged_without_synthetic_status(
+    routes, path
+) -> None:
+    _, call_logger = routes
+    router = Router({"mirza-chat": httpx.ConnectError("Connection refused")})
+    with (
+        patch.object(or_client.Settings, "platform_credits_fallback_enabled", False),
+        _serve(router),
+        pytest.raises((or_client.OpenRouterError, or_client.OpenRouterRequestError)),
+    ):
+        if path == "deltas":
+            await _collect_deltas("mirza-chat")
+        else:
+            await _collect_bytes("mirza-chat")
+
+    ((level, line),) = _call_lines(call_logger)
+    assert level == or_client.logging.WARNING
+    assert "status=- " in line
+    assert "error=ConnectError: Connection refused" in line
+
+
+@pytest.mark.unit
+async def test_key_echoing_401_message_is_not_logged(routes) -> None:
+    logger, call_logger = routes
+    openai_401 = (
+        401,
+        {
+            "error": {
+                "message": "Incorrect API key provided: sk-proj-abc***wxyz.",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key",
+            }
+        },
+        {},
+    )
+    router = Router({
+        "cc/claude-sonnet-5-5": AUTH_EXPIRED_401,
+        "mirza-chat": openai_401,
+        "opencode-go/deepseek-v4.1-flash": _ok("opencode-go/deepseek-v4.1-flash"),
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("cc/claude-sonnet-5-5")
+        )
+
+    assert resp.status_code == 200
+    lines = [line for _, line in _call_lines(call_logger)]
+    # Router markers are kept; provider free text for 401/403 is not.
+    assert lines[0].endswith(
+        "error=authentication_error invalid_api_key "
+        "(authentication expired; please reconnect)"
+    )
+    assert lines[1].endswith("error=invalid_request_error invalid_api_key")
+    logged = "\n".join([*lines, *_warning_messages(logger)])
+    assert "sk-proj" not in logged
+    assert (
+        "platform_credits.fallback_model_failed model=mirza-chat status=401 "
+        "error=invalid_request_error invalid_api_key"
+    ) in _warning_messages(logger)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("routes")
+def test_non_string_model_gets_fallbacks_and_bounded_log() -> None:
+    body = {"model": ["codex/gpt-6.1-sol"] * 3, "messages": []}
+    fallbacks = or_client.platform_fallback_bodies(
+        body, api_key=None, failure=or_client.UpstreamFailure(502, "server_error")
+    )
+    assert [b["model"] for b in fallbacks] == [
+        "mirza-chat",
+        "opencode-go/deepseek-v4.1-flash",
+        "openrouter/free",
+    ]
+
+
+@pytest.mark.unit
+def test_requested_model_is_logged_bounded_on_one_line(routes) -> None:
+    _, call_logger = routes
+    call = or_client._LlmCall("x\nfake=line " + "m" * 500, "http://gw")
+    call.finish()
+
+    ((_, line),) = _call_lines(call_logger)
+    assert "\n" not in line
+    requested = line.split("requested_model=", 1)[1].split(" served_model=")[0]
+    assert len(requested) == or_client._LOG_TEXT_LIMIT

@@ -92,6 +92,49 @@ async def test_rejected_credentials_are_retried_and_cleared(clean_catalog):
 
 
 @pytest.mark.unit
+async def test_one_model_refusing_our_key_does_not_mark_the_provider(clean_catalog):
+    logger = clean_catalog
+    model_key = "openrouter:image-endpoints:openai/gpt-5-image-mini"
+    catalog._RAW_CACHE[model_key] = (0.0, [{"provider_name": "OpenAI"}])
+
+    def forbidden(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": "not allowed"}})
+
+    with _serve(forbidden):
+        rows = await catalog._get_rows(
+            model_key, "https://openrouter.test/api/v1/x", headers={}
+        )
+
+    # That model is hidden, but the provider and its other models are not.
+    assert rows == []
+    assert catalog.provider_auth_failure("openrouter") is None
+    logger.log.assert_not_called()
+    assert [call.args[0] % call.args[1:] for call in logger.info.call_args_list] == [
+        f"model_catalog.model_rejected provider=openrouter key={model_key} "
+        "status=403 action=model_hidden"
+    ]
+
+
+@pytest.mark.unit
+async def test_one_model_working_does_not_clear_a_provider_rejection(clean_catalog):
+    catalog._AUTH_FAILURES["openrouter"] = (401, time.monotonic() + 600)
+
+    def ok(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"endpoints": [{"provider_name": "OpenAI"}]})
+
+    with _serve(ok):
+        rows = await catalog._get_rows(
+            "openrouter:image-endpoints:openai/gpt-5-image-mini",
+            "https://openrouter.test/api/v1/x",
+            headers={},
+            row_key="endpoints",
+        )
+
+    assert rows == [{"provider_name": "OpenAI"}]
+    assert catalog.provider_auth_failure("openrouter") == 401
+
+
+@pytest.mark.unit
 def test_expired_auth_failure_is_forgotten(clean_catalog):
     catalog._AUTH_FAILURES["openai"] = (401, time.monotonic() - 1)
     assert catalog.provider_auth_failure("openai") is None

@@ -62,20 +62,36 @@ def provider_auth_failure(provider: str) -> int | None:
     return failure[0]
 
 
+def _is_model_key(key: str) -> bool:
+    """Return True for a per-model catalog key (OpenRouter image endpoints)."""
+    return ":image-endpoints:" in key
+
+
 def _auth_rejected(key: str, status: int, *, had_rows: bool) -> list[dict[str, object]]:
     """
     Stop advertising a provider whose catalog rejects our credentials.
 
     Its models cannot be served with those credentials, so cached rows are
     dropped instead of being served stale. Logged at WARNING once per provider
-    per catalog TTL (the OpenRouter image catalog has one key per model).
+    per catalog TTL. A per-model key (the OpenRouter image catalog has one per
+    model) only hides that model: one model refusing our key does not mean the
+    provider rejects it, so it neither marks nor clears the provider.
     """
     provider = key.split(":", 1)[0]
     now = time.monotonic()
+    _RAW_CACHE[key] = (now + _AUTH_RETRY_SECONDS, [])
+    if _is_model_key(key):
+        _LOGGER.info(
+            "model_catalog.model_rejected provider=%s key=%s status=%s "
+            "action=model_hidden",
+            provider,
+            key,
+            status,
+        )
+        return []
     known = provider_auth_failure(provider) is not None
     if not known:
         _AUTH_FAILURES[provider] = (status, now + _TTL_SECONDS)
-    _RAW_CACHE[key] = (now + _AUTH_RETRY_SECONDS, [])
     _LOGGER.log(
         logging.DEBUG if known else logging.WARNING,
         "model_catalog.credentials_rejected provider=%s key=%s status=%s "
@@ -128,7 +144,10 @@ async def _get_rows(
         return []
     parsed = [row for row in rows if isinstance(row, dict)]
     _RAW_CACHE[key] = (time.monotonic() + _TTL_SECONDS, parsed)
-    if _AUTH_FAILURES.pop(key.split(":", 1)[0], None) is not None:
+    if (
+        not _is_model_key(key)
+        and _AUTH_FAILURES.pop(key.split(":", 1)[0], None) is not None
+    ):
         _LOGGER.info("model_catalog.credentials_accepted key=%s", key)
     return parsed
 

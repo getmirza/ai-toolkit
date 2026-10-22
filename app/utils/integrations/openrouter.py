@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from asyncio import Queue, create_task
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -50,8 +51,41 @@ _ROUTER_ID_HEADERS: Final = (
     "x-omniroute-request-id",
     "x-request-id",
 )
-_SNIFF_LIMIT_BYTES: Final = 64 * 1024
 _LOG_TEXT_LIMIT: Final = 200
+# Provider messages for these statuses can echo key fragments ("Incorrect API
+# key provided: sk-..."), so only their type/code and known router markers are
+# logged, as images._upstream_error does.
+_KEY_ECHO_STATUSES: Final = frozenset({401, 403})
+
+# Omniroute commits a stream that has no first byte after ~1 s to HTTP 200
+# and sends keepalive chunks until its handler answers; a handler failure
+# then arrives in-band as ``data: {"error": {...}}`` (open-sse/utils/
+# earlyStreamKeepalive.ts: OPENAI_KEEPALIVE_FRAME, OPENAI_CHAT_ERROR_FRAME).
+# OpenRouter reports a mid-stream failure the same way.
+_KEEPALIVE_ID: Final = "chatcmpl-keepalive"
+_KEEPALIVE_MODEL: Final = "keepalive"
+# HTTP status of an in-band error by its code, then by its type (Omniroute
+# config/errorConfig.ts ERROR_TYPES plus the OpenAI/OpenRouter names).
+_IN_BAND_ERROR_STATUSES: Final = {
+    "bad_request": 400,
+    "context_length_exceeded": 400,
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "invalid_api_key": 401,
+    "billing_error": 402,
+    "payment_required": 402,
+    "permission_error": 403,
+    "permission_denied": 403,
+    "model_not_found": 404,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "model_cooldown": 429,
+    "internal_server_error": 500,
+    "bad_gateway": 502,
+    "service_unavailable": 503,
+    "gateway_timeout": 504,
+}
+_SSE_EVENT_END: Final = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +130,9 @@ class OpenRouterRequestError(RuntimeError):
     """Raised when an OpenRouter request fails."""
 
     failure: UpstreamFailure | None = None
+    # Upstream status and error body, when the failure came with them.
+    status_code: int | None = None
+    upstream_body: str | None = None
 
 
 class OpenRouterCreditsExhaustedError(OpenRouterRequestError):
@@ -208,25 +245,105 @@ def classify_upstream_failure(
     return None
 
 
+def _upstream_request_error(
+    status: int,
+    body: str,
+    headers: Mapping[str, str] | None = None,
+    *,
+    source: str = "HTTP",
+) -> OpenRouterRequestError:
+    """Map an upstream failure to the right OpenRouter exception type."""
+    message = f"Upstream {source} {status}: {body}"
+    error: OpenRouterRequestError
+    if status == 402:
+        error = OpenRouterCreditsExhaustedError(message)
+    else:
+        failure = classify_upstream_failure(status, body, headers)
+        error = (
+            OpenRouterRetryableError(status, message, failure=failure)
+            if failure is not None
+            else OpenRouterRequestError(message)
+        )
+    error.status_code = status
+    error.upstream_body = body
+    return error
+
+
 def _raise_openrouter_http_error(exc: httpx.HTTPStatusError) -> NoReturn:
     """Map an upstream HTTP error to the right OpenRouter exception type."""
     response = exc.response
-    status = response.status_code
     try:
         detail = response.text
     except httpx.ResponseNotRead:  # a streamed body that was never read
         detail = ""
-    if status == 402:
-        credits_error = OpenRouterCreditsExhaustedError(f"Upstream HTTP 402: {detail}")
-        raise credits_error from exc
-    failure = classify_upstream_failure(status, detail, response.headers)
-    if failure is not None:
-        raise OpenRouterRetryableError(
-            status,
-            f"Upstream HTTP {status}: {detail}",
-            failure=failure,
-        ) from exc
-    raise OpenRouterRequestError(f"Upstream HTTP {status}: {detail}") from exc
+    raise _upstream_request_error(
+        response.status_code, detail, response.headers
+    ) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class _InBandError:
+    """An error event inside a stream that the router committed to HTTP 200."""
+
+    # The status the event stated, or the one its error code/type implies.
+    status: int
+    # ``{"error": {...}}`` as JSON, the shape of an HTTP error body.
+    body: str
+    stated: bool
+
+
+def _http_error_status(value: object) -> int | None:
+    """Return ``value`` when it is an HTTP error status (400-599), else None."""
+    if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+        return value
+    return None
+
+
+def _in_band_error(data: dict) -> _InBandError | None:
+    """
+    Return the error carried by one parsed stream chunk, or None.
+
+    An error without a known status, code or type is taken as a 502: the
+    upstream failed after the router had committed to HTTP 200 (Omniroute's
+    generic ``stream_error``), so another route may serve the call.
+    """
+    error = data.get("error")
+    if not error:
+        return None
+    if not isinstance(error, dict):
+        error = {"message": str(error)}
+    body = json.dumps({"error": error}, ensure_ascii=False, default=str)
+    for value in (
+        data.get("status_code"),
+        error.get("status_code"),
+        error.get("status"),
+        error.get("code"),
+    ):
+        status = _http_error_status(value)
+        if status is not None:
+            return _InBandError(status, body, stated=True)
+    for name in (error.get("code"), error.get("type")):
+        status = _IN_BAND_ERROR_STATUSES.get(str(name or "").casefold())
+        if status is not None:
+            return _InBandError(status, body, stated=False)
+    return _InBandError(502, body, stated=False)
+
+
+def _is_keepalive_chunk(data: dict) -> bool:
+    """Return True for a router keepalive chunk: no content, usage or error."""
+    if data.get("id") != _KEEPALIVE_ID and data.get("model") != _KEEPALIVE_MODEL:
+        return False
+    if data.get("usage") or data.get("error"):
+        return False
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return choices is None
+    return all(
+        isinstance(choice, dict)
+        and not choice.get("delta")
+        and not choice.get("message")
+        for choice in choices
+    )
 
 
 def _routes_to_openrouter(model: object) -> bool:
@@ -308,7 +425,9 @@ def platform_fallback_bodies(
     if not Settings.platform_credits_fallback_enabled or api_key is not None:
         return []
 
-    failed_model = body.get("model")
+    # The proxy passes the caller's "model" through, which may not be a string.
+    requested = body.get("model")
+    failed_model = requested if isinstance(requested, str) else None
     omni_fallback = Settings.default_model or "mirza-chat"
     candidates = [
         omni_fallback,
@@ -326,7 +445,7 @@ def platform_fallback_bodies(
                 "platform_provider.fallback_skipped model=%s failed_model=%s "
                 "reason=combo_first_step_failed",
                 model,
-                failed_model,
+                _log_text(failed_model),
             )
             continue
         bodies.append({**body, "model": model})
@@ -371,7 +490,7 @@ def _report_fallback_started(
     logger.warning(
         "platform_provider.fallback_started requested_model=%s status=%s "
         "reason=%s fallback_models=%s",
-        body.get("model"),
+        _log_text(body.get("model")),
         failure.status,
         failure.reason,
         ",".join(fallback["model"] for fallback in fallbacks),
@@ -382,7 +501,7 @@ def _report_fallback_served(body: dict, fallback: dict, step: int) -> None:
     """Record that a fallback model, not the requested one, answered."""
     logger.info(
         "platform_provider.fallback_served requested_model=%s served_by=%s step=%d",
-        body.get("model"),
+        _log_text(body.get("model")),
         fallback.get("model"),
         step,
     )
@@ -390,10 +509,12 @@ def _report_fallback_served(body: dict, fallback: dict, step: int) -> None:
 
 def _report_fallback_model_failed(fallback: dict, error: Exception) -> None:
     """Log one free model that could not serve; the next one is tried."""
+    status = getattr(error, "status_code", None)
     logger.warning(
-        "platform_credits.fallback_model_failed model=%s error=%s",
+        "platform_credits.fallback_model_failed model=%s status=%s error=%s",
         fallback["model"],
-        str(error)[:300],
+        status if status is not None else "-",
+        _error_summary(error, status=status),
     )
 
 
@@ -406,26 +527,45 @@ def _report_fallback_exhausted(body: dict) -> None:
     )
 
 
-def _error_summary(error: object) -> str:
-    """Short, single-line description of a failed attempt (no request content)."""
-    if isinstance(error, OpenRouterRequestError) and isinstance(
-        error.__cause__, httpx.HTTPStatusError
-    ):
-        error = error.__cause__
+def _log_text(value: object) -> str:
+    """Return ``value`` as one bounded log token (it may come from a caller)."""
+    return " ".join(str(value).split())[:_LOG_TEXT_LIMIT] or "-"
+
+
+def _upstream_body(error: object) -> object:
+    """Return the upstream error body that ``error`` carries, or None."""
     if isinstance(error, OpenRouterError):
-        error_type, code, message = upstream_error_fields(error.detail)
-        text = " ".join(part for part in (error_type, code, message) if part)
-    elif isinstance(error, httpx.HTTPStatusError):
+        return error.detail
+    if isinstance(error, OpenRouterRequestError):
+        return error.upstream_body
+    if isinstance(error, httpx.HTTPStatusError):
         try:
-            error_type, code, message = upstream_error_fields(error.response.text)
+            return error.response.text
         except httpx.ResponseNotRead:
-            error_type, code, message = "", "", ""
-        text = " ".join(part for part in (error_type, code, message) if part)
+            return ""
+    return None
+
+
+def _error_summary(error: object, *, status: int | None = None) -> str:
+    """
+    Short, single-line description of a failed attempt (no request content).
+
+    For 401/403 the upstream message is replaced by the router markers it
+    names, since provider messages for those can echo key fragments.
+    """
+    body = _upstream_body(error)
+    if body is not None:
+        error_type, code, message = upstream_error_fields(body)
+        if status in _KEY_ECHO_STATUSES:
+            text = message.casefold()
+            markers = [marker for marker in _ACCOUNT_ERROR_MARKERS if marker in text]
+            message = f"({'; '.join(markers)})" if markers else ""
+        summary = " ".join(part for part in (error_type, code, message) if part)
     elif isinstance(error, BaseException):
-        text = f"{type(error).__name__}: {error}"
+        summary = f"{type(error).__name__}: {error}"
     else:
-        text = str(error)
-    return " ".join(text.split())[:_LOG_TEXT_LIMIT] or "-"
+        summary = str(error)
+    return _log_text(summary)
 
 
 @dataclass(slots=True)
@@ -442,8 +582,6 @@ class _LlmCall:
     response_id: str | None = None
     router_request_id: str | None = None
     done: bool = False
-    _sse_tail: bytes = b""
-    _sniff_budget: int = _SNIFF_LIMIT_BYTES
 
     def observe_response(self, response: object) -> None:
         """Record the status and router correlation id of a response."""
@@ -459,50 +597,49 @@ class _LlmCall:
 
     def observe_payload(self, data: object) -> None:
         """Record the served model and response id from a completion body."""
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or _is_keepalive_chunk(data):
+            # A router keepalive names no real model or response.
             return
         model, response_id = data.get("model"), data.get("id")
         if self.served_model is None and isinstance(model, str) and model:
-            self.served_model = model[:_LOG_TEXT_LIMIT]
+            self.served_model = _log_text(model)
         if self.response_id is None and isinstance(response_id, str) and response_id:
-            self.response_id = response_id[:128]
-
-    def observe_sse_bytes(self, chunk: bytes) -> None:
-        """Read the served model from the first SSE events (bounded) of a stream."""
-        if self.served_model is not None or self._sniff_budget <= 0:
-            return
-        self._sniff_budget -= len(chunk)
-        *lines, rest = (self._sse_tail + chunk).split(b"\n")
-        for line in lines:
-            payload = line.strip().removeprefix(b"data:").strip()
-            if not payload.startswith(b"{"):
-                continue
-            with suppress(ValueError):
-                self.observe_payload(json.loads(payload))
-            if self.served_model is not None:
-                self._sse_tail = b""
-                return
-        self._sse_tail = rest[-_SNIFF_LIMIT_BYTES:]
+            self.response_id = _log_text(response_id)[:128]
 
     def finish(
         self,
         *,
         error: object = None,
-        status: int | None = None,
         outcome: str | None = None,
+        in_band: _InBandError | None = None,
     ) -> None:
-        """Log this attempt once: INFO when it succeeded, WARNING otherwise."""
+        """
+        Log this attempt once: INFO when it succeeded, WARNING otherwise.
+
+        An in-band stream error keeps the HTTP status the stream was sent
+        with unless the error event stated its own.
+        """
         if self.done:
             return
         self.done = True
-        if status is not None:
-            self.status = status
-        elif isinstance(error, (OpenRouterError, OpenRouterRetryableError)):
-            self.status = error.status_code
+        error_status: int | None = None
+        if in_band is not None:
+            error_status = in_band.status
+            if in_band.stated:
+                self.status = in_band.status
+        elif isinstance(error, (OpenRouterError, OpenRouterRequestError)):
+            error_status = error.status_code
         elif isinstance(error, httpx.HTTPStatusError):
-            self.status = error.response.status_code
+            error_status = error.response.status_code
+        if in_band is None and error_status is not None:
+            self.status = error_status
         failed = error is not None
         outcome = outcome or ("error" if failed else "ok")
+        summary = "-"
+        if failed:
+            summary = _error_summary(error, status=error_status or self.status)
+            if in_band is not None:
+                summary = f"in_band {summary}"
         call_logger.log(
             logging.WARNING if failed else logging.INFO,
             "llm.call trace_id=%s step=%d requested_model=%s served_model=%s "
@@ -510,7 +647,7 @@ class _LlmCall:
             "response_id=%s outcome=%s error=%s",
             get_trace_id() or "-",
             self.step,
-            self.requested_model,
+            _log_text(self.requested_model),
             self.served_model or "-",
             self.status if self.status is not None else "-",
             round((time.monotonic() - self.started_at) * 1000),
@@ -519,7 +656,7 @@ class _LlmCall:
             self.router_request_id or "-",
             self.response_id or "-",
             outcome,
-            _error_summary(error) if failed else "-",
+            summary,
         )
 
 
@@ -759,6 +896,17 @@ async def stream_chat_deltas_with_usage(
         await pairs.aclose()
 
 
+class KeepaliveBytes(bytes):
+    """Raw stream bytes without reply content: keepalives, comments, [DONE]."""
+
+    __slots__ = ()
+
+
+def _opens_reply(item: object) -> bool:
+    """Return True when a stream item is part of the reply (not a keepalive)."""
+    return not isinstance(item, KeepaliveBytes)
+
+
 async def _logged_stream[T](
     open_stream: Callable[..., AsyncGenerator[T]],
     body: dict,
@@ -798,8 +946,11 @@ async def _stream_with_platform_fallback[T](
     Stream ``body``; on a failover error, stream the first fallback that works.
 
     Fails over for the same errors as complete_chat_json (credits, 408/429,
-    5xx, connection and account errors). Status errors arrive before the
-    first item, so a reply that started is never restarted on another model.
+    5xx, connection and account errors), whether they arrive as an HTTP
+    status or in-band after Omniroute committed a slow stream to HTTP 200.
+    Only failures before the first reply item fail over (router keepalives
+    are not reply items), so a reply that started is never restarted on
+    another model; a later failure is raised to the caller.
     """
     model = body.get("model")
     started = False
@@ -813,7 +964,7 @@ async def _stream_with_platform_fallback[T](
     )
     try:
         async for item in items:
-            started = True
+            started = started or _opens_reply(item)
             yield item
     except (OpenRouterError, OpenRouterRequestError) as error:
         failure = None if started else error.failure
@@ -844,7 +995,7 @@ async def _stream_with_platform_fallback[T](
         )
         try:
             async for item in items:
-                started = True
+                started = started or _opens_reply(item)
                 yield item
         except (OpenRouterError, OpenRouterRequestError) as error:
             if started:
@@ -881,12 +1032,28 @@ async def _iter_chat_deltas(
     http_timeout: float,
     call: _LlmCall | None = None,
 ) -> AsyncGenerator[tuple[str, dict | None]]:
-    """Yield ``(text_delta, usage)`` from one streaming request."""
+    """
+    Yield ``(text_delta, usage)`` from one streaming request.
+
+    Keepalive chunks yield nothing. An in-band error chunk raises like the
+    same HTTP error would, so a stream that failed after HTTP 200 is not
+    mistaken for an empty reply.
+    """
     chunks = _iter_chat_chunks(
         body, url=url, headers=headers, http_timeout=http_timeout, call=call
     )
     try:
         async for chunk_data in chunks:
+            if not isinstance(chunk_data, dict):
+                continue
+            in_band = _in_band_error(chunk_data)
+            if in_band is not None:
+                error = _upstream_request_error(
+                    in_band.status, in_band.body, source="in-band stream error"
+                )
+                if call is not None:
+                    call.finish(error=error, in_band=in_band)
+                raise error
             if call is not None:
                 call.observe_payload(chunk_data)
             content, usage = _delta_and_usage(chunk_data, body)
@@ -895,6 +1062,8 @@ async def _iter_chat_deltas(
     except httpx.HTTPStatusError as e:
         _raise_openrouter_http_error(e)
     except httpx.RequestError as e:
+        if call is not None:
+            call.finish(error=e)  # the transport error, not a synthetic 503
         error = OpenRouterRetryableError(
             503, f"Upstream request failed: {e}", failure=_CONNECTION_FAILURE
         )
@@ -1018,15 +1187,126 @@ async def stream_chat_completion_bytes(
     api_key: str | None = None,
     http_timeout: float = 120.0,
 ) -> AsyncGenerator[bytes]:
-    """Stream raw SSE bytes; raises OpenRouterError if the status is not OK."""
+    """
+    Stream raw SSE bytes, re-framed into whole events.
+
+    Raises OpenRouterError if the status is not OK or the stream carries an
+    in-band error event (which is not forwarded).
+    """
     chunks = _stream_with_platform_fallback(
         _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
     )
     try:
         async for chunk in chunks:
-            yield chunk
+            yield bytes(chunk) if isinstance(chunk, KeepaliveBytes) else chunk
     finally:
         await chunks.aclose()
+
+
+def _split_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
+    """Split ``data`` into whole SSE events (with terminators) and the rest."""
+    events: list[bytes] = []
+    start = 0
+    for match in _SSE_EVENT_END.finditer(data):
+        events.append(data[start : match.end()])
+        start = match.end()
+    return events, data[start:]
+
+
+def _sse_data(event: bytes) -> bytes | None:
+    """Return the data payload of one SSE event, or None when it has none."""
+    lines = []
+    for raw_line in event.splitlines():
+        line = raw_line.strip()
+        if line.startswith(b"data:"):
+            lines.append(line[5:].strip())
+        elif line.startswith(b"{"):  # a bare JSON line, as _iter_chat_chunks reads
+            lines.append(line)
+    return b"\n".join(lines) if lines else None
+
+
+class _SseEventRelay:
+    """
+    Re-frame a raw SSE byte stream into whole events and inspect them.
+
+    Bytes without reply content (router keepalives, comments, [DONE]) are
+    marked as KeepaliveBytes so a failover is still possible after them, the
+    served model is read from the first reply event, and an in-band
+    ``{"error": ...}`` event becomes an OpenRouterError instead of being
+    forwarded as if it were part of a successful reply.
+    """
+
+    def __init__(self, call: _LlmCall | None) -> None:
+        self._call = call
+        self._buffer = b""
+        self._replied = False
+
+    def feed(self, chunk: bytes) -> list[bytes | OpenRouterError]:
+        """Return the items of the events that ``chunk`` completes."""
+        events, self._buffer = _split_sse_events(self._buffer + chunk)
+        return self._items(events)
+
+    def flush(self) -> list[bytes | OpenRouterError]:
+        """Return the items of an unterminated last event, if any."""
+        rest, self._buffer = self._buffer, b""
+        return self._items([rest]) if rest else []
+
+    def _items(self, events: list[bytes]) -> list[bytes | OpenRouterError]:
+        items: list[bytes | OpenRouterError] = []
+        batch = b""
+        batch_replies = False
+        for event in events:
+            kind = self._inspect(event)
+            if isinstance(kind, _InBandError):
+                if batch:
+                    items.append(batch if batch_replies else KeepaliveBytes(batch))
+                items.append(self._error(kind))
+                return items
+            batch += event
+            if kind:
+                batch_replies = self._replied = True
+        if batch:
+            items.append(batch if batch_replies else KeepaliveBytes(batch))
+        return items
+
+    def _inspect(self, event: bytes) -> bool | _InBandError:
+        """Return True for a reply event, False for a keepalive, or its error."""
+        payload = _sse_data(event)
+        if not payload or payload == b"[DONE]":
+            return False
+        call = self._call
+        known = call is None or call.served_model is not None
+        if self._replied and known and b'"error"' not in payload:
+            return True  # nothing left to learn from parsing this event
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return True
+        if not isinstance(data, dict):
+            return True
+        in_band = _in_band_error(data)
+        if in_band is not None:
+            return in_band
+        if _is_keepalive_chunk(data):
+            return False
+        if call is not None:
+            call.observe_payload(data)
+        return True
+
+    def _error(self, in_band: _InBandError) -> OpenRouterError:
+        error = OpenRouterError(in_band.status, in_band.body)
+        if self._call is not None:
+            self._call.finish(error=error, in_band=in_band)
+        return error
+
+
+async def _queue_items(
+    queue: Queue[bytes | Exception | None], items: list[bytes | OpenRouterError]
+) -> bool:
+    """Queue stream items; return True when the last one ends the stream."""
+    for item in items:
+        await queue.put(item)
+    return bool(items) and isinstance(items[-1], Exception)
 
 
 async def _relay_completion_bytes(
@@ -1034,7 +1314,7 @@ async def _relay_completion_bytes(
     queue: Queue[bytes | Exception | None],
     call: _LlmCall | None,
 ) -> None:
-    """Queue one streamed response's bytes, or the error that ends it."""
+    """Queue one streamed response's SSE events, or the error that ends it."""
     if call is not None:
         call.observe_response(resp)
     if resp.status_code >= 400:
@@ -1048,6 +1328,7 @@ async def _relay_completion_bytes(
         return
     total_bytes = 0
     max_bytes = Settings.openai_stream_max_bytes
+    relay = _SseEventRelay(call)
     async for chunk in resp.aiter_bytes():
         if chunk:
             total_bytes += len(chunk)
@@ -1058,9 +1339,9 @@ async def _relay_completion_bytes(
                 )
                 await queue.put(error)
                 return
-            if call is not None:
-                call.observe_sse_bytes(chunk)
-            await queue.put(chunk)
+            if await _queue_items(queue, relay.feed(chunk)):
+                return
+    await _queue_items(queue, relay.flush())
 
 
 async def _iter_completion_bytes(
@@ -1089,7 +1370,10 @@ async def _iter_completion_bytes(
         except httpx.RequestError as error:
             # Same as complete_chat_json: a connection error before the first
             # byte is served by a fallback route; after it, the caller sees an
-            # upstream error instead of a raw transport exception.
+            # upstream error instead of a raw transport exception. The attempt
+            # is logged as the transport error, not as a synthetic 503.
+            if call is not None:
+                call.finish(error=error)
             await queue.put(
                 OpenRouterError(
                     503,
