@@ -5,8 +5,8 @@ import json
 import logging
 import time
 from asyncio import Queue, create_task
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import aclosing, suppress
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, NoReturn
 from urllib.parse import urlsplit
@@ -553,7 +553,7 @@ async def _post_chat_json(
     http_timeout: float,
     step: int = 0,
 ) -> dict:
-    """POST one chat/completions request and return parsed JSON with automatic retry on disconnects."""
+    """POST one chat/completions request; return its JSON, retrying disconnects."""
     max_retries = 2
     for attempt in range(max_retries + 1):
         call = _LlmCall(body.get("model"), url, step=step)
@@ -643,6 +643,19 @@ async def complete_chat_json(
     raise primary_error
 
 
+async def _check_stream_status(resp: httpx.Response, call: _LlmCall | None) -> None:
+    """Record a streamed response and raise for its status with the body read."""
+    if call is not None:
+        call.observe_response(resp)
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError:
+        # Read the error body so it can be classified (429 vs an account
+        # error) after the stream is closed.
+        await resp.aread()
+        raise
+
+
 async def _iter_chat_chunks(
     body: dict,
     *,
@@ -650,7 +663,7 @@ async def _iter_chat_chunks(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncIterator[dict]:
+) -> AsyncGenerator[dict, None]:
     """Yield parsed JSON chunks from a successful OpenRouter streaming request."""
     queue: Queue[dict | Exception | None] = Queue()
 
@@ -666,15 +679,7 @@ async def _iter_chat_chunks(
                     timeout=http_timeout,
                 ) as resp,
             ):
-                if call is not None:
-                    call.observe_response(resp)
-                try:
-                    resp.raise_for_status()
-                except httpx.HTTPStatusError:
-                    # Read the error body so it can be classified (429 vs an
-                    # account error) after the stream is closed.
-                    await resp.aread()
-                    raise
+                await _check_stream_status(resp, call)
                 async for line in resp.aiter_lines():
                     line = line.strip()
                     if not line or line.startswith(":"):
@@ -709,14 +714,17 @@ async def stream_chat_deltas(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     """Stream chat/completions and yield text content deltas."""
-    async with aclosing(
-        stream_chat_deltas_with_usage(body, api_key=api_key, http_timeout=http_timeout)
-    ) as pairs:
+    pairs = stream_chat_deltas_with_usage(
+        body, api_key=api_key, http_timeout=http_timeout
+    )
+    try:
         async for delta, _usage in pairs:
             if delta:
                 yield delta
+    finally:
+        await pairs.aclose()
 
 
 async def stream_chat_deltas_with_usage(
@@ -724,7 +732,7 @@ async def stream_chat_deltas_with_usage(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncIterator[tuple[str, dict | None]]:
+) -> AsyncGenerator[tuple[str, dict | None], None]:
     """
     Stream chat/completions, yielding ``(text_delta, usage)`` per chunk.
 
@@ -735,52 +743,53 @@ async def stream_chat_deltas_with_usage(
     seen across the iteration. Usage also carries ``model``: the model
     that served the reply, which differs after a platform-credits fallback.
     """
-    # aclosing: a consumer that stops early closes the upstream stream now.
-    async with aclosing(
-        _stream_with_platform_fallback(
-            _iter_chat_deltas, body, api_key=api_key, http_timeout=http_timeout
-        )
-    ) as pairs:
+    pairs = _stream_with_platform_fallback(
+        _iter_chat_deltas, body, api_key=api_key, http_timeout=http_timeout
+    )
+    try:
         async for pair in pairs:
             yield pair
+    finally:
+        # A consumer that stops early closes the upstream stream now, not
+        # whenever the generator is garbage collected.
+        await pairs.aclose()
 
 
 async def _logged_stream[T](
-    open_stream: Callable[..., AsyncIterator[T]],
+    open_stream: Callable[..., AsyncGenerator[T, None]],
     body: dict,
     *,
     url: str,
     headers: dict[str, str],
     http_timeout: float,
     step: int,
-) -> AsyncIterator[T]:
+) -> AsyncGenerator[T, None]:
     """Relay one streaming attempt and log it as one ``llm.call`` line."""
     call = _LlmCall(body.get("model"), url, step=step, stream=True)
+    items = open_stream(
+        body, url=url, headers=headers, http_timeout=http_timeout, call=call
+    )
     completed = False
     try:
-        async with aclosing(
-            open_stream(
-                body, url=url, headers=headers, http_timeout=http_timeout, call=call
-            )
-        ) as items:
-            async for item in items:
-                yield item
+        async for item in items:
+            yield item
         completed = True
     except Exception as error:
         call.finish(error=error)
         raise
     finally:
         # A consumer that stops early (client disconnect) closes the stream.
+        await items.aclose()
         call.finish(outcome=None if completed else "aborted")
 
 
 async def _stream_with_platform_fallback[T](
-    open_stream: Callable[..., AsyncIterator[T]],
+    open_stream: Callable[..., AsyncGenerator[T, None]],
     body: dict,
     *,
     api_key: str | None,
     http_timeout: float,
-) -> AsyncIterator[T]:
+) -> AsyncGenerator[T, None]:
     """
     Stream ``body``; on a failover error, stream the first fallback that works.
 
@@ -790,20 +799,18 @@ async def _stream_with_platform_fallback[T](
     """
     model = body.get("model")
     started = False
+    items = _logged_stream(
+        open_stream,
+        body,
+        url=chat_completions_url(model=model),
+        headers=build_headers(api_key=api_key, model=model),
+        http_timeout=http_timeout,
+        step=0,
+    )
     try:
-        async with aclosing(
-            _logged_stream(
-                open_stream,
-                body,
-                url=chat_completions_url(model=model),
-                headers=build_headers(api_key=api_key, model=model),
-                http_timeout=http_timeout,
-                step=0,
-            )
-        ) as items:
-            async for item in items:
-                started = True
-                yield item
+        async for item in items:
+            started = True
+            yield item
     except (OpenRouterError, OpenRouterRequestError) as error:
         failure = None if started else error.failure
         fallbacks = (
@@ -816,25 +823,25 @@ async def _stream_with_platform_fallback[T](
         primary_error = error
     else:
         return
+    finally:
+        await items.aclose()
     _report_fallback_started(body, failure, fallbacks)
     for step, fallback in enumerate(fallbacks, start=1):
         fb_model = fallback.get("model")
         url, headers = fallback_target_for_model(fb_model)
         started = False
+        items = _logged_stream(
+            open_stream,
+            fallback,
+            url=url,
+            headers=headers,
+            http_timeout=http_timeout,
+            step=step,
+        )
         try:
-            async with aclosing(
-                _logged_stream(
-                    open_stream,
-                    fallback,
-                    url=url,
-                    headers=headers,
-                    http_timeout=http_timeout,
-                    step=step,
-                )
-            ) as items:
-                async for item in items:
-                    started = True
-                    yield item
+            async for item in items:
+                started = True
+                yield item
         except (OpenRouterError, OpenRouterRequestError) as error:
             if started:
                 raise
@@ -842,8 +849,26 @@ async def _stream_with_platform_fallback[T](
         else:
             _report_fallback_served(body, fallback, step)
             return
+        finally:
+            await items.aclose()
     _report_fallback_exhausted(body)
     raise primary_error
+
+
+def _delta_and_usage(
+    chunk_data: dict, body: dict
+) -> tuple[str, dict | None]:
+    """Return the text delta and terminal usage of one parsed stream chunk."""
+    usage = chunk_data.get("usage")
+    usage = usage if isinstance(usage, dict) else None
+    choices = chunk_data.get("choices") or []
+    content = ""
+    if choices:
+        content = (choices[0].get("delta") or {}).get("content") or ""
+    if usage:
+        # Name the model that served the call, so callers bill it.
+        usage = {**usage, "model": body.get("model")}
+    return content, usage
 
 
 async def _iter_chat_deltas(
@@ -853,28 +878,18 @@ async def _iter_chat_deltas(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncIterator[tuple[str, dict | None]]:
+) -> AsyncGenerator[tuple[str, dict | None], None]:
     """Yield ``(text_delta, usage)`` from one streaming request."""
+    chunks = _iter_chat_chunks(
+        body, url=url, headers=headers, http_timeout=http_timeout, call=call
+    )
     try:
-        async with aclosing(
-            _iter_chat_chunks(
-                body, url=url, headers=headers, http_timeout=http_timeout, call=call
-            )
-        ) as chunks:
-            async for chunk_data in chunks:
-                if call is not None:
-                    call.observe_payload(chunk_data)
-                usage = chunk_data.get("usage")
-                usage = usage if isinstance(usage, dict) else None
-                choices = chunk_data.get("choices") or []
-                content = ""
-                if choices:
-                    content = (choices[0].get("delta") or {}).get("content") or ""
-                if usage:
-                    # Name the model that served the call, so callers bill it.
-                    usage = {**usage, "model": body.get("model")}
-                if content or usage:
-                    yield content, usage
+        async for chunk_data in chunks:
+            if call is not None:
+                call.observe_payload(chunk_data)
+            content, usage = _delta_and_usage(chunk_data, body)
+            if content or usage:
+                yield content, usage
     except httpx.HTTPStatusError as e:
         _raise_openrouter_http_error(e)
     except httpx.RequestError as e:
@@ -882,6 +897,8 @@ async def _iter_chat_deltas(
             503, f"Upstream request failed: {e}", failure=_CONNECTION_FAILURE
         )
         raise error from e
+    finally:
+        await chunks.aclose()
 
 
 async def _post_logged(
@@ -998,15 +1015,50 @@ async def stream_chat_completion_bytes(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """Stream raw SSE bytes; raises OpenRouterError if the status is not OK."""
-    async with aclosing(
-        _stream_with_platform_fallback(
-            _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
-        )
-    ) as chunks:
+    chunks = _stream_with_platform_fallback(
+        _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
+    )
+    try:
         async for chunk in chunks:
             yield chunk
+    finally:
+        await chunks.aclose()
+
+
+async def _relay_completion_bytes(
+    resp: httpx.Response,
+    queue: Queue[bytes | Exception | None],
+    call: _LlmCall | None,
+) -> None:
+    """Queue one streamed response's bytes, or the error that ends it."""
+    if call is not None:
+        call.observe_response(resp)
+    if resp.status_code >= 400:
+        err = await resp.aread()
+        error = OpenRouterError(
+            resp.status_code,
+            err.decode(errors="replace"),
+            headers=getattr(resp, "headers", None),
+        )
+        await queue.put(error)
+        return
+    total_bytes = 0
+    max_bytes = Settings.openai_stream_max_bytes
+    async for chunk in resp.aiter_bytes():
+        if chunk:
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                error = OpenRouterError(
+                    413,
+                    f"Stream response exceeded {max_bytes} bytes",
+                )
+                await queue.put(error)
+                return
+            if call is not None:
+                call.observe_sse_bytes(chunk)
+            await queue.put(chunk)
 
 
 async def _iter_completion_bytes(
@@ -1016,7 +1068,7 @@ async def _iter_completion_bytes(
     headers: dict[str, str],
     http_timeout: float,
     call: _LlmCall | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """Stream raw SSE bytes from one request."""
     queue: Queue[bytes | Exception | None] = Queue()
 
@@ -1031,32 +1083,7 @@ async def _iter_completion_bytes(
                     headers=headers,
                 ) as resp,
             ):
-                if call is not None:
-                    call.observe_response(resp)
-                if resp.status_code >= 400:
-                    err = await resp.aread()
-                    error = OpenRouterError(
-                        resp.status_code,
-                        err.decode(errors="replace"),
-                        headers=getattr(resp, "headers", None),
-                    )
-                    await queue.put(error)
-                    return
-                total_bytes = 0
-                max_bytes = Settings.openai_stream_max_bytes
-                async for chunk in resp.aiter_bytes():
-                    if chunk:
-                        total_bytes += len(chunk)
-                        if total_bytes > max_bytes:
-                            error = OpenRouterError(
-                                413,
-                                f"Stream response exceeded {max_bytes} bytes",
-                            )
-                            await queue.put(error)
-                            return
-                        if call is not None:
-                            call.observe_sse_bytes(chunk)
-                        await queue.put(chunk)
+                await _relay_completion_bytes(resp, queue, call)
         except httpx.RequestError as error:
             # Same as complete_chat_json: a connection error before the first
             # byte is served by a fallback route; after it, the caller sees an

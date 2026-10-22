@@ -297,9 +297,11 @@ async def test_proxy_cooldown_429_is_served_by_default_combo(routes) -> None:
     assert router.models == ["codex/gpt-6.1-sol", "mirza-chat"]
     started = _warning_messages(logger)
     assert started == [
-        "platform_provider.fallback_started requested_model=codex/gpt-6.1-sol "
-        "status=429 reason=rate_limited fallback_models=mirza-chat,"
-        "opencode-go/deepseek-v4.1-flash,openrouter/free"
+        (
+            "platform_provider.fallback_started requested_model=codex/gpt-6.1-sol "
+            "status=429 reason=rate_limited fallback_models=mirza-chat,"
+            "opencode-go/deepseek-v4.1-flash,openrouter/free"
+        )
     ]
     logger.critical.assert_not_called()
 
@@ -645,17 +647,15 @@ async def test_stream_that_started_is_not_restarted_on_error(routes) -> None:
         yield b"data: partial\n\n"
         raise or_client.OpenRouterError(502, "upstream reset")
 
-    with (
-        patch.object(or_client, "_iter_completion_bytes", side_effect=broken) as opened,
-        pytest.raises(or_client.OpenRouterError),
-    ):
-        received = []
-        async for chunk in or_client.stream_chat_completion_bytes(
-            _body("codex/gpt-6.1-sol")
-        ):
-            received.append(chunk)
+    with patch.object(
+        or_client, "_iter_completion_bytes", side_effect=broken
+    ) as opened:
+        stream = or_client.stream_chat_completion_bytes(_body("codex/gpt-6.1-sol"))
+        first = await anext(stream)
+        with pytest.raises(or_client.OpenRouterError):
+            await anext(stream)
 
-    assert received == [b"data: partial\n\n"]
+    assert first == b"data: partial\n\n"
     assert opened.call_count == 1
 
 

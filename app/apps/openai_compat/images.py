@@ -114,9 +114,9 @@ def _suggested_model(
     ]
     source = model.partition("/")[2]
     for suffix in (f"/{model}", f"/{source}"):
-        match = next((model_id for model_id in served if model_id.endswith(suffix)), None)
-        if match is not None:
-            return match
+        for model_id in served:
+            if model_id.endswith(suffix):
+                return model_id
     return None
 
 
