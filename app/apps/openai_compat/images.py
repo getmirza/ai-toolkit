@@ -17,11 +17,13 @@ from server.config import Settings
 from utils.billing import finance
 from utils.integrations import fal as fal_api
 from utils.integrations import replicate as replicate_api
+from utils.integrations.openrouter import upstream_error_fields
 
 from . import catalog as catalog_api
 from .services import openai_error
 
 logger = logging.getLogger(__name__)
+_LOG_TEXT_LIMIT = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,12 +66,97 @@ def _estimate_image_cost(body: dict, count: int | None = None) -> float:
     )
 
 
-def _upstream_error(status: int, detail: str) -> BaseHTTPException:
-    """Map provider auth/billing failures to 502, not the caller's own error."""
+def _upstream_error(
+    status: int, detail: str, *, model: str | None = None
+) -> BaseHTTPException:
+    """
+    Log a provider rejection with its model and cause, and map it for the caller.
+
+    Auth/billing failures become 502 (they are not the caller's fault) and
+    are logged without the provider message, which can echo key fragments.
+    """
+    error_type, code, message = upstream_error_fields(detail)
     if status in {401, 402, 403}:
-        logger.error("Image provider rejected our request with %s", status)
+        logger.error(
+            "image_provider.rejected model=%s status=%s type=%s code=%s "
+            "action=check_provider_credentials",
+            model or "-",
+            status,
+            error_type or "-",
+            code or "-",
+        )
         return openai_error(502, "upstream_error", "Image provider request failed")
+    logger.warning(
+        "image_provider.rejected model=%s status=%s type=%s code=%s message=%s",
+        model or "-",
+        status,
+        error_type or "-",
+        code or "-",
+        " ".join(message.split())[:_LOG_TEXT_LIMIT] or "-",
+    )
     return openai_error(status, "upstream_error", detail[:500])
+
+
+def _suggested_model(
+    catalog: dict[str, object], model: str, capability: str
+) -> str | None:
+    """Return a served model id that ends with the requested id (or its source)."""
+    rows = catalog.get("data")
+    if not isinstance(rows, list):
+        return None
+    served = [
+        row["id"]
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and row["id"] != model
+        and capability in (row.get("capabilities") or [])
+    ]
+    source = model.partition("/")[2]
+    for suffix in (f"/{model}", f"/{source}"):
+        match = next((model_id for model_id in served if model_id.endswith(suffix)), None)
+        if match is not None:
+            return match
+    return None
+
+
+def _unknown_model_error(
+    model: str,
+    catalog: dict[str, object],
+    capability: str,
+    *,
+    user_id: str,
+) -> BaseHTTPException:
+    """
+    Log and explain why a model id is not served, instead of a bare 400.
+
+    Names the provider when its catalog credentials were rejected, and the
+    served id that matches (e.g. ``openrouter/openai/gpt-5-image-mini`` for
+    ``openai/gpt-5-image-mini``).
+    """
+    provider = model.partition("/")[0].lower()
+    auth_status = catalog_api.provider_auth_failure(provider)
+    suggestion = _suggested_model(catalog, model, capability)
+    logger.warning(
+        "image_model.rejected model=%s capability=%s provider_auth_status=%s "
+        "suggestion=%s user_id=%s",
+        model,
+        capability,
+        auth_status or "-",
+        suggestion or "-",
+        user_id,
+    )
+    message = (
+        "Unknown or unavailable image model"
+        if capability == "image"
+        else "Selected model does not support image edits"
+    )
+    reasons = [f"{message}: {model}"]
+    if auth_status is not None:
+        reasons.append(f"provider {provider} is temporarily unavailable")
+    if suggestion is not None:
+        reasons.append(f"did you mean {suggestion}?")
+    return openai_error(400, "invalid_request_error", "; ".join(reasons), param="model")
 
 
 def _image_count(data: dict) -> int:
@@ -192,10 +279,12 @@ def _parse_stream_line(line: str) -> dict | None:
     return event
 
 
-async def _raise_for_stream_status(response: httpx.Response) -> None:
+async def _raise_for_stream_status(
+    response: httpx.Response, *, model: str | None = None
+) -> None:
     if response.status_code >= 400:
         detail = (await response.aread()).decode("utf-8", "replace")
-        raise _upstream_error(response.status_code, detail)
+        raise _upstream_error(response.status_code, detail, model=model)
 
 
 class _OpenRouterImageStream:
@@ -224,7 +313,10 @@ class _OpenRouterImageStream:
                 ),
                 stream=True,
             )
-            await _raise_for_stream_status(self._response)
+            await _raise_for_stream_status(
+                self._response,
+                model=f"openrouter/{self._request_body.get('model')}",
+            )
         except BaseException:
             await self.aclose()
             raise
@@ -386,7 +478,10 @@ async def open_generation_stream(
     provider, source_model = model.split("/", 1)
     estimated = _estimate_image_cost(body)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
-    model_details = _catalog_model(await catalog_api.list_models(), model)
+    available = await catalog_api.list_models()
+    model_details = _catalog_model(available, model)
+    if model_details is None:
+        raise _unknown_model_error(model, available, "image", user_id=user_id)
     _require_streaming_model(provider.lower(), model_details)
     request_body = _stream_body(source_model, prompt, body, model_details or {})
     return await _start_stream(
@@ -447,9 +542,7 @@ async def _create_generation(
     available = await catalog_api.list_models()
     model_details = _catalog_model(available, model)
     if model_details is None or not _catalog_has_capability(available, model, "image"):
-        raise openai_error(
-            400, "invalid_request_error", "Unknown or unavailable image model"
-        )
+        raise _unknown_model_error(model, available, "image", user_id=user_id)
     options = _ImageGenerationOptions(
         count=n,
         size=size,
@@ -462,7 +555,9 @@ async def _create_generation(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
+        raise _upstream_error(
+            exc.response.status_code, exc.response.text, model=model
+        ) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -743,9 +838,7 @@ async def _create_edit(
 
     available = await catalog_api.list_models()
     if not _catalog_has_capability(available, model, "image_edit"):
-        raise openai_error(
-            400, "invalid_request_error", "Selected model does not support image edits"
-        )
+        raise _unknown_model_error(model, available, "image_edit", user_id=user_id)
     data = {
         "model": source_model,
         "prompt": prompt,
@@ -762,7 +855,9 @@ async def _create_edit(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
+        raise _upstream_error(
+            exc.response.status_code, exc.response.text, model=model
+        ) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -867,7 +962,9 @@ async def _post_openai_compatible_image_edit(
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
+        raise _upstream_error(
+            exc.response.status_code, exc.response.text, model=f"{provider}/{model}"
+        ) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"
@@ -941,7 +1038,9 @@ async def _post_gemini_image_edit(model: str, prompt: str, image_bytes: bytes) -
     except httpx.TimeoutException as exc:
         raise openai_error(504, "timeout", "Image provider timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise _upstream_error(exc.response.status_code, exc.response.text) from exc
+        raise _upstream_error(
+            exc.response.status_code, exc.response.text, model=f"gemini/{model}"
+        ) from exc
     except httpx.HTTPError as exc:
         raise openai_error(
             502, "upstream_error", "Image provider request failed"

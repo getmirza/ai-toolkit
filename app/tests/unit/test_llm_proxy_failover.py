@@ -1,0 +1,690 @@
+# Failover and per-attempt audit logging for the OpenAI-compatible chat proxy.
+#
+# These tests drive the real httpx client through httpx.MockTransport with the
+# router's real error shapes (Omniroute 3.8.52: open-sse/utils/error.ts and
+# src/sse/handlers/chatHelpers.ts), so status handling, streamed error bodies
+# and routing are exercised end to end.
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+
+from utils.integrations import openrouter as or_client
+from utils.tracing import bind_trace_id, reset_trace_id
+
+_REAL_CLIENT = httpx.AsyncClient
+GATEWAY = "http://omniroute.test/v1"
+OPENROUTER = "https://openrouter.test/api/v1"
+PROMPT = "secret user prompt that must never be logged"
+
+# Omniroute modelCooldownResponse (single-account model cooling down).
+COOLDOWN_429 = (
+    429,
+    {
+        "error": {
+            "message": "All credentials for model gpt-6.1-sol are cooling down",
+            "type": "rate_limit_error",
+            "code": "model_cooldown",
+            "model": "gpt-6.1-sol",
+            "reset_seconds": 7970,
+        }
+    },
+    {"Retry-After": "7970", "X-OmniRoute-Local-Cooldown": "model"},
+)
+# Omniroute handleNoCredentials, every connection expired (2026-10-20..22).
+AUTH_EXPIRED_401 = (
+    401,
+    {
+        "error": {
+            "message": "[claude] All 1 connection(s) authentication expired — "
+            "please reconnect in the dashboard",
+            "type": "authentication_error",
+            "code": "invalid_api_key",
+        }
+    },
+    {},
+)
+# Anthropic through Omniroute (AI-TOOLKIT-7, 2026-10-18).
+IDENTITY_400 = (
+    400,
+    {
+        "error": {
+            "message": "Identity verification is required to continue.",
+            "type": "invalid_request_error",
+        }
+    },
+    {},
+)
+KEY_POLICY_403 = (
+    403,
+    {
+        "error": {
+            "message": "[codex] 1 connection(s) exist but are excluded by policy",
+            "type": "permission_error",
+        }
+    },
+    {},
+)
+GATEWAY_502 = (502, {"error": {"message": "Bad gateway", "type": "server_error"}}, {})
+
+
+def _ok(model: str, content: str = "سلام") -> tuple[int, dict, dict]:
+    return (
+        200,
+        {
+            "id": f"chatcmpl-{model.replace('/', '-')}",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        },
+        {"X-Correlation-Id": f"corr-{model}"},
+    )
+
+
+class Router:
+    """Fake router: answers by requested model and records every request."""
+
+    def __init__(self, replies: dict[str, object]) -> None:
+        self.replies = replies
+        self.requests: list[httpx.Request] = []
+
+    @property
+    def models(self) -> list[str]:
+        return [json.loads(request.content)["model"] for request in self.requests]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        reply = self.replies[json.loads(request.content)["model"]]
+        if isinstance(reply, Exception):
+            raise reply
+        if callable(reply):
+            return reply(request)
+        status, body, headers = reply
+        return httpx.Response(status, json=body, headers=headers)
+
+
+def _client_factory(router: Router) -> Callable[..., httpx.AsyncClient]:
+    transport = httpx.MockTransport(router)
+
+    def factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
+        return _REAL_CLIENT(*args, transport=transport, **kwargs)
+
+    return factory
+
+
+@pytest.fixture
+def routes():
+    """Production-like routing: Omniroute gateway plus a direct OpenRouter key."""
+    with (
+        patch.object(or_client.Settings, "platform_credits_fallback_enabled", True),
+        patch.object(or_client.Settings, "default_model", "mirza-chat"),
+        patch.object(
+            or_client.Settings, "free_chat_model", "opencode-go/deepseek-v4.1-flash"
+        ),
+        patch.object(
+            or_client.Settings, "platform_credits_fallback_models", ["openrouter/free"]
+        ),
+        patch.object(
+            or_client.Settings,
+            "llm_combo_first_steps",
+            {"mirza-chat": "codex/gpt-6.1-sol"},
+        ),
+        patch.object(or_client.Settings, "openai_api_key", "gateway-key"),
+        patch.object(or_client.Settings, "openai_base_url", GATEWAY),
+        patch.object(or_client.Settings, "openrouter_api_key", "or-key"),
+        patch.object(or_client.Settings, "openrouter_base_url", OPENROUTER),
+        patch.object(or_client, "logger") as logger,
+        patch.object(or_client, "call_logger") as call_logger,
+    ):
+        yield logger, call_logger
+
+
+def _serve(router: Router):
+    return patch(
+        "utils.integrations.openrouter.httpx.AsyncClient",
+        side_effect=_client_factory(router),
+    )
+
+
+def _body(model: str) -> dict:
+    return {"model": model, "messages": [{"role": "user", "content": PROMPT}]}
+
+
+def _call_lines(call_logger: MagicMock) -> list[tuple[int, str]]:
+    return [
+        (call.args[0], call.args[1] % call.args[2:])
+        for call in call_logger.log.call_args_list
+    ]
+
+
+def _warning_messages(logger: MagicMock) -> list[str]:
+    return [call.args[0] % call.args[1:] for call in logger.warning.call_args_list]
+
+
+# --------------------------------------------------------------------------
+# Failure classification
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "body", "headers", "reason"),
+    [
+        (*COOLDOWN_429, "rate_limited"),
+        (429, {"error": {"message": "slow down"}}, {}, "rate_limited"),
+        (408, "", {}, "timeout"),
+        (500, "", {}, "server_error"),
+        (502, "", {}, "server_error"),
+        (503, "", {}, "server_error"),
+        (504, "", {}, "server_error"),
+        (529, "", {}, "server_error"),
+        (*AUTH_EXPIRED_401, "account"),
+        (*IDENTITY_400, "account"),
+        (*KEY_POLICY_403, "account"),
+        (
+            400,
+            {"error": {"message": "[opencode-go/x] model_capacity (reset after 28m)"}},
+            {"Retry-After": "1680"},
+            "cooldown",
+        ),
+        (402, "no credits", {}, "credits"),
+    ],
+)
+def test_failover_failures_are_classified(status, body, headers, reason) -> None:
+    detail = json.dumps(body) if isinstance(body, dict) else body
+    failure = or_client.classify_upstream_failure(
+        status, detail, httpx.Headers(headers)
+    )
+    assert failure is not None
+    assert failure.reason == reason
+    assert failure.status == status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, {"error": {"message": "Invalid request body", "type": "invalid_request_error"}}),
+        (400, {"error": {"message": "maximum context length is 128000 tokens", "code": "context_length_exceeded"}}),
+        (404, {"error": {"message": "Model not found"}}),
+        (403, {"error": {"code": 403, "message": "Your input was flagged", "metadata": {"reasons": ["x"]}}}),
+        (413, "Stream response exceeded 10 bytes"),
+        (200, ""),
+    ],
+)
+def test_request_errors_are_not_failover(status, body) -> None:
+    detail = json.dumps(body) if isinstance(body, dict) else body
+    assert or_client.classify_upstream_failure(status, detail) is None
+
+
+@pytest.mark.unit
+def test_router_cooldown_is_detected_from_header_or_code() -> None:
+    by_header = or_client.classify_upstream_failure(
+        429, "{}", httpx.Headers({"X-OmniRoute-Local-Cooldown": "model"})
+    )
+    by_code = or_client.classify_upstream_failure(
+        429, json.dumps({"error": {"code": "model_cooldown"}})
+    )
+    upstream = or_client.classify_upstream_failure(429, "rate limited upstream")
+    assert by_header is not None and by_header.router_cooldown
+    assert by_code is not None and by_code.router_cooldown
+    assert upstream is not None and not upstream.router_cooldown
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("routes")
+def test_combo_whose_first_step_failed_is_skipped_unless_router_cooldown() -> None:
+    body = _body("codex/gpt-6.1-sol")
+    failed = or_client.UpstreamFailure(502, "server_error")
+    cooling = or_client.UpstreamFailure(429, "rate_limited", router_cooldown=True)
+
+    skipped = or_client.platform_fallback_bodies(body, api_key=None, failure=failed)
+    kept = or_client.platform_fallback_bodies(body, api_key=None, failure=cooling)
+
+    assert [b["model"] for b in skipped] == [
+        "opencode-go/deepseek-v4.1-flash",
+        "openrouter/free",
+    ]
+    assert [b["model"] for b in kept] == [
+        "mirza-chat",
+        "opencode-go/deepseek-v4.1-flash",
+        "openrouter/free",
+    ]
+
+
+@pytest.mark.unit
+def test_combo_first_steps_setting_parses_pairs() -> None:
+    from server.config import Settings, parse_model_pairs
+
+    assert parse_model_pairs(" mirza-chat = codex/gpt-6.1-sol ,bad, x=,=y") == {
+        "mirza-chat": "codex/gpt-6.1-sol"
+    }
+    assert parse_model_pairs("") == {}
+    assert isinstance(Settings.llm_combo_first_steps, dict)
+
+
+# --------------------------------------------------------------------------
+# Non-streaming proxy: post_chat_completion_unchecked (MIRZA-BOT-3)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+async def test_proxy_cooldown_429_is_served_by_default_combo(routes) -> None:
+    logger, _ = routes
+    router = Router({
+        "codex/gpt-6.1-sol": COOLDOWN_429,
+        "mirza-chat": _ok("kr/claude-sonnet-4.5"),
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+
+    assert resp.status_code == 200
+    assert resp.json()["model"] == "kr/claude-sonnet-4.5"
+    # The router skips its own cooling step, so the combo is a valid fallback.
+    assert router.models == ["codex/gpt-6.1-sol", "mirza-chat"]
+    started = _warning_messages(logger)
+    assert started == [
+        "platform_provider.fallback_started requested_model=codex/gpt-6.1-sol "
+        "status=429 reason=rate_limited fallback_models=mirza-chat,"
+        "opencode-go/deepseek-v4.1-flash,openrouter/free"
+    ]
+    logger.critical.assert_not_called()
+
+
+@pytest.mark.unit
+async def test_proxy_server_error_does_not_retry_failed_model_via_combo(routes) -> None:
+    router = Router({
+        "codex/gpt-6.1-sol": GATEWAY_502,
+        "opencode-go/deepseek-v4.1-flash": _ok("opencode-go/deepseek-v4.1-flash"),
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+
+    assert resp.status_code == 200
+    # mirza-chat starts with codex/gpt-6.1-sol, which just failed: skipped.
+    assert router.models == ["codex/gpt-6.1-sol", "opencode-go/deepseek-v4.1-flash"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure",
+    [AUTH_EXPIRED_401, IDENTITY_400, KEY_POLICY_403, GATEWAY_502],
+    ids=["auth-expired-401", "identity-400", "key-policy-403", "gateway-502"],
+)
+async def test_proxy_account_and_server_errors_fail_over(routes, failure) -> None:
+    router = Router({
+        "cc/claude-sonnet-5-5": failure,
+        "mirza-chat": _ok("kr/claude-sonnet-4.5"),
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("cc/claude-sonnet-5-5")
+        )
+
+    assert resp.status_code == 200
+    assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, {"error": {"message": "Invalid request body"}}),
+        (400, {"error": {"message": "maximum context length exceeded", "code": "context_length_exceeded"}}),
+        (404, {"error": {"message": "Model not found"}}),
+    ],
+)
+async def test_proxy_request_errors_are_returned_unchanged(routes, status, body) -> None:
+    router = Router({"codex/gpt-6.1-sol": (status, body, {})})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+
+    assert resp.status_code == status
+    assert router.models == ["codex/gpt-6.1-sol"]
+
+
+@pytest.mark.unit
+async def test_proxy_explicit_api_key_never_falls_back(routes) -> None:
+    router = Router({"codex/gpt-6.1-sol": COOLDOWN_429})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("codex/gpt-6.1-sol"), api_key="caller-key"
+        )
+
+    assert resp.status_code == 429
+    assert router.models == ["codex/gpt-6.1-sol"]
+    assert router.requests[0].headers["Authorization"] == "Bearer caller-key"
+
+
+@pytest.mark.unit
+async def test_proxy_connection_error_falls_back(routes) -> None:
+    router = Router({
+        "mirza-chat": httpx.ConnectError("Connection refused"),
+        "opencode-go/deepseek-v4.1-flash": _ok("opencode-go/deepseek-v4.1-flash"),
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body("mirza-chat"))
+
+    assert resp.status_code == 200
+    assert router.models == ["mirza-chat", "opencode-go/deepseek-v4.1-flash"]
+
+
+@pytest.mark.unit
+async def test_proxy_connection_error_is_raised_when_no_fallback_serves(routes) -> None:
+    router = Router({
+        "mirza-chat": httpx.ConnectError("Connection refused"),
+        "opencode-go/deepseek-v4.1-flash": GATEWAY_502,
+        "openrouter/free": httpx.ConnectError("Connection refused"),
+    })
+    with _serve(router), pytest.raises(httpx.ConnectError):
+        await or_client.post_chat_completion_unchecked(_body("mirza-chat"))
+
+    assert router.models == [
+        "mirza-chat",
+        "opencode-go/deepseek-v4.1-flash",
+        "openrouter/free",
+    ]
+
+
+@pytest.mark.unit
+async def test_proxy_returns_primary_error_when_every_fallback_fails(routes) -> None:
+    logger, _ = routes
+    router = Router({
+        "paid/model": COOLDOWN_429,
+        "mirza-chat": GATEWAY_502,
+        "opencode-go/deepseek-v4.1-flash": GATEWAY_502,
+        "openrouter/free": GATEWAY_502,
+    })
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body("paid/model"))
+
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == "7970"
+    assert len(router.models) == 4
+    logger.critical.assert_called_once()
+    assert logger.critical.call_args.args[0].startswith(
+        "platform_credits.fallback_failed"
+    )
+
+
+@pytest.mark.unit
+async def test_proxy_primary_call_routes_by_model(routes) -> None:
+    router = Router({"google/gemini-3-flash": _ok("google/gemini-3-flash")})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(
+            _body("google/gemini-3-flash")
+        )
+
+    assert resp.status_code == 200
+    request = router.requests[0]
+    assert str(request.url) == f"{OPENROUTER}/chat/completions"
+    assert request.headers["Authorization"] == "Bearer or-key"
+
+
+@pytest.mark.unit
+async def test_openrouter_models_use_gateway_without_openrouter_key(routes) -> None:
+    router = Router({"google/gemini-3-flash": _ok("google/gemini-3-flash")})
+    with (
+        patch.object(or_client.Settings, "openrouter_api_key", None),
+        _serve(router),
+    ):
+        await or_client.post_chat_completion_unchecked(_body("google/gemini-3-flash"))
+
+    request = router.requests[0]
+    assert str(request.url) == f"{GATEWAY}/chat/completions"
+    assert request.headers["Authorization"] == "Bearer gateway-key"
+
+
+# --------------------------------------------------------------------------
+# One llm.call line per attempt
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+async def test_each_attempt_logs_one_llm_call_line(routes) -> None:
+    _, call_logger = routes
+    router = Router({
+        "codex/gpt-6.1-sol": (*COOLDOWN_429[:2], {**COOLDOWN_429[2], "X-Correlation-Id": "corr-429"}),
+        "mirza-chat": _ok("kr/claude-sonnet-4.5"),
+    })
+    token = bind_trace_id("01a15441-6b25-7298-9090-43a7133b0d26")
+    try:
+        with _serve(router):
+            await or_client.post_chat_completion_unchecked(_body("codex/gpt-6.1-sol"))
+    finally:
+        reset_trace_id(token)
+
+    (level0, line0), (level1, line1) = _call_lines(call_logger)
+    assert level0 == or_client.logging.WARNING
+    assert line0.startswith(
+        "llm.call trace_id=01a15441-6b25-7298-9090-43a7133b0d26 step=0 "
+        "requested_model=codex/gpt-6.1-sol served_model=- status=429 latency_ms="
+    )
+    assert "host=omniroute.test router_request_id=corr-429" in line0
+    assert "outcome=error error=rate_limit_error model_cooldown All credentials" in line0
+    assert level1 == or_client.logging.INFO
+    assert "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5 status=200" in line1
+    assert "router_request_id=corr-kr/claude-sonnet-4.5" in line1
+    assert "response_id=chatcmpl-kr-claude-sonnet-4.5 outcome=ok error=-" in line1
+    assert all(PROMPT not in line for _, line in _call_lines(call_logger))
+
+
+@pytest.mark.unit
+async def test_complete_chat_json_logs_attempts_and_served_fallback(routes) -> None:
+    logger, call_logger = routes
+    router = Router({
+        "cc/claude-sonnet-5-5": AUTH_EXPIRED_401,
+        "mirza-chat": _ok("kr/claude-sonnet-4.5"),
+    })
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body("cc/claude-sonnet-5-5"))
+
+    assert data["model"] == "kr/claude-sonnet-4.5"
+    lines = [line for _, line in _call_lines(call_logger)]
+    assert "step=0 requested_model=cc/claude-sonnet-5-5" in lines[0]
+    assert "status=401" in lines[0]
+    assert "authentication expired" in lines[0]
+    assert "step=1 requested_model=mirza-chat served_model=kr/claude-sonnet-4.5" in lines[1]
+    info = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
+    assert (
+        "platform_provider.fallback_served requested_model=cc/claude-sonnet-5-5 "
+        "served_by=mirza-chat step=1"
+    ) in info
+
+
+# --------------------------------------------------------------------------
+# Streaming: deltas (promptic/chat) and raw bytes (openai_compat proxy)
+# --------------------------------------------------------------------------
+
+
+def _sse(model: str, *contents: str) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(_request: httpx.Request) -> httpx.Response:
+        events = [
+            {"id": f"gen-{model}", "model": model, "choices": [{"delta": {"content": text}}]}
+            for text in contents
+        ]
+        events.append({
+            "id": f"gen-{model}",
+            "model": model,
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 7},
+        })
+        payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(
+            200,
+            content=(payload + "data: [DONE]\n\n").encode(),
+            headers={"Content-Type": "text/event-stream", "X-Correlation-Id": "corr-sse"},
+        )
+
+    return reply
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure",
+    [COOLDOWN_429, IDENTITY_400, AUTH_EXPIRED_401, GATEWAY_502],
+    ids=["cooldown-429", "identity-400", "auth-expired-401", "gateway-502"],
+)
+async def test_stream_deltas_fail_over_before_first_chunk(routes, failure) -> None:
+    router = Router({
+        "cc/claude-sonnet-5-5": failure,
+        "mirza-chat": _sse("kr/claude-sonnet-4.5", "خلاصه"),
+    })
+    with _serve(router):
+        pairs = [
+            pair
+            async for pair in or_client.stream_chat_deltas_with_usage(
+                _body("cc/claude-sonnet-5-5")
+            )
+        ]
+
+    assert pairs[0] == ("خلاصه", None)
+    # Billing names the model that served the call (the fallback).
+    assert pairs[-1][1]["model"] == "mirza-chat"
+    assert router.models == ["cc/claude-sonnet-5-5", "mirza-chat"]
+
+
+@pytest.mark.unit
+async def test_stream_deltas_connection_error_falls_back(routes) -> None:
+    router = Router({
+        "mirza-chat": httpx.ConnectError("Connection refused"),
+        "opencode-go/deepseek-v4.1-flash": _sse("deepseek-v4.1-flash", "ok"),
+    })
+    with _serve(router):
+        deltas = [
+            delta async for delta in or_client.stream_chat_deltas(_body("mirza-chat"))
+        ]
+
+    assert deltas == ["ok"]
+
+
+@pytest.mark.unit
+async def test_stream_deltas_bad_request_is_not_retried(routes) -> None:
+    router = Router({
+        "codex/gpt-6.1-sol": (400, {"error": {"message": "Invalid request body"}}, {}),
+    })
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError) as exc:
+        _ = [
+            pair
+            async for pair in or_client.stream_chat_deltas_with_usage(
+                _body("codex/gpt-6.1-sol")
+            )
+        ]
+
+    assert "Invalid request body" in str(exc.value)
+    assert router.models == ["codex/gpt-6.1-sol"]
+
+
+@pytest.mark.unit
+async def test_stream_bytes_fail_over_and_log_served_model(routes) -> None:
+    _, call_logger = routes
+    router = Router({
+        "codex/gpt-6.1-sol": GATEWAY_502,
+        "opencode-go/deepseek-v4.1-flash": _sse("deepseek-v4.1-flash", "a", "b"),
+    })
+    with _serve(router):
+        chunks = [
+            chunk
+            async for chunk in or_client.stream_chat_completion_bytes(
+                _body("codex/gpt-6.1-sol")
+            )
+        ]
+
+    joined = b"".join(chunks)
+    assert b'"content": "a"' in joined
+    assert b"[DONE]" in joined
+    assert router.models == ["codex/gpt-6.1-sol", "opencode-go/deepseek-v4.1-flash"]
+    lines = _call_lines(call_logger)
+    assert len(lines) == 2
+    assert "step=0 requested_model=codex/gpt-6.1-sol" in lines[0][1]
+    assert "status=502" in lines[0][1]
+    assert "stream=true" in lines[0][1]
+    assert lines[1][0] == or_client.logging.INFO
+    assert (
+        "step=1 requested_model=opencode-go/deepseek-v4.1-flash "
+        "served_model=deepseek-v4.1-flash status=200"
+    ) in lines[1][1]
+    assert "router_request_id=corr-sse response_id=gen-deepseek-v4.1-flash" in lines[1][1]
+
+
+@pytest.mark.unit
+async def test_stream_bytes_connection_error_becomes_upstream_error(routes) -> None:
+    router = Router({"codex/gpt-6.1-sol": httpx.ConnectError("Connection refused")})
+    with (
+        patch.object(or_client.Settings, "platform_credits_fallback_enabled", False),
+        _serve(router),
+        pytest.raises(or_client.OpenRouterError) as exc,
+    ):
+        _ = [
+            chunk
+            async for chunk in or_client.stream_chat_completion_bytes(
+                _body("codex/gpt-6.1-sol")
+            )
+        ]
+
+    assert exc.value.status_code == 503
+    assert "ConnectError" in exc.value.detail
+
+
+@pytest.mark.unit
+async def test_stream_that_started_is_not_restarted_on_error(routes) -> None:
+    async def broken(body, *, url, headers, http_timeout, call=None):
+        yield b"data: partial\n\n"
+        raise or_client.OpenRouterError(502, "upstream reset")
+
+    with (
+        patch.object(or_client, "_iter_completion_bytes", side_effect=broken) as opened,
+        pytest.raises(or_client.OpenRouterError),
+    ):
+        received = []
+        async for chunk in or_client.stream_chat_completion_bytes(
+            _body("codex/gpt-6.1-sol")
+        ):
+            received.append(chunk)
+
+    assert received == [b"data: partial\n\n"]
+    assert opened.call_count == 1
+
+
+@pytest.mark.unit
+async def test_stream_closed_by_consumer_logs_aborted_attempt(routes) -> None:
+    _, call_logger = routes
+    router = Router({"mirza-chat": _sse("kr/claude-sonnet-4.5", "a", "b", "c")})
+    with _serve(router):
+        stream = or_client.stream_chat_deltas_with_usage(_body("mirza-chat"))
+        first = await anext(stream)
+        await stream.aclose()
+
+    assert first == ("a", None)
+    ((level, line),) = _call_lines(call_logger)
+    assert level == or_client.logging.INFO
+    assert "outcome=aborted" in line
+    assert "served_model=kr/claude-sonnet-4.5" in line
+
+
+@pytest.mark.unit
+def test_sse_sniffing_is_bounded_and_handles_split_lines() -> None:
+    call = or_client._LlmCall("m", "http://gw/v1/chat/completions", stream=True)
+    call.observe_sse_bytes(b'data: {"id": "gen-1", "mod')
+    assert call.served_model is None
+    call.observe_sse_bytes(b'el": "served/model"}\n\n')
+    assert call.served_model == "served/model"
+    assert call.response_id == "gen-1"
+
+    unbounded = or_client._LlmCall("m", "http://gw", stream=True)
+    unbounded.observe_sse_bytes(b"data: {}\n" * 10_000)
+    unbounded.observe_sse_bytes(b'data: {"model": "late"}\n')
+    assert unbounded.served_model is None
