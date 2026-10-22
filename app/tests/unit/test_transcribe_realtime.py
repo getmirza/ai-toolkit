@@ -577,11 +577,18 @@ class TestSpeechmaticsFallback:
     """The Speechmatics branch runs when the circuit breaker trips Soniox."""
 
     def test_fallback_start_config_declares_recorded_file_audio(self) -> None:
-        from apps.transcribe.speechmatics_rt import build_speechmatics_start_config
+        from apps.transcribe.speechmatics_rt import (
+            UnsupportedSpeechmaticsAudioFormatError,
+            build_speechmatics_start_config,
+        )
 
-        config = build_speechmatics_start_config(language="fa")
+        config = build_speechmatics_start_config(language="fa", audio_format="ogg")
 
         assert config["audio_format"] == {"type": "file"}
+        # Browsers send "auto" for MediaRecorder WebM, which Speechmatics RT
+        # does not list as a file format: never route it there.
+        with pytest.raises(UnsupportedSpeechmaticsAudioFormatError):
+            build_speechmatics_start_config(language="fa")
 
     @pytest.mark.asyncio
     async def test_fallback_buffers_audio_and_finishes(self) -> None:
@@ -591,7 +598,10 @@ class TestSpeechmaticsFallback:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"auto"}'},
+            {
+                "type": "websocket.receive",
+                "text": '{"audio_format":"pcm_s16le","sample_rate":16000}',
+            },
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
             {"type": "websocket.receive", "bytes": b"\x03\x04"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},

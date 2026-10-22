@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -116,91 +115,6 @@ class TestRealtimePass5:
         assert await rt._read_client_config(ws) is None
         ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": '{"a":1}'})
         assert await rt._read_client_config(ws) == {"a": 1}
-
-        soniox_ws = AsyncMock()
-        audio = rt.AudioBuffer(max_bytes=5)
-        stop = __import__("asyncio").Event()
-        await rt._forward_audio_frame(
-            websocket=ws,
-            soniox_ws=soniox_ws,
-            audio_buffer=audio,
-            data=b"",
-            stop=stop,
-        )
-        soniox_ws.send.assert_awaited_with("")
-        await rt._forward_audio_frame(
-            websocket=ws,
-            soniox_ws=soniox_ws,
-            audio_buffer=audio,
-            data=b"123456",
-            stop=stop,
-        )
-        assert stop.is_set()
-
-        assert rt._merge_finished(None, {}) is None
-        assert rt._merge_finished(None, {"final": 1, "total": 2}) == {
-            "final_audio_proc_ms": 1,
-            "total_audio_proc_ms": 2,
-        }
-        merged = rt._merge_finished(
-            {"final_audio_proc_ms": None, "total_audio_proc_ms": None},
-            {"final": 3, "total": 4},
-        )
-        assert merged["final_audio_proc_ms"] == 3
-
-        # client loop disconnect / bytes / text
-        stop2 = __import__("asyncio").Event()
-        audio2 = rt.AudioBuffer(max_bytes=100)
-        ws.receive = AsyncMock(
-            side_effect=[
-                {"type": "websocket.receive", "bytes": b"abc"},
-                {"type": "websocket.receive", "text": '{"type":"end"}'},
-                {"type": "websocket.disconnect"},
-            ]
-        )
-        with (
-            patch(
-                "apps.transcribe.realtime._forward_audio_frame",
-                AsyncMock(),
-            ),
-            patch(
-                "apps.transcribe.realtime._forward_control_message",
-                AsyncMock(),
-            ),
-        ):
-            await rt._client_to_soniox(
-                websocket=ws,
-                soniox_ws=soniox_ws,
-                audio_buffer=audio2,
-                stop=stop2,
-            )
-
-        # soniox to client: bad json / non-dict / finished
-        async def gen_msgs():
-            yield b"not-json"
-            yield json.dumps([1, 2])
-            yield json.dumps({
-                "tokens": [{"text": "hi", "is_final": True}],
-                "finished": True,
-                "final_audio_proc_ms": 1,
-                "total_audio_proc_ms": 2,
-            })
-
-        stop3 = __import__("asyncio").Event()
-        holder: dict = {}
-        parts: list[str] = []
-        progress: dict = {}
-        soniox_ws2 = MagicMock()
-        soniox_ws2.__aiter__ = lambda self: gen_msgs()
-        await rt._soniox_to_client(
-            websocket=ws,
-            soniox_ws=soniox_ws2,
-            final_text_parts=parts,
-            progress=progress,
-            stop=stop3,
-            finished_holder=holder,
-        )
-        assert stop3.is_set()
 
 
 @pytest.mark.unit

@@ -80,6 +80,18 @@ class Settings(config.Settings):
     soniox_rt_max_buffer_bytes: int = int(
         os.getenv("SONIOX_RT_MAX_BUFFER_BYTES", str(50 * 1024 * 1024))
     )
+    # Realtime STT breaker, latency rule. Mode off | shadow | enforce: shadow
+    # only logs and counts sessions whose real stream backlog would trip it.
+    stt_breaker_latency_mode: str = os.getenv("STT_BREAKER_LATENCY_MODE", "shadow")
+    stt_breaker_lag_threshold_ms: float = float(
+        os.getenv("STT_BREAKER_LAG_THRESHOLD_MS", "2500")
+    )
+    stt_breaker_lag_sustain_seconds: float = float(
+        os.getenv("STT_BREAKER_LAG_SUSTAIN_SECONDS", "5")
+    )
+    stt_breaker_lag_min_sessions: int = int(
+        os.getenv("STT_BREAKER_LAG_MIN_SESSIONS", "2")
+    )
     openai_compat_models: str = os.getenv("OPENAI_COMPAT_MODELS", "")
     openai_compat_replicate_image_models: str = os.getenv(
         "OPENAI_COMPAT_REPLICATE_IMAGE_MODELS", ""
