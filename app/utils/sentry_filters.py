@@ -33,8 +33,11 @@ from utils.tracing import get_trace_id, sanitize_trace_id
 _INSTALLED = False
 _HTTP_402 = 402
 
+logger = logging.getLogger(__name__)
+
 APP_TRACE_TAG = "app_trace_id"
 TRIMMED_TAG = "event_trimmed"
+HOOK_ERROR_TAG = "before_send_error"
 # GlitchTip rejects decompressed envelopes above 2_621_440 bytes; stay well below.
 MAX_EVENT_CHARS = 1_000_000
 _KEPT_BREADCRUMBS = 30
@@ -299,8 +302,7 @@ def shrink_oversized_event(event: Event, limit: int = MAX_EVENT_CHARS) -> None:
 # ---------------------------------------------------------------- hooks
 
 
-def before_send(event: Event, hint: Hint) -> Event | None:
-    """Sentry ``before_send``: drop noise and duplicates, tag, scrub, size."""
+def _process_event(event: Event, hint: Hint) -> Event | None:
     if event_is_lifespan_shutdown_cancel(event, hint):
         return None
     if event_is_duplicate_handler_log(event, hint):
@@ -309,6 +311,44 @@ def before_send(event: Event, hint: Hint) -> Event | None:
     scrub_data(event)
     shrink_oversized_event(event)
     return event
+
+
+def _scrubbed_only(event: Event, failure: str) -> Event | None:
+    """Fallback after a hook failure: send the event, but only once scrubbed."""
+    try:
+        scrub_data(event)
+    except Exception:
+        logger.warning("Sentry event dropped: it could not be scrubbed", exc_info=True)
+        return None
+    try:
+        _set_tag(event, HOOK_ERROR_TAG, failure)
+        shrink_oversized_event(event)
+    except Exception:  # the event is already clean; send it as it is
+        logger.warning(
+            "Sentry before_send fallback could not tag or trim", exc_info=True
+        )
+    return event
+
+
+def before_send(event: Event, hint: Hint) -> Event | None:
+    """
+    Sentry ``before_send``: drop noise and duplicates, tag, scrub, size.
+
+    sentry-sdk drops an event whose ``before_send`` raises and records only a
+    lost-event count, so a bug here would hide real errors. On failure the
+    event is still sent, scrubbed and tagged ``before_send_error``; it is
+    dropped only if it cannot be scrubbed.
+    """
+    try:
+        return _process_event(event, hint)
+    except Exception as exc:
+        failure = type(exc).__name__
+        logger.warning(
+            "Sentry before_send failed (%s); sending the event scrubbed only",
+            failure,
+            exc_info=True,
+        )
+    return _scrubbed_only(event, failure)
 
 
 def before_send_transaction(event: Event, hint: Hint) -> Event | None:

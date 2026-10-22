@@ -18,9 +18,12 @@ from collections.abc import Iterable
 REDACTED = "[REDACTED]"
 
 # Query parameters whose values are credentials. Matched as whole names only.
+# X-Amz-Algorithm, -Date, -Expires and -SignedHeaders stay readable: they say
+# when a presigned URL expired, which explains a 403.
 _SENSITIVE_QUERY_PARAMS = (
-    r"X-Amz-[A-Za-z-]+|AWSAccessKeyId|Signature|sig|token|access_token|"
-    r"refresh_token|id_token|api_key|apikey|key|secret|client_secret|password"
+    r"X-Amz-Credential|X-Amz-Signature|X-Amz-Security-Token|AWSAccessKeyId|"
+    r"Signature|sig|token|access_token|refresh_token|id_token|api_key|apikey|"
+    r"key|secret|client_secret|password"
 )
 _QUERY_SECRET_RE = re.compile(
     rf"(?:(?<=[?&;])|^)({_SENSITIVE_QUERY_PARAMS})=([^&#\s'\"<>\\]+)",

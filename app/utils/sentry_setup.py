@@ -32,7 +32,7 @@ from utils.version import app_revision, app_version, release_name
 logger = logging.getLogger(__name__)
 
 # Entry points that run the HTTP server (Dockerfile CMD is ``python main.py``).
-SERVER_ENTRYPOINTS = frozenset({"main.py", "uvicorn", "gunicorn"})
+SERVER_ENTRYPOINTS = frozenset({"main.py", "uvicorn", "gunicorn", "fastapi"})
 # Strings longer than this are cut in events (the SDK default is unlimited, and
 # frame locals then pushed /convert errors past GlitchTip's 2.5 MB limit).
 MAX_VALUE_LENGTH = 4096
@@ -70,14 +70,19 @@ def reporting_decision(
     Decide whether this process reports to Sentry, and why.
 
     ``SENTRY_ENABLED`` wins when set; otherwise only the server entry points
-    report. ``python -c`` (argv[0] ``-c``), scripts and test runners do not.
+    report, also when run as a module (``python -m uvicorn``: argv[0] is the
+    package's ``__main__.py``). ``python -c`` (argv[0] ``-c``), scripts and
+    test runners do not.
     """
     environ = os.environ if environ is None else environ
     argv = sys.argv if argv is None else argv
     forced = _flag(environ, "SENTRY_ENABLED")
     if forced is not None:
         return forced, f"SENTRY_ENABLED={environ['SENTRY_ENABLED'].strip()}"
-    entrypoint = Path(argv[0]).name if argv and argv[0] else ""
+    path = Path(argv[0]) if argv and argv[0] else None
+    entrypoint = path.name if path else ""
+    if path and entrypoint == "__main__.py":
+        entrypoint = path.parent.name
     if entrypoint in SERVER_ENTRYPOINTS:
         return True, f"entrypoint={entrypoint}"
     return False, f"entrypoint={entrypoint or '-'} is not the server"

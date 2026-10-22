@@ -22,7 +22,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
 
 from server import runner
@@ -74,6 +73,17 @@ class TestConfig:
         assert config.timeout_graceful_shutdown == 12
         assert calls == [True]  # uvicorn's own handlers get scrubbed too
 
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+    def test_stop_signal_starts_the_background_drain(self, sig: signal.Signals) -> None:
+        server = runner.GracefulServer(
+            runner.build_config(FastAPI(), port=8123, log_config=None)
+        )
+        server.handle_exit(sig, None)
+        assert lifecycle.draining()
+        assert not lifecycle.shutdown_requested()  # loops stop at lifespan shutdown
+        assert server.should_exit
+        assert not server.force_exit
+
 
 def _slow_app(events: list[str]) -> FastAPI:
     @asynccontextmanager
@@ -90,7 +100,8 @@ def _slow_app(events: list[str]) -> FastAPI:
     async def slow() -> dict[str, bool]:
         events.append("slow-start")
         await asyncio.sleep(0.8)
-        events.append("slow-end")
+        # The queue workers already stopped claiming while this request drains.
+        events.append("slow-end:draining" if lifecycle.draining() else "slow-end")
         return {"done": True}
 
     track_lifespan(app)
@@ -125,7 +136,7 @@ async def test_signal_drains_in_flight_request_in_process(
         timeout_graceful_shutdown=5,
         log_config=None,
     )
-    server = uvicorn.Server(config)
+    server = runner.GracefulServer(config)
 
     def guard(*_: object) -> None:  # a stray signal must never kill pytest
         events.append("guard")
@@ -146,7 +157,7 @@ async def test_signal_drains_in_flight_request_in_process(
 
     assert response.status_code == 200
     assert response.json() == {"done": True}
-    assert events == ["startup", "slow-start", "slow-end", "shutdown"]
+    assert events == ["startup", "slow-start", "slow-end:draining", "shutdown"]
     messages = [record.getMessage() for record in caplog.records]
     assert messages[-1] == "Shutdown complete."
     assert "Waiting for connections to close. (CTRL+C to force quit)" in messages
@@ -209,9 +220,16 @@ def test_signal_drains_and_exits_cleanly_as_a_process(sig: signal.Signals) -> No
     output = "".join(lines)
     assert result == {"status": 200, "body": {"done": True}}, output
     assert returncode == 0, output
-    for milestone in ("slow-end", "background-stopped", "lifespan-shutdown"):
+    for milestone in (
+        "background-draining",
+        "slow-end",
+        "background-stopped",
+        "lifespan-shutdown",
+    ):
         assert milestone in output, output
     assert output.rstrip().splitlines()[-1].endswith("Shutdown complete."), output
+    # Background work hears the signal while the request is still draining.
+    assert output.index("background-draining") < output.index("slow-end")
     assert output.index("slow-end") < output.index("lifespan-shutdown")
     assert "Traceback" not in output, output
     assert "CancelledError" not in output, output

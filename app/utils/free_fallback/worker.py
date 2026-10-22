@@ -17,7 +17,12 @@ from datetime import UTC, datetime
 from redis.asyncio import Redis
 
 from server.config import Settings
-from utils.lifecycle import shutdown_requested, wait_for_shutdown
+from utils.lifecycle import (
+    acquire_slot,
+    draining,
+    shutdown_requested,
+    wait_for_shutdown,
+)
 from utils.redis_client import get_redis
 from utils.tracing import trace_scope
 
@@ -128,8 +133,11 @@ class FreeFallbackWorker:
             logger.info("free_fallback.promoted scope=%s", scope)
 
     async def poll_once(self, redis: Redis) -> bool:
-        """Start at most one queued job; return False when the queue is empty."""
-        await self._slots.acquire()
+        """Start at most one queued job; False when the queue is empty or stopping."""
+        # From the stop signal on, nothing waits on these jobs: leave them
+        # queued for the next process instead of starting work shutdown cuts.
+        if not await acquire_slot(self._slots, stop=draining):
+            return False
         try:
             raw = await queue.reserve(redis)
         except Exception:

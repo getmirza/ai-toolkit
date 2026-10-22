@@ -10,12 +10,13 @@ import traceback
 import httpx
 import pytest
 
-from utils import lifecycle, tracing
+from utils import lifecycle, sentry_filters, tracing
 from utils.lifecycle import LifespanPhase
 from utils.secret_scrub import REDACTED
 from utils.sentry_filters import (
     APP_TRACE_TAG,
     HANDLER_LOGGER,
+    HOOK_ERROR_TAG,
     MAX_EVENT_CHARS,
     TRIMMED_TAG,
     before_breadcrumb,
@@ -422,3 +423,51 @@ class TestScrubAndSize:
         transaction = {"spans": [{"description": f"GET {PRESIGNED}"}]}
         assert before_send_transaction(transaction, {}) is transaction
         assert "EXAMPLEKEYID1234ABCD" not in json.dumps(transaction)
+
+
+class TestHookFailure:
+    """sentry-sdk drops an event whose before_send raises; ours must not."""
+
+    @pytest.fixture(autouse=True)
+    def _visible_logger(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Another test's dictConfig may have disabled existing loggers.
+        monkeypatch.setattr(sentry_filters.logger, "disabled", False)
+        monkeypatch.setattr(sentry_filters.logger, "propagate", True)
+
+    def _event(self) -> dict:
+        return {
+            "exception": {
+                "values": [
+                    {
+                        "type": "HTTPStatusError",
+                        "value": f"Client error '404 Not Found' for url '{PRESIGNED}'",
+                    }
+                ]
+            },
+            "breadcrumbs": {"values": [{"message": f"GET {BOT_URL}"}]},
+        }
+
+    def test_failing_step_still_sends_the_event_scrubbed(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def broken(_event: object) -> None:
+            raise KeyError("tags")
+
+        monkeypatch.setattr(sentry_filters, "tag_app_trace_id", broken)
+        event = self._event()
+        with caplog.at_level(logging.WARNING, logger=sentry_filters.logger.name):
+            assert before_send(event, {}) is event
+        assert [s for s in SECRETS if s in json.dumps(event)] == []
+        assert event["tags"][HOOK_ERROR_TAG] == "KeyError"
+        assert "Sentry before_send failed (KeyError)" in caplog.text
+
+    def test_event_that_cannot_be_scrubbed_is_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def broken(_value: object) -> None:
+            raise RecursionError
+
+        monkeypatch.setattr(sentry_filters, "scrub_data", broken)
+        with caplog.at_level(logging.WARNING, logger=sentry_filters.logger.name):
+            assert before_send(self._event(), {}) is None
+        assert "Sentry event dropped: it could not be scrubbed" in caplog.text

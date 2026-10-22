@@ -7,8 +7,6 @@ import socket
 import sys
 from pathlib import Path
 
-import uvicorn
-
 from server import runner
 from server.server import app
 from utils.sentry_setup import log_startup_identity
@@ -54,7 +52,7 @@ async def main() -> None:
     log_startup_identity()
     logging.info("Uvicorn listening on port %s", port)
     # uvicorn handles SIGINT/SIGTERM: drain, lifespan shutdown, then return.
-    await runner.serve(uvicorn.Server(config))
+    await runner.serve(runner.GracefulServer(config))
 
 
 if __name__ == "__main__":

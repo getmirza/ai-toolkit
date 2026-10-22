@@ -14,8 +14,11 @@ from fastapi import FastAPI
 from utils import lifecycle
 from utils.lifecycle import (
     LifespanPhase,
+    acquire_slot,
     background_stop_seconds,
+    draining,
     lifespan_phase,
+    request_drain,
     request_shutdown,
     shutdown_requested,
     stop_background_work,
@@ -57,6 +60,55 @@ class TestWaitForShutdown:
         assert await wait_for_shutdown(0) is False
 
 
+class TestDrain:
+    def test_stop_signal_drains_without_stopping_loops(self) -> None:
+        assert not draining()
+        request_drain()
+        assert draining()
+        assert not shutdown_requested()  # loops keep running and draining jobs
+
+    def test_shutdown_implies_draining_and_reset_clears_both(self) -> None:
+        request_shutdown()
+        assert draining()
+        request_drain()
+        lifecycle.reset_shutdown()
+        assert not draining()
+        assert not shutdown_requested()
+
+
+class TestAcquireSlot:
+    async def test_free_slot_is_taken_at_once(self) -> None:
+        slots = asyncio.Semaphore(1)
+        assert await acquire_slot(slots, stop=shutdown_requested) is True
+        assert slots.locked()
+
+    async def test_nothing_taken_once_stopping(self) -> None:
+        slots = asyncio.Semaphore(1)
+        request_shutdown()
+        assert await acquire_slot(slots, stop=shutdown_requested) is False
+        assert not slots.locked()
+
+    async def test_wait_for_a_busy_slot_ends_on_stop(self) -> None:
+        slots = asyncio.Semaphore(1)
+        await slots.acquire()  # a long job holds the only slot
+        waiter = asyncio.create_task(acquire_slot(slots, stop=shutdown_requested))
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        request_shutdown()
+        assert await asyncio.wait_for(waiter, 2) is False
+        slots.release()
+        assert not slots.locked()  # the stopped waiter took nothing
+
+    async def test_wait_for_a_busy_slot_gets_it_when_freed(self) -> None:
+        slots = asyncio.Semaphore(1)
+        await slots.acquire()
+        waiter = asyncio.create_task(acquire_slot(slots, stop=shutdown_requested))
+        await asyncio.sleep(0.05)
+        slots.release()
+        assert await asyncio.wait_for(waiter, 2) is True
+        assert slots.locked()
+
+
 class TestStopSeconds:
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -89,16 +141,27 @@ class TestStopBackgroundWork:
         assert ticks
         assert "Background workers stopped" in caplog.text
 
-    async def test_stubborn_worker_is_reported_then_left_to_cancel(
+    async def test_stubborn_worker_is_reported_and_cancelled_before_return(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        worker = asyncio.create_task(asyncio.sleep(30))
+        cleanup: list[str] = []
+
+        async def stubborn() -> None:
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.01)  # e.g. the ack of an interrupted job
+                cleanup.append("acked")
+
+        worker = asyncio.create_task(stubborn())
+        await asyncio.sleep(0)
         app = SimpleNamespace(state=SimpleNamespace(worker=worker))
-        try:
-            assert await stop_background_work(app, limit=0.05) is False
-            assert "still running after 0s; cancelling" in caplog.text
-        finally:
-            worker.cancel()
+        assert await stop_background_work(app, limit=0.05) is False
+        # Cancelled and wound down here, while the datasources are still open.
+        assert worker.cancelled()
+        assert cleanup == ["acked"]
+        assert "still running after 0s; cancelling them" in caplog.text
+        assert "acked and NOT re-queued" in caplog.text
 
     async def test_finished_worker(self) -> None:
         worker = asyncio.create_task(asyncio.sleep(0))

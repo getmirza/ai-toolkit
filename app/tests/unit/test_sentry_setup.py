@@ -76,6 +76,12 @@ class TestReportingDecision:
             (["main.py"], True),
             (["/app/main.py"], True),
             (["/usr/local/bin/uvicorn", "main:app"], True),
+            # python -m uvicorn / gunicorn / fastapi, and the fastapi CLI
+            (["/usr/local/lib/python3.12/site-packages/uvicorn/__main__.py"], True),
+            (["/usr/local/lib/python3.12/site-packages/gunicorn/__main__.py"], True),
+            (["/usr/local/bin/fastapi", "run", "main.py"], True),
+            (["/usr/local/lib/python3.12/site-packages/pytest/__main__.py"], False),
+            (["-m"], False),
             (["-c"], False),
             (["/usr/local/bin/pytest"], False),
             (["scripts/backfill.py"], False),

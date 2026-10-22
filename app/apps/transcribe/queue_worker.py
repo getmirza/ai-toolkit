@@ -18,7 +18,12 @@ from redis.asyncio import Redis
 
 from server.config import Settings
 from utils.free_fallback.policy import admission_scope
-from utils.lifecycle import shutdown_requested, wait_for_shutdown
+from utils.lifecycle import (
+    acquire_slot,
+    draining,
+    shutdown_requested,
+    wait_for_shutdown,
+)
 from utils.redis_client import get_redis
 from utils.tracing import trace_scope
 
@@ -115,11 +120,26 @@ class TranscribeQueueWorker:
             except Exception:
                 logger.exception("transcribe_queue.ack_failed task=%s", job.task_uid)
 
+    def _eligible_while_draining(self, job: TranscribeJob) -> bool:
+        # Only a job a request of this process is blocked on (wait_submitted):
+        # that request is still being drained and needs its submission.
+        return job.task_uid in self._submitted and self._eligible(job)
+
     async def poll_once(self, redis: Redis) -> bool:
         """Start at most one queued job; False when nothing can run now."""
-        await self._slots.acquire()
+        # Re-checked after the wait for a slot: a job claimed during shutdown
+        # would be cut and acked instead of staying queued.
+        if not await acquire_slot(self._slots, stop=shutdown_requested):
+            return False
+        eligible = self._eligible
+        if draining():
+            # Stop signal received: other jobs stay queued for the next process.
+            if not self._submitted:
+                self._slots.release()
+                return False
+            eligible = self._eligible_while_draining
         try:
-            job = await job_queue.claim(redis, self._eligible)
+            job = await job_queue.claim(redis, eligible)
         except Exception:
             self._slots.release()
             raise

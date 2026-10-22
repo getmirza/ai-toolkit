@@ -72,7 +72,16 @@ class TestScrubText:
         assert out.startswith(
             "https://s3.eu-central-1.amazonaws.com/media/report.docx?"
         )
-        assert f"X-Amz-Signature={REDACTED}" in out
+        for name in ("Credential", "Security-Token", "Signature"):
+            assert f"X-Amz-{name}={REDACTED}" in out
+        # Not secrets, and needed to tell an expired URL from a bad one.
+        for kept in (
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "X-Amz-Date=20261020T122623Z",
+            "X-Amz-Expires=3600",
+            "X-Amz-SignedHeaders=host",
+        ):
+            assert kept in out
 
     def test_httpx_info_line(self) -> None:
         line = f'HTTP Request: GET {SIGV2_URL} "HTTP/1.1 404 Not Found"'

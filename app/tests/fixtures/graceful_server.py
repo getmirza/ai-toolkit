@@ -12,19 +12,21 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 
-import uvicorn
 from fastapi import FastAPI
 
 from server import runner
-from utils.lifecycle import track_lifespan, wait_for_shutdown
+from utils.lifecycle import draining, track_lifespan, wait_for_shutdown
 
 
 def make_app(slow_seconds: float) -> FastAPI:
     """App with a lifespan-owned background loop and one slow route."""
 
     async def background_loop() -> None:
+        noticed = False
         while not await wait_for_shutdown(0.1):
-            pass
+            if draining() and not noticed:
+                noticed = True
+                print("background-draining", flush=True)  # ruff: ignore[print]
         print("background-stopped", flush=True)  # ruff: ignore[print]
 
     @asynccontextmanager
@@ -59,4 +61,4 @@ if __name__ == "__main__":
     config = runner.build_config(
         make_app(float(sys.argv[2])), port=int(sys.argv[1]), host="127.0.0.1"
     )
-    asyncio.run(runner.serve(uvicorn.Server(config)))
+    asyncio.run(runner.serve(runner.GracefulServer(config)))

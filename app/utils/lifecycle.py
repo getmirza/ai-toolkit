@@ -7,6 +7,12 @@ is starting, running or stopping (the Sentry filter only treats a lifespan
 failure). On shutdown it asks the background loops to stop, waits a bounded
 time for them, and logs what was still running before the lifespan of
 fastapi-mongo-base cancels the worker task and closes the datasources.
+
+Shutdown has two steps. On SIGTERM/SIGINT the server calls ``request_drain``:
+while uvicorn drains the open requests, the queue workers claim no new jobs
+(except a transcription a draining request is blocked on), so queued jobs stay
+in Redis for the next process. The lifespan shutdown then calls
+``request_shutdown``: loops return and only wait for the jobs they started.
 """
 
 from __future__ import annotations
@@ -26,6 +32,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BACKGROUND_STOP_SECONDS = 5.0
+# After the stop wait, how long cancelled jobs get to log and ack while the
+# datasources are still open.
+CANCEL_GRACE_SECONDS = 2.0
 _POLL_SECONDS = 0.25
 _SENTINEL = "_mirza_lifespan_tracked"
 
@@ -40,6 +49,8 @@ class LifespanPhase(enum.StrEnum):
 
 
 _phase = LifespanPhase.IDLE
+# Plain flags, not asyncio primitives: request_drain runs in a signal handler.
+_drain_requested = False
 _shutdown_requested = False
 
 
@@ -53,8 +64,19 @@ def _set_phase(phase: LifespanPhase) -> None:
     _phase = phase
 
 
+def draining() -> bool:
+    """Return True from the stop signal on: take no new queued work."""
+    return _drain_requested or _shutdown_requested
+
+
+def request_drain() -> None:
+    """Note the stop signal (safe to call from a signal handler)."""
+    global _drain_requested
+    _drain_requested = True
+
+
 def shutdown_requested() -> bool:
-    """Return True once the service is shutting down."""
+    """Return True once the lifespan is shutting down."""
     return _shutdown_requested
 
 
@@ -65,8 +87,9 @@ def request_shutdown() -> None:
 
 
 def reset_shutdown() -> None:
-    """Clear the shutdown request (a new lifespan is starting)."""
-    global _shutdown_requested
+    """Clear the drain and shutdown requests (a new lifespan is starting)."""
+    global _drain_requested, _shutdown_requested
+    _drain_requested = False
     _shutdown_requested = False
 
 
@@ -85,6 +108,24 @@ async def wait_for_shutdown(seconds: float) -> bool:
             return True
         if time.monotonic() >= deadline:
             return False
+
+
+async def acquire_slot(slots: asyncio.Semaphore, *, stop: Callable[[], bool]) -> bool:
+    """
+    Take a slot from ``slots``; False, with nothing taken, once ``stop()`` holds.
+
+    A queue loop that blocked in ``slots.acquire()`` while every slot is busy
+    would notice shutdown only when a job ends: it would then claim one more
+    job that shutdown cuts, or be cancelled in the wait and never drain the
+    jobs it started. Free slots are taken at once; full ones are re-checked
+    every 250 ms.
+    """
+    while not stop():
+        if not slots.locked():
+            await slots.acquire()  # a slot is free: returns without waiting
+            return True
+        await asyncio.sleep(_POLL_SECONDS)
+    return False
 
 
 def background_stop_seconds() -> float:
@@ -107,9 +148,9 @@ async def stop_background_work(app: object, limit: float | None = None) -> bool:
     """
     Request shutdown and wait up to ``limit`` seconds for ``app.state.worker``.
 
-    Returns True when the worker finished in time. Otherwise logs a warning;
-    the caller (fastapi-mongo-base's lifespan) then cancels it, and every
-    interrupted job logs itself as interrupted.
+    Returns True when the worker finished in time. Otherwise logs a warning
+    and cancels it here, waiting up to ``CANCEL_GRACE_SECONDS`` so every
+    interrupted job logs itself and is acked before the datasources close.
     """
     request_shutdown()
     worker = getattr(getattr(app, "state", None), "worker", None)
@@ -124,10 +165,13 @@ async def stop_background_work(app: object, limit: float | None = None) -> bool:
         logger.info("Background workers stopped in %.1fs", time.monotonic() - started)
         return True
     logger.warning(
-        "Background workers still running after %.0fs; cancelling them "
-        "(queued jobs are recovered on the next start)",
+        "Background workers still running after %.0fs; cancelling them. "
+        "Jobs they started are acked and NOT re-queued (see the "
+        "job_interrupted lines); jobs not yet claimed stay queued.",
         limit,
     )
+    worker.cancel()
+    await asyncio.wait({worker}, timeout=CANCEL_GRACE_SECONDS)
     return False
 
 

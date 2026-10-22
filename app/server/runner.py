@@ -10,6 +10,8 @@ AI-TOOLKIT-2), and on SIGINT the second ``handle_exit`` set ``force_exit``.
 Here uvicorn alone handles the signals: it stops accepting, waits up to
 ``GRACEFUL_SHUTDOWN_SECONDS`` for open requests and WebSockets, then runs the
 lifespan shutdown. "Shutdown complete." is logged only after that.
+``GracefulServer`` also tells the queue workers to stop claiming jobs as soon
+as the signal arrives, not only once the drain is over.
 """
 
 from __future__ import annotations
@@ -18,10 +20,12 @@ import logging
 import os
 import signal
 from collections.abc import Callable
+from types import FrameType
 from typing import Any
 
 import uvicorn
 
+from utils.lifecycle import request_drain
 from utils.secret_scrub import install_log_scrubbing
 
 logger = logging.getLogger(__name__)
@@ -62,6 +66,21 @@ def build_config(
     # uvicorn.Config configures uvicorn's own log handlers; scrub them too.
     install_log_scrubbing()
     return config
+
+
+class GracefulServer(uvicorn.Server):
+    """uvicorn server that also stops background job claims on SIGINT/SIGTERM."""
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """
+        Start the drain: no new queued jobs, then uvicorn's own handling.
+
+        Without this the workers would keep claiming jobs during the request
+        drain (up to ``GRACEFUL_SHUTDOWN_SECONDS``), and the lifespan shutdown
+        would then cut those jobs instead of leaving them queued.
+        """
+        request_drain()
+        super().handle_exit(sig, frame)
 
 
 async def serve(server: uvicorn.Server) -> None:
