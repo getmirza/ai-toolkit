@@ -49,8 +49,13 @@ logger = logging.getLogger(__name__)
 SONIOX_WS_CLOSE_UNAUTHORIZED = 4401
 SONIOX_WS_CLOSE_FORBIDDEN = 4403
 
-# Provider must deliver its end-of-transcript this long after end of stream.
+# Provider must deliver its end-of-transcript this long after end of stream,
+# plus the audio it still had to process then (capped at the extra below).
 FINISH_TIMEOUT_SECONDS = 15.0
+MAX_FINISH_BACKLOG_SECONDS = 60.0
+# Closing handshake wait when leaving a provider socket (websockets default 10 s
+# would delay failover from a stalled provider).
+UPSTREAM_CLOSE_TIMEOUT_SECONDS = 2.0
 # Speechmatics must confirm RecognitionStarted within this time.
 START_TIMEOUT_SECONDS = 10.0
 # After a send hits a closed upstream, wait this long for the close reason.
@@ -92,6 +97,20 @@ _AUDIO_EXTENSIONS = {
     "aac": ".aac",
 }
 
+# Provider errors that reject this session's request, not the provider's
+# health: they fail over but are not counted by the breaker. Soniox 401/402/
+# 429/5xx and Speechmatics not_authorised/quota/job errors still count.
+_SONIOX_REQUEST_ERROR_CODES = frozenset({400, 408})
+_SPEECHMATICS_REQUEST_ERROR_TYPES = frozenset({
+    "invalid_message",
+    "invalid_model",
+    "invalid_config",
+    "invalid_audio_type",
+    "invalid_output_format",
+    "protocol_error",
+    "idle_timeout",
+})
+
 _RAW_BYTES_PER_SAMPLE = {"pcm_s16le": 2, "pcm_f32le": 4, "mulaw": 1, "alaw": 1}
 _FFMPEG_RAW_FORMATS = {
     "pcm_s16le": "s16le",
@@ -123,12 +142,28 @@ class AudioBufferError(BufferError):
 class RealtimeProviderError(Exception):
     """The upstream STT provider failed the session (never a client fault)."""
 
-    def __init__(self, provider: str, reason: str, detail: str | None = None) -> None:
-        """Record which provider failed, a short reason code and its detail."""
+    def __init__(
+        self,
+        provider: str,
+        reason: str,
+        detail: str | None = None,
+        *,
+        request_fault: bool = False,
+    ) -> None:
+        """
+        Record which provider failed, a short reason code and its detail.
+
+        ``request_fault`` marks a rejection of this session's own request
+        (bad config, unsupported audio, protocol misuse). The session still
+        fails over, but it says nothing about the provider's health, so it
+        must not count against the shared breaker: one user's bad request
+        would otherwise move every user to the backup.
+        """
         super().__init__(f"{provider}: {reason}")
         self.provider = provider
         self.reason = reason
         self.detail = detail
+        self.request_fault = request_fault
 
 
 def parse_save_audio(client_config: dict[str, Any]) -> bool:
@@ -436,12 +471,15 @@ async def persist_realtime_session(
     With ``save_audio`` false nothing is uploaded; the task is a completed
     text-only task whose ``file_url`` is a ``realtime://`` placeholder. A
     ``failure_reason`` stores the task as ``error`` with what was received, so
-    a failed session can still be audited and retried.
+    a failed session can still be audited and retried. If the upload fails,
+    the task is still created (``realtime://missing-audio``, status ``error``)
+    so the transcript survives, and the upload error is returned.
 
     Returns:
         (task, file_url, error_detail)
     """
     file_url: str | None = None
+    upload_error: str | None = None
     recording_meta: dict[str, Any] = {}
     if save_audio and audio:
         recording = await _package_recording(
@@ -460,8 +498,10 @@ async def persist_realtime_session(
                 workspace_id=user.workspace_id,
             )
         except Exception:
+            # Keep going: the transcript must not be lost with the recording.
             logger.exception("Failed to upload realtime audio for user %s", user.uid)
-            return None, None, "Failed to upload recorded audio"
+            upload_error = "Failed to upload recorded audio"
+            recording_meta["audio_upload_failed"] = True
 
     duration_s = _session_duration_seconds(
         audio_duration_ms,
@@ -515,8 +555,10 @@ async def persist_realtime_session(
         task = await TranscribeTask.create_item(item)
     except Exception:
         logger.exception("Failed to persist realtime TranscribeTask")
-        return None, file_url, "Failed to save transcription task"
+        return None, file_url, upload_error or "Failed to save transcription task"
 
+    if upload_error:
+        return task, None, upload_error
     if stored or failed:
         return task, file_url, None
     return task, file_url, "Recorded audio was empty"
@@ -973,6 +1015,7 @@ class _SonioxStream:
         return websockets.connect(
             Settings.soniox_ws_url,
             additional_headers={"Authorization": f"Bearer {Settings.soniox_api_key}"},
+            close_timeout=UPSTREAM_CLOSE_TIMEOUT_SECONDS,
         )
 
     async def start(self, ws: ClientConnection) -> None:
@@ -991,12 +1034,14 @@ class _SonioxStream:
         await ws.send(json.dumps({"type": kind}))
 
     def on_message(self, payload: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
-        if payload.get("error_code") is not None:
+        error_code = payload.get("error_code")
+        if error_code is not None:
             # Soniox sends one error and then closes the socket.
             raise RealtimeProviderError(
                 self.name,
-                f"error_{payload.get('error_code')}",
+                f"error_{error_code}",
                 str(payload.get("error_message") or ""),
+                request_fault=_as_int(error_code) in _SONIOX_REQUEST_ERROR_CODES,
             )
         session = self.session
         final_ms = payload.get("final_audio_proc_ms")
@@ -1023,11 +1068,20 @@ class _SonioxStream:
         return messages, finished
 
 
+def _as_int(value: object) -> int | None:
+    try:
+        return int(str(value))
+    except ValueError:
+        return None
+
+
 def _speechmatics_error(payload: dict[str, Any]) -> RealtimeProviderError:
+    error_type = str(payload.get("type") or "error")
     return RealtimeProviderError(
         "speechmatics",
-        str(payload.get("type") or "error"),
+        error_type,
         str(payload.get("reason") or ""),
+        request_fault=error_type in _SPEECHMATICS_REQUEST_ERROR_TYPES,
     )
 
 
@@ -1055,6 +1109,7 @@ class _SpeechmaticsStream:
             additional_headers={
                 "Authorization": f"Bearer {Settings.speechmatics_api_key}"
             },
+            close_timeout=UPSTREAM_CLOSE_TIMEOUT_SECONDS,
         )
 
     async def start(self, ws: ClientConnection) -> None:
@@ -1206,7 +1261,22 @@ async def _feed_provider(
             await stream.send_control(ws, kind)
 
 
+def _finish_timeout(session: _Session) -> float:
+    """
+    Seconds to wait for the end of transcript after end of stream.
+
+    A provider that is behind gets the time to work through the audio it has
+    not processed yet (raw audio only; containers cannot be measured).
+    """
+    received_ms = session.received_ms()
+    if received_ms is None:
+        return FINISH_TIMEOUT_SECONDS
+    backlog_s = max(0.0, received_ms - session.provider_audio_ms) / 1000.0
+    return FINISH_TIMEOUT_SECONDS + min(backlog_s, MAX_FINISH_BACKLOG_SECONDS)
+
+
 async def _await_end_of_transcript(
+    session: _Session,
     stream: _ProviderStream,
     reader: asyncio.Task[None],
     feeder: asyncio.Task[None],
@@ -1220,7 +1290,7 @@ async def _await_end_of_transcript(
     feed_error = feeder.exception()
     if feed_error is not None and not isinstance(feed_error, ConnectionClosed):
         raise feed_error
-    timeout = UPSTREAM_CLOSE_GRACE_SECONDS if feed_error else FINISH_TIMEOUT_SECONDS
+    timeout = UPSTREAM_CLOSE_GRACE_SECONDS if feed_error else _finish_timeout(session)
     done, _ = await asyncio.wait({reader}, timeout=timeout)
     if done:
         return
@@ -1260,7 +1330,7 @@ async def _exchange(
     try:
         await asyncio.wait({reader, feeder}, return_when=asyncio.FIRST_COMPLETED)
         if not reader.done():
-            await _await_end_of_transcript(stream, reader, feeder)
+            await _await_end_of_transcript(session, stream, reader, feeder)
         reader.result()
         _log_feeder_bug(session, feeder)
     finally:
@@ -1434,14 +1504,16 @@ async def _stream_with_failover(session: _Session) -> RealtimeProviderError | No
                 await _run_attempt(session, stream, queue, replay)
             except RealtimeProviderError as failure:
                 last_failure = failure
-                stt_circuit_breaker.record_error(failure.provider, failure.reason)
+                if not failure.request_fault:
+                    stt_circuit_breaker.record_error(failure.provider, failure.reason)
                 logger.warning(
                     "Realtime provider failed session=%s provider=%s reason=%s "
-                    "detail=%s",
+                    "detail=%s breaker_counted=%s",
                     session.session_id,
                     failure.provider,
                     failure.reason,
                     failure.detail,
+                    not failure.request_fault,
                 )
                 continue
             stt_circuit_breaker.record_success(provider)
@@ -1457,6 +1529,23 @@ def _billable_audio_ms(session: _Session) -> float | None:
     if session.providers_used in ([], ["soniox"]):
         return None
     return session.received_ms() or session.provider_audio_ms or None
+
+
+def _session_progress(
+    session: _Session,
+) -> tuple[int | float | None, int | float | None]:
+    """
+    Final and total audio progress (ms) for the client and the stored task.
+
+    A Soniox-only session keeps Soniox's own counters (its billing rule uses
+    them). After a failover, or on Speechmatics, those counters describe a
+    failed attempt or nothing, so report the session-wide positions instead.
+    """
+    if session.providers_used in ([], ["soniox"]):
+        return session.progress.get("final"), session.progress.get("total")
+    final = round(session.finalized_ms) if session.finalized_ms else None
+    total = round(session.provider_audio_ms) if session.provider_audio_ms else None
+    return final, total
 
 
 def _log_session_end(
@@ -1497,8 +1586,7 @@ async def _finish_session(
     failed = reason is not None
     provider = session.provider or "soniox"
     duration_ms = _billable_audio_ms(session)
-    progress_final = session.progress.get("final")
-    progress_total = session.progress.get("total")
+    progress_final, progress_total = _session_progress(session)
 
     task, file_url, persist_error = await persist_realtime_session(
         user=session.user,

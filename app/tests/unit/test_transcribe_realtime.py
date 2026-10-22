@@ -293,9 +293,13 @@ class TestPersistAndMeter:
         assert create.await_args.args[0]["meta_data"]["audio_saved"] is True
 
     @pytest.mark.asyncio
-    async def test_persist_upload_failure(self) -> None:
-        """Upload failure should return an error without creating a task."""
+    async def test_persist_upload_failure_still_saves_the_transcript(self) -> None:
+        """
+        An upload failure used to return before create_item, so the session
+        left no task and its transcript was lost with the recording.
+        """
         user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        task = SimpleNamespace(uid="task-3")
 
         with (
             patch(
@@ -306,7 +310,43 @@ class TestPersistAndMeter:
             patch(
                 "apps.transcribe.realtime.TranscribeTask.create_item",
                 new_callable=AsyncMock,
+                return_value=task,
             ) as create,
+        ):
+            result, url, err = await persist_realtime_session(
+                user=user,
+                audio=b"x",
+                audio_format="auto",
+                model=None,
+                transcript="salam",
+                final_audio_proc_ms=None,
+                total_audio_proc_ms=None,
+            )
+
+        assert result is task
+        assert url is None
+        assert err == "Failed to upload recorded audio"
+        item = create.await_args.args[0]
+        assert item["file_url"] == "realtime://missing-audio"
+        assert item["result"] == "salam"
+        assert item["task_status"] == realtime.TaskStatusEnum.error
+        assert item["meta_data"]["audio_saved"] is False
+        assert item["meta_data"]["audio_upload_failed"] is True
+
+    @pytest.mark.asyncio
+    async def test_persist_upload_and_create_failure_reports_the_upload(self) -> None:
+        user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        with (
+            patch(
+                "apps.transcribe.realtime.media.upload_file",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+            patch(
+                "apps.transcribe.realtime.TranscribeTask.create_item",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("db"),
+            ),
         ):
             result, url, err = await persist_realtime_session(
                 user=user,
@@ -318,10 +358,7 @@ class TestPersistAndMeter:
                 total_audio_proc_ms=None,
             )
 
-        assert result is None
-        assert url is None
-        assert err is not None
-        create.assert_not_awaited()
+        assert (result, url, err) == (None, None, "Failed to upload recorded audio")
 
     @pytest.mark.asyncio
     async def test_meter_realtime_session(self) -> None:

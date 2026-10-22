@@ -38,10 +38,28 @@ TRIPS_TOTAL = REGISTRY.register(
         {"provider": PROVIDERS, "reason": TRIP_REASONS},
     )
 )
+class _BreakerOpenGauge(Gauge):
+    """
+    Breaker-open gauge recomputed from the breaker at scrape time.
+
+    Routing only half-opens a provider it asks about, so a gauge updated on
+    routing alone would stay at 1 for the backup long after its cooldown.
+    """
+
+    source: Callable[[str], bool] | None = None
+
+    def _samples(self) -> list[str]:
+        source = self.source
+        if source is not None:
+            for provider in PROVIDERS:
+                self.set(int(source(provider)), provider=provider)
+        return super()._samples()
+
+
 BREAKER_OPEN = REGISTRY.register(
-    Gauge(
+    _BreakerOpenGauge(
         "mirza_toolkit_stt_breaker_open",
-        "1 while new realtime sessions avoid this provider (updated on routing).",
+        "1 while new realtime sessions avoid this provider (cooldown running).",
         {"provider": PROVIDERS},
     )
 )
@@ -344,3 +362,4 @@ def _build_breaker() -> CircuitBreaker:
 
 # Singleton instance for ai-toolkit
 stt_circuit_breaker = _build_breaker()
+BREAKER_OPEN.source = stt_circuit_breaker.is_open

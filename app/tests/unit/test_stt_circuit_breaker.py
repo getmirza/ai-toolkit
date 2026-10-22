@@ -169,6 +169,23 @@ class TestCircuitBreaker:
         assert TRIPS_TOTAL.value(provider="speechmatics", reason="errors") == before + 1
         assert BREAKER_OPEN.value(provider="speechmatics") == 1
 
+    def test_open_gauge_is_computed_at_scrape_time(self, monkeypatch):
+        """
+        The gauge was only reset by is_healthy(provider), which routing never
+        calls for the backup while the primary is healthy, so it stayed at 1.
+        """
+        cb = CircuitBreaker(error_threshold=1, cooldown_seconds=0.1)
+        monkeypatch.setattr(BREAKER_OPEN, "source", cb.is_open)
+        cb.record_error("speechmatics")
+        assert 'mirza_toolkit_stt_breaker_open{provider="speechmatics"} 1' in (
+            "\n".join(BREAKER_OPEN.render())
+        )
+        time.sleep(0.15)
+        assert cb.get_active_provider() == "soniox"  # never asks for speechmatics
+        rendered = "\n".join(BREAKER_OPEN.render())
+        assert 'mirza_toolkit_stt_breaker_open{provider="speechmatics"} 0' in rendered
+        assert 'mirza_toolkit_stt_breaker_open{provider="soniox"} 0' in rendered
+
     def test_all_providers_open_names_the_provider_really_used(self, caplog):
         """Both open used to return 'gemini', which has no implementation."""
         cb = CircuitBreaker(error_threshold=1, cooldown_seconds=60)

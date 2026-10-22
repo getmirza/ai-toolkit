@@ -119,11 +119,18 @@ def soniox_script(
     *,
     final_text: str = "salam",
     error_on_frame: int | None = None,
+    error_code: int = 503,
     abnormal_close_on_frame: int | None = None,
     final_on_frame: int | None = None,
     never_finish: bool = False,
     close_without_finish: bool = False,
+    stalled: bool = False,
+    finish_delay: float = 0.0,
 ) -> Callable[[FakeProviderWs, object], None]:
+    """
+    Scripted Soniox. ``stalled`` reports no processed audio until the end
+    (a provider behind the stream); ``finish_delay`` delays the final result.
+    """
     state = {"frames": 0, "ms": 0.0}
 
     def script(ws: FakeProviderWs, data: object) -> None:
@@ -131,7 +138,8 @@ def soniox_script(
             state["frames"] += 1
             state["ms"] += len(data) / 32
             if state["frames"] == error_on_frame:
-                ws.reply({"error_code": 503, "error_message": "Service unavailable"})
+                message = "Service unavailable" if error_code == 503 else "Bad request"
+                ws.reply({"error_code": error_code, "error_message": message})
                 ws.close(1011)
                 return
             if state["frames"] == abnormal_close_on_frame:
@@ -147,23 +155,30 @@ def soniox_script(
             ws.reply({
                 "tokens": [{"text": "...", "is_final": False}],
                 "final_audio_proc_ms": 0,
-                "total_audio_proc_ms": state["ms"],
+                "total_audio_proc_ms": 0 if stalled else state["ms"],
             })
         elif data == "" and close_without_finish:
             ws.close(1000)
         elif data == "" and not never_finish:
-            ms = state["ms"]
-            ws.reply({
-                "tokens": [{"text": final_text, "is_final": True}],
-                "final_audio_proc_ms": ms,
-                "total_audio_proc_ms": ms,
-            })
-            ws.reply({
-                "finished": True,
-                "final_audio_proc_ms": ms,
-                "total_audio_proc_ms": ms,
-            })
-            ws.close(1000)
+
+            def finish() -> None:
+                ms = state["ms"]
+                ws.reply({
+                    "tokens": [{"text": final_text, "is_final": True}],
+                    "final_audio_proc_ms": ms,
+                    "total_audio_proc_ms": ms,
+                })
+                ws.reply({
+                    "finished": True,
+                    "final_audio_proc_ms": ms,
+                    "total_audio_proc_ms": ms,
+                })
+                ws.close(1000)
+
+            if finish_delay:
+                asyncio.get_running_loop().call_later(finish_delay, finish)
+            else:
+                finish()
 
     return script
 
@@ -279,9 +294,11 @@ def bridge(monkeypatch):
     breaker = CircuitBreaker(error_threshold=3, cooldown_seconds=120)
     providers: dict[str, list[object]] = {SONIOX_URL: [], SPEECHMATICS_RT_URL: []}
     connects: list[str] = []
+    connect_kwargs: list[dict] = []
 
     def connect(url: str, **kwargs: object) -> object:
         connects.append(url)
+        connect_kwargs.append(kwargs)
         assert "additional_headers" in kwargs
         item = providers[url].pop(0)
         if isinstance(item, Exception):
@@ -308,6 +325,7 @@ def bridge(monkeypatch):
         breaker=breaker,
         providers=providers,
         connects=connects,
+        connect_kwargs=connect_kwargs,
         persist=persist,
         meter=meter,
         vocabulary=vocabulary,
@@ -362,10 +380,15 @@ class TestProviderFailover:
         meter = bridge.meter.await_args.kwargs
         assert meter["provider"] == "soniox"
         assert meter["audio_duration_ms"] == pytest.approx(300)
-        assert bridge.breaker.providers["speechmatics"].consecutive_errors == 1
+        # invalid_audio_type rejects this session's request, not Speechmatics.
+        assert bridge.breaker.providers["speechmatics"].consecutive_errors == 0
+        assert "breaker_counted=False" in caplog.text
         assert errors_logged(caplog) == []
         assert "stt.session_failover" in caplog.text
         assert "invalid_audio_type" in caplog.text
+        assert {kw["close_timeout"] for kw in bridge.connect_kwargs} == {
+            realtime.UPSTREAM_CLOSE_TIMEOUT_SECONDS
+        }
         assert (
             realtime.FAILOVER_TOTAL.value(
                 from_provider="speechmatics", to_provider="soniox"
@@ -441,6 +464,17 @@ class TestProviderFailover:
         assert bridge.meter.await_args.kwargs["audio_duration_ms"] == pytest.approx(400)
         eos = [m for m in sm.json_sent() if m.get("message") == "EndOfStream"]
         assert eos == [{"message": "EndOfStream", "last_seq_no": 3}]
+        # Session-wide progress (100 ms by Soniox + 300 ms by Speechmatics),
+        # not the failed Soniox attempt's counters (100/200).
+        finished = client.of_type("finished")[0]
+        assert (finished["final_audio_proc_ms"], finished["total_audio_proc_ms"]) == (
+            400,
+            400,
+        )
+        assert (kwargs["final_audio_proc_ms"], kwargs["total_audio_proc_ms"]) == (
+            400,
+            400,
+        )
 
     @pytest.mark.asyncio
     async def test_abnormal_upstream_close_fails_over(self, bridge) -> None:
@@ -476,6 +510,55 @@ class TestProviderFailover:
             "soniox",
             "speechmatics",
         ]
+
+    @pytest.mark.asyncio
+    async def test_provider_behind_the_stream_gets_time_for_its_backlog(
+        self, bridge, monkeypatch
+    ) -> None:
+        """
+        A fixed finish timeout failed over (or failed) a provider that was
+        still working through audio it had received; the wait now grows with
+        the measured backlog.
+        """
+        monkeypatch.setattr(realtime, "FINISH_TIMEOUT_SECONDS", 0.05)
+        soniox = FakeProviderWs(soniox_script(stalled=True, finish_delay=0.3))
+        bridge.providers[SONIOX_URL].append(soniox)
+        client = FakeClient().config(**PCM_CONFIG).audio(*map(frame, range(10))).end()
+
+        await run(client)
+
+        assert bridge.connects == [SONIOX_URL]
+        assert [m["text"] for m in client.of_type("final")] == ["salam"]
+        assert client.of_type("finished")
+        assert bridge.persist.await_args.kwargs["failure_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_soniox_request_errors_fail_over_without_tripping_breaker(
+        self, bridge, caplog
+    ) -> None:
+        """
+        One user's bad request (e.g. a 400 for a too-long context) must not
+        move every user to the backup, as AI-TOOLKIT-3/6 did with lag.
+        """
+        for _ in range(3):
+            bridge.providers[SONIOX_URL].append(
+                FakeProviderWs(soniox_script(error_on_frame=1, error_code=400))
+            )
+            bridge.providers[SPEECHMATICS_RT_URL].append(
+                FakeProviderWs(speechmatics_script())
+            )
+
+        with caplog.at_level(logging.WARNING):
+            for _ in range(3):
+                client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+                await run(client)
+                assert client.of_type("finished")
+                assert client.of_type("error") == []
+
+        assert bridge.breaker.providers["soniox"].consecutive_errors == 0
+        assert not bridge.breaker.is_open("soniox")
+        assert caplog.text.count("reason=error_400") >= 3
+        assert "TRIPPED" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_upstream_close_without_finish_fails_over(self, bridge) -> None:
@@ -1151,6 +1234,65 @@ async def test_soniox_stream_measures_backlog_not_finalization_window(caplog) ->
     assert session.finalized_ms == 24750
     assert "TRIPPED" not in caplog.text
     assert "High latency lag" not in caplog.text
+
+
+@pytest.mark.unit
+def test_finish_timeout_grows_with_backlog_and_is_capped(monkeypatch) -> None:
+    monkeypatch.setattr(realtime, "FINISH_TIMEOUT_SECONDS", 15.0)
+    session = _session()
+    session.record_audio(b"\0" * 32000 * 40)  # 40 s received
+    session.provider_audio_ms = 10_000.0
+    assert realtime._finish_timeout(session) == pytest.approx(45.0)
+    session.provider_audio_ms = 0.0
+    assert realtime._finish_timeout(session) == pytest.approx(55.0)
+    session.record_audio(b"\0" * 32000 * 40)  # 80 s behind: capped
+    assert realtime._finish_timeout(session) == pytest.approx(
+        15.0 + realtime.MAX_FINISH_BACKLOG_SECONDS
+    )
+    container = _session(audio_format="ogg", bytes_per_second=None)
+    container.record_audio(b"OggS" * 100)
+    assert realtime._finish_timeout(container) == pytest.approx(15.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("payload", "request_fault"),
+    [
+        ({"error_code": 400, "error_message": "context too long"}, True),
+        ({"error_code": "408", "error_message": "timeout"}, True),
+        ({"error_code": 401, "error_message": "bad key"}, False),
+        ({"error_code": 429, "error_message": "limit"}, False),
+        ({"error_code": 503, "error_message": "down"}, False),
+        ({"error_code": "x", "error_message": "?"}, False),
+    ],
+)
+def test_soniox_request_errors_are_not_provider_faults(payload, request_fault) -> None:
+    stream = realtime._SonioxStream(_session())
+    with pytest.raises(realtime.RealtimeProviderError) as err:
+        stream.on_message(payload)
+    assert err.value.request_fault is request_fault
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error_type", "request_fault"),
+    [
+        ("invalid_audio_type", True),
+        ("invalid_config", True),
+        ("protocol_error", True),
+        ("not_authorised", False),
+        ("quota_exceeded", False),
+        ("job_error", False),
+    ],
+)
+def test_speechmatics_request_errors_are_not_provider_faults(
+    error_type, request_fault
+) -> None:
+    stream = realtime._SpeechmaticsStream(_session())
+    with pytest.raises(realtime.RealtimeProviderError) as err:
+        stream.on_message({"message": "Error", "type": error_type, "reason": "r"})
+    assert err.value.reason == error_type
+    assert err.value.request_fault is request_fault
 
 
 @pytest.mark.unit
