@@ -1535,7 +1535,7 @@ def _session_progress(
     session: _Session,
 ) -> tuple[int | float | None, int | float | None]:
     """
-    Final and total audio progress (ms) for the client and the stored task.
+    Return final and total audio progress (ms) for the client and the task.
 
     A Soniox-only session keeps Soniox's own counters (its billing rule uses
     them). After a failover, or on Speechmatics, those counters describe a

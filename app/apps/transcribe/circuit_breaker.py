@@ -38,6 +38,8 @@ TRIPS_TOTAL = REGISTRY.register(
         {"provider": PROVIDERS, "reason": TRIP_REASONS},
     )
 )
+
+
 class _BreakerOpenGauge(Gauge):
     """
     Breaker-open gauge recomputed from the breaker at scrape time.

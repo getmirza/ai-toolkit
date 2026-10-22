@@ -109,11 +109,15 @@ class TestRealtimePass5:
         ):
             await rt.handle_realtime_session(ws)
 
-        ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": "{bad"})
+        ws.receive = AsyncMock(
+            return_value={"type": "websocket.receive", "text": "{bad"}
+        )
         assert await rt._read_client_config(ws) is None
         ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": "[]"})
         assert await rt._read_client_config(ws) is None
-        ws.receive = AsyncMock(return_value={"type": "websocket.receive", "text": '{"a":1}'})
+        ws.receive = AsyncMock(
+            return_value={"type": "websocket.receive", "text": '{"a":1}'}
+        )
         assert await rt._read_client_config(ws) == {"a": 1}
 
 
