@@ -1,5 +1,18 @@
 name: translate
-model: codex/gpt-6.1-sol
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: no entry may cost
+# more than the first (tests/unit/test_prompt_model_chains.py,
+# apps/language/promptic/model_prices.yaml).
+# Why: whole books are translated -> very cheap, fast models only, and never
+# a fall to a pricier one. Claude Haiku keeps Persian fluent; DeepSeek Flash
+# is the cheapest paid route.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - cursor/claude-haiku-5-5
+  - cinf/deepseek-v4-flash
 temperature: 0.2
 max_tokens: 8000
 # A whole book must come out translated end-to-end, not a truncated

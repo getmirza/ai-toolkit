@@ -1,6 +1,18 @@
 name: summarize
-# Route directly to gpt-6-luna (highest quality primary model).
-model: codex/gpt-6-luna
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: no entry may cost
+# more than the first (tests/unit/test_prompt_model_chains.py,
+# apps/language/promptic/model_prices.yaml).
+# Why: the gist is the product's core output -> quality first, 4 deep, each
+# fallback strong in Persian and on a different provider after codex.
+cost_tier: quality
+models:
+  - codex/gpt-6-luna
+  - codex/gpt-6.1-sol
+  - cursor/claude-sonnet-5-5
+  - agy/gemini-3.8-flash-high
 temperature: 0.2
 
 system: |

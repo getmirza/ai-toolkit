@@ -1,5 +1,16 @@
 name: cleanup
-model: codex/gpt-6.1-sol
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: no entry may cost
+# more than the first (tests/unit/test_prompt_model_chains.py,
+# apps/language/promptic/model_prices.yaml).
+# Why: short light-touch cleanup -> cheap; a free Groq model last.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - cinf/deepseek-v4-flash
+  - groq/openai/gpt-oss-120b
 temperature: 0.1
 max_tokens: 1000
 system: |

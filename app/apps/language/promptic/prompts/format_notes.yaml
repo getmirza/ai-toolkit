@@ -1,5 +1,17 @@
 name: format_notes
-model: codex/gpt-6.1-sol
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: no entry may cost
+# more than the first (tests/unit/test_prompt_model_chains.py,
+# apps/language/promptic/model_prices.yaml).
+# Why: study notes (a booklet) -> quality; Gemini Flash second for its long
+# output and fluent Persian.
+cost_tier: quality
+models:
+  - codex/gpt-6.1-sol
+  - agy/gemini-3.8-flash-high
+  - cursor/claude-sonnet-5-5
 temperature: 0.3
 max_tokens: 8000
 # A long source must produce a correspondingly long booklet -- content

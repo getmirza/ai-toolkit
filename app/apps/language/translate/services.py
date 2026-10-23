@@ -5,8 +5,12 @@ from pathlib import Path
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
-from apps.language.promptic.engine import PromptEngine, load_data
-from apps.language.promptic.services import call_openrouter
+from apps.language.promptic.engine import (
+    PromptEngine,
+    extract_model_config,
+    load_data,
+)
+from apps.language.promptic.services import call_openrouter, prompt_model_chain
 from server.config import Settings
 from utils import texttools
 from utils.billing import finance
@@ -62,7 +66,9 @@ async def process_translate(task: TranslateTask) -> TranslateTask:
             input_variables,
         )
 
-        model = meta.get("model")
+        model_cfg = extract_model_config(meta, source=prompt_path)
+        model = model_cfg.get("model")
+        chain = prompt_model_chain(model_cfg, "translate")
         temperature = float(meta.get("temperature", 0.2))
         max_tokens = meta.get("max_tokens")
         if max_tokens is not None:
@@ -91,6 +97,7 @@ async def process_translate(task: TranslateTask) -> TranslateTask:
             temperature=temperature,
             max_tokens=max_tokens,
             response_format=response_format,
+            fallback_models=chain,
             return_meta=True,
         )
         if isinstance(openrouter_result, tuple):

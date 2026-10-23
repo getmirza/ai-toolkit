@@ -6,8 +6,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from apps.language.promptic.engine import PromptEngine, load_data
-from apps.language.promptic.services import call_openrouter
+from apps.language.promptic.engine import (
+    PromptEngine,
+    extract_model_config,
+    load_data,
+)
+from apps.language.promptic.services import call_openrouter, prompt_model_chain
 from apps.language.shared.exceptions import (
     OpenRouterHttpError,
     OpenRouterInsufficientCreditsError,
@@ -99,7 +103,9 @@ async def evaluate_session_title(
             {"conversation": conversation},
         )
 
-        model = meta.get("model") or Settings.title_model
+        model_cfg = extract_model_config(meta, source=prompt_path)
+        model = model_cfg.get("model") or Settings.title_model
+        chain = prompt_model_chain(model_cfg, "chat_session_title")
         temperature = float(meta.get("temperature", 0.3))
         max_tokens = meta.get("max_tokens")
         if max_tokens is not None:
@@ -112,6 +118,7 @@ async def evaluate_session_title(
             temperature=temperature,
             max_tokens=max_tokens,
             response_format=response_format,
+            fallback_models=chain,
             return_meta=True,
         )
         if isinstance(openrouter_result, tuple):

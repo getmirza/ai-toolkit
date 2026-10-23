@@ -143,7 +143,6 @@ class Settings(config.Settings):
     # Unset disables routing entirely (legacy behavior; rollback = unset env).
     ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "codex/gpt-6.1-sol")
     ocr_refine_briefing_max_chars: int = int(
         os.getenv("OCR_REFINE_BRIEFING_MAX_CHARS", "24000")
     )

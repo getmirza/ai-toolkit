@@ -1,5 +1,19 @@
 name: minutes
-model: anthropic/claude-5-sonnet
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: no entry may cost
+# more than the first (tests/unit/test_prompt_model_chains.py,
+# apps/language/promptic/model_prices.yaml).
+# Why: meeting minutes need quality; Claude Sonnet first (was the
+# anthropic/claude-5-sonnet combo, now listed as concrete routes), then GPT
+# and Gemini on other providers.
+cost_tier: quality
+models:
+  - cursor/claude-sonnet-5-5
+  - cc/claude-sonnet-5-5
+  - codex/gpt-6.1-sol
+  - agy/gemini-3.8-flash-high
 temperature: 0.3
 max_tokens: 8000
 system: |

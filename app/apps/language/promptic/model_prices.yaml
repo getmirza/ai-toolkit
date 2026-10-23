@@ -1,0 +1,44 @@
+# List prices (USD per 1M tokens) of every model a prompt's `models:` list
+# may name. They rank model classes; they are not what the platform pays
+# (codex/cursor/cc/agy routes are subscriptions through Omniroute).
+# tests/unit/test_prompt_model_chains.py fails when a prompt lists a model
+# that is missing here, or when a `cost_tier: cheap` prompt lists a model
+# whose input or output price is above its first model's.
+#
+# Sources, read 2026-10-23:
+# - omniroute: GET https://omni.uln.me/v1/models, `pricing` of that exact id.
+# - openrouter: GET https://openrouter.ai/api/v1/models, the same model
+#   (the Omniroute id has no `pricing` because the route is a subscription).
+models:
+  codex/gpt-6-luna:
+    input: 0.10
+    output: 0.50
+    source: openrouter openai/gpt-6-luna
+  codex/gpt-6.1-sol:
+    input: 2.00
+    output: 10.00
+    source: openrouter openai/gpt-6.1-sol
+  cursor/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cc/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cursor/claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    source: openrouter anthropic/claude-haiku-5.5
+  agy/gemini-3.8-flash-high:
+    input: 0.75
+    output: 3.75
+    source: omniroute
+  cinf/deepseek-v4-flash:
+    input: 0.098
+    output: 0.196
+    source: omniroute
+  groq/openai/gpt-oss-120b:
+    input: 0.0
+    output: 0.0
+    source: omniroute
