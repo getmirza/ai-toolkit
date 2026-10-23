@@ -550,21 +550,31 @@ async def _upload_pipeline_assets(
     user_id: str,
     workspace_id: str | None,
 ) -> str:
-    """Upload figure assets and rewrite markdown placeholders (no DOCX)."""
+    """
+    Upload figure assets and rewrite markdown placeholders (no DOCX).
+
+    Uploads block until Media has stored each figure (the Markdown and the DOCX
+    converter fetch them right away), so run them with bounded concurrency.
+    """
     from utils.integrations.media import upload_file
 
-    try:
-        assets = pipeline.get_assets()
-        uploaded_assets: dict[str, str] = {}
-        for asset in assets:
+    upload_semaphore = asyncio.Semaphore(_ASSET_UPLOAD_MAX_CONCURRENT)
+
+    async def _upload_one(asset: dict) -> tuple[str, str] | None:
+        async with upload_semaphore:
             try:
                 buf = BytesIO(asset["image_bytes"])
                 buf.seek(0)
                 url = await upload_file(buf, user_id=user_id, workspace_id=workspace_id)
-                if url:
-                    uploaded_assets[asset["id"]] = url
             except Exception:
                 logger.exception("Failed to upload asset %s", asset["id"])
+                return None
+        return (asset["id"], url) if url else None
+
+    try:
+        assets = pipeline.get_assets()
+        uploaded = await asyncio.gather(*(_upload_one(asset) for asset in assets))
+        uploaded_assets = dict(entry for entry in uploaded if entry is not None)
 
         if uploaded_assets:
             for asset_id, url in uploaded_assets.items():

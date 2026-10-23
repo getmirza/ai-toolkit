@@ -8,7 +8,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from apps.artifacts.enums import EXTENSION_BY_FORMAT, MIME_BY_FORMAT
 from apps.artifacts.services import create_artifact_from_bytes
-from utils.integrations.media import download_by_storage_uri
+from utils.integrations.media import MediaDownloadError, download_by_storage_uri
 
 from . import registry
 from .media_source import normalize_media_source_uri
@@ -16,6 +16,19 @@ from .services import convert_artifact
 from .task_models import ConversionTask
 
 logger = logging.getLogger(__name__)
+
+
+def _task_report(exc: Exception) -> str:
+    """
+    Failure text for the task's webhook and API clients.
+
+    A Media download failure is reported by code and status only: its full
+    text names the storage key (bucket/media/<user>/<hash>), which belongs in
+    the logs, not with clients.
+    """
+    if isinstance(exc, MediaDownloadError):
+        return f"{exc.code} status={exc.status}" if exc.status else exc.code
+    return str(exc)[:500]
 
 
 async def process_conversion_from_media(task: ConversionTask) -> ConversionTask:
@@ -94,6 +107,6 @@ async def process_conversion_from_media(task: ConversionTask) -> ConversionTask:
         logger.exception("ConversionTask %s failed", task.uid)
         await task.update_and_emit(
             task_status=TaskStatusEnum.error,
-            task_report=str(exc)[:500],
+            task_report=_task_report(exc),
         )
     return task

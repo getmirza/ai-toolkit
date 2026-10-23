@@ -161,6 +161,41 @@ class TestExportTaskAudio:
         assert task.meta_data["audio_export"]["url"] == export.url
         task.save.assert_awaited_once()
 
+    async def test_unreadable_upload_is_an_error_and_not_cached(self) -> None:
+        from apps.transcribe.services import MediaNotReadableError
+
+        task = _task()
+        unreadable = MediaNotReadableError(
+            "http://media:8000/api/media/v1/f/new",
+            attempts=15,
+            last_status=404,
+            last_error=None,
+        )
+        with (
+            patch.object(Settings, "media_base_url", "http://media:8000/api/media/v1/"),
+            patch.object(audio_export, "get_redis", return_value=None),
+            patch.object(
+                audio_export, "_fetch_media_bytes", AsyncMock(return_value=b"video")
+            ),
+            patch.object(
+                audio_export, "compress", AsyncMock(return_value=(b"mp3", 10.0, 64))
+            ),
+            patch.object(
+                audio_export,
+                "upload_file",
+                AsyncMock(return_value="http://media:8000/api/media/v1/f/new"),
+            ),
+            patch.object(
+                audio_export, "wait_until_readable", AsyncMock(side_effect=unreadable)
+            ),
+            pytest.raises(AudioExportError) as error,
+        ):
+            await audio_export.export_task_audio("transcribe", task)
+
+        assert error.value.code == "media_unreadable"
+        assert error.value.__cause__ is unreadable
+        task.save.assert_not_awaited()
+
     async def test_second_request_uses_the_cache(self) -> None:
         task = _task()
         first, _ = await self._run(task)
@@ -422,7 +457,12 @@ class TestRoute:
 
     @pytest.mark.parametrize(
         ("code", "status"),
-        [("rate_limited", 429), ("too_long", 422), ("source_unavailable", 502)],
+        [
+            ("rate_limited", 429),
+            ("too_long", 422),
+            ("source_unavailable", 502),
+            ("media_unreadable", 503),
+        ],
     )
     def test_export_errors_map_to_http_status(self, code: str, status: int) -> None:
         models, _ = self._patches(_task())

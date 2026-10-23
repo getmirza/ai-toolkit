@@ -11,6 +11,7 @@ import httpx
 
 from utils.downloaders.url_safety import UnsafeUrlError, assert_safe_url
 from utils.downloaders.web import download_bytes
+from utils.secret_scrub import redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -30,19 +31,39 @@ def _download(url: str, timeout: float) -> bytes:
 def fetch_http_image_bytes(
     url: str, *, timeout: float = 15.0, max_bytes: int = 15_000_000
 ) -> bytes | None:
-    """Return safe HTTP image bytes, or ``None`` for any rejected fetch."""
+    """
+    Return safe HTTP image bytes, or ``None`` for any rejected fetch.
+
+    Blocks the calling thread for up to ``timeout``: call it from a worker
+    thread (``convert_artifact`` runs strategies on its conversion pool).
+    A rejected image is left out of the document, so every rejection is
+    logged as a warning with the URL minus its query string.
+    """
     if not url.lower().startswith(("http://", "https://")):
         return None
     try:
         assert_safe_url(url, allow_data=False)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             data = pool.submit(_download, url, timeout).result()
-    except (UnsafeUrlError, httpx.HTTPError, OSError, TimeoutError, RuntimeError):
-        logger.info("task.convert.manual_verify image_fetch_failed url_ok=%s", False)
+    except (
+        UnsafeUrlError,
+        httpx.HTTPError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "task.convert.image_fetch_failed url=%s error=%s status=%s",
+            redact_url(url),
+            type(exc).__name__,
+            status,
+        )
         return None
     if len(data) > max_bytes:
-        logger.info(
-            "task.convert.manual_verify image_fetch_oversize bytes=%d max_bytes=%d",
+        logger.warning(
+            "task.convert.image_fetch_oversize url=%s bytes=%d max_bytes=%d",
+            redact_url(url),
             len(data),
             max_bytes,
         )

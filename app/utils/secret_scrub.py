@@ -7,6 +7,10 @@ anyone who reads them an hour of access to a private user file, and bot URLs
 request URL at INFO, exception messages repeat them, and Sentry copies both
 into breadcrumbs and events. Only the secret parts are replaced; hosts, paths
 and non-secret parameters stay readable so failures can still be traced.
+
+Where code writes a URL of unknown shape into its own log line or error (a
+Markdown image, a transcription source), ``redact_url`` drops the whole query
+string, userinfo and fragment instead.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 
@@ -66,6 +71,29 @@ def scrub_text(text: str) -> str:
     text = _HEADER_VALUE_RE.sub(rf"\1\2\3{REDACTED}", text)
     text = _BEARER_RE.sub(rf"\1 {REDACTED}", text)
     return _JWT_RE.sub(REDACTED, text)
+
+
+def redact_url(url: object) -> str:
+    """
+    Return ``url`` as text without userinfo, query string or fragment.
+
+    For URLs our own code logs or puts in an error (image sources, Media
+    probes): any query may be a credential there, so ``?[REDACTED]`` only
+    marks that one was present.
+    """
+    text = str(url)
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return text.split("?", 1)[0].split("#", 1)[0]
+    if not parts.scheme or not parts.netloc:
+        return text.split("?", 1)[0].split("#", 1)[0]
+    host = parts.hostname or ""
+    if port:
+        host = f"{host}:{port}"
+    query = REDACTED if parts.query else ""
+    return urlunsplit((parts.scheme, host, parts.path, query, ""))
 
 
 def _is_sensitive_key(key: object) -> bool:
