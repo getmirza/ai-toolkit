@@ -741,6 +741,8 @@ class TestRedaction:
         )
         assert secret_scrub.redact_url("https://h/p") == "https://h/p"
         assert secret_scrub.redact_url("not a url?x=1") == "not a url"
+        # An unparsable port still loses the query.
+        assert secret_scrub.redact_url("https://h:x/p?Signature=s") == "https://h:x/p"
 
     def test_httpx_request_log_is_redacted(self) -> None:
         record = logging.LogRecord(
