@@ -12,6 +12,16 @@ from fastapi_mongo_base.core import config
 dotenv.load_dotenv()
 
 
+def parse_model_pairs(raw: str) -> dict[str, str]:
+    """Parse ``"name=model,..."`` into a dict, skipping malformed entries."""
+    pairs: dict[str, str] = {}
+    for item in raw.split(","):
+        name, _, model = item.partition("=")
+        if name.strip() and model.strip():
+            pairs[name.strip()] = model.strip()
+    return pairs
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     """Server config settings."""
@@ -193,6 +203,12 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
+    # Router combos used as fallbacks, with the model each one tries first
+    # ("combo=model,..."). A combo is not used as the fallback of a call whose
+    # failed model is its first step, since the router would call it again.
+    llm_combo_first_steps: ClassVar[dict[str, str]] = parse_model_pairs(
+        os.getenv("LLM_COMBO_FIRST_STEPS", "mirza-chat=codex/gpt-6.1-sol")
+    )
     # Sidecar engines expose OpenAI-compatible audio endpoints so the
     # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
