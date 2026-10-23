@@ -765,8 +765,9 @@ class TestRedaction:
 
     def test_httpx_logger_is_scrubbed_by_the_app(self) -> None:
         """server.server installs the scrubber on the httpx logger itself."""
-        import server.server  # noqa: F401  (installs log scrubbing on import)
+        from server import server as app_server
 
+        assert app_server.app is not None  # importing it installs log scrubbing
         httpx_filters = logging.getLogger("httpx").filters
         assert any(isinstance(f, secret_scrub.SecretScrubFilter) for f in httpx_filters)
 
