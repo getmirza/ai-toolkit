@@ -64,7 +64,22 @@ same model when the Omniroute route is a subscription with no price.
 - a prompt lists a model that has no price entry;
 - a `cost_tier: cheap` prompt lists a fallback whose input or output price
   is above its primary's;
-- a list is empty or has a duplicate, or a file still uses a bare `model:`.
+- a list is empty or has a duplicate, or a file still uses a bare `model:`;
+- a listed id is in neither `app/tests/fixtures/omniroute_model_ids.txt`
+  (a snapshot of Omniroute `/v1/models`, refresh it when you add a model)
+  nor `model_prices.yaml` (for ids routed straight to OpenRouter, such as
+  `openrouter/free`).
+
+Chain shape checks (pending: they report as xfail until
+`CHAIN_SHAPE_ENFORCED = True` in the test, which is set together with the
+final per-prompt lists):
+
+- at least 5 models from at least 4 distinct routes. A route is the
+  Omniroute connection, so the aliases `agy`/`antigravity`, `cc`/`claude`,
+  `cinf`/`cheaperinference`, `cu`/`cursor`, `cx`/`codex` and `kr`/`kiro`
+  count as one route each. The same model through two routes counts as two;
+- no two adjacent entries on the same route, so that one provider outage
+  costs only one failed attempt.
 
 ## Logging
 

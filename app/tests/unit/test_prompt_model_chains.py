@@ -308,11 +308,103 @@ def test_owner_cheap_prompts_are_tagged_cheap(name: str) -> None:
     assert raw["cost_tier"] == "cheap"
 
 
+# Chain shape the owner asked for (PR #27 review): every prompt gets a long,
+# multi-provider chain so one provider outage is skipped fast. The final
+# per-prompt lists are still being chosen; until they land these checks
+# report as xfail. Flip CHAIN_SHAPE_ENFORCED to True with the new lists.
+CHAIN_SHAPE_ENFORCED = False
+MIN_CHAIN_LENGTH = 5
+MIN_DISTINCT_ROUTES = 4
+_SHAPE_PENDING = pytest.mark.xfail(
+    not CHAIN_SHAPE_ENFORCED,
+    reason="per-prompt lists pending (CHAIN_SHAPE_ENFORCED=False)",
+    strict=False,
+)
+MODEL_IDS = Path(__file__).resolve().parents[1] / "fixtures/omniroute_model_ids.txt"
+# Omniroute accepts several prefixes for one upstream connection; diversity
+# counts the route (connection), not the prefix spelling.
+_ROUTE_ALIASES = {
+    "agy": "antigravity",
+    "cc": "claude",
+    "cinf": "cheaperinference",
+    "cu": "cursor",
+    "cx": "codex",
+    "kr": "kiro",
+}
+
+
+def route_of(model: str) -> str:
+    """Return the Omniroute route (provider connection) a model id goes to."""
+    if "/" not in model:
+        return f"combo:{model}"
+    prefix = model.split("/", 1)[0]
+    return _ROUTE_ALIASES.get(prefix, prefix)
+
+
+def _chain(prompt: Path) -> list[str]:
+    return PromptEngine().load_model_config(prompt)["models"]
+
+
+def _known_model_ids() -> set[str]:
+    lines = MODEL_IDS.read_text(encoding="utf-8").splitlines()
+    return {line.strip() for line in lines if line.strip() and line[0] != "#"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("model", "route"),
+    [
+        ("agy/gemini-3.8-flash-high", "antigravity"),
+        ("antigravity/gemini-3.8-flash-high", "antigravity"),
+        ("cc/claude-sonnet-5-5", "claude"),
+        ("cursor/claude-sonnet-5-5", "cursor"),
+        ("cinf/deepseek-v4-flash", "cheaperinference"),
+        ("groq/openai/gpt-oss-120b", "groq"),
+        ("openrouter/free", "openrouter"),
+        ("mirza-chat", "combo:mirza-chat"),
+    ],
+)
+def test_route_of(model: str, route: str) -> None:
+    assert route_of(model) == route
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+def test_every_listed_model_id_is_known(prompt: Path) -> None:
+    # Omniroute snapshot, or a priced id routed elsewhere (openrouter/free
+    # goes straight to OpenRouter, not through Omniroute).
+    known = _known_model_ids() | set(_prices())
+    unknown = [model for model in _chain(prompt) if model not in known]
+    assert not unknown, f"not in the id snapshot or model_prices.yaml: {unknown}"
+
+
+@pytest.mark.unit
+@_SHAPE_PENDING
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+def test_chain_is_long_and_spans_providers(prompt: Path) -> None:
+    models = _chain(prompt)
+    routes = {route_of(model) for model in models}
+
+    assert len(models) == len(set(models))
+    assert len(models) >= MIN_CHAIN_LENGTH, models
+    assert len(routes) >= MIN_DISTINCT_ROUTES, sorted(routes)
+
+
+@pytest.mark.unit
+@_SHAPE_PENDING
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+def test_adjacent_models_use_different_routes(prompt: Path) -> None:
+    # One provider outage should cost one failed attempt, not several.
+    routes = [route_of(model) for model in _chain(prompt)]
+    same = [(routes[i], i) for i in range(1, len(routes)) if routes[i] == routes[i - 1]]
+    assert not same, f"adjacent entries on one route: {same}"
+
+
 @pytest.mark.unit
 def test_summarize_chain_is_quality_first_and_deep() -> None:
     raw = yaml.safe_load((PROMPTS_DIR / "summarize.yaml").read_text(encoding="utf-8"))
     assert raw["cost_tier"] == "quality"
-    assert 3 <= len(raw["models"]) <= 4
+    assert len(raw["models"]) >= 3
 
 
 # --------------------------------------------------------------------------
