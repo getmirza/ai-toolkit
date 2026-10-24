@@ -1,0 +1,109 @@
+"""Beanie models for blind gist judging.
+
+System names are stored on pairs and judgments so results can be unblinded
+later; the routes strip them from every payload until then.
+"""
+
+from datetime import datetime
+from typing import ClassVar
+
+from fastapi_mongo_base.models import BaseEntity
+from pydantic import Field
+from pymongo import ASCENDING, IndexModel
+
+from .schemas import PairScores
+
+
+class GistBatch(BaseEntity):
+    """A judged batch: the key's systems and the unblinding state."""
+
+    batch: str
+    created: str = ""
+    systems: dict[str, str] = Field(default_factory=dict)
+    imported_by: str = ""
+    revealed_at: datetime | None = None
+    revealed_by: str | None = None
+
+    class Settings:
+        """One document per batch."""
+
+        name = "gist_batches"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel([("batch", ASCENDING)], unique=True),
+        ]
+
+
+class GistSource(BaseEntity):
+    """A source text of a batch."""
+
+    batch: str
+    sid: str
+    family: str = "?"
+    lang: str = "?"
+    words: int = 0
+    text: str
+    reference_summaries: list[str] = Field(default_factory=list)
+
+    class Settings:
+        """One document per batch and text."""
+
+        name = "gist_sources"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel([("batch", ASCENDING), ("sid", ASCENDING)], unique=True),
+        ]
+
+
+class GistPair(BaseEntity):
+    """A blinded pair: which system is A and B, and their cleaned texts."""
+
+    batch: str
+    pair: str
+    sid: str
+    a_system: str
+    b_system: str
+    a_text: str
+    b_text: str
+
+    class Settings:
+        """One document per batch and pair id."""
+
+        name = "gist_pairs"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel([("batch", ASCENDING), ("pair", ASCENDING)], unique=True),
+            IndexModel([("batch", ASCENDING), ("sid", ASCENDING)]),
+        ]
+
+
+class GistJudgment(BaseEntity):
+    """A judge's verdict on one pair, with the systems as they were shown."""
+
+    batch: str
+    pair: str
+    sid: str
+    judge_user_id: str
+    a_system: str
+    b_system: str
+    verdict: str
+    dimension: str | None = None
+    reason: str = ""
+    scores: PairScores | None = None
+
+    class Settings:
+        """One document per batch, pair and judge."""
+
+        name = "gist_judgments"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("batch", ASCENDING),
+                    ("pair", ASCENDING),
+                    ("judge_user_id", ASCENDING),
+                ],
+                unique=True,
+            ),
+            IndexModel([("batch", ASCENDING), ("judge_user_id", ASCENDING)]),
+        ]

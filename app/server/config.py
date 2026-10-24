@@ -45,6 +45,13 @@ class Settings(config.Settings):
     # Leave unset to keep the Insights API closed rather than accepting events
     # anonymously in a partially configured deployment.
     mirza_events_api_key: str | None = os.getenv("MIRZA_EVENTS_API_KEY")
+    # Back-office judges for the gist comparison tool (comma-separated USSO user
+    # ids). Admins on the AI service (admin:ai/*) are always allowed.
+    gist_judge_user_ids: ClassVar[list[str]] = [
+        uid.strip()
+        for uid in os.getenv("GIST_JUDGE_USER_IDS", "").split(",")
+        if uid.strip()
+    ]
 
     youtube_transcript_api_key: str | None = os.getenv("YOUTUBE_TRANSCRIPT_API_KEY")
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
