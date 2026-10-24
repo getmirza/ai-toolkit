@@ -97,6 +97,8 @@ def extract_model_config(main_config: dict, *, source: Path | str = "prompt") ->
             "max_tokens",
             "chunk_max_chars",
             "use_glossary",
+            "chunk_mode",
+            "map_reduce",
         )
         if key in main_config
     }
@@ -299,6 +301,10 @@ class PromptEngine:
         cleanup task) -- callers must forward these into the actual
         completion request rather than falling back to a single global
         default for every prompt.
+
+        ``chunk_mode: map_reduce`` with a ``map_reduce:`` block (summaries) runs
+        very long inputs as map -> reduce instead; see
+        services._process_map_reduce.
 
         ``chunk_max_chars:``/``use_glossary:`` opt a prompt into
         multi-part processing for inputs whose required output is

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal, overload
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from jinja2 import Template
 
 from server.config import Settings
 from utils.billing import finance
@@ -17,7 +18,7 @@ from utils.integrations import openrouter as openrouter_client
 from utils.integrations.openrouter import ModelChain
 
 from .engine import PromptEngine
-from .engine.chunking import split_into_chunks
+from .engine.chunking import overlap_tail, split_balanced, split_into_chunks
 
 if TYPE_CHECKING:
     from .models import PrompticTask
@@ -190,6 +191,14 @@ def _cost_for(provider_meta: dict[str, object]) -> float:
         usage=usage if isinstance(usage, dict) else None,
         raw_cost=_text_cost_value(provider_meta.get("raw_cost")),
     )
+
+
+def _sum_chunk_costs(provider_meta: dict[str, object]) -> float:
+    """Bill a multi-call job: the sum of the cost of every call it made."""
+    chunks = provider_meta.get("chunks", [])
+    if not isinstance(chunks, list):
+        return 0.0
+    return sum(_cost_for(m) for m in chunks if isinstance(m, dict))
 
 
 def _stream_cost(
@@ -486,6 +495,12 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
             await task.save()
             return
 
+        if _uses_map_reduce(model_cfg, task.input_variables.get("content")):
+            # Many calls, no single stream to relay: run the job, then send
+            # the finished summary as one piece.
+            yield await _map_reduce_for_stream(engine, prompt_path, task, model_cfg)
+            return
+
         full_response = ""
         last_usage: dict | None = None
         model = model_cfg.get("model")
@@ -579,8 +594,16 @@ async def process_promptic(
         chunk_max_chars = model_cfg.get("chunk_max_chars")
         content = task.input_variables.get("content")
 
-        if (
-            chunk_max_chars
+        if _uses_map_reduce(model_cfg, content):
+            # A summary of a source too long for one call: notes per part,
+            # then one summary of the ordered notes (never concatenated gists).
+            result, provider_meta = await _process_map_reduce(
+                engine, prompt_path, task, model_cfg, str(content)
+            )
+            amount = _sum_chunk_costs(provider_meta)
+        elif (
+            _map_reduce_cfg(model_cfg) is None
+            and chunk_max_chars
             and isinstance(content, str)
             and len(content) > int(chunk_max_chars)
         ):
@@ -590,26 +613,16 @@ async def process_promptic(
             result, provider_meta = await _process_chunked(
                 engine, prompt_path, task, model_cfg, content
             )
-            chunks = provider_meta.get("chunks", [])
-            if isinstance(chunks, list):
-                amount = sum(_cost_for(m) for m in chunks if isinstance(m, dict))
-            else:
-                amount = 0.0
+            amount = _sum_chunk_costs(provider_meta)
         else:
-            system_prompt, user_prompt, response_format = engine.generate(
-                prompt_path, task.input_variables
+            result, provider_meta = await _process_single_or_map_reduce(
+                engine, prompt_path, task, model_cfg
             )
-            result, provider_meta = await call_openrouter(
-                system_prompt,
-                user_prompt,
-                model=model_cfg.get("model"),
-                max_tokens=model_cfg.get("max_tokens"),
-                response_format=response_format,
-                temperature=model_cfg.get("temperature", 0.2),
-                fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
-                return_meta=True,
+            amount = (
+                _sum_chunk_costs(provider_meta)
+                if provider_meta.get("chunk_mode") == "map_reduce"
+                else _cost_for(provider_meta)
             )
-            amount = _cost_for(provider_meta)
 
         # A billing-recording failure must never discard an already-computed
         # result -- the LLM cost was already spent, so the task still
@@ -665,3 +678,356 @@ def _text_cost_value(value: object) -> int | float | str | None:
     if isinstance(value, (int, float, str)):
         return value
     return None
+
+
+# ---------- map -> reduce (summaries of very long sources) ----------
+
+_MR_DEFAULTS = {
+    "min_chars": 200000,
+    "fallback_min_chars": 60000,
+    "part_chars": 28000,
+    "overlap_chars": 1500,
+    "reduce_max_chars": 60000,
+}
+_PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def _map_reduce_cfg(model_cfg: dict) -> dict | None:
+    """Return the prompt's map/reduce settings, or None when it does not use them."""
+    if model_cfg.get("chunk_mode") != "map_reduce":
+        return None
+    raw = model_cfg.get("map_reduce")
+    if not isinstance(raw, dict):
+        error = ValueError("chunk_mode map_reduce needs a map_reduce: block")
+        raise error
+    cfg = {**_MR_DEFAULTS, **raw}
+    for key in _MR_DEFAULTS:
+        cfg[key] = int(cfg[key])
+    for key in ("map_system", "map_prompt", "merge_system", "merge_prompt"):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
+            error = ValueError(f"map_reduce: {key} is missing")
+            raise error
+    if cfg["part_chars"] <= cfg["overlap_chars"] or cfg["part_chars"] <= 0:
+        error = ValueError("map_reduce: part_chars must exceed overlap_chars")
+        raise error
+    return cfg
+
+
+def _uses_map_reduce(model_cfg: dict, content: object) -> bool:
+    """Return True when this input takes the map -> reduce path."""
+    cfg = _map_reduce_cfg(model_cfg)
+    return (
+        cfg is not None and isinstance(content, str) and len(content) > cfg["min_chars"]
+    )
+
+
+def _render(template: str, variables: dict) -> str:
+    return Template(template).render(variables).strip()
+
+
+def _missing_parts_notice(missing: list[int], total: int, language: object) -> str:
+    """One fixed line telling the reader which parts of the source are not covered."""
+    numbers = sorted(missing)
+    lang = str(language or "").strip().lower()
+    if lang in ("english", "en"):
+        which = ", ".join(str(n) for n in numbers)
+        noun = "part" if len(numbers) == 1 else "parts"
+        return (
+            f"Note: {noun} {which} of {total} of the source could not be "
+            "processed, so this summary does not cover them."
+        )
+    which = "، ".join(str(n) for n in numbers).translate(_PERSIAN_DIGITS)
+    noun = "بخش" if len(numbers) == 1 else "بخش‌های"
+    total_fa = str(total).translate(_PERSIAN_DIGITS)
+    return (
+        f"توجه: {noun} {which} از {total_fa} بخش متن پردازش نشد و این خلاصه "
+        "آن را در بر نمی‌گیرد."
+    )
+
+
+async def _mr_call(
+    system: str,
+    user: str,
+    model_cfg: dict,
+    chain: ModelChain | None,
+) -> tuple[str, dict[str, object]]:
+    return await call_openrouter(
+        system,
+        user,
+        model=model_cfg.get("model"),
+        temperature=model_cfg.get("temperature", 0.2),
+        fallback_models=chain,
+        return_meta=True,
+    )
+
+
+async def _map_parts(
+    parts: list[str],
+    cfg: dict,
+    model_cfg: dict,
+    chain: ModelChain | None,
+    metas: list[dict[str, object]],
+) -> list[str | None]:
+    """MAP: notes for every part, in order; None for a part that failed."""
+    total = len(parts)
+    semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CHUNKS)
+
+    async def _run(index: int) -> str | None:
+        previous = overlap_tail(parts[index - 1], cfg["overlap_chars"]) if index else ""
+        user = _render(
+            cfg["map_prompt"],
+            {
+                "part": index + 1,
+                "parts": total,
+                "previous_context": previous,
+                "content": parts[index],
+            },
+        )
+        async with semaphore:
+            try:
+                text, meta = await _mr_call(cfg["map_system"], user, model_cfg, chain)
+            except Exception:
+                logger.exception("map part %s/%s failed", index + 1, total)
+                return None
+        metas.append(meta)
+        return text.strip() or None
+
+    # With a chain the first part runs alone, so the others start at the
+    # model that served it instead of each finding a fallback on its own.
+    first = [await _run(0)] if chain is not None else []
+    rest = await asyncio.gather(*(_run(i) for i in range(len(first), total)))
+    return [*first, *rest]
+
+
+def _join_notes(notes: list[str | None], start: int = 1) -> str:
+    blocks = []
+    for offset, note in enumerate(notes):
+        number = start + offset
+        body = note if note else "- (this part could not be processed)"
+        blocks.append(f"[part {number}]\n{body}")
+    return "\n\n".join(blocks)
+
+
+async def _merge_notes(
+    blocks: list[str],
+    cfg: dict,
+    model_cfg: dict,
+    chain: ModelChain | None,
+    metas: list[dict[str, object]],
+) -> str:
+    """
+    Hierarchical reduce: merge groups of note blocks until they fit one call.
+
+    Groups are consecutive, so order is kept. A group whose merge fails on
+    the whole chain keeps its notes unmerged; if a level shrinks nothing,
+    the joined notes are returned as they are.
+    """
+    limit = cfg["reduce_max_chars"]
+    joined = "\n\n".join(blocks)
+    while len(joined) > limit and len(blocks) > 1:
+        groups: list[list[str]] = [[]]
+        size = 0
+        for block in blocks:
+            if groups[-1] and size + len(block) > limit:
+                groups.append([])
+                size = 0
+            groups[-1].append(block)
+            size += len(block) + 2
+        if len(groups) == len(blocks):  # every block is alone: cannot merge
+            break
+
+        async def _merge(group: list[str]) -> str:
+            text = "\n\n".join(group)
+            if len(group) == 1:
+                return text
+            user = _render(cfg["merge_prompt"], {"content": text})
+            try:
+                merged, meta = await _mr_call(
+                    cfg["merge_system"], user, model_cfg, chain
+                )
+            except Exception:
+                logger.exception("merging %s note blocks failed", len(group))
+                return text
+            metas.append(meta)
+            return merged.strip() or text
+
+        merged_blocks = list(await asyncio.gather(*(_merge(g) for g in groups)))
+        merged_joined = "\n\n".join(merged_blocks)
+        if len(merged_joined) >= len(joined):
+            break
+        blocks, joined = merged_blocks, merged_joined
+    return joined
+
+
+async def _process_map_reduce(
+    engine: PromptEngine,
+    prompt_path: Path,
+    task: "PrompticTask",
+    model_cfg: dict,
+    content: str,
+) -> tuple[str, dict[str, object]]:
+    """
+    Summarize a very long source as map -> reduce.
+
+    A one-call summary needs the whole source in the context window, which
+    fails as soon as the chain falls back to a smaller-context model, and
+    concatenated per-chunk outputs would be several separate gists. Instead
+    each part becomes compact notes (MAP, in parallel), and the prompt's own
+    template runs once over the ordered notes (REDUCE), with the length
+    guidance of the original source length. All calls share one sticky
+    model chain; billing is the sum of all calls (``chunks`` metas).
+    """
+    cfg = _map_reduce_cfg(model_cfg)
+    if cfg is None:
+        error = ValueError("prompt does not use chunk_mode map_reduce")
+        raise error
+    parts = split_balanced(content, cfg["part_chars"] - cfg["overlap_chars"])
+    total = len(parts)
+    chain = prompt_model_chain(
+        model_cfg, getattr(task, "prompt_name", "-"), background=True
+    )
+    metas: list[dict[str, object]] = []
+
+    notes = await _map_parts(parts, cfg, model_cfg, chain, metas)
+    missing = [i + 1 for i, note in enumerate(notes) if note is None]
+    if len(missing) * 2 > total:
+        error = RuntimeError(
+            f"map/reduce: {len(missing)} of {total} parts failed on every model"
+        )
+        raise error
+
+    blocks = [_join_notes([note], start=i + 1) for i, note in enumerate(notes)]
+    joined = await _merge_notes(blocks, cfg, model_cfg, chain, metas)
+
+    reduce_vars = {
+        **task.input_variables,
+        "content": joined,
+        "source_chars": len(content),
+    }
+    system_prompt, user_prompt, response_format = engine.generate(
+        prompt_path, reduce_vars
+    )
+    reduce_system = cfg.get("reduce_system")
+    if isinstance(reduce_system, str) and reduce_system.strip():
+        addendum = _render(
+            reduce_system, {"parts": total, "source_chars": len(content)}
+        )
+        system_prompt = f"{system_prompt}\n\n{addendum}"
+    result, reduce_meta = await call_openrouter(
+        system_prompt,
+        user_prompt,
+        model=model_cfg.get("model"),
+        max_tokens=model_cfg.get("max_tokens"),
+        response_format=response_format,
+        temperature=model_cfg.get("temperature", 0.2),
+        fallback_models=chain,
+        return_meta=True,
+    )
+    metas.append(reduce_meta)
+    result = result.strip()
+    if missing and result:
+        notice = _missing_parts_notice(
+            missing, total, task.input_variables.get("language")
+        )
+        result = f"{result}\n\n{notice}"
+
+    provider_meta: dict[str, object] = {
+        "chunked": True,
+        "chunk_mode": "map_reduce",
+        "chunk_count": total,
+        "failed_parts": missing,
+        "notes_chars": len(joined),
+        "model": reduce_meta.get("model"),
+        "chunks": metas,
+    }
+    return result, provider_meta
+
+
+async def _map_reduce_for_stream(
+    engine: PromptEngine,
+    prompt_path: Path,
+    task: "PrompticTask",
+    model_cfg: dict,
+) -> str:
+    """Run a map -> reduce job for invoke_stream: bill it, complete the task."""
+    result, provider_meta = await _process_map_reduce(
+        engine, prompt_path, task, model_cfg, str(task.input_variables["content"])
+    )
+    try:
+        await finance.meter_cost(
+            task.user_id,
+            _sum_chunk_costs(provider_meta),
+            meta_data={
+                "service": "promptic",
+                "prompt": task.prompt_name,
+                "provider_meta": provider_meta,
+                "task_uid": task.uid,
+            },
+            workspace_id=task.workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter promptic stream usage for task %s", task.uid)
+    if not result:
+        error = RuntimeError("Model returned an empty result")
+        raise error
+    task.result = result
+    task.task_status = TaskStatusEnum.completed
+    await task.save()
+    return result
+
+
+def _map_reduce_fallback(model_cfg: dict, content: object) -> bool:
+    """Return True when a failed single call may be retried as map -> reduce."""
+    cfg = _map_reduce_cfg(model_cfg)
+    return (
+        cfg is not None
+        and isinstance(content, str)
+        and len(content) > cfg["fallback_min_chars"]
+    )
+
+
+async def _process_single_or_map_reduce(
+    engine: PromptEngine,
+    prompt_path: Path,
+    task: "PrompticTask",
+    model_cfg: dict,
+) -> tuple[str, dict[str, object]]:
+    """
+    Run the prompt as one call; retry a long source as map -> reduce on failure.
+
+    A long source that fits one call is summarized best in one call (blind
+    test, lab/model-choice-2026-10/map_reduce). When that call fails on the
+    whole chain -- typically a fallback model whose context window is too
+    small for the source -- a source over ``fallback_min_chars`` is
+    summarized as map -> reduce instead of failing the job.
+    """
+    system_prompt, user_prompt, response_format = engine.generate(
+        prompt_path, task.input_variables
+    )
+    try:
+        return await call_openrouter(
+            system_prompt,
+            user_prompt,
+            model=model_cfg.get("model"),
+            max_tokens=model_cfg.get("max_tokens"),
+            response_format=response_format,
+            temperature=model_cfg.get("temperature", 0.2),
+            fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
+            return_meta=True,
+        )
+    except Exception as error:
+        content = task.input_variables.get("content")
+        if not _map_reduce_fallback(model_cfg, content):
+            raise
+        logger.warning(
+            "promptic %s: one call failed on a %s-char source (%s); "
+            "retrying as map/reduce",
+            task.prompt_name,
+            len(str(content)),
+            str(error)[:200],
+        )
+        result, provider_meta = await _process_map_reduce(
+            engine, prompt_path, task, model_cfg, str(content)
+        )
+        provider_meta["single_call_error"] = str(error)[:300]
+        return result, provider_meta
