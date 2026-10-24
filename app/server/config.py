@@ -240,6 +240,12 @@ class Settings(config.Settings):
     llm_chain_background_deadline_s: float = float(
         os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
     )
+    # Once a chain switched to its direct entries (Omniroute down), they get
+    # at least this many seconds, even if the hung Omniroute attempts spent
+    # the budget above.
+    llm_chain_direct_reserve_s: float = float(
+        os.getenv("LLM_CHAIN_DIRECT_RESERVE_S", "90")
+    )
     # Router combos used as fallbacks, with the model each one tries first
     # ("combo=model,..."). A combo is not used as the fallback of a call whose
     # failed model is its first step, since the router would call it again.

@@ -269,6 +269,22 @@ registry is in `utils/integrations/direct_providers.py`:
   - Chains without usable direct entries keep trying Omniroute.
 - **Streams.** The same rules apply; a stream's usage names the direct chain entry for billing.
 
+**Hang, connect timeout, reserve.**
+
+- **Connect timeout.** Every LLM request now has a 5 s connect timeout (`CONNECT_TIMEOUT_S`); the read timeout stays as before. An Omniroute that is down is known in seconds.
+- **Hung Omniroute.** If Omniroute accepts connections but never answers, two attempts can use up a 240 s interactive budget (2 × 120 s). Once the walk switches to the direct entries, they still get at least `LLM_CHAIN_DIRECT_RESERVE_S` (default 90 s) from that moment, so a hang still reaches them.
+- **Breaker opens on connect failures only.** It opens only when the silent streak included a connect failure (connect refused or connect timeout). Read timeouts and our own deadline (a slow or hung answer) switch only the current chain to its direct entries, so two slow models never send the whole process to paid OpenAI for 60 s.
+- **Single probe.** After the cooldown, one chain at a time probes Omniroute (a lease of the same length). The other chains keep bypassing until Omniroute answers.
+
+**Request adapter** (`direct_providers.adapt_request`, checked live against OpenAI on 2026-10-24 by the review):
+
+- **OpenAI reasoning models** (`gpt-5*`, `gpt-6*`, `o*`) reject `max_tokens` and any temperature but 1. So `max_tokens` becomes `max_completion_tokens`, a non-default `temperature` is dropped, and the budget is raised to at least 2048 (`MIN_REASONING_COMPLETION_TOKENS`). Otherwise thinking would leave a title's 80 tokens empty.
+- **Other OpenAI models** only get `max_completion_tokens`.
+- **Streams** to `openai` and `openrouter` send `stream_options.include_usage`.
+- **Gemini, Groq, OpenRouter, Cerebras, Mistral and DeepSeek** get the request as sent: OpenAI-compatible `max_tokens`, `temperature` and `response_format`.
+- **Failover on direct errors.** A 400 or 422 from a direct provider moves on to the next entry (`direct_rejected`); from Omniroute, a bad request still stops the chain.
+- **Empty replies.** A reply with no content (non-streamed, or a stream with no text) counts as a failure (`empty_reply`), and the next entry is tried.
+
 **Where the direct entries sit.** Paid direct entries come right after the Omniroute paid entries and **before** the free Omniroute tail; one free direct entry ends every chain.
 
 - When Omniroute is down, position does not matter: the chain jumps to the direct entries anyway.
@@ -278,7 +294,7 @@ registry is in `utils/integrations/direct_providers.py`:
 | Class | Direct entries | Why |
 |---|---|---|
 | quality | `direct:openai/gpt-6.1-sol` ($2/$10) → `direct:gemini/gemini-3.8-flash` ($0.83/$4.13) → … free tail … → `direct:openrouter/openrouter/free` ($0) | The blind-test winner on its own API, Gemini Flash on Google's API, then OpenRouter's free router. |
-| cheap | `direct:gemini/gemini-3.1-flash-lite` ($0.25/$1.50) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | All under the cheap cap. All three return JSON for `chat_session_title`. |
+| cheap | `direct:openai/gpt-6-luna` ($0.10/$0.50) → `direct:gemini/gemini-3.1-flash-lite` ($0.25/$1.50) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | gpt-6-luna won the translate test and OpenAI direct is today's only fully working direct provider (OpenRouter's balance is negative, so it answers 402 even for free models; the Gemini key is on the free tier and hits 429 quickly). All entries are under the cheap cap and return JSON for `chat_session_title`. |
 
 **Billing.**
 

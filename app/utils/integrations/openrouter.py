@@ -16,7 +16,11 @@ import httpx
 
 from server.config import Settings
 from utils.billing.free_models import is_free_model
-from utils.integrations.direct_providers import direct_target, is_direct
+from utils.integrations.direct_providers import (
+    adapt_request,
+    direct_target,
+    is_direct,
+)
 from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -111,7 +115,10 @@ CHAIN_MODEL_KEY: Final = "chain_model"
 # not answer at all (connection error or our own deadline): the router is
 # down and every further entry would wait the same way.
 ROUTER_DOWN_AFTER: Final = 2
-_ROUTER_SILENCE_REASONS: Final = frozenset({"connection", "deadline"})
+_ROUTER_SILENCE_REASONS: Final = frozenset({"connection", "no_answer", "deadline"})
+# Connect-phase timeout for every LLM request: a router that is down is
+# known in seconds, not after the full read timeout.
+CONNECT_TIMEOUT_S: Final = 5.0
 # A listed model the router does not know (or has no route for). The
 # platform chain does not fail over on these: a proxy client's typo must
 # get its 404. A per-prompt chain names its models itself, so it moves on.
@@ -153,7 +160,10 @@ class UpstreamFailure:
 
 
 _CREDITS_FAILURE: Final = UpstreamFailure(402, "credits")
+# Could not reach the endpoint at all (connect refused, connect timeout).
 _CONNECTION_FAILURE: Final = UpstreamFailure(503, "connection")
+# Reached it, but no (complete) answer: read timeout, dropped connection.
+_NO_ANSWER_FAILURE: Final = UpstreamFailure(503, "no_answer")
 # Our own per-attempt deadline ran out before any HTTP answer came back.
 _DEADLINE_FAILURE: Final = UpstreamFailure(408, "deadline")
 
@@ -331,6 +341,24 @@ def names_unavailable_model(status: object, detail: object = "") -> bool:
     if any(marker in text for marker in _UNAVAILABLE_MODEL_MARKERS):
         return True
     return any(pattern.search(text) for pattern in _UNAVAILABLE_MODEL_PATTERNS)
+
+
+def _transport_failure(error: BaseException) -> UpstreamFailure:
+    """
+    Return the failure of a transport error (no HTTP status came back).
+
+    A connect error or connect timeout means the endpoint is unreachable;
+    anything later (read timeout, dropped connection) means it was reached
+    but did not answer, which a slow upstream also causes.
+    """
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return _CONNECTION_FAILURE
+    return _NO_ANSWER_FAILURE
+
+
+def _http_timeout(seconds: float) -> httpx.Timeout:
+    """Return httpx timeouts: ``seconds`` per read, CONNECT_TIMEOUT_S to connect."""
+    return httpx.Timeout(seconds, connect=min(CONNECT_TIMEOUT_S, seconds))
 
 
 def _upstream_request_error(
@@ -754,8 +782,12 @@ class _ChainReport:
     chain: ModelChain
     skipped: list[str] = field(default_factory=list)
     stopped: str | None = None
-    # Consecutive attempts the router did not answer at all.
+    # Consecutive attempts the router did not answer at all, and how many
+    # of them could not even connect (only those open the breaker).
     router_silences: int = 0
+    router_connect_failures: int = 0
+    # When the walk switched to direct entries (loop time), for their reserve.
+    bypass_since: float | None = None
     # Why Omniroute entries are skipped for direct ones ("breaker_open" or
     # "router_unreachable"); None while Omniroute is used.
     bypass: str | None = None
@@ -800,7 +832,13 @@ class _ChainReport:
             and failure.reason in _ROUTER_SILENCE_REASONS
             and not _routes_to_openrouter(model)
         )
-        self.router_silences = self.router_silences + 1 if silent else 0
+        if silent:
+            self.router_silences += 1
+            if failure.reason == "connection":
+                self.router_connect_failures += 1
+        else:
+            self.router_silences = 0
+            self.router_connect_failures = 0
         return self.router_silences >= ROUTER_DOWN_AFTER
 
     def log(self, served_by: str | None) -> None:
@@ -993,7 +1031,7 @@ async def _post_chat_json(
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.post(
-                    url, json=body, headers=headers, timeout=http_timeout
+                    url, json=body, headers=headers, timeout=_http_timeout(http_timeout)
                 )
                 call.observe_response(resp)
                 resp.raise_for_status()
@@ -1016,13 +1054,13 @@ async def _post_chat_json(
                 await asyncio.sleep(0.3 * (attempt + 1))
                 continue
             error = OpenRouterRetryableError(
-                503, f"Upstream connection failed: {e}", failure=_CONNECTION_FAILURE
+                503, f"Upstream connection failed: {e}", failure=_transport_failure(e)
             )
             raise error from e
         except httpx.RequestError as e:
             call.finish(error=e)
             error = OpenRouterRetryableError(
-                503, f"Upstream request failed: {e}", failure=_CONNECTION_FAILURE
+                503, f"Upstream request failed: {e}", failure=_transport_failure(e)
             )
             raise error from e
         call.observe_payload(data)
@@ -1162,36 +1200,64 @@ async def _post_with_deadline(
 
 class _RouterBreaker:
     """
-    Remembers that Omniroute stopped answering, process-wide.
+    Remembers that Omniroute could not be reached, process-wide.
 
-    Opened when a chain finds the router silent ROUTER_DOWN_AFTER times in a
-    row; while open (ROUTER_BREAKER_COOLDOWN_S), new chains that have usable
-    direct entries start there. After the cooldown the next chain probes
-    Omniroute again; any HTTP answer from it closes the breaker.
+    Opened when a chain's silent streak (ROUTER_DOWN_AFTER attempts without
+    an HTTP answer) included a connect failure. A slow or hung answer alone
+    (read timeout, our own deadline) does not open it, so two slow models
+    never send the whole process to the paid direct providers. While open
+    (ROUTER_BREAKER_COOLDOWN_S), new chains with usable direct entries start
+    there. After the cooldown one chain at a time probes Omniroute (a lease
+    of the same length); the others keep bypassing until it answers. Any
+    HTTP answer from Omniroute closes the breaker.
     """
 
     def __init__(self) -> None:
         """Start closed."""
         self.open_until = 0.0
+        self.probe_until = 0.0
 
     def is_open(self) -> bool:
         """Return True while the cooldown runs."""
         return time.monotonic() < self.open_until
 
+    def should_bypass(self) -> bool:
+        """Return True when a new chain should skip Omniroute right away."""
+        if not self.open_until:
+            return False
+        now = time.monotonic()
+        if now < self.open_until:
+            return True
+        if now >= self.probe_until:
+            # Cooldown over: this chain probes Omniroute; others keep away.
+            self.probe_until = now + Settings.router_breaker_cooldown_s
+            logger.info("llm.router_breaker.probe")
+            return False
+        return True
+
     def open(self) -> None:
         """Open (or extend) the breaker for the configured cooldown."""
         cooldown = Settings.router_breaker_cooldown_s
         self.open_until = time.monotonic() + cooldown
+        self.probe_until = 0.0
         logger.warning("llm.router_breaker.open cooldown_s=%g", cooldown)
 
     def close(self) -> None:
         """Close the breaker: Omniroute answered."""
         if self.open_until:
-            self.open_until = 0.0
             logger.info("llm.router_breaker.closed")
+        self.open_until = 0.0
+        self.probe_until = 0.0
+
+    def reset(self) -> None:
+        """Forget all state (tests)."""
+        self.open_until = 0.0
+        self.probe_until = 0.0
 
 
 ROUTER_BREAKER: Final = _RouterBreaker()
+# A failure that is not an HTTP error: the reply had no content.
+_EMPTY_REPLY_FAILURE: Final = UpstreamFailure(502, "empty_reply")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1202,7 +1268,18 @@ class _Route:
     body_model: str  # the model id the endpoint expects
     url: str
     headers: dict[str, str]
-    direct: bool
+    provider: str | None = None  # the direct provider, None for Omniroute
+
+    @property
+    def direct(self) -> bool:
+        """True for a direct provider (not Omniroute)."""
+        return self.provider is not None
+
+    def request(self, body: dict, *, stream: bool = False) -> dict:
+        """Return ``body`` as this endpoint expects it."""
+        if self.provider is None:
+            return {**body, "model": self.body_model}
+        return adapt_request(self.provider, self.body_model, body, stream=stream)
 
 
 def _route_for(model: str, *, api_key: str | None) -> _Route | None:
@@ -1213,12 +1290,13 @@ def _route_for(model: str, *, api_key: str | None) -> _Route | None:
             model,
             chat_completions_url(model=model),
             build_headers(api_key=api_key, model=model),
-            direct=False,
         )
     target = direct_target(model)
     if target is None:
         return None
-    return _Route(model, target.model, target.url, target.headers, direct=True)
+    return _Route(
+        model, target.model, target.url, target.headers, target.provider.name
+    )
 
 
 def _has_usable_direct(models: Sequence[str]) -> bool:
@@ -1239,17 +1317,51 @@ def _next_route(
     return route
 
 
+def _attempt_failure(error: object, route: _Route) -> UpstreamFailure | None:
+    """
+    Return why the chain may move on after ``error`` at ``route``, or None.
+
+    A direct provider's 400/422 also moves on: providers differ in which
+    parameters they accept, so one rejecting a request says nothing about
+    the next.
+    """
+    failure = chain_failure(error)
+    status = getattr(error, "status_code", None)
+    if failure is None and route.direct and status in {400, 422}:
+        return UpstreamFailure(status, "direct_rejected")
+    return failure
+
+
+def _attempt_remaining(
+    report: "_ChainReport", route: _Route, ends_at: float, now: float
+) -> float:
+    """
+    Return the time left for one attempt.
+
+    Direct entries reached through the bypass keep at least
+    LLM_CHAIN_DIRECT_RESERVE_S from the moment the bypass started, even when
+    the hung Omniroute attempts spent the shared budget.
+    """
+    remaining = ends_at - now
+    if route.direct and report.bypass_since is not None:
+        reserve = report.bypass_since + Settings.llm_chain_direct_reserve_s - now
+        return max(remaining, reserve)
+    return remaining
+
+
 def _after_failure(
     report: "_ChainReport",
     route: _Route,
     failure: UpstreamFailure | None,
     rest: Sequence[str],
+    now: float,
 ) -> bool:
     """
     Track Omniroute's health after a failed attempt; True to give up.
 
-    Two silent attempts in a row open the breaker. The walk then continues
-    with the direct entries left in ``rest``; with none, it gives up.
+    A silent streak of ROUTER_DOWN_AFTER switches the walk to the direct
+    entries left in ``rest`` (with none, it gives up). The breaker opens
+    only when the streak included a connect failure.
     """
     if route.direct:
         return False
@@ -1257,9 +1369,11 @@ def _after_failure(
         if failure is None or failure.reason not in _ROUTER_SILENCE_REASONS:
             ROUTER_BREAKER.close()  # Omniroute answered with a status
         return False
-    ROUTER_BREAKER.open()
+    if report.router_connect_failures:
+        ROUTER_BREAKER.open()
     if _has_usable_direct(rest):
         report.bypass = "router_unreachable"
+        report.bypass_since = now
         return False
     return True
 
@@ -1297,10 +1411,52 @@ def _chain_exhausted(
     raise first_error
 
 
-def _start_bypass(report: "_ChainReport", candidates: Sequence[str]) -> None:
+def _start_bypass(
+    report: "_ChainReport", candidates: Sequence[str], now: float
+) -> None:
     """Start at the direct entries while the breaker is open."""
-    if ROUTER_BREAKER.is_open() and _has_usable_direct(candidates):
+    if _has_usable_direct(candidates) and ROUTER_BREAKER.should_bypass():
         report.bypass = "breaker_open"
+        report.bypass_since = now
+
+
+def _is_empty_reply(data: dict) -> bool:
+    """Return True for a completion whose first choice has no content."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not isinstance(message, dict):
+        return False
+    return not message.get("content") and not message.get("tool_calls")
+
+async def _post_route(
+    route: _Route,
+    body: dict,
+    *,
+    http_timeout: float,
+    step: int,
+    remaining: float,
+) -> dict:
+    """
+    Run one chain attempt at ``route``; an empty reply counts as a failure.
+
+    A reasoning model can spend its whole token budget thinking and return
+    no content; the next entry is then tried instead of returning "".
+    """
+    data = await _post_with_deadline(
+        route.request(body),
+        url=route.url,
+        headers=route.headers,
+        http_timeout=http_timeout,
+        step=step,
+        remaining=remaining,
+        chain_model=route.model,
+    )
+    if _is_empty_reply(data):
+        message = f"{route.model}: empty reply"
+        raise OpenRouterRetryableError(502, message, failure=_EMPTY_REPLY_FAILURE)
+    return data
 
 
 async def _complete_with_chain(
@@ -1331,7 +1487,7 @@ async def _complete_with_chain(
     loop = asyncio.get_running_loop()
     ends_at = loop.time() + chain.budget_s
     candidates = _chain_candidates(chain, api_key=api_key)
-    _start_bypass(report, candidates)
+    _start_bypass(report, candidates, loop.time())
     first_error: OpenRouterRequestError | None = None
     failed_model: str | None = None
     failure: UpstreamFailure | None = None
@@ -1342,29 +1498,24 @@ async def _complete_with_chain(
         route = _next_route(report, model, api_key=api_key)
         if route is None:
             continue
-        remaining = ends_at - loop.time()
+        remaining = _attempt_remaining(report, route, ends_at, loop.time())
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
         try:
-            data = await _post_with_deadline(
-                {**body, "model": route.body_model},
-                url=route.url,
-                headers=route.headers,
-                http_timeout=http_timeout,
-                step=step,
-                remaining=remaining,
-                chain_model=model,
+            data = await _post_route(
+                route, body, http_timeout=http_timeout, step=step, remaining=remaining
             )
         except OpenRouterRequestError as error:
-            failure = chain_failure(error)
+            failure = _attempt_failure(error, route)
             report.failed(model, error, failure)
             if first_error is None:
                 first_error = error
                 if failure is None:
                     report.log(None)
                     raise
-            if _after_failure(report, route, failure, candidates[step + 1 :]):
+            rest = candidates[step + 1 :]
+            if _after_failure(report, route, failure, rest, loop.time()):
                 raise _router_unavailable(chain, report, failure) from error
             failed_model = model
             continue
@@ -1411,7 +1562,7 @@ async def _iter_chat_chunks(
                     url,
                     json={**body, "stream": True},
                     headers=headers,
-                    timeout=http_timeout,
+                    timeout=_http_timeout(http_timeout),
                 ) as resp,
             ):
                 await _check_stream_status(resp, call)
@@ -1539,8 +1690,22 @@ class KeepaliveBytes(bytes):
 
 
 def _opens_reply(item: object) -> bool:
-    """Return True when a stream item is part of the reply (not a keepalive)."""
+    """
+    Return True when a stream item is part of the reply.
+
+    Not a router keepalive, and for ``(delta, usage)`` items not a usage-only
+    item without text.
+    """
+    if isinstance(item, tuple) and len(item) == 2:
+        return bool(item[0])
     return not isinstance(item, KeepaliveBytes)
+
+
+def _raise_if_empty(route: "_Route", *, started: bool) -> None:
+    """Fail a stream attempt that ended without any reply text."""
+    if not started:
+        message = f"{route.model}: empty reply"
+        raise OpenRouterRetryableError(502, message, failure=_EMPTY_REPLY_FAILURE)
 
 
 async def _logged_stream[T](
@@ -1670,7 +1835,7 @@ async def _stream_with_model_chain[T](
     loop = asyncio.get_running_loop()
     ends_at = loop.time() + chain.budget_s
     candidates = _chain_candidates(chain, api_key=api_key)
-    _start_bypass(report, candidates)
+    _start_bypass(report, candidates, loop.time())
     first_error: OpenRouterError | OpenRouterRequestError | None = None
     failed_model: str | None = None
     failure: UpstreamFailure | None = None
@@ -1681,14 +1846,14 @@ async def _stream_with_model_chain[T](
         route = _next_route(report, model, api_key=api_key)
         if route is None:
             continue
-        remaining = ends_at - loop.time()
+        remaining = _attempt_remaining(report, route, ends_at, loop.time())
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
         started = False
         items = _logged_stream(
             open_stream,
-            {**body, "model": route.body_model},
+            route.request(body, stream=True),
             url=route.url,
             headers=route.headers,
             # httpx applies this per read: a model that goes silent fails
@@ -1700,14 +1865,16 @@ async def _stream_with_model_chain[T](
             async for item in items:
                 started = started or _opens_reply(item)
                 yield _tag_chain_model(item, model)
+            _raise_if_empty(route, started=started)
         except (OpenRouterError, OpenRouterRequestError) as error:
-            failure = None if started else chain_failure(error)
+            failure = None if started else _attempt_failure(error, route)
             report.failed(model, error, failure)
             if started or (first_error is None and failure is None):
                 report.log(None)
                 raise
             first_error = first_error or error
-            if _after_failure(report, route, failure, candidates[step + 1 :]):
+            rest = candidates[step + 1 :]
+            if _after_failure(report, route, failure, rest, loop.time()):
                 raise _router_unavailable(chain, report, failure) from error
             failed_model = model
             continue
@@ -1783,7 +1950,7 @@ async def _iter_chat_deltas(
         if call is not None:
             call.finish(error=e)  # the transport error, not a synthetic 503
         error = OpenRouterRetryableError(
-            503, f"Upstream request failed: {e}", failure=_CONNECTION_FAILURE
+            503, f"Upstream request failed: {e}", failure=_transport_failure(e)
         )
         raise error from e
     finally:

@@ -9,6 +9,7 @@ whose key is not configured is skipped (docs/per-prompt-model-chains.md).
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Final
 
@@ -138,3 +139,41 @@ def direct_target(entry: str) -> DirectTarget | None:
     return DirectTarget(
         provider=provider, model=model, url=provider.url, headers=headers
     )
+
+
+# OpenAI reasoning models (GPT-5/6 families, o-series) reject ``max_tokens``
+# ("Use 'max_completion_tokens' instead") and any temperature but the
+# default 1 (verified live against the OpenAI API, 2026-10-24).
+_OPENAI_REASONING = re.compile(r"^(?:gpt-5|gpt-6|o\d)")
+# A reasoning model spends tokens thinking before it writes; a title's 80
+# would leave nothing for the answer.
+MIN_REASONING_COMPLETION_TOKENS: Final = 2048
+# Providers that report usage in a stream only when asked.
+_STREAM_USAGE_OPTION: Final = frozenset({"openai", "openrouter"})
+
+
+def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dict:
+    """
+    Return the chat request ``body`` as ``provider`` accepts it.
+
+    - openai: ``max_tokens`` becomes ``max_completion_tokens``; reasoning
+      models also drop a non-default temperature and get at least
+      MIN_REASONING_COMPLETION_TOKENS.
+    - streams to openai/openrouter ask for usage (``stream_options``).
+    - gemini, groq, openrouter, cerebras, mistral, deepseek: accepted as
+      sent (OpenAI-compatible ``max_tokens``, ``temperature``,
+      ``response_format``).
+    """
+    request = {**body, "model": model}
+    if provider == "openai":
+        max_tokens = request.pop("max_tokens", None)
+        if _OPENAI_REASONING.match(model):
+            if request.get("temperature") not in {None, 1}:
+                request.pop("temperature")
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+                max_tokens = max(max_tokens, MIN_REASONING_COMPLETION_TOKENS)
+        if max_tokens is not None:
+            request.setdefault("max_completion_tokens", max_tokens)
+    if stream and provider in _STREAM_USAGE_OPTION:
+        request["stream_options"] = {"include_usage": True}
+    return request

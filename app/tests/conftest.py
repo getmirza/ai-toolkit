@@ -33,6 +33,18 @@ def _fresh_lifecycle() -> None:
     lifecycle._set_phase(lifecycle.LifespanPhase.IDLE)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_router_breaker() -> Generator[None]:
+    """Start and end every test with Omniroute healthy (process-wide state)."""
+    from utils.integrations import direct_providers, openrouter
+
+    openrouter.ROUTER_BREAKER.reset()
+    direct_providers._warned_missing.clear()
+    yield
+    openrouter.ROUTER_BREAKER.reset()
+    direct_providers._warned_missing.clear()
+
+
 @pytest.fixture(scope="session")
 def mongo_client() -> Generator[AsyncIOMotorClient[dict[str, object]]]:
     """Create a mock MongoDB client for testing."""

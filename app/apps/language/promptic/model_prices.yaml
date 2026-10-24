@@ -99,6 +99,10 @@ models:
     input: 2.00
     output: 10.00
     source: openrouter openai/gpt-6.1-sol (OpenAI API, OPENAI_DIRECT_API_KEY)
+  direct:openai/gpt-6-luna:
+    input: 0.10
+    output: 0.50
+    source: openrouter openai/gpt-6-luna (OpenAI API, OPENAI_DIRECT_API_KEY)
   direct:gemini/gemini-3.8-flash:
     input: 0.825
     output: 4.125
