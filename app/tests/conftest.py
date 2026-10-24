@@ -16,6 +16,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from server.config import Settings
 from server.server import app as fastapi_app
+from utils import lifecycle
 
 pytest_plugins = ["tests.fixtures.file_fixtures"]
 
@@ -23,6 +24,13 @@ pytest_plugins = ["tests.fixtures.file_fixtures"]
 Settings.finance_api_key = None
 # Provider clients need a key to build headers; HTTP is always mocked in unit tests.
 Settings.openai_api_key = "test-openai-key"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_lifecycle() -> None:
+    """Start every test outside shutdown (a TestClient lifespan leaves it set)."""
+    lifecycle.reset_shutdown()
+    lifecycle._set_phase(lifecycle.LifespanPhase.IDLE)
 
 
 @pytest.fixture(scope="session")

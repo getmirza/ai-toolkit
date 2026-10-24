@@ -46,8 +46,62 @@ _IMAGE_ENDPOINT_FIELDS: Final = (
     "pricing",
 )
 _IMAGE_DISCOVERY_CONCURRENCY: Final = 8
+# A provider whose credentials were rejected is asked again after this long.
+_AUTH_RETRY_SECONDS: Final = 60.0
 _RAW_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}
+# Provider -> (HTTP status, monotonic expiry) of its last rejected credentials.
+_AUTH_FAILURES: dict[str, tuple[int, float]] = {}
 _LOGGER = logging.getLogger(__name__)
+
+
+def provider_auth_failure(provider: str) -> int | None:
+    """Return the HTTP status that rejected ``provider``'s credentials, if recent."""
+    failure = _AUTH_FAILURES.get(provider.lower())
+    if failure is None or failure[1] <= time.monotonic():
+        return None
+    return failure[0]
+
+
+def _is_model_key(key: str) -> bool:
+    """Return True for a per-model catalog key (OpenRouter image endpoints)."""
+    return ":image-endpoints:" in key
+
+
+def _auth_rejected(key: str, status: int, *, had_rows: bool) -> list[dict[str, object]]:
+    """
+    Stop advertising a provider whose catalog rejects our credentials.
+
+    Its models cannot be served with those credentials, so cached rows are
+    dropped instead of being served stale. Logged at WARNING once per provider
+    per catalog TTL. A per-model key (the OpenRouter image catalog has one per
+    model) only hides that model: one model refusing our key does not mean the
+    provider rejects it, so it neither marks nor clears the provider.
+    """
+    provider = key.split(":", 1)[0]
+    now = time.monotonic()
+    _RAW_CACHE[key] = (now + _AUTH_RETRY_SECONDS, [])
+    if _is_model_key(key):
+        _LOGGER.info(
+            "model_catalog.model_rejected provider=%s key=%s status=%s "
+            "action=model_hidden",
+            provider,
+            key,
+            status,
+        )
+        return []
+    known = provider_auth_failure(provider) is not None
+    if not known:
+        _AUTH_FAILURES[provider] = (status, now + _TTL_SECONDS)
+    _LOGGER.log(
+        logging.DEBUG if known else logging.WARNING,
+        "model_catalog.credentials_rejected provider=%s key=%s status=%s "
+        "dropped_stale_rows=%s action=models_hidden_until_credentials_work",
+        provider,
+        key,
+        status,
+        str(had_rows).lower(),
+    )
+    return []
 
 
 async def _get_rows(
@@ -65,7 +119,9 @@ async def _get_rows(
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.get(url, headers=headers, params=params)
         if response.status_code in (401, 403):
-            return cached[1] if cached is not None else []
+            return _auth_rejected(
+                key, response.status_code, had_rows=bool(cached and cached[1])
+            )
         response.raise_for_status()
         body = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -88,6 +144,11 @@ async def _get_rows(
         return []
     parsed = [row for row in rows if isinstance(row, dict)]
     _RAW_CACHE[key] = (time.monotonic() + _TTL_SECONDS, parsed)
+    if (
+        not _is_model_key(key)
+        and _AUTH_FAILURES.pop(key.split(":", 1)[0], None) is not None
+    ):
+        _LOGGER.info("model_catalog.credentials_accepted key=%s", key)
     return parsed
 
 

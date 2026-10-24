@@ -3,15 +3,13 @@
 import asyncio
 import logging
 import os
-import signal
 import socket
 import sys
 from pathlib import Path
 
-import uvicorn
-
+from server import runner
 from server.server import app
-from utils.version import app_version
+from utils.sentry_setup import log_startup_identity
 
 __all__ = ["app"]
 
@@ -50,41 +48,11 @@ async def main() -> None:
         )
     module = Path(__file__).stem
     port = _resolve_listen_port()
-    logging.info("AI Toolkit v%s starting", app_version())
+    config = runner.build_config(f"{module}:app", port=port)
+    log_startup_identity()
     logging.info("Uvicorn listening on port %s", port)
-    config = uvicorn.Config(
-        f"{module}:app",
-        host="0.0.0.0",  # ruff: ignore[hardcoded-bind-all-interfaces]
-        port=port,
-        access_log=True,
-        workers=1,
-    )
-    server = uvicorn.Server(config)
-
-    # Setup graceful shutdown
-    loop = asyncio.get_running_loop()
-
-    stop_event = asyncio.Event()
-
-    def shutdown(sig: int) -> None:
-        logging.info("Received stop signal %d. Initiating graceful shutdown...", sig)
-        stop_event.set()
-        server.handle_exit(sig=sig, frame=None)
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, shutdown, sig)
-
-    # Start server in background
-    server_task = asyncio.create_task(server.serve())
-
-    # Wait for signal
-    await stop_event.wait()
-
-    # Now gracefully shutdown server
-    logging.info("Shutdown complete.")
-
-    # Optional: wait for server task to finish if needed
-    server_task.cancel()
+    # uvicorn handles SIGINT/SIGTERM: drain, lifespan shutdown, then return.
+    await runner.serve(runner.GracefulServer(config))
 
 
 if __name__ == "__main__":

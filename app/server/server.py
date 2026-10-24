@@ -8,6 +8,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.artifacts.routes import router as artifacts_router
+from apps.converter.errors import (
+    RetryableConversionError,
+    retryable_conversion_error_handler,
+)
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
 from apps.dictation.routes import router as dictation_router
@@ -35,13 +39,17 @@ from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils.free_fallback.worker import run_free_fallback_worker
+from utils.lifecycle import track_lifespan
 from utils.prom import CONTENT_TYPE, REGISTRY
-from utils.sentry_filters import install_http_402_filter
+from utils.secret_scrub import install_log_scrubbing
+from utils.sentry_setup import init_sentry
 from utils.tracing import install_tracing
 
 from . import config
 
 _settings = config.get_settings()
+# Before create_app: the integrations must patch Starlette before the app is built.
+init_sentry(_settings)
 
 
 async def run_background_workers() -> None:
@@ -60,6 +68,11 @@ app = app_factory.create_app(
     init_functions=[resume_stuck_ocr_tasks],
 )
 install_tracing(app)
+# Typed /convert 503s keep the library's JSON body and add Retry-After.
+app.add_exception_handler(RetryableConversionError, retryable_conversion_error_handler)
+# Credentials (presigned URLs, bot tokens, Authorization) out of every log line;
+# Sentry events/breadcrumbs/spans are scrubbed by init_sentry's hooks.
+install_log_scrubbing()  # after create_app configured logging
 
 _cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = _settings.cors_origins or ["http://localhost:8000"]
@@ -164,4 +177,5 @@ if _conversion_webhook is not None:
     _conversion_webhook["security"] = []
 app.openapi_schema = _openapi_schema
 
-install_http_402_filter()
+# Last: FastAPI merges router lifespans into lifespan_context on include_router.
+track_lifespan(app)

@@ -432,7 +432,7 @@ class TestPlatformCreditsFallback:
     async def test_stream_402_recovers_with_free_model(self) -> None:
         calls: list[tuple[str, str]] = []
 
-        async def fake_iter(body, *, url, headers, http_timeout):
+        async def fake_iter(body, *, url, headers, http_timeout, call=None):
             calls.append((body["model"], url))
             if body["model"] == "paid/model":
                 raise _status_error(402)
@@ -463,7 +463,7 @@ class TestPlatformCreditsFallback:
         ]
 
     async def test_stream_error_after_first_chunk_is_not_retried(self) -> None:
-        async def fake_iter(body, *, url, headers, http_timeout):
+        async def fake_iter(body, *, url, headers, http_timeout, call=None):
             yield {"choices": [{"delta": {"content": "par"}}]}
             raise _status_error(402)
 
@@ -495,7 +495,7 @@ class TestPlatformCreditsFallback:
         )
 
     async def test_proxy_byte_stream_402_recovers_with_free_model(self) -> None:
-        async def fake_bytes(body, *, url, headers, http_timeout):
+        async def fake_bytes(body, *, url, headers, http_timeout, call=None):
             if body["model"] == "paid":
                 raise or_client.OpenRouterError(402, "no credits")
                 yield  # pragma: no cover - makes this an async generator

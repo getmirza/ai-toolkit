@@ -1,5 +1,7 @@
 """USSO-authenticated Artifact conversion API."""
 
+import logging
+
 from fastapi import APIRouter, Depends, Request
 from usso import UserData
 
@@ -9,8 +11,11 @@ from utils.auth import require_tenant_id, require_user_id, resolve_on_behalf_ids
 from utils.usso import get_usso
 
 from . import registry
+from .errors import ConversionFailedError
 from .schemas import ConversionFormatEdge, ConvertRequest
 from .services import convert_artifact
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/convert", tags=["Converter"])
 auth = get_usso(raise_exception=True)
@@ -34,13 +39,23 @@ async def convert(
         override_user_id=data.user_id,
         override_workspace_id=data.workspace_id,
     )
-    return await convert_artifact(
-        artifact_id=data.artifact_id,
-        target_format=data.target_format,
-        user_id=user_id,
-        tenant_id=require_tenant_id(user),
-        workspace_id=workspace_id,
-    )
+    try:
+        return await convert_artifact(
+            artifact_id=data.artifact_id,
+            target_format=data.target_format,
+            user_id=user_id,
+            tenant_id=require_tenant_id(user),
+            workspace_id=workspace_id,
+        )
+    except ConversionFailedError:
+        # Sentry records 5xx responses by itself, not this 422: log it here
+        # once, with the renderer exception as the cause.
+        logger.exception(
+            "convert.conversion_failed artifact_id=%s target_format=%s",
+            data.artifact_id,
+            data.target_format.value,
+        )
+        raise
 
 
 @router.get("/formats", response_model=list[ConversionFormatEdge])

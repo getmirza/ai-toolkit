@@ -12,6 +12,16 @@ from fastapi_mongo_base.core import config
 dotenv.load_dotenv()
 
 
+def parse_model_pairs(raw: str) -> dict[str, str]:
+    """Parse ``"name=model,..."`` into a dict, skipping malformed entries."""
+    pairs: dict[str, str] = {}
+    for item in raw.split(","):
+        name, _, model = item.partition("=")
+        if name.strip() and model.strip():
+            pairs[name.strip()] = model.strip()
+    return pairs
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     """Server config settings."""
@@ -31,6 +41,10 @@ class Settings(config.Settings):
 
     coverage_dir: Path = base_dir / "htmlcov"
     currency: str = "IRR"
+    # Sentry is initialised by utils.sentry_setup.init_sentry (server process
+    # only, release from the code, scrubbing). No DSN here keeps the
+    # fastapi-mongo-base setup_sentry, which create_app calls, switched off.
+    sentry_dsn: str | None = None
 
     finance_api_key: str | None = os.getenv("FINANCE_API_KEY")
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
@@ -86,6 +100,18 @@ class Settings(config.Settings):
     )
     soniox_rt_max_buffer_bytes: int = int(
         os.getenv("SONIOX_RT_MAX_BUFFER_BYTES", str(50 * 1024 * 1024))
+    )
+    # Realtime STT breaker, latency rule. Mode off | shadow | enforce: shadow
+    # only logs and counts sessions whose real stream backlog would trip it.
+    stt_breaker_latency_mode: str = os.getenv("STT_BREAKER_LATENCY_MODE", "shadow")
+    stt_breaker_lag_threshold_ms: float = float(
+        os.getenv("STT_BREAKER_LAG_THRESHOLD_MS", "2500")
+    )
+    stt_breaker_lag_sustain_seconds: float = float(
+        os.getenv("STT_BREAKER_LAG_SUSTAIN_SECONDS", "5")
+    )
+    stt_breaker_lag_min_sessions: int = int(
+        os.getenv("STT_BREAKER_LAG_MIN_SESSIONS", "2")
     )
     openai_compat_models: str = os.getenv("OPENAI_COMPAT_MODELS", "")
     openai_compat_replicate_image_models: str = os.getenv(
@@ -196,6 +222,12 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
+    # Router combos used as fallbacks, with the model each one tries first
+    # ("combo=model,..."). A combo is not used as the fallback of a call whose
+    # failed model is its first step, since the router would call it again.
+    llm_combo_first_steps: ClassVar[dict[str, str]] = parse_model_pairs(
+        os.getenv("LLM_COMBO_FIRST_STEPS", "mirza-chat=codex/gpt-6.1-sol")
+    )
     # Sidecar engines expose OpenAI-compatible audio endpoints so the
     # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")

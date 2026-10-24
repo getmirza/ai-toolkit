@@ -214,6 +214,8 @@ class TestTaskRouting:
 
         assert calls == ["emit", "submit"]
         assert task.task_status == TaskStatusEnum.init
+        assert task.processing_phase == "queued"
+        assert task.update_and_emit.await_args.kwargs["processing_phase"] == "queued"
         job = worker.submit.await_args.args[0]
         assert (job.task_uid, job.scope, job.blocking, job.duration_s) == (
             "t1",

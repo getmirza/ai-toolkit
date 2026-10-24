@@ -7,6 +7,25 @@ logger = logging.getLogger(__name__)
 
 SPEECHMATICS_RT_URL = "wss://eu.rt.speechmatics.com/v2/"
 
+# Raw encodings Speechmatics RT accepts with ``{"type": "raw"}``.
+SPEECHMATICS_RAW_ENCODINGS = frozenset({"pcm_s16le", "pcm_f32le", "mulaw"})
+# Containers Speechmatics RT documents for ``{"type": "file"}``. WebM is not one
+# of them, and ``auto`` is what browsers send for MediaRecorder WebM/Opus, so
+# neither may be routed here (Soniox auto-detects them instead).
+SPEECHMATICS_FILE_FORMATS = frozenset({
+    "wav",
+    "mp3",
+    "ogg",
+    "flac",
+    "aac",
+    "m4a",
+    "mp4",
+    "mpeg",
+    "amr",
+})
+# Speechmatics rejects more than 1000 additional_vocab entries.
+MAX_ADDITIONAL_VOCAB = 1000
+
 
 class SpeechmaticsAudioFormatError(ValueError):
     """Raise when the declared client audio cannot be sent to Speechmatics."""
@@ -61,7 +80,13 @@ def normalize_speechmatics_message(payload: dict[str, Any]) -> list[dict[str, An
     elif msg_type == "EndOfTranscript":
         out.append({"type": "finished"})
     elif msg_type == "Error":
-        logger.error("Speechmatics error event: %s", payload)
+        # The realtime bridge decides whether this fails the session (one
+        # ERROR line there); here it is only provider context.
+        logger.warning(
+            "Speechmatics error event type=%s reason=%s",
+            payload.get("type"),
+            payload.get("reason"),
+        )
         out.append({
             "type": "error",
             "detail": payload.get("reason", "Speechmatics recognition error"),
@@ -70,47 +95,64 @@ def normalize_speechmatics_message(payload: dict[str, Any]) -> list[dict[str, An
     return out
 
 
+def _audio_format_config(
+    audio_format: str,
+    sample_rate: int | None,
+    num_channels: int,
+) -> dict[str, Any]:
+    normalized = audio_format.lower()
+    if normalized in SPEECHMATICS_RAW_ENCODINGS:
+        if type(sample_rate) is not int or sample_rate <= 0:
+            raise SpeechmaticsSampleRateError
+        if type(num_channels) is not int or num_channels != 1:
+            raise SpeechmaticsChannelError
+        return {
+            "type": "raw",
+            "encoding": normalized,
+            "sample_rate": sample_rate,
+        }
+    if normalized in SPEECHMATICS_FILE_FORMATS:
+        return {"type": "file"}
+    raise UnsupportedSpeechmaticsAudioFormatError(normalized)
+
+
+def speechmatics_supports(
+    audio_format: str,
+    *,
+    sample_rate: int | None = None,
+    num_channels: int = 1,
+) -> bool:
+    """Return whether this client audio can be streamed to Speechmatics as is."""
+    try:
+        _audio_format_config(audio_format, sample_rate, num_channels)
+    except SpeechmaticsAudioFormatError:
+        return False
+    return True
+
+
 def build_speechmatics_start_config(
     language: str = "fa",
     *,
     audio_format: str = "auto",
     sample_rate: int | None = None,
     num_channels: int = 1,
+    additional_vocab: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a Speechmatics config that matches the incoming audio bytes."""
-    normalized = audio_format.lower()
-    if normalized in {"pcm_s16le", "pcm_f32le", "mulaw"}:
-        if type(sample_rate) is not int or sample_rate <= 0:
-            raise SpeechmaticsSampleRateError
-        if type(num_channels) is not int or num_channels != 1:
-            raise SpeechmaticsChannelError
-        audio = {
-            "type": "raw",
-            "encoding": normalized,
-            "sample_rate": sample_rate,
-        }
-    elif normalized in {
-        "auto",
-        "webm",
-        "wav",
-        "mp3",
-        "ogg",
-        "flac",
-        "aac",
-        "m4a",
-        "mp4",
-        "mpeg",
-        "amr",
-    }:
-        audio = {"type": "file"}
-    else:
-        raise UnsupportedSpeechmaticsAudioFormatError(normalized)
+    transcription_config: dict[str, Any] = {
+        "language": language,
+        "operating_point": "enhanced",
+        "enable_partials": True,
+    }
+    vocab = [
+        {"content": term.strip()}
+        for term in additional_vocab or []
+        if isinstance(term, str) and term.strip()
+    ][:MAX_ADDITIONAL_VOCAB]
+    if vocab:
+        transcription_config["additional_vocab"] = vocab
     return {
         "message": "StartRecognition",
-        "audio_format": audio,
-        "transcription_config": {
-            "language": language,
-            "operating_point": "enhanced",
-            "enable_partials": True,
-        },
+        "audio_format": _audio_format_config(audio_format, sample_rate, num_channels),
+        "transcription_config": transcription_config,
     }
