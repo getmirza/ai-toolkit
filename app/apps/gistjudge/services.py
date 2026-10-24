@@ -22,7 +22,7 @@ from .schemas import BatchBundle, JudgmentIn, PairScores
 
 _LABELS = (
     r"(?:The )?[Gg]ist|Bottom line|Reasoning(?: and key links)?|Key (?:points|links)"
-    r"|Limits|Conclusion|لب مطلب|خلاصه(?: \(لب مطلب\))?|مراحل استدلال|محدودیت‌ها|نتیجه"  # noqa: RUF001
+    r"|Limits|Conclusion|لب مطلب|خلاصه(?: \(لب مطلب\))?|مراحل استدلال|محدودیت‌ها|نتیجه"  # ruff: ignore[ambiguous-unicode-character-string]
 )
 _LABEL_RE = re.compile(rf"^\s*(?:{_LABELS})\s*:\s*", re.M)
 
@@ -252,10 +252,10 @@ def score(
     unscored: list[str] = []
     for p in pairs:
         h = judgments.get(p["pair"])
-        v = h.get("verdict") if h else None
-        if not v:
+        if not h or not h.get("verdict"):
             unscored.append(p["pair"])
             continue
+        v = str(h["verdict"])
         a, b, f = p["A"], p["B"], family_of.get(p["sid"], "?")
         if v in ("A", "B"):
             w, lo = (a, b) if v == "A" else (b, a)
