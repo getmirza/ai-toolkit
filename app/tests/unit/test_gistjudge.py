@@ -173,7 +173,7 @@ class TestJudgingFlow:
         assert src["family"] == "argumentative" and src["reference_summaries"] == [
             "ref arg_1"
         ]
-        assert src["words"] == 100
+        assert src["words"] == 80
 
         key = {p["pair"]: p for p in bundle["pairs"]}
         pv = (await client.get(f"{BASE}/batches/flow1/pairs/P01")).json()

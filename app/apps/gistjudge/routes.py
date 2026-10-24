@@ -36,14 +36,14 @@ auth = get_usso(raise_exception=True)
 
 
 def judge_id(user: UserData = Depends(auth)) -> str:
-    """Authenticated judge's user id (403 for everyone else)."""
+    """Return the authenticated judge's user id (403 for everyone else)."""
     return services.require_judge(user)
 
 
 async def _batch(batch: str) -> GistBatch:
     found = await GistBatch.find_one(GistBatch.batch == batch)
     if found is None:
-        raise services.not_found(f"batch {batch}")
+        services.raise_not_found(f"batch {batch}")
     return found
 
 
@@ -136,7 +136,7 @@ async def source(batch: str, sid: str, uid: str = Depends(judge_id)) -> SourceVi
     await _batch(batch)
     s = await GistSource.find_one(GistSource.batch == batch, GistSource.sid == sid)
     if s is None:
-        raise services.not_found(f"text {sid}")
+        services.raise_not_found(f"text {sid}")
     return SourceView(
         sid=s.sid,
         family=s.family,
@@ -153,7 +153,7 @@ async def pair_view(batch: str, pair: str, uid: str = Depends(judge_id)) -> Pair
     await _batch(batch)
     p = await GistPair.find_one(GistPair.batch == batch, GistPair.pair == pair)
     if p is None:
-        raise services.not_found(f"pair {pair}")
+        services.raise_not_found(f"pair {pair}")
     j = await GistJudgment.find_one(
         GistJudgment.batch == batch,
         GistJudgment.pair == pair,
@@ -176,7 +176,7 @@ async def put_judgment(
     await _batch(batch)
     p = await GistPair.find_one(GistPair.batch == batch, GistPair.pair == pair)
     if p is None:
-        raise services.not_found(f"pair {pair}")
+        services.raise_not_found(f"pair {pair}")
     return _judgment_view(await services.save_judgment(p, data, judge_user_id=uid))
 
 
@@ -197,7 +197,7 @@ async def _unblinded(batch: str, uid: str) -> tuple[GistBatch, dict[str, Any]]:
     judged = await services.judgments_for(batch, uid)
     complete = len(pairs) > 0 and len(judged) >= len(pairs)
     if not services.is_revealed(b) and not complete:
-        raise services.still_blind()
+        services.raise_still_blind()
     sources = await GistSource.find(GistSource.batch == batch).to_list()
     result = services.score(
         services.key_rows(pairs),

@@ -9,7 +9,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.utils import timezone
@@ -22,7 +22,7 @@ from .schemas import BatchBundle, JudgmentIn, PairScores
 
 _LABELS = (
     r"(?:The )?[Gg]ist|Bottom line|Reasoning(?: and key links)?|Key (?:points|links)"
-    r"|Limits|Conclusion|لب مطلب|خلاصه(?: \(لب مطلب\))?|مراحل استدلال|محدودیت‌ها|نتیجه"
+    r"|Limits|Conclusion|لب مطلب|خلاصه(?: \(لب مطلب\))?|مراحل استدلال|محدودیت‌ها|نتیجه"  # noqa: RUF001
 )
 _LABEL_RE = re.compile(rf"^\s*(?:{_LABELS})\s*:\s*", re.M)
 
@@ -66,9 +66,9 @@ def require_judge(user: object) -> str:
     return uid
 
 
-def not_found(what: str) -> BaseHTTPException:
-    """404 for a missing batch, text or pair."""
-    return BaseHTTPException(
+def raise_not_found(what: str) -> NoReturn:
+    """Raise 404 for a missing batch, text or pair."""
+    raise BaseHTTPException(
         status_code=404,
         error_code="gist_not_found",
         detail=f"{what} not found",
@@ -76,9 +76,9 @@ def not_found(what: str) -> BaseHTTPException:
     )
 
 
-def still_blind() -> BaseHTTPException:
-    """409 when results are requested before unblinding."""
-    return BaseHTTPException(
+def raise_still_blind() -> NoReturn:
+    """Raise 409 when results are requested before unblinding."""
+    raise BaseHTTPException(
         status_code=409,
         error_code="gist_still_blind",
         detail="Batch is not unblinded yet",
@@ -98,21 +98,21 @@ def validate_bundle(bundle: BatchBundle) -> None:
     sids = {s.id for s in bundle.sources}
     for p in bundle.pairs:
         if p.sid not in sids:
-            raise _bad_bundle(f"pair {p.pair}: unknown source {p.sid}")
+            _fail_bundle(f"pair {p.pair}: unknown source {p.sid}")
         for side in (p.A, p.B):
             if side not in bundle.systems:
-                raise _bad_bundle(f"pair {p.pair}: unknown system {side}")
+                _fail_bundle(f"pair {p.pair}: unknown system {side}")
             if p.sid not in bundle.candidates.get(side, {}):
-                raise _bad_bundle(f"pair {p.pair}: no {side} candidate for {p.sid}")
+                _fail_bundle(f"pair {p.pair}: no {side} candidate for {p.sid}")
     pair_ids = [p.pair for p in bundle.pairs]
     if len(set(pair_ids)) != len(pair_ids):
-        raise _bad_bundle("duplicate pair ids")
+        _fail_bundle("duplicate pair ids")
     if len(sids) != len(bundle.sources):
-        raise _bad_bundle("duplicate source ids")
+        _fail_bundle("duplicate source ids")
 
 
-def _bad_bundle(why: str) -> BaseHTTPException:
-    return BaseHTTPException(
+def _fail_bundle(why: str) -> NoReturn:
+    raise BaseHTTPException(
         status_code=422,
         error_code="gist_bad_bundle",
         detail=why,
@@ -182,7 +182,7 @@ async def import_bundle(
 
 
 async def judgments_for(batch: str, judge_user_id: str) -> dict[str, GistJudgment]:
-    """This judge's judgments of a batch, keyed by pair id."""
+    """Return this judge's judgments of a batch, keyed by pair id."""
     rows = await GistJudgment.find(
         GistJudgment.batch == batch, GistJudgment.judge_user_id == judge_user_id
     ).to_list()
@@ -223,7 +223,7 @@ async def save_judgment(
 
 
 def is_revealed(batch: GistBatch) -> bool:
-    """A batch is unblinded once a judge revealed it."""
+    """Return True once a judge has revealed the batch."""
     return batch.revealed_at is not None
 
 
