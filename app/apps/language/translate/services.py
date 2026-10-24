@@ -69,7 +69,7 @@ async def process_translate(task: TranslateTask) -> TranslateTask:
 
         model_cfg = extract_model_config(meta, source=prompt_path)
         model = model_cfg.get("model")
-        chain = prompt_model_chain(model_cfg, "translate")
+        chain = prompt_model_chain(model_cfg, "translate", background=True)
         temperature = float(meta.get("temperature", 0.2))
         max_tokens = meta.get("max_tokens")
         if max_tokens is not None:

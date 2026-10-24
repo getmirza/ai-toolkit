@@ -12,6 +12,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.free_models import is_free_model
 from utils.integrations import openrouter as openrouter_client
 from utils.integrations.openrouter import ModelChain
 
@@ -191,6 +192,29 @@ def _cost_for(provider_meta: dict[str, object]) -> float:
     )
 
 
+def _stream_cost(
+    model: object, last_usage: dict | None, estimated: float
+) -> tuple[str, float]:
+    """
+    Return ``(model, amount)`` to bill a finished stream.
+
+    The model is the one that served (platform-credits or chain fallback),
+    named by the stream's last usage item. Real token counts are billed as
+    such; without them a free model costs 0 and a paid one the pre-flight
+    estimate.
+    """
+    served = (
+        openrouter_client.billed_model(last_usage, model)
+        if last_usage
+        else str(model or "")
+    )
+    if openrouter_client.usage_has_tokens(last_usage):
+        return served, finance.estimate_text_cost(model=served, usage=last_usage)
+    if is_free_model(served):
+        return served, 0.0
+    return served, estimated
+
+
 def _estimate_preflight_cost(model_cfg: dict, input_variables: dict) -> float:
     """
     Conservative pre-flight cost estimate, before any LLM call is made.
@@ -235,17 +259,23 @@ def _parse_document_context(raw: str) -> tuple[str, str]:
     return briefing, glossary
 
 
-def prompt_model_chain(model_cfg: dict, prompt_name: str) -> ModelChain | None:
+def prompt_model_chain(
+    model_cfg: dict, prompt_name: str, *, background: bool = False
+) -> ModelChain | None:
     """
     Return the ModelChain of a prompt's ``models:`` list, or None.
 
     One chain is shared by every call of one job, so a chunked job keeps
     to the model that served its earlier parts (see ModelChain.served).
+    ``background`` work nobody waits on interactively (chunk parts,
+    translate tasks) gets LLM_CHAIN_BACKGROUND_DEADLINE_S per call instead
+    of LLM_CHAIN_DEADLINE_S.
     """
     models = model_cfg.get("models")
     if not models:
         return None
-    return ModelChain(tuple(models), name=prompt_name)
+    deadline = Settings.llm_chain_background_deadline_s if background else None
+    return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
 
 
 async def _build_document_context(
@@ -361,7 +391,9 @@ async def _process_chunked(
     chunk_max_chars = int(model_cfg["chunk_max_chars"])
     chunks = split_into_chunks(content, chunk_max_chars)
     total = len(chunks)
-    chain = prompt_model_chain(model_cfg, getattr(task, "prompt_name", "-"))
+    chain = prompt_model_chain(
+        model_cfg, getattr(task, "prompt_name", "-"), background=True
+    )
 
     briefing = ""
     glossary = ""
@@ -471,13 +503,7 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
                 full_response += chunk
                 yield chunk
 
-        if last_usage and last_usage.get("model"):
-            model = str(last_usage["model"])  # platform-credits fallback
-        amount = (
-            finance.estimate_text_cost(model=str(model or ""), usage=last_usage)
-            if last_usage
-            else estimated
-        )
+        model, amount = _stream_cost(model, last_usage, estimated)
         # A billing-recording failure must never discard an
         # already-produced streamed response -- see process_promptic.
         try:

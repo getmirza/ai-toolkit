@@ -179,8 +179,9 @@ All three returned valid JSON in a `json_object` test.
     covers the slowest free route measured.
   - Examples: a chat title gets 60 s; a 12,000-character translation part
     with `max_tokens: 8000` gets 250 s.
-  - The httpx timeout of the attempt is the lower of the caller's timeout
-    and this deadline.
+  - This deadline replaces the caller's `http_timeout` (120 s) for a free
+    attempt, so the 250 s above is real. Only the chain's overall budget
+    can cut it shorter (see "Chain deadline").
   - For streams the deadline is only the per-read timeout. A silent free
     stream fails, but one that keeps sending is not cut.
 - **Tests** check that:
@@ -195,6 +196,44 @@ All three returned valid JSON in a `json_object` test.
   - The probe was a single snapshot with one judge; re-run it before
     relying on a specific free route.
 
+## Chain deadline and router down
+
+Without a cap, a router that accepts connections but never answers would
+make every entry wait its full timeout. Summarize would then take 9 × 120 s,
+about 18 minutes, before the user saw an error. A merely slow long answer
+would also time out on every paid model in turn and burn their quota. Two
+rules bound this.
+
+- **One budget per chain call.** All attempts of one call share a budget,
+  `ModelChain.budget_s`:
+  - The first attempt always runs.
+  - After that, no attempt starts once the budget is spent; the log line
+    then ends with `stopped=chain_deadline` and the first model's error is
+    raised.
+  - Each attempt's deadline is its own timeout capped by what is left of
+    the budget: `http_timeout` for paid models, the free-tail deadline for
+    free ones. For non-streamed calls `asyncio.wait_for` enforces it; for
+    streams it caps the per-read timeout, and a reply that has started is
+    not cut.
+  - An attempt cut by our own deadline fails as `408/deadline`.
+
+  | Path | Budget | Why |
+  |---|---|---|
+  | Dictation (sync `process_promptic`), promptic streams, chat titles, other single promptic runs | `LLM_CHAIN_DEADLINE_S`, default 240 s | A user is waiting. 240 s covers a slow first model (grok p90 42 s) plus a few fallbacks, and is far below the old 18 minutes. |
+  | Parts of chunked jobs (translate / structure / format_notes long inputs, the glossary pass), translate tasks, OCR refine | `LLM_CHAIN_BACKGROUND_DEADLINE_S`, default 600 s per call | Background tasks with long outputs (up to 8,000 tokens per part). They need room for one slow paid answer plus a free-tail answer (up to 250 s). |
+
+- **Router down: fail fast.** "Silent" means no HTTP answer at all: a
+  connection or read timeout from httpx, or our own deadline. Omniroute
+  normally answers an upstream failure with its own 4xx/5xx/429, so
+  silence means Omniroute itself is unreachable or hung.
+  - After `ROUTER_DOWN_AFTER = 2` silent attempts in a row through the
+    gateway, the walk stops with `RouterUnavailableError`, a subclass of
+    `OpenRouterRetryableError`. The log line ends with
+    `stopped=router_unreachable`.
+  - Any HTTP answer resets the count.
+  - Ids sent straight to OpenRouter do not count.
+  - This is where a later direct-provider bypass will hook in.
+
 ## Logging
 
 Each call logs one line, with no prompt text and no secrets:
@@ -203,8 +242,9 @@ Each call logs one line, with no prompt text and no secrets:
 llm.chain trace_id=… prompt=translate chain=codex/gpt-6-luna>opencode-go/deepseek-v4.1-flash>codex/gpt-5.6-luna>agy/gemini-3.8-flash-tiered>cinf/deepseek-v4.1-flash served_by=opencode-go/deepseek-v4.1-flash skipped=codex/gpt-6-luna:429/rate_limited
 ```
 
-The level is INFO when the first model served with nothing skipped, and
-WARNING otherwise. The reasons are `<status>/<reason>` (`rate_limited`,
+The level is INFO when a model served and nothing was skipped, or only
+sticky entries were skipped (an earlier part of the same job had moved
+past them). It is WARNING otherwise. The reasons are `<status>/<reason>` (`rate_limited`,
 `server_error`, `timeout`, `connection`, `account`, `credits`,
 `model_unavailable`, `request_error`), `sticky` (an earlier call of the
 same job had moved past the model), or `combo_first_step_failed`.

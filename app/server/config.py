@@ -214,6 +214,15 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
+    # Overall deadline (seconds) of one call through a prompt's model chain,
+    # all attempts included (docs/per-prompt-model-chains.md). Calls a user
+    # waits on (dictation, streams, titles, single promptic runs) get the
+    # first; background work (chunk parts, translate tasks, OCR refine) the
+    # second.
+    llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
+    llm_chain_background_deadline_s: float = float(
+        os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
+    )
     # Router combos used as fallbacks, with the model each one tries first
     # ("combo=model,..."). A combo is not used as the fallback of a call whose
     # failed model is its first step, since the router would call it again.

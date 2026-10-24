@@ -70,7 +70,11 @@ def refine_model_chain() -> ModelChain:
     """
     model_cfg = PromptEngine().load_model_config(_refine_prompt_path())
     models = model_cfg.get("models") or [model_cfg.get("model")]
-    return ModelChain(tuple(models), name="ocr_refine")
+    return ModelChain(
+        tuple(models),
+        name="ocr_refine",
+        deadline_s=Settings.llm_chain_background_deadline_s,
+    )
 
 
 def _provider_cost(provider_meta: dict[str, object], *, model: str) -> float:

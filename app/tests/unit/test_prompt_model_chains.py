@@ -1186,11 +1186,12 @@ def test_long_request_gets_a_longer_free_attempt_than_a_short_one() -> None:
 
     assert short == pytest.approx(or_client.FREE_TAIL_TIMEOUT_S)
     assert long > short
-    # The caller's own timeout still bounds it, and paid models keep theirs.
+    # A free attempt is not cut at the caller's 120 s (the docs' 250 s is
+    # real); the chain budget caps it instead. Paid models keep their own.
     long_body = _chat(12_000, 8000)
     assert or_client._attempt_timeout(
         "auto/best-free", 120.0, long_body
-    ) == pytest.approx(120)
+    ) == pytest.approx(250)
     assert or_client._attempt_timeout(
         "codex/gpt-6-luna", 120.0, _chat(10)
     ) == pytest.approx(120)
@@ -1228,4 +1229,269 @@ async def test_slow_free_model_is_cut_and_the_next_one_serves(routes) -> None:
     ]
     assert tried[0][1] == pytest.approx(0.05)
     line = _chain_lines(routes)[0][1]
-    assert "auto/best-free:408/timeout" in line
+    assert "auto/best-free:408/deadline" in line
+
+
+# --------------------------------------------------------------------------
+# Whole-chain deadline and router-down fail-fast
+# --------------------------------------------------------------------------
+
+
+def _connection_error(model: str) -> or_client.OpenRouterRetryableError:
+    return or_client.OpenRouterRetryableError(
+        503, f"{model}: connect failed", failure=or_client._CONNECTION_FAILURE
+    )
+
+
+def _fake_post(behaviour: dict[str, object], tried: list[str]):
+    async def post(body: dict, **_kwargs: object) -> dict:
+        import asyncio
+
+        model = body["model"]
+        tried.append(model)
+        action = behaviour[model]
+        if isinstance(action, Exception):
+            raise action
+        if isinstance(action, float):
+            await asyncio.sleep(action)
+        return {"model": model, "choices": [{"message": {"content": "ok"}}]}
+
+    return post
+
+
+@pytest.mark.unit
+def test_chain_budget_defaults_to_the_interactive_deadline() -> None:
+    assert or_client.ModelChain(("a",)).budget_s == pytest.approx(
+        Settings.llm_chain_deadline_s
+    )
+    assert or_client.ModelChain(("a",), deadline_s=7.0).budget_s == pytest.approx(7)
+
+
+@pytest.mark.unit
+def test_background_paths_get_the_background_budget(tmp_path: Path) -> None:
+    from apps.ocr.refine import refine_model_chain
+
+    cfg = {"models": ["a", "b"]}
+    interactive = promptic_services.prompt_model_chain(cfg, "p")
+    background = promptic_services.prompt_model_chain(cfg, "p", background=True)
+
+    assert interactive.budget_s == pytest.approx(Settings.llm_chain_deadline_s)
+    assert background.budget_s == pytest.approx(
+        Settings.llm_chain_background_deadline_s
+    )
+    assert refine_model_chain().budget_s == pytest.approx(
+        Settings.llm_chain_background_deadline_s
+    )
+
+
+@pytest.mark.unit
+async def test_chain_stops_when_its_overall_deadline_is_spent(routes) -> None:
+    tried: list[str] = []
+    chain = or_client.ModelChain(("a", "b", "c"), name="summarize", deadline_s=0.1)
+    with (
+        patch.object(or_client, "_post_chat_json", _fake_post({"a": 5.0}, tried)),
+        pytest.raises(or_client.OpenRouterRetryableError) as exc,
+    ):
+        await or_client.complete_chat_json(_body(), fallback_models=chain)
+
+    # `a` is cut at the chain budget; nothing else starts after it.
+    assert tried == ["a"]
+    assert exc.value.failure.reason == "deadline"
+    line = _chain_lines(routes)[0][1]
+    assert "a:408/deadline" in line
+    assert line.endswith("stopped=chain_deadline")
+
+
+@pytest.mark.unit
+async def test_two_router_silences_in_a_row_fail_fast(routes) -> None:
+    tried: list[str] = []
+    behaviour = {
+        "a": _connection_error("a"),
+        "b": _connection_error("b"),
+        "c": 0.0,
+    }
+    with (
+        patch.object(or_client, "_post_chat_json", _fake_post(behaviour, tried)),
+        pytest.raises(or_client.RouterUnavailableError),
+    ):
+        await or_client.complete_chat_json(_body(), fallback_models=["a", "b", "c"])
+
+    assert tried == ["a", "b"]
+    assert _chain_lines(routes)[0][1].endswith("stopped=router_unreachable")
+
+
+@pytest.mark.unit
+async def test_an_http_answer_resets_the_router_silence_count(routes) -> None:
+    tried: list[str] = []
+    behaviour = {
+        "a": _connection_error("a"),
+        "b": or_client.OpenRouterRetryableError(502, "bad gateway"),
+        "c": _connection_error("c"),
+        "d": 0.0,
+    }
+    with patch.object(or_client, "_post_chat_json", _fake_post(behaviour, tried)):
+        data = await or_client.complete_chat_json(
+            _body(), fallback_models=["a", "b", "c", "d"]
+        )
+
+    assert data["chain_model"] == "d"
+    assert tried == ["a", "b", "c", "d"]
+
+
+@pytest.mark.unit
+async def test_direct_openrouter_failures_do_not_count_as_router_silence(
+    routes,
+) -> None:
+    tried: list[str] = []
+    behaviour = {
+        "openrouter/a": _connection_error("openrouter/a"),
+        "openrouter/b": _connection_error("openrouter/b"),
+        "c": 0.0,
+    }
+    with (
+        patch.object(Settings, "openrouter_api_key", "or-key"),
+        patch.object(or_client, "_post_chat_json", _fake_post(behaviour, tried)),
+    ):
+        data = await or_client.complete_chat_json(
+            _body(), fallback_models=["openrouter/a", "openrouter/b", "c"]
+        )
+
+    assert data["chain_model"] == "c"
+
+
+@pytest.mark.unit
+async def test_stream_fails_fast_when_the_router_is_silent(routes) -> None:
+    router = Router({
+        "a": httpx.ConnectError("refused"),
+        "b": httpx.ReadTimeout("silent"),
+        "c": _sse("c", "ok"),
+    })
+    with _serve(router), pytest.raises(or_client.RouterUnavailableError):
+        _ = [
+            d
+            async for d in or_client.stream_chat_deltas(
+                _body(), fallback_models=["a", "b", "c"]
+            )
+        ]
+
+    assert router.models == ["a", "b"]
+
+
+@pytest.mark.unit
+async def test_stream_stops_when_its_overall_deadline_is_spent(routes) -> None:
+    import time
+
+    def slow_502(_request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05)
+        return httpx.Response(502, json={"error": {"message": "bad gateway"}})
+
+    router = Router({"a": slow_502, "b": _sse("b", "ok")})
+    chain = or_client.ModelChain(("a", "b"), deadline_s=0.01)
+    with _serve(router), pytest.raises(or_client.OpenRouterRetryableError):
+        _ = [
+            d
+            async for d in or_client.stream_chat_deltas(_body(), fallback_models=chain)
+        ]
+
+    assert router.models == ["a"]
+    assert _chain_lines(routes)[0][1].endswith("stopped=chain_deadline")
+
+
+@pytest.mark.unit
+async def test_sticky_skips_alone_log_at_info(routes) -> None:
+    router = Router({"a": RATE_LIMITED, "b": _ok("b")})
+    chain = or_client.ModelChain(("a", "b"), name="translate")
+    with _serve(router):
+        await or_client.complete_chat_json(_body(), fallback_models=chain)
+        await or_client.complete_chat_json(_body(), fallback_models=chain)
+
+    first, second = _chain_lines(routes)
+    assert first[0] == 30  # a real failure on this call
+    assert second[0] == 20  # only a:sticky
+    assert "skipped=a:sticky" in second[1]
+
+
+# --------------------------------------------------------------------------
+# Stream billing names the serving model, also without a usage chunk
+# --------------------------------------------------------------------------
+
+
+def _sse_without_usage(model: str, text: str):
+    def reply(_request: httpx.Request) -> httpx.Response:
+        event = {"id": "gen", "model": model, "choices": [{"delta": {"content": text}}]}
+        payload = f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n"
+        return httpx.Response(
+            200, content=payload.encode(), headers={"Content-Type": "text/event-stream"}
+        )
+
+    return reply
+
+
+@pytest.mark.unit
+def test_usage_has_tokens() -> None:
+    assert or_client.usage_has_tokens({"total_tokens": 3}) is True
+    assert or_client.usage_has_tokens({"completion_tokens": 0}) is True
+    assert or_client.usage_has_tokens({"model": "x"}) is False
+    assert or_client.usage_has_tokens({"total_tokens": True}) is False
+    assert or_client.usage_has_tokens(None) is False
+
+
+async def _stream_task(tmp_path: Path, routes_logger: MagicMock, replies: dict):
+    prompt = tmp_path / "p.yaml"
+    prompt.write_text(
+        "models:\n  - codex/gpt-6-luna\n  - auto/best-free\n"
+        "system: s\nprompt: '{{ content }}'\n",
+        encoding="utf-8",
+    )
+    task = MagicMock()
+    task.prompt_name = "p"
+    task.input_variables = {"content": "hello " * 200}
+    task.save = AsyncMock()
+    meter = AsyncMock()
+    router = Router(replies)
+    with (
+        _serve(router),
+        patch.object(promptic_services.Settings, "prompts_dir", tmp_path),
+        patch.object(
+            promptic_services.finance, "check_quota", AsyncMock(return_value=1e9)
+        ),
+        patch.object(promptic_services.finance, "meter_cost", meter),
+    ):
+        chunks = [chunk async for chunk in promptic_services.invoke_stream(task)]
+    return chunks, meter, router
+
+
+@pytest.mark.unit
+async def test_free_model_stream_without_usage_is_billed_zero(
+    routes, tmp_path: Path
+) -> None:
+    chunks, meter, router = await _stream_task(
+        tmp_path,
+        routes,
+        {
+            "codex/gpt-6-luna": GATEWAY_502,
+            "auto/best-free": _sse_without_usage("openai/gpt-oss-120b", "سلام"),
+        },
+    )
+
+    assert chunks == ["سلام"]
+    assert router.models == ["codex/gpt-6-luna", "auto/best-free"]
+    amount = meter.await_args.args[1]
+    assert amount == pytest.approx(0)
+    meta = meter.await_args.kwargs["meta_data"]["provider_meta"]
+    assert meta["model"] == "auto/best-free"
+
+
+@pytest.mark.unit
+async def test_paid_model_stream_without_usage_keeps_the_estimate(
+    routes, tmp_path: Path
+) -> None:
+    _chunks, meter, _router = await _stream_task(
+        tmp_path,
+        routes,
+        {"codex/gpt-6-luna": _sse_without_usage("gpt-6-luna", "hi")},
+    )
+
+    assert meter.await_args.args[1] > 0
+    meta = meter.await_args.kwargs["meta_data"]["provider_meta"]
+    assert meta["model"] == "codex/gpt-6-luna"

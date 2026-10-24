@@ -17,11 +17,10 @@ _LEGACY_FREE_IDS = frozenset({"openrouter/free"})
 
 
 def price_table_path() -> Path:
-    """Return the path of promptic's model price table."""
-    return Settings.prompts_dir.parent / "model_prices.yaml"
+    """Return the path of promptic's model price table (part of the image)."""
+    return Path(Settings.base_dir) / "apps/language/promptic/model_prices.yaml"
 
 
-@cache
 def zero_priced_models(path: Path | None = None) -> frozenset[str]:
     """
     Return the ids listed at $0 input and $0 output in the price table.
@@ -29,7 +28,11 @@ def zero_priced_models(path: Path | None = None) -> frozenset[str]:
     A missing or unreadable table yields an empty set (nothing extra is
     free), so billing never breaks on it.
     """
-    path = path or price_table_path()
+    return _zero_priced_models(path or price_table_path())
+
+
+@cache
+def _zero_priced_models(path: Path) -> frozenset[str]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
