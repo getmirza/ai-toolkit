@@ -279,8 +279,7 @@ async def test_notes_too_big_are_merged_hierarchically(tmp_path: Path) -> None:
 @pytest.mark.unit
 def test_missing_parts_notice_languages() -> None:
     assert _missing_parts_notice([2, 5], 8, "Persian") == (
-        "توجه: بخش‌های ۲، ۵ از ۸ بخش متن پردازش نشد و این خلاصه آن را در بر "
-        "نمی‌گیرد."
+        "توجه: بخش‌های ۲، ۵ از ۸ بخش متن پردازش نشد و این خلاصه آن را در بر نمی‌گیرد."
     )
     assert _missing_parts_notice([1], 4, "English").startswith("Note: part 1 of 4")
 
