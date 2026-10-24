@@ -40,10 +40,13 @@ models:
     input: 0.098
     output: 0.196
     source: omniroute
+  # Omniroute lists groq at $0, but nothing shows the groq key is on a
+  # free plan (the provider connection is a plain API key, no plan data),
+  # so it carries the public list price and is billed like a paid model.
   groq/openai/gpt-oss-120b:
-    input: 0.0
-    output: 0.0
-    source: omniroute
+    input: 0.15
+    output: 0.60
+    source: openrouter openai/gpt-oss-120b (omniroute says 0; plan unknown)
   # Added 2026-10-24 for the chains from the blind test
   # (lab/model-choice-2026-10). cc/, codex/, opencode-go/ and agy/ are
   # subscription routes (no per-token charge to the platform); cinf/ is

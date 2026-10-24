@@ -87,10 +87,23 @@ _IN_BAND_ERROR_STATUSES: Final = {
     "gateway_timeout": 504,
 }
 _SSE_EVENT_END: Final = re.compile(rb"\r\n\r\n|\n\n|\r\r")
-# One attempt at a free model (the last-resort tail of a prompt's chain) is
-# cut after this many seconds, so a slow-to-fail free route cannot hold the
-# request (a free OpenRouter model took ~40 s to answer 429).
-FREE_TAIL_TIMEOUT_S: Final = 60.0
+# Deadline of one attempt at a free model (the last-resort tail of a
+# prompt's chain), so a slow-to-fail free route cannot hold the request (a
+# free OpenRouter model took ~40 s to answer 429) while long legitimate work
+# still fits. It scales with the request (see free_tail_deadline):
+#   clamp(BASE + PER_1K * (input tokens + max_tokens) / 1000, MIN, MAX)
+# Input tokens are estimated as message characters / 4; a request without
+# max_tokens counts FREE_TAIL_DEFAULT_MAX_TOKENS. PER_1K = 20 s allows
+# ~50 output tokens/s, the slowest free route measured (routeway, ~16 s
+# for a ~600-token translation) with headroom. Examples: a title (~300 in,
+# 80 out) gets 60 s; a 12,000-character chunk with max_tokens 8000
+# (~3,000 + 8,000 tokens) gets 250 s.
+FREE_TAIL_TIMEOUT_S: Final = 60.0  # floor (MIN)
+FREE_TAIL_BASE_S: Final = 30.0
+FREE_TAIL_S_PER_1K_TOKENS: Final = 20.0
+FREE_TAIL_MAX_TIMEOUT_S: Final = 600.0
+FREE_TAIL_DEFAULT_MAX_TOKENS: Final = 4000
+_CHARS_PER_TOKEN: Final = 4
 # Key of the chain id that served a call, in its response and provider_meta.
 CHAIN_MODEL_KEY: Final = "chain_model"
 # A listed model the router does not know (or has no route for). The
@@ -993,10 +1006,37 @@ async def complete_chat_json(
     raise primary_error
 
 
-def _attempt_timeout(model: str, http_timeout: float) -> float:
-    """Return the timeout for one chain attempt; free models get less."""
+def _request_tokens(body: dict) -> int:
+    """Estimate input tokens + max_tokens of a chat request (no tokenizer)."""
+    chars = 0
+    for message in body.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            chars += sum(
+                len(part["text"])
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+    max_tokens = body.get("max_tokens")
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+        max_tokens = FREE_TAIL_DEFAULT_MAX_TOKENS
+    return chars // _CHARS_PER_TOKEN + max(max_tokens, 0)
+
+
+def free_tail_deadline(body: dict) -> float:
+    """Return the overall deadline of one free-model attempt for ``body``."""
+    scaled = FREE_TAIL_BASE_S + FREE_TAIL_S_PER_1K_TOKENS * (
+        _request_tokens(body) / 1000
+    )
+    return min(FREE_TAIL_MAX_TIMEOUT_S, max(FREE_TAIL_TIMEOUT_S, scaled))
+
+
+def _attempt_timeout(model: str, http_timeout: float, body: dict) -> float:
+    """Return the httpx timeout of one chain attempt; free models get less."""
     if is_free_model(model):
-        return min(http_timeout, FREE_TAIL_TIMEOUT_S)
+        return min(http_timeout, free_tail_deadline(body))
     return http_timeout
 
 
@@ -1012,21 +1052,25 @@ async def _post_with_deadline(
     Run _post_chat_json for one chain attempt under an overall deadline.
 
     A free model (the chain's last resort) may take long to fail; its
-    whole attempt, retries included, is cut at FREE_TAIL_TIMEOUT_S and
-    counts as a timeout, so the next model is tried.
+    whole attempt, retries included, is cut at free_tail_deadline(body)
+    and counts as a timeout, so the next model is tried.
     """
     model = str(body.get("model"))
-    timeout = _attempt_timeout(model, http_timeout)
     post = _post_chat_json(
-        body, url=url, headers=headers, http_timeout=timeout, step=step
+        body,
+        url=url,
+        headers=headers,
+        http_timeout=_attempt_timeout(model, http_timeout, body),
+        step=step,
     )
     if not is_free_model(model):
         return await post
+    deadline = free_tail_deadline(body)
     try:
-        return await asyncio.wait_for(post, timeout)
+        return await asyncio.wait_for(post, deadline)
     except TimeoutError as error:
         failure = UpstreamFailure(408, "timeout")
-        message = f"{model}: no reply within {timeout:g} s"
+        message = f"{model}: no reply within {deadline:g} s"
         raise OpenRouterRetryableError(408, message, failure=failure) from error
 
 
@@ -1362,8 +1406,8 @@ async def _stream_with_model_chain[T](
             url=chat_completions_url(model=model),
             headers=build_headers(api_key=api_key, model=model),
             # httpx applies this per read, so a free model that goes
-            # silent fails after FREE_TAIL_TIMEOUT_S.
-            http_timeout=_attempt_timeout(model, http_timeout),
+            # silent fails within free_tail_deadline.
+            http_timeout=_attempt_timeout(model, http_timeout, body),
             step=step,
         )
         try:

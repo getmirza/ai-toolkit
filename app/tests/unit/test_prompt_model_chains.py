@@ -1079,7 +1079,10 @@ def test_free_models_are_billed_zero(model: str) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("model", ["codex/gpt-6-luna", "x/paid-free-ish", "", None])
+@pytest.mark.parametrize(
+    "model",
+    ["codex/gpt-6-luna", "groq/openai/gpt-oss-120b", "x/paid-free-ish", "", None],
+)
 def test_paid_or_unknown_models_are_billed(model: str | None) -> None:
     from utils.billing import finance
     from utils.billing.free_models import is_free_model
@@ -1136,12 +1139,61 @@ async def test_chain_reply_names_the_chain_model(routes) -> None:
 
 
 @pytest.mark.unit
-def test_free_models_get_a_shorter_attempt_timeout() -> None:
-    assert or_client._attempt_timeout("auto/best-free", 120.0) == pytest.approx(
-        or_client.FREE_TAIL_TIMEOUT_S
-    )
-    assert or_client._attempt_timeout("auto/best-free", 10.0) == pytest.approx(10)
-    assert or_client._attempt_timeout("codex/gpt-6-luna", 120.0) == pytest.approx(120)
+def _chat(chars: int, max_tokens: int | None = None) -> dict:
+    body: dict = {"messages": [{"role": "user", "content": "x" * chars}]}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    return body
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("body", "deadline"),
+    [
+        # A title: ~300 input tokens, 80 out -> the 60 s floor.
+        (_chat(1200, 80), 60.0),
+        # No max_tokens counts FREE_TAIL_DEFAULT_MAX_TOKENS (4000): 30 + 80.
+        ({}, 110.0),
+        # A 12,000-character chunk with max_tokens 8000: 30 + 20 * 11 = 250.
+        (_chat(12_000, 8000), 250.0),
+        # Huge input stops at the ceiling.
+        (_chat(400_000, 8000), 600.0),
+        # Multi-part content counts its text parts.
+        (
+            {
+                "messages": [
+                    {"content": [{"type": "text", "text": "x" * 12_000}, "skip"]},
+                    "not a message",
+                ],
+                "max_tokens": 8000,
+            },
+            250.0,
+        ),
+        ({"max_tokens": True}, 110.0),
+    ],
+    ids=["title", "default", "long-chunk", "ceiling", "parts", "bad-max"],
+)
+def test_free_tail_deadline_scales_with_the_request(
+    body: dict, deadline: float
+) -> None:
+    assert or_client.free_tail_deadline(body) == pytest.approx(deadline)
+
+
+@pytest.mark.unit
+def test_long_request_gets_a_longer_free_attempt_than_a_short_one() -> None:
+    short = or_client._attempt_timeout("auto/best-free", 600.0, _chat(400, 80))
+    long = or_client._attempt_timeout("auto/best-free", 600.0, _chat(12_000, 8000))
+
+    assert short == pytest.approx(or_client.FREE_TAIL_TIMEOUT_S)
+    assert long > short
+    # The caller's own timeout still bounds it, and paid models keep theirs.
+    long_body = _chat(12_000, 8000)
+    assert or_client._attempt_timeout(
+        "auto/best-free", 120.0, long_body
+    ) == pytest.approx(120)
+    assert or_client._attempt_timeout(
+        "codex/gpt-6-luna", 120.0, _chat(10)
+    ) == pytest.approx(120)
 
 
 @pytest.mark.unit
@@ -1159,7 +1211,7 @@ async def test_slow_free_model_is_cut_and_the_next_one_serves(routes) -> None:
 
     with (
         patch.object(or_client, "_post_chat_json", post),
-        patch.object(or_client, "FREE_TAIL_TIMEOUT_S", 0.05),
+        patch.object(or_client, "free_tail_deadline", return_value=0.05),
     ):
         data = await or_client.complete_chat_json(
             _body(),

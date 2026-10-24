@@ -160,10 +160,29 @@ All three returned valid JSON in a `json_object` test.
   the upstream model instead: `auto/best-free` answers as
   `openai/gpt-oss-120b`.
 - **Deadline.** A non-streamed attempt at a free model, retries included,
-  is cut after `FREE_TAIL_TIMEOUT_S` (60 s) and counts as a 408 timeout,
-  so the next model is tried. For streams the same value is the httpx
-  per-read timeout: a free model that goes silent fails after 60 s, but a
-  stream that keeps sending is not cut.
+  is cut at a deadline that scales with the request. When it runs out, the
+  attempt counts as a 408 timeout and the next model is tried. Paid and
+  subscription models are not affected. The deadline is
+  `clamp(30 s + 20 s × (input tokens + max_tokens) / 1000, 60 s, 600 s)`.
+  The constants live in `utils/integrations/openrouter.py`:
+
+  | Constant | Value | Meaning |
+  |---|---|---|
+  | `FREE_TAIL_BASE_S` | 30 s | Base time |
+  | `FREE_TAIL_S_PER_1K_TOKENS` | 20 s | Time per 1,000 tokens |
+  | `FREE_TAIL_TIMEOUT_S` | 60 s | Floor |
+  | `FREE_TAIL_MAX_TIMEOUT_S` | 600 s | Ceiling |
+  | `FREE_TAIL_DEFAULT_MAX_TOKENS` | 4000 | Used when a request has no `max_tokens` |
+
+  - Input tokens are estimated as message characters / 4.
+  - 20 s per 1,000 tokens allows about 50 output tokens per second, which
+    covers the slowest free route measured.
+  - Examples: a chat title gets 60 s; a 12,000-character translation part
+    with `max_tokens: 8000` gets 250 s.
+  - The httpx timeout of the attempt is the lower of the caller's timeout
+    and this deadline.
+  - For streams the deadline is only the per-read timeout. A silent free
+    stream fails, but one that keeps sending is not cut.
 - **Tests** check that:
   - every chain ends with at least 2 free models from at least 2 routes;
   - free models appear only at the end, after every paid or subscription
