@@ -498,36 +498,7 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
         if _uses_map_reduce(model_cfg, task.input_variables.get("content")):
             # Many calls, no single stream to relay: run the job, then send
             # the finished summary as one piece.
-            result, provider_meta = await _process_map_reduce(
-                engine,
-                prompt_path,
-                task,
-                model_cfg,
-                str(task.input_variables["content"]),
-            )
-            if not result:
-                error = RuntimeError("Model returned an empty result")
-                raise error
-            yield result
-            try:
-                await finance.meter_cost(
-                    task.user_id,
-                    _sum_chunk_costs(provider_meta),
-                    meta_data={
-                        "service": "promptic",
-                        "prompt": task.prompt_name,
-                        "provider_meta": provider_meta,
-                        "task_uid": task.uid,
-                    },
-                    workspace_id=task.workspace_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to meter promptic stream usage for task %s", task.uid
-                )
-            task.result = result
-            task.task_status = TaskStatusEnum.completed
-            await task.save()
+            yield await _map_reduce_for_stream(engine, prompt_path, task, model_cfg)
             return
 
         full_response = ""
@@ -750,7 +721,7 @@ def _map_reduce_cfg(model_cfg: dict) -> dict | None:
 
 
 def _uses_map_reduce(model_cfg: dict, content: object) -> bool:
-    """True when this input takes the map -> reduce path."""
+    """Return True when this input takes the map -> reduce path."""
     cfg = _map_reduce_cfg(model_cfg)
     return (
         cfg is not None and isinstance(content, str) and len(content) > cfg["min_chars"]
@@ -979,3 +950,36 @@ async def _process_map_reduce(
         "chunks": metas,
     }
     return result, provider_meta
+
+
+async def _map_reduce_for_stream(
+    engine: PromptEngine,
+    prompt_path: Path,
+    task: "PrompticTask",
+    model_cfg: dict,
+) -> str:
+    """Run a map -> reduce job for invoke_stream: bill it, complete the task."""
+    result, provider_meta = await _process_map_reduce(
+        engine, prompt_path, task, model_cfg, str(task.input_variables["content"])
+    )
+    try:
+        await finance.meter_cost(
+            task.user_id,
+            _sum_chunk_costs(provider_meta),
+            meta_data={
+                "service": "promptic",
+                "prompt": task.prompt_name,
+                "provider_meta": provider_meta,
+                "task_uid": task.uid,
+            },
+            workspace_id=task.workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter promptic stream usage for task %s", task.uid)
+    if not result:
+        error = RuntimeError("Model returned an empty result")
+        raise error
+    task.result = result
+    task.task_status = TaskStatusEnum.completed
+    await task.save()
+    return result

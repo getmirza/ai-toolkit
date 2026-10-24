@@ -289,7 +289,7 @@ def split_balanced(content: str, max_chars: int) -> list[str]:
 
 def overlap_tail(text: str, overlap_chars: int) -> str:
     """
-    Return the end of ``text`` (about ``overlap_chars`` long) to show before the next part.
+    Return the last ~``overlap_chars`` of ``text``, shown before the next part.
 
     It starts at a boundary so it does not open mid-word or mid-sentence.
     """

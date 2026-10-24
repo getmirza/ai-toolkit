@@ -39,7 +39,7 @@ def _task(content: str, language: str = "auto") -> MagicMock:
 
 
 def _transcript(chars: int) -> str:
-    """A speaker-turn transcript (single newlines only), about ``chars`` long."""
+    """Build a speaker-turn transcript (single newlines only), about ``chars`` long."""
     lines = []
     size = 0
     i = 0
