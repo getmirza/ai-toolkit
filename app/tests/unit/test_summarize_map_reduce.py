@@ -246,8 +246,13 @@ async def test_failed_part_is_reported_in_the_summary() -> None:
     result, meter = await _run(fake, _task(_transcript(250_000)))
     assert result.task_status == TaskStatusEnum.completed
     assert result.provider_meta["failed_parts"] == [3]
-    assert result.result.endswith(_missing_parts_notice([3], 10, "auto"))
-    assert "بخش ۳ از ۱۰" in result.result
+    assert result.result.endswith(
+        _missing_parts_notice([3], 10, "auto", _transcript(250_000))
+    )
+    # The test transcript is English, so with language=auto the notice is
+    # English too (a summary keeps the source's language).
+    assert "part 3 of 10" in result.result
+    assert "بخش ۳ از ۱۰" not in result.result
     assert "(this part could not be processed)" in fake.reduces[0][1]
     assert meter.call_args.args[1] == pytest.approx(10)  # 9 maps + reduce
 
@@ -282,6 +287,34 @@ def test_missing_parts_notice_languages() -> None:
         "توجه: بخش‌های ۲، ۵ از ۸ بخش متن پردازش نشد و این خلاصه آن را در بر نمی‌گیرد."
     )
     assert _missing_parts_notice([1], 4, "English").startswith("Note: part 1 of 4")
+
+
+@pytest.mark.unit
+def test_missing_parts_notice_follows_the_source_language_on_auto() -> None:
+    english = "The council voted to raise the fare. " * 50
+    persian = "شورای شهر به افزایش کرایه رأی داد. " * 50
+    assert _missing_parts_notice([1], 4, "auto", english).startswith("Note: part 1")
+    assert _missing_parts_notice([1], 4, "auto", persian).startswith("توجه:")
+    # an explicitly requested language wins over the source's language
+    assert _missing_parts_notice([1], 4, "Persian", english).startswith("توجه:")
+
+
+@pytest.mark.unit
+def test_summarize_prompt_never_forces_persian_on_auto() -> None:
+    """A summary keeps the source's language; it must not silently translate."""
+    raw = (PROMPTS_DIR / "summarize.yaml").read_text(encoding="utf-8")
+    assert "write in Persian unless" not in raw
+    assert "SAME language as the source" in raw
+    assert "Same language as the source (do not translate)" in raw
+
+
+@pytest.mark.unit
+def test_no_prompt_except_translate_forces_persian_output() -> None:
+    """Only translate may change the language; others keep the source's."""
+    for name in ("minutes", "quiz", "structure", "format_notes", "summarize"):
+        raw = (PROMPTS_DIR / f"{name}.yaml").read_text(encoding="utf-8")
+        assert "Write in Persian" not in raw, name
+        assert "questions in Persian" not in raw, name
 
 
 @pytest.mark.unit
@@ -332,3 +365,22 @@ async def test_failed_one_call_on_shorter_source_fails_the_task() -> None:
     assert result.task_status == TaskStatusEnum.error
     assert "context length" in result.error
     assert fake.maps == []
+
+
+@pytest.mark.unit
+async def test_failed_part_notice_is_persian_for_a_persian_source() -> None:
+    lines = []
+    size = 0
+    i = 0
+    while size < 250_000:
+        line = f"گوینده {i % 4}: درباره ردیف بودجه {i} توافق شد."
+        lines.append(line)
+        size += len(line) + 1
+        i += 1
+    fake = _FakeLLM(fail_parts={3})
+    result, _meter = await _run(fake, _task("\n".join(lines)))
+
+    assert result.task_status == TaskStatusEnum.completed
+    assert result.provider_meta["failed_parts"] == [3]
+    assert "توجه: بخش ۳ از" in result.result
+    assert "Note: part 3" not in result.result

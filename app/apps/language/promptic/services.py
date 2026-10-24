@@ -725,10 +725,28 @@ def _render(template: str, variables: dict) -> str:
     return Template(template).render(variables).strip()
 
 
-def _missing_parts_notice(missing: list[int], total: int, language: object) -> str:
-    """One fixed line telling the reader which parts of the source are not covered."""
+def _mostly_persian(text: str) -> bool:
+    """Whether most letters of ``text`` are Persian/Arabic script."""
+    letters = [ch for ch in text[:20000] if ch.isalpha()]
+    if not letters:
+        return True
+    arabic_script = sum(1 for ch in letters if "؀" <= ch <= "ۿ")
+    return arabic_script / len(letters) >= 0.3
+
+
+def _missing_parts_notice(
+    missing: list[int], total: int, language: object, source: str = ""
+) -> str:
+    """
+    One fixed line telling the reader which parts of the source are not covered.
+
+    It follows the summary's language: the requested one, or with "auto" the
+    source's own language (a summary never switches language).
+    """
     numbers = sorted(missing)
     lang = str(language or "").strip().lower()
+    if lang in ("", "auto", "auto-detect"):
+        lang = "persian" if _mostly_persian(source) else "english"
     if lang in ("english", "en"):
         which = ", ".join(str(n) for n in numbers)
         noun = "part" if len(numbers) == 1 else "parts"
@@ -927,7 +945,7 @@ async def _process_map_reduce(
     result = result.strip()
     if missing and result:
         notice = _missing_parts_notice(
-            missing, total, task.input_variables.get("language")
+            missing, total, task.input_variables.get("language"), content
         )
         result = f"{result}\n\n{notice}"
 

@@ -41,7 +41,8 @@ system: |
     * درست/نادرست (True/False) with correction
   - Cover the most important concepts, terms, and facts
   - Questions should test understanding, not just memorization
-  - Write all questions in Persian
+  - Write the whole quiz (questions, answers, explanations) in the same
+    language as the source; do not translate
   - After each question, provide the correct answer
   - Add explanations for why the answer is correct
   - Include the source section if applicable

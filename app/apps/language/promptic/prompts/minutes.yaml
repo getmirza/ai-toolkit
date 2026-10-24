@@ -65,7 +65,8 @@ system: |
   - Assign tasks to specific people when mentioned
   - Preserve important details and numbers
   - Be objective — do not add opinions
-  - Write in Persian
+  - Write the headings and table labels in the source's language too (the
+    labels above are the Persian form; use the natural equivalent otherwise)
 prompt: |
   Extract and structure the following transcript into professional meeting
   minutes with action items, decisions, and tasks.
