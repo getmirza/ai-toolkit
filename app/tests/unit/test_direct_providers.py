@@ -458,7 +458,10 @@ async def test_a_direct_400_moves_on_to_the_next_entry(routes, keys) -> None:
     with _serve(router):
         data = await or_client.complete_chat_json(
             _body(),
-            fallback_models=["direct:gemini/gemini-x", "direct:openrouter/openrouter/free"],
+            fallback_models=[
+                "direct:gemini/gemini-x",
+                "direct:openrouter/openrouter/free",
+            ],
         )
     assert data["chain_model"] == "direct:openrouter/openrouter/free"
     assert "direct:gemini/gemini-x:400/direct_rejected" in _chain_lines(routes)[0][1]
@@ -520,7 +523,11 @@ async def test_direct_request_body_per_provider(
 ) -> None:
     upstream = direct.split_direct(entry)[1]
     router = Router({upstream: _ok(upstream)})
-    with _serve(router), patch.object(Settings, "openai_direct_api_key", "oa-key"):
+    with (
+        _serve(router),
+        patch.object(Settings, "openai_direct_api_key", "oa-key"),
+        patch.object(Settings, "groq_api_key", "gq-key"),
+    ):
         await or_client.complete_chat_json(_chat_body(), fallback_models=[entry])
 
     sent = json.loads(router.requests[0].content)
@@ -549,7 +556,11 @@ def test_openai_default_temperature_is_kept() -> None:
     sent = direct.adapt_request(
         "openai", "gpt-6.1-sol", {"temperature": 1, "max_tokens": 5000}, stream=False
     )
-    assert sent == {"model": "gpt-6.1-sol", "temperature": 1, "max_completion_tokens": 5000}
+    assert sent == {
+        "model": "gpt-6.1-sol",
+        "temperature": 1,
+        "max_completion_tokens": 5000,
+    }
 
 
 @pytest.mark.unit

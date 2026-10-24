@@ -1294,9 +1294,7 @@ def _route_for(model: str, *, api_key: str | None) -> _Route | None:
     target = direct_target(model)
     if target is None:
         return None
-    return _Route(
-        model, target.model, target.url, target.headers, target.provider.name
-    )
+    return _Route(model, target.model, target.url, target.headers, target.provider.name)
 
 
 def _has_usable_direct(models: Sequence[str]) -> bool:
@@ -1429,6 +1427,7 @@ def _is_empty_reply(data: dict) -> bool:
     if not isinstance(message, dict):
         return False
     return not message.get("content") and not message.get("tool_calls")
+
 
 async def _post_route(
     route: _Route,
