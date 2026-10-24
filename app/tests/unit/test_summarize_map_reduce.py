@@ -54,8 +54,11 @@ def _transcript(chars: int) -> str:
 class _FakeLLM:
     """Stands in for call_openrouter; records every call by kind."""
 
-    def __init__(self, fail_parts: set[int] | None = None) -> None:
+    def __init__(
+        self, fail_parts: set[int] | None = None, *, fail_single: bool = False
+    ) -> None:
         self.fail_parts = fail_parts or set()
+        self.fail_single = fail_single
         self.maps: list[str] = []
         self.merges: list[str] = []
         self.reduces: list[tuple[str, str]] = []
@@ -75,6 +78,9 @@ class _FakeLLM:
             self.merges.append(user)
             parts = re.findall(r"\[part (\d+)\]", user)
             return f"[part {parts[0]}]\n- merged {'+'.join(parts)}", meta
+        if self.fail_single and "consecutive parts" not in system:
+            error = RuntimeError("400 context length exceeded")
+            raise error
         self.reduces.append((system, user))
         return "خلاصه نهایی\nنکات مهم:\n- نکته", meta
 
@@ -168,7 +174,8 @@ def test_summarize_yaml_enables_map_reduce() -> None:
     )
     assert cfg["chunk_mode"] == "map_reduce"
     mr = cfg["map_reduce"]
-    assert 60_000 <= mr["min_chars"] <= 80_000
+    assert mr["min_chars"] >= 150_000
+    assert 50_000 <= mr["fallback_min_chars"] <= 80_000
     assert 25_000 <= mr["part_chars"] <= 30_000
     assert 1_000 <= mr["overlap_chars"] <= 2_000
     assert "chunk_max_chars" not in cfg  # never concatenated gists
@@ -203,13 +210,13 @@ async def test_below_threshold_is_one_call_even_above_part_size() -> None:
 
 @pytest.mark.unit
 async def test_long_source_maps_each_part_then_reduces_once() -> None:
-    content = _transcript(150_000)
+    content = _transcript(250_000)
     fake = _FakeLLM()
     result, meter = await _run(fake, _task(content))
 
     assert result.task_status == TaskStatusEnum.completed
     parts = len(fake.maps)
-    assert parts == 6
+    assert parts == 10
     assert len(fake.reduces) == 1
     assert fake.merges == []
     # parts after the first see the previous tail as context only
@@ -236,19 +243,19 @@ async def test_long_source_maps_each_part_then_reduces_once() -> None:
 @pytest.mark.unit
 async def test_failed_part_is_reported_in_the_summary() -> None:
     fake = _FakeLLM(fail_parts={3})
-    result, meter = await _run(fake, _task(_transcript(150_000)))
+    result, meter = await _run(fake, _task(_transcript(250_000)))
     assert result.task_status == TaskStatusEnum.completed
     assert result.provider_meta["failed_parts"] == [3]
-    assert result.result.endswith(_missing_parts_notice([3], 6, "auto"))
-    assert "بخش ۳ از ۶" in result.result
+    assert result.result.endswith(_missing_parts_notice([3], 10, "auto"))
+    assert "بخش ۳ از ۱۰" in result.result
     assert "(this part could not be processed)" in fake.reduces[0][1]
-    assert meter.call_args.args[1] == pytest.approx(6)  # 5 maps + reduce
+    assert meter.call_args.args[1] == pytest.approx(10)  # 9 maps + reduce
 
 
 @pytest.mark.unit
 async def test_most_parts_failing_fails_the_task() -> None:
-    fake = _FakeLLM(fail_parts={1, 2, 3, 4})
-    result, _meter = await _run(fake, _task(_transcript(150_000)))
+    fake = _FakeLLM(fail_parts={1, 2, 3, 4, 5, 6})
+    result, _meter = await _run(fake, _task(_transcript(250_000)))
     assert result.task_status == TaskStatusEnum.error
     assert "parts failed" in result.error
     assert fake.reduces == []
@@ -260,7 +267,7 @@ async def test_notes_too_big_are_merged_hierarchically(tmp_path: Path) -> None:
     raw = raw.replace("reduce_max_chars: 60000", "reduce_max_chars: 60")
     (tmp_path / "summarize.yaml").write_text(raw, encoding="utf-8")
     fake = _FakeLLM()
-    result, meter = await _run(fake, _task(_transcript(150_000)), tmp_path)
+    result, meter = await _run(fake, _task(_transcript(250_000)), tmp_path)
     assert result.task_status == TaskStatusEnum.completed
     assert fake.merges, "notes over reduce_max_chars must be merged first"
     reduce_user = fake.reduces[0][1]
@@ -281,7 +288,7 @@ def test_missing_parts_notice_languages() -> None:
 @pytest.mark.unit
 async def test_stream_path_sends_the_finished_summary_once() -> None:
     fake = _FakeLLM()
-    task = _task(_transcript(150_000))
+    task = _task(_transcript(250_000))
     s, c, q, m, e = _patches(fake)
     with s as mock_settings, c, q, m as mock_meter, e:
         mock_settings.prompts_dir = PROMPTS_DIR
@@ -291,3 +298,38 @@ async def test_stream_path_sends_the_finished_summary_once() -> None:
     assert pieces == ["خلاصه نهایی\nنکات مهم:\n- نکته"]
     assert task.task_status == TaskStatusEnum.completed
     mock_meter.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_long_source_that_fits_one_call_stays_one_call() -> None:
+    fake = _FakeLLM()
+    result, meter = await _run(fake, _task(_transcript(120_000)))
+    assert result.task_status == TaskStatusEnum.completed
+    assert fake.maps == []
+    assert len(fake.reduces) == 1
+    assert "chunk_mode" not in result.provider_meta
+    assert meter.call_args.args[1] == pytest.approx(1)
+
+
+@pytest.mark.unit
+async def test_failed_one_call_on_long_source_falls_back_to_map_reduce() -> None:
+    fake = _FakeLLM(fail_single=True)
+    content = _transcript(120_000)
+    result, meter = await _run(fake, _task(content))
+    assert result.task_status == TaskStatusEnum.completed
+    assert len(fake.maps) == 5
+    assert len(fake.reduces) == 1
+    meta = result.provider_meta
+    assert meta["chunk_mode"] == "map_reduce"
+    assert "context length" in meta["single_call_error"]
+    assert f"Very long source (~{len(content)} characters)" in fake.reduces[0][1]
+    assert meter.call_args.args[1] == pytest.approx(6)  # failed call is not billed
+
+
+@pytest.mark.unit
+async def test_failed_one_call_on_shorter_source_fails_the_task() -> None:
+    fake = _FakeLLM(fail_single=True)
+    result, _meter = await _run(fake, _task(_transcript(40_000)))
+    assert result.task_status == TaskStatusEnum.error
+    assert "context length" in result.error
+    assert fake.maps == []

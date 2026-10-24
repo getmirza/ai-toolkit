@@ -33,13 +33,17 @@ models:
   - direct:openrouter/openrouter/free
 temperature: 0.2
 
-# Very long sources (a multi-hour meeting, a book): map -> reduce instead of
-# one call, so the job still works when the chain falls back to a model with
-# a small context window. Only sources longer than min_chars take this path;
-# shorter ones keep the single v2 call (concatenated chunking is never used
-# for summaries). The source is cut into near-equal parts of at most
-# part_chars at paragraph/line/sentence boundaries; each part also sees the
-# last ~overlap_chars of the part before it, as context only. MAP turns every
+# Very long sources (a multi-hour meeting, a book): map -> reduce, so the job
+# still works when the chain falls back to a model with a small context
+# window. Sources over min_chars always take this path. Sources over
+# fallback_min_chars first get the single v2 call, which summarized better
+# in the blind test of 2026-10-24 (lab/model-choice-2026-10/map_reduce:
+# single 5, map->reduce 2, tie 1 of 8 judgements on 89k-144k-char meetings,
+# 3-5x faster); only if that call fails on the whole chain is the source
+# re-run as map -> reduce. Concatenated chunking is never used for summaries.
+# The source is cut into near-equal parts of at most part_chars at
+# paragraph/line/sentence boundaries; each part also sees the last
+# ~overlap_chars of the part before it, as context only. MAP turns every
 # part into compact notes (in parallel, same model chain). REDUCE runs the v2
 # prompt below over the ordered notes, with the length guidance of the
 # ORIGINAL source length. Notes longer than reduce_max_chars are first merged
@@ -48,7 +52,8 @@ temperature: 0.2
 # the job. Billing is the sum of all calls.
 chunk_mode: map_reduce
 map_reduce:
-  min_chars: 70000
+  min_chars: 200000
+  fallback_min_chars: 60000
   part_chars: 28000
   overlap_chars: 1500
   reduce_max_chars: 60000

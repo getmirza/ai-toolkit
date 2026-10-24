@@ -594,17 +594,15 @@ async def process_promptic(
         chunk_max_chars = model_cfg.get("chunk_max_chars")
         content = task.input_variables.get("content")
 
-        map_reduce = _map_reduce_cfg(model_cfg) is not None
-
-        if map_reduce and _uses_map_reduce(model_cfg, content):
-            # A summary of a very long source: notes per part, then one
-            # summary of the ordered notes (never concatenated gists).
+        if _uses_map_reduce(model_cfg, content):
+            # A summary of a source too long for one call: notes per part,
+            # then one summary of the ordered notes (never concatenated gists).
             result, provider_meta = await _process_map_reduce(
                 engine, prompt_path, task, model_cfg, str(content)
             )
             amount = _sum_chunk_costs(provider_meta)
         elif (
-            not map_reduce
+            _map_reduce_cfg(model_cfg) is None
             and chunk_max_chars
             and isinstance(content, str)
             and len(content) > int(chunk_max_chars)
@@ -617,20 +615,14 @@ async def process_promptic(
             )
             amount = _sum_chunk_costs(provider_meta)
         else:
-            system_prompt, user_prompt, response_format = engine.generate(
-                prompt_path, task.input_variables
+            result, provider_meta = await _process_single_or_map_reduce(
+                engine, prompt_path, task, model_cfg
             )
-            result, provider_meta = await call_openrouter(
-                system_prompt,
-                user_prompt,
-                model=model_cfg.get("model"),
-                max_tokens=model_cfg.get("max_tokens"),
-                response_format=response_format,
-                temperature=model_cfg.get("temperature", 0.2),
-                fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
-                return_meta=True,
+            amount = (
+                _sum_chunk_costs(provider_meta)
+                if provider_meta.get("chunk_mode") == "map_reduce"
+                else _cost_for(provider_meta)
             )
-            amount = _cost_for(provider_meta)
 
         # A billing-recording failure must never discard an already-computed
         # result -- the LLM cost was already spent, so the task still
@@ -691,7 +683,8 @@ def _text_cost_value(value: object) -> int | float | str | None:
 # ---------- map -> reduce (summaries of very long sources) ----------
 
 _MR_DEFAULTS = {
-    "min_chars": 70000,
+    "min_chars": 200000,
+    "fallback_min_chars": 60000,
     "part_chars": 28000,
     "overlap_chars": 1500,
     "reduce_max_chars": 60000,
@@ -983,3 +976,60 @@ async def _map_reduce_for_stream(
     task.task_status = TaskStatusEnum.completed
     await task.save()
     return result
+
+
+def _map_reduce_fallback(model_cfg: dict, content: object) -> bool:
+    """Return True when a failed single call may be retried as map -> reduce."""
+    cfg = _map_reduce_cfg(model_cfg)
+    return (
+        cfg is not None
+        and isinstance(content, str)
+        and len(content) > cfg["fallback_min_chars"]
+    )
+
+
+async def _process_single_or_map_reduce(
+    engine: PromptEngine,
+    prompt_path: Path,
+    task: "PrompticTask",
+    model_cfg: dict,
+) -> tuple[str, dict[str, object]]:
+    """
+    Run the prompt as one call; retry a long source as map -> reduce on failure.
+
+    A long source that fits one call is summarized best in one call (blind
+    test, lab/model-choice-2026-10/map_reduce). When that call fails on the
+    whole chain -- typically a fallback model whose context window is too
+    small for the source -- a source over ``fallback_min_chars`` is
+    summarized as map -> reduce instead of failing the job.
+    """
+    system_prompt, user_prompt, response_format = engine.generate(
+        prompt_path, task.input_variables
+    )
+    try:
+        return await call_openrouter(
+            system_prompt,
+            user_prompt,
+            model=model_cfg.get("model"),
+            max_tokens=model_cfg.get("max_tokens"),
+            response_format=response_format,
+            temperature=model_cfg.get("temperature", 0.2),
+            fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
+            return_meta=True,
+        )
+    except Exception as error:
+        content = task.input_variables.get("content")
+        if not _map_reduce_fallback(model_cfg, content):
+            raise
+        logger.warning(
+            "promptic %s: one call failed on a %s-char source (%s); "
+            "retrying as map/reduce",
+            task.prompt_name,
+            len(str(content)),
+            str(error)[:200],
+        )
+        result, provider_meta = await _process_map_reduce(
+            engine, prompt_path, task, model_cfg, str(content)
+        )
+        provider_meta["single_call_error"] = str(error)[:300]
+        return result, provider_meta
