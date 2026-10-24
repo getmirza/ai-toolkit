@@ -1,4 +1,5 @@
-"""Beanie models for blind gist judging.
+"""
+Beanie models for blind gist judging.
 
 System names are stored on pairs and judgments so results can be unblinded
 later; the routes strip them from every payload until then.

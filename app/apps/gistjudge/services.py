@@ -1,4 +1,5 @@
-"""Import, blinding and scoring for the gist judging back-office.
+"""
+Import, blinding and scoring for the gist judging back-office.
 
 ``score`` is a port of ``lab/summarization/src/lab/score_pairs.py`` and must
 give the same numbers; ``clean`` mirrors ``blind_pairs.clean``.
@@ -37,7 +38,8 @@ def word_count(text: str) -> int:
 
 
 def is_judge(user: object) -> bool:
-    """Return True when the caller may use the judging back-office.
+    """
+    Return True when the caller may use the judging back-office.
 
     Allowed: admin on the AI service (``admin:ai/*``) or a user id listed in
     ``GIST_JUDGE_USER_IDS``.
@@ -121,7 +123,8 @@ def _bad_bundle(why: str) -> BaseHTTPException:
 async def import_bundle(
     bundle: BatchBundle, *, user_id: str, replace: bool
 ) -> tuple[GistBatch, bool]:
-    """Store a batch's sources and pairs; return the batch and whether it replaced one.
+    """
+    Store a batch's sources and pairs; return the batch and whether it replaced one.
 
     Judgments are kept on replace: they carry their own A/B systems.
     """
@@ -234,7 +237,8 @@ def score(
     systems: list[str],
     family_of: Mapping[str, str],
 ) -> dict[str, Any]:
-    """Per-system record, head-to-head, per-family record and win dimensions.
+    """
+    Per-system record, head-to-head, per-family record and win dimensions.
 
     ``pairs`` are key rows ``{pair, sid, A, B}``; ``judgments`` map a pair id to
     ``{verdict, dimension, reason, ...}``. Pairs without a verdict are listed as
@@ -257,29 +261,27 @@ def score(
             w, lo = (a, b) if v == "A" else (b, a)
             rec[w]["win"] += 1
             rec[lo]["loss"] += 1
-            fam[(w, f)]["win"] += 1
-            fam[(lo, f)]["loss"] += 1
+            fam[w, f]["win"] += 1
+            fam[lo, f]["loss"] += 1
             h2h[w][lo] += 1
             if h.get("dimension"):
                 dims[w][str(h["dimension"])] += 1
         else:
             for s in (a, b):
                 rec[s][v] += 1
-                fam[(s, f)][v] += 1
-        rows.append(
-            {
-                "pair": p["pair"],
-                "sid": p["sid"],
-                "family": f,
-                "A": a,
-                "B": b,
-                "verdict": v,
-                "dimension": h.get("dimension") or "",
-                "reason": h.get("reason") or "",
-                "scores": h.get("scores"),
-                "winner": a if v == "A" else b if v == "B" else None,
-            }
-        )
+                fam[s, f][v] += 1
+        rows.append({
+            "pair": p["pair"],
+            "sid": p["sid"],
+            "family": f,
+            "A": a,
+            "B": b,
+            "verdict": v,
+            "dimension": h.get("dimension") or "",
+            "reason": h.get("reason") or "",
+            "scores": h.get("scores"),
+            "winner": a if v == "A" else b if v == "B" else None,
+        })
     families = sorted({f for (_, f) in fam})
     record = {}
     for s in systems:
@@ -299,7 +301,10 @@ def score(
         "h2h": {s: {t: h2h[s][t] for t in systems if t != s} for s in systems},
         "families": families,
         "by_family": {
-            s: {f: {"win": fam[(s, f)]["win"], "loss": fam[(s, f)]["loss"]} for f in families}
+            s: {
+                f: {"win": fam[s, f]["win"], "loss": fam[s, f]["loss"]}
+                for f in families
+            }
             for s in systems
         },
         "dimensions": {s: dict(dims[s].most_common()) for s in systems},

@@ -17,12 +17,17 @@ OTHER = "someone-else"
 BASE = "/backoffice/compare"
 
 SIDS = ["arg_1", "meet_1", "narr_1", "fa_news_1"]
-FAMILIES = {"arg_1": "argumentative", "meet_1": "meeting", "narr_1": "narrative", "fa_news_1": "persian_news"}
+FAMILIES = {
+    "arg_1": "argumentative",
+    "meet_1": "meeting",
+    "narr_1": "narrative",
+    "fa_news_1": "persian_news",
+}
 SYSTEMS = {"prod": "prod_lang", "loop": "glm_loop_v3", "hier": "hier_tree"}
 
 
 def make_bundle(batch: str = "batch1") -> dict:
-    rng = random.Random(7)  # noqa: S311
+    rng = random.Random(7)  # ruff: ignore[suspicious-non-cryptographic-random-usage]
     pairs = []
     for sid in SIDS:
         for a, b in itertools.combinations(SYSTEMS, 2):
@@ -37,12 +42,20 @@ def make_bundle(batch: str = "batch1") -> dict:
         "created": "2026-10-23",
         "systems": SYSTEMS,
         "sources": [
-            {"id": sid, "family": FAMILIES[sid], "lang": "fa" if sid.startswith("fa") else "en",
-             "text": f"source text of {sid} " * 20, "reference_summaries": [f"ref {sid}"]}
+            {
+                "id": sid,
+                "family": FAMILIES[sid],
+                "lang": "fa" if sid.startswith("fa") else "en",
+                "text": f"source text of {sid} " * 20,
+                "reference_summaries": [f"ref {sid}"],
+            }
             for sid in SIDS
         ],
         "candidates": {
-            s: {sid: f"**Gist:** {s} says {sid} is decisive.\n- a point" for sid in SIDS} for s in SYSTEMS
+            s: {
+                sid: f"**Gist:** {s} says {sid} is decisive.\n- a point" for sid in SIDS
+            }
+            for s in SYSTEMS
         },
         "pairs": pairs,
     }
@@ -50,7 +63,12 @@ def make_bundle(batch: str = "batch1") -> dict:
 
 def reference_score(key_pairs, human, systems, family_of):
     """Literal re-implementation of score_pairs.py (the lab script)."""
-    rec, fam, h2h, dims = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
+    rec, fam, h2h, dims = (
+        defaultdict(Counter),
+        defaultdict(Counter),
+        defaultdict(Counter),
+        defaultdict(Counter),
+    )
     unscored = []
     for p in key_pairs:
         h = human.get(p["pair"], {})
@@ -61,21 +79,26 @@ def reference_score(key_pairs, human, systems, family_of):
         a, b, f = p["A"], p["B"], family_of.get(p["sid"], "?")
         if v in ("A", "B"):
             w, lo = (a, b) if v == "A" else (b, a)
-            rec[w]["win"] += 1; rec[lo]["loss"] += 1
-            fam[(w, f)]["win"] += 1; fam[(lo, f)]["loss"] += 1
+            rec[w]["win"] += 1
+            rec[lo]["loss"] += 1
+            fam[w, f]["win"] += 1
+            fam[lo, f]["loss"] += 1
             h2h[w][lo] += 1
             if h["dimension"]:
                 dims[w][h["dimension"]] += 1
         else:
             for s in (a, b):
-                rec[s][v] += 1; fam[(s, f)][v] += 1
+                rec[s][v] += 1
+                fam[s, f][v] += 1
     return rec, fam, h2h, dims, unscored
 
 
 @pytest.fixture
 def as_judge():
     Settings.gist_judge_user_ids.append(JUDGE)
-    fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(sub=JUDGE, tenant_id="t1")
+    fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(
+        sub=JUDGE, tenant_id="t1"
+    )
     yield
     fastapi_app.dependency_overrides.pop(routes.auth, None)
     Settings.gist_judge_user_ids.remove(JUDGE)
@@ -83,7 +106,9 @@ def as_judge():
 
 @pytest.fixture
 def as_other():
-    fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(sub=OTHER, tenant_id="t1")
+    fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(
+        sub=OTHER, tenant_id="t1"
+    )
     yield
     fastapi_app.dependency_overrides.pop(routes.auth, None)
 
@@ -122,10 +147,17 @@ class TestJudgingFlow:
         bundle = make_bundle("flow1")
         r = await client.post(f"{BASE}/batches/import", json=bundle)
         assert r.status_code == 200, r.text
-        assert r.json() == {"batch": "flow1", "n_sources": 4, "n_pairs": 12, "replaced": False}
+        assert r.json() == {
+            "batch": "flow1",
+            "n_sources": 4,
+            "n_pairs": 12,
+            "replaced": False,
+        }
 
         # importing again without replace is refused; with replace keeps judgments
-        assert (await client.post(f"{BASE}/batches/import", json=bundle)).status_code == 409
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 409
 
         lst = (await client.get(f"{BASE}/batches")).json()
         row = next(b for b in lst if b["batch"] == "flow1")
@@ -138,7 +170,9 @@ class TestJudgingFlow:
             assert forbidden not in str(detail)
 
         src = (await client.get(f"{BASE}/batches/flow1/sources/arg_1")).json()
-        assert src["family"] == "argumentative" and src["reference_summaries"] == ["ref arg_1"]
+        assert src["family"] == "argumentative" and src["reference_summaries"] == [
+            "ref arg_1"
+        ]
         assert src["words"] == 100
 
         key = {p["pair"]: p for p in bundle["pairs"]}
@@ -147,7 +181,11 @@ class TestJudgingFlow:
         assert pv["judgment"] is None
         assert "**" not in pv["A"] and "Gist:" not in pv["A"]
         for name in SYSTEMS:
-            assert f"{name} says" in pv["A"] or f"{name} says" in pv["B"] or name not in (key["P01"]["A"], key["P01"]["B"])
+            assert (
+                f"{name} says" in pv["A"]
+                or f"{name} says" in pv["B"]
+                or name not in (key["P01"]["A"], key["P01"]["B"])
+            )
 
         # results are refused while blind and incomplete
         assert (await client.get(f"{BASE}/batches/flow1/results")).status_code == 409
@@ -158,77 +196,140 @@ class TestJudgingFlow:
         for i, p in enumerate(bundle["pairs"]):
             verdict = ["A", "B", "tie", "both_bad", "insufficient", "A"][i % 6]
             verdict_of[p["pair"]] = verdict
-            body = {"verdict": verdict, "dimension": "faithfulness" if i % 2 else "coverage", "reason": f"why {p['pair']}",
-                    "scores": {"A": {"faithfulness": 4}, "B": {"concision": 2}}}
-            r = await client.put(f"{BASE}/batches/flow1/pairs/{p['pair']}/judgment", json=body)
+            body = {
+                "verdict": verdict,
+                "dimension": "faithfulness" if i % 2 else "coverage",
+                "reason": f"why {p['pair']}",
+                "scores": {"A": {"faithfulness": 4}, "B": {"concision": 2}},
+            }
+            r = await client.put(
+                f"{BASE}/batches/flow1/pairs/{p['pair']}/judgment", json=body
+            )
             assert r.status_code == 200, r.text
             j = r.json()
             assert j["verdict"] == verdict and j["scores"]["A"]["faithfulness"] == 4
             assert "a_system" not in j and "prod" not in str(j)
 
         # change one judgment
-        r = await client.put(f"{BASE}/batches/flow1/pairs/P01/judgment",
-                             json={"verdict": "B", "dimension": "concision", "reason": "changed"})
+        r = await client.put(
+            f"{BASE}/batches/flow1/pairs/P01/judgment",
+            json={"verdict": "B", "dimension": "concision", "reason": "changed"},
+        )
         assert r.status_code == 200
         verdict_of["P01"] = "B"
         pv = (await client.get(f"{BASE}/batches/flow1/pairs/P01")).json()
-        assert pv["judgment"]["verdict"] == "B" and pv["judgment"]["reason"] == "changed"
+        assert (
+            pv["judgment"]["verdict"] == "B" and pv["judgment"]["reason"] == "changed"
+        )
 
-        row = next(b for b in (await client.get(f"{BASE}/batches")).json() if b["batch"] == "flow1")
+        row = next(
+            b
+            for b in (await client.get(f"{BASE}/batches")).json()
+            if b["batch"] == "flow1"
+        )
         assert row["judged"] == 12 and row["complete"]
 
         # complete -> results available even before reveal; compare with the lab algorithm
         res = (await client.get(f"{BASE}/batches/flow1/results")).json()
-        human = {pid: {"verdict": v, "dimension": next(r["dimension"] for r in res["rows"] if r["pair"] == pid)}
-                 for pid, v in verdict_of.items()}
-        rec, fam, h2h, dims, unscored = reference_score(bundle["pairs"], human, list(SYSTEMS), FAMILIES)
+        human = {
+            pid: {
+                "verdict": v,
+                "dimension": next(
+                    r["dimension"] for r in res["rows"] if r["pair"] == pid
+                ),
+            }
+            for pid, v in verdict_of.items()
+        }
+        rec, fam, h2h, dims, unscored = reference_score(
+            bundle["pairs"], human, list(SYSTEMS), FAMILIES
+        )
         assert unscored == [] and res["unscored"] == []
         for s in SYSTEMS:
             c = rec[s]
-            assert res["record"][s]["win"] == c["win"] and res["record"][s]["loss"] == c["loss"]
-            assert res["record"][s]["tie"] == c["tie"] and res["record"][s]["both_bad"] == c["both_bad"]
+            assert (
+                res["record"][s]["win"] == c["win"]
+                and res["record"][s]["loss"] == c["loss"]
+            )
+            assert (
+                res["record"][s]["tie"] == c["tie"]
+                and res["record"][s]["both_bad"] == c["both_bad"]
+            )
             assert res["record"][s]["insufficient"] == c["insufficient"]
             for t in SYSTEMS:
                 if t != s:
                     assert res["h2h"][s][t] == h2h[s][t]
             for f in res["families"]:
-                assert res["by_family"][s][f] == {"win": fam[(s, f)]["win"], "loss": fam[(s, f)]["loss"]}
+                assert res["by_family"][s][f] == {
+                    "win": fam[s, f]["win"],
+                    "loss": fam[s, f]["loss"],
+                }
             assert res["dimensions"][s] == dict(dims[s])
-        assert sum(r["win"] for r in res["record"].values()) == sum(1 for v in verdict_of.values() if v in "AB")
+        assert sum(r["win"] for r in res["record"].values()) == sum(
+            1 for v in verdict_of.values() if v in "AB"
+        )
 
         # reveal, then export matches the key
-        assert (await client.post(f"{BASE}/batches/flow1/reveal")).json()["revealed"] is True
+        assert (await client.post(f"{BASE}/batches/flow1/reveal")).json()[
+            "revealed"
+        ] is True
         exp = (await client.get(f"{BASE}/batches/flow1/export")).json()
         assert exp["systems"] == SYSTEMS and len(exp["rows"]) == 12
         for r in exp["rows"]:
             k = key[r["pair"]]
             assert (r["sid"], r["A"], r["B"]) == (k["sid"], k["A"], k["B"])
             assert r["verdict"] == verdict_of[r["pair"]]
-            assert set(r) == {"pair", "sid", "A", "B", "verdict", "dimension", "reason", "scores"}
+            assert set(r) == {
+                "pair",
+                "sid",
+                "A",
+                "B",
+                "verdict",
+                "dimension",
+                "reason",
+                "scores",
+            }
 
         # replace keeps judgments
         r = await client.post(f"{BASE}/batches/import?replace=true", json=bundle)
         assert r.json()["replaced"] is True
-        row = next(b for b in (await client.get(f"{BASE}/batches")).json() if b["batch"] == "flow1")
+        row = next(
+            b
+            for b in (await client.get(f"{BASE}/batches")).json()
+            if b["batch"] == "flow1"
+        )
         assert row["judged"] == 12 and row["revealed"]
 
     async def test_partial_batch_reveal_lists_unscored(self, client, as_judge):
         bundle = make_bundle("flow2")
-        assert (await client.post(f"{BASE}/batches/import", json=bundle)).status_code == 200
-        await client.put(f"{BASE}/batches/flow2/pairs/P02/judgment", json={"verdict": "tie"})
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+        await client.put(
+            f"{BASE}/batches/flow2/pairs/P02/judgment", json={"verdict": "tie"}
+        )
         assert (await client.get(f"{BASE}/batches/flow2/results")).status_code == 409
         await client.post(f"{BASE}/batches/flow2/reveal")
         res = (await client.get(f"{BASE}/batches/flow2/results")).json()
-        assert res["n_scored"] == 1 and len(res["unscored"]) == 11 and "P02" not in res["unscored"]
+        assert (
+            res["n_scored"] == 1
+            and len(res["unscored"]) == 11
+            and "P02" not in res["unscored"]
+        )
         assert all(res["record"][s]["win_rate"] is None for s in SYSTEMS)
 
     async def test_missing_things_are_404(self, client, as_judge):
         assert (await client.get(f"{BASE}/batches/nope")).status_code == 404
         bundle = make_bundle("flow3")
         await client.post(f"{BASE}/batches/import", json=bundle)
-        assert (await client.get(f"{BASE}/batches/flow3/sources/nope")).status_code == 404
+        assert (
+            await client.get(f"{BASE}/batches/flow3/sources/nope")
+        ).status_code == 404
         assert (await client.get(f"{BASE}/batches/flow3/pairs/P99")).status_code == 404
-        r = await client.put(f"{BASE}/batches/flow3/pairs/P99/judgment", json={"verdict": "A"})
+        r = await client.put(
+            f"{BASE}/batches/flow3/pairs/P99/judgment", json={"verdict": "A"}
+        )
         assert r.status_code == 404
-        r = await client.put(f"{BASE}/batches/flow3/pairs/P01/judgment", json={"verdict": "maybe"})
+        r = await client.put(
+            f"{BASE}/batches/flow3/pairs/P01/judgment", json={"verdict": "maybe"}
+        )
         assert r.status_code == 422

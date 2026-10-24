@@ -1,4 +1,5 @@
-"""Schemas for the blind gist judging back-office.
+"""
+Schemas for the blind gist judging back-office.
 
 The browser payloads never carry system names: ``PairView`` and
 ``JudgmentView`` are the only shapes returned before a batch is unblinded.
@@ -130,7 +131,8 @@ class BundlePair(BaseModel):
 
 
 class BatchBundle(BaseModel):
-    """Everything needed to serve a batch: sources, candidates and the key.
+    """
+    Everything needed to serve a batch: sources, candidates and the key.
 
     Produced by ``lab/summarization/src/lab/export_batch.py``.
     """

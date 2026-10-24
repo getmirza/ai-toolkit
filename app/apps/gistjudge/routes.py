@@ -1,4 +1,5 @@
-"""Back-office API for blind judging of gist (لب مطلب) candidates.
+"""
+Back-office API for blind judging of gist (لب مطلب) candidates.
 
 Mounted at ``/backoffice/compare``. Every route needs a judge (see
 ``services.is_judge``). Until a batch is revealed, no response carries a
@@ -231,7 +232,19 @@ async def export(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
         "judge_user_id": uid,
         "exported_at": datetime.now(timezone.tz).isoformat(),
         "rows": [
-            {k: r[k] for k in ("pair", "sid", "A", "B", "verdict", "dimension", "reason", "scores")}
+            {
+                k: r[k]
+                for k in (
+                    "pair",
+                    "sid",
+                    "A",
+                    "B",
+                    "verdict",
+                    "dimension",
+                    "reason",
+                    "scores",
+                )
+            }
             for r in result["rows"]
         ],
         "unscored": result["unscored"],
