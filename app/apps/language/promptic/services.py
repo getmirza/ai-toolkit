@@ -773,9 +773,7 @@ async def _map_parts(
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CHUNKS)
 
     async def _run(index: int) -> str | None:
-        previous = (
-            overlap_tail(parts[index - 1], cfg["overlap_chars"]) if index else ""
-        )
+        previous = overlap_tail(parts[index - 1], cfg["overlap_chars"]) if index else ""
         user = _render(
             cfg["map_prompt"],
             {
