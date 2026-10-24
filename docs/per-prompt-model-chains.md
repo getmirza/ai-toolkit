@@ -238,6 +238,79 @@ rules bound this.
   - Ids sent straight to OpenRouter do not count.
   - This is where a later direct-provider bypass will hook in.
 
+## Direct providers (Omniroute down)
+
+A chain entry `direct:<provider>/<model>` skips Omniroute: it calls that
+provider's OpenAI-compatible endpoint with the provider's own key. The
+registry is in `utils/integrations/direct_providers.py`:
+
+| Provider | Endpoint | Key env var | Key on uln (2026-10-24) |
+|---|---|---|---|
+| `openrouter` | `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`) | `OPENROUTER_API_KEY` | set; paid credits ($48 of $50 left) and `:free` models |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_DIRECT_API_KEY` | set |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | set |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | set |
+| `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` | not set (Omniroute has one) |
+| `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | not set (Omniroute has one) |
+| `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | not set (none anywhere) |
+
+- **Keys.** The four set keys answered a read-only `GET /models`. `XAI_API_KEY` returned 403 and is not used.
+- **Endpoint override.** `DIRECT_<PROVIDER>_BASE_URL` replaces an endpoint.
+- **Missing key.** An entry whose provider has no key is skipped, with `<entry>:no_key` in the `llm.chain` line. One `llm.direct.no_key` warning is logged per provider per process.
+
+**When direct entries run:**
+
+- **In list order, as normal fallbacks.** This happens when Omniroute is up but the entries before them failed.
+- **Omniroute unreachable.** After 2 attempts in a row with no HTTP answer (see "Chain deadline and router down"), the chain skips every remaining Omniroute entry (`<entry>:router_down`) and goes straight to the direct entries, logging `bypass=router_unreachable`. With no usable direct entry left, it raises `RouterUnavailableError` as before. Direct entries never count as router silence.
+- **Breaker.**
+  - Opening the bypass also opens a process-wide breaker for `ROUTER_BREAKER_COOLDOWN_S` (default 60 s).
+  - While it is open, new chains with usable direct entries start there directly (`bypass=breaker_open`), so they don't wait for Omniroute again.
+  - After the cooldown the next chain probes Omniroute. Any HTTP answer from Omniroute closes the breaker.
+  - Chains without usable direct entries keep trying Omniroute.
+- **Streams.** The same rules apply; a stream's usage names the direct chain entry for billing.
+
+**Hang, connect timeout, reserve.**
+
+- **Connect timeout.** Every LLM request now has a 5 s connect timeout (`CONNECT_TIMEOUT_S`); the read timeout stays as before. An Omniroute that is down is known in seconds.
+- **Hung Omniroute.** If Omniroute accepts connections but never answers, two attempts can use up a 240 s interactive budget (2 × 120 s). Once the walk switches to the direct entries, they still get at least `LLM_CHAIN_DIRECT_RESERVE_S` (default 90 s) from that moment, so a hang still reaches them.
+- **Breaker opens on connect failures only.** It opens only when the silent streak included a connect failure (connect refused or connect timeout). Read timeouts and our own deadline (a slow or hung answer) switch only the current chain to its direct entries, so two slow models never send the whole process to paid OpenAI for 60 s.
+- **Single probe.** After the cooldown, one chain at a time probes Omniroute (a lease of the same length). The other chains keep bypassing until Omniroute answers.
+
+**Request adapter** (`direct_providers.adapt_request`, checked live against OpenAI on 2026-10-24 by the review):
+
+- **OpenAI reasoning models** (`gpt-5*`, `gpt-6*`, `o*`) reject `max_tokens` and any temperature but 1. So `max_tokens` becomes `max_completion_tokens`, a non-default `temperature` is dropped, and the budget is raised to at least 2048 (`MIN_REASONING_COMPLETION_TOKENS`). Otherwise thinking would leave a title's 80 tokens empty.
+- **Other OpenAI models** only get `max_completion_tokens`.
+- **Streams** to `openai` and `openrouter` send `stream_options.include_usage`.
+- **Gemini, Groq, OpenRouter, Cerebras, Mistral and DeepSeek** get the request as sent: OpenAI-compatible `max_tokens`, `temperature` and `response_format`.
+- **Failover on direct errors.** A 400 or 422 from a direct provider moves on to the next entry (`direct_rejected`); from Omniroute, a bad request still stops the chain.
+- **Empty replies.** A reply with no content (non-streamed, or a stream with no text) counts as a failure (`empty_reply`), and the next entry is tried.
+
+**Where the direct entries sit.** Paid direct entries come right after the Omniroute paid entries and **before** the free Omniroute tail; one free direct entry ends every chain.
+
+- When Omniroute is down, position does not matter: the chain jumps to the direct entries anyway.
+- When Omniroute is up, a strong or cheap paid direct model is better than free models, so it comes before the free tail.
+- This keeps "free models only at the end", and the cheap-tier price cap still holds.
+
+| Class | Direct entries | Why |
+|---|---|---|
+| quality | `direct:openai/gpt-6.1-sol` ($2/$10) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | The blind-test winner on its own API; Groq gpt-oss (0.5 s live) as a second working provider when Omniroute and OpenAI are both down; then OpenRouter's free router. |
+| cheap | `direct:openai/gpt-6-luna` ($0.10/$0.50) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | gpt-6-luna won the translate test; OpenAI and Groq direct both answered in the live check on 0.1.90 (OpenRouter's balance is negative, so it answers 402 even for free models). All entries are under the cheap cap and return JSON for `chat_session_title`. |
+
+**No Gemini entries (owner decision, 2026-10-24).** The Gemini key is on the free tier: it hits 429 quickly, and the free-tier terms let Google use the prompts. In the live check, `gemini-3.8-flash` also spent 105 s thinking and returned a truncated reply. Provider support stays in the code, and a test keeps `direct:gemini/*` out of the shipped chains.
+
+**Billing.**
+
+- `direct:openrouter/openrouter/free` is priced $0 and billed 0.
+- The other direct entries carry list prices in `model_prices.yaml`.
+- The Gemini key may be on Google's free tier, but that is not certain, so it is billed at list price.
+
+**Tests check that:**
+
+- every chain has direct entries on at least 2 providers, all known to the registry;
+- every chain ends with a free direct entry;
+- quality chains include `direct:openai/gpt-6.1-sol`;
+- routeway is the last Omniroute entry, and only direct entries may follow it.
+
 ## Logging
 
 Each call logs one line, with no prompt text and no secrets:

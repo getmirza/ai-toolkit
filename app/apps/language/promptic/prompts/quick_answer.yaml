@@ -10,6 +10,9 @@ name: quick_answer
 # No two adjacent entries share a route.
 # Free tail ($0, 60 s cap per attempt): auto/best-free is fastest (2 s);
 # routeway allows 5 req/min, so it is last.
+# direct: entries bypass Omniroute with their own provider key; when
+# Omniroute is down the chain jumps straight to them. Cheap ones sit before
+# the free tail, the free one ends the chain.
 cost_tier: cheap
 models:
   - codex/gpt-6-luna
@@ -17,9 +20,12 @@ models:
   - codex/gpt-5.6-luna
   - agy/gemini-3.8-flash-tiered
   - cinf/deepseek-v4.1-flash
+  - direct:openai/gpt-6-luna
+  - direct:groq/openai/gpt-oss-120b
   - auto/best-free
   - orcarouter/deepseek/deepseek-v4-flash-free
   - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
 temperature: 0.7
 max_tokens: 1024
 system: |

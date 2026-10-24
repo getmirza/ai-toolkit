@@ -85,6 +85,16 @@ class Settings(config.Settings):
     speechmatics_base_url: str = os.getenv(
         "SPEECHMATICS_BASE_URL", "https://asr.api.speechmatics.com/v2"
     )
+    # Direct providers for prompt chains (direct:<provider>/<model>), used
+    # when Omniroute is down (utils/integrations/direct_providers.py).
+    cerebras_api_key: str | None = os.getenv("CEREBRAS_API_KEY")
+    mistral_api_key: str | None = os.getenv("MISTRAL_API_KEY")
+    deepseek_api_key: str | None = os.getenv("DEEPSEEK_API_KEY")
+    # After Omniroute stopped answering, new prompt chains start at their
+    # direct entries for this many seconds; then Omniroute is probed again.
+    router_breaker_cooldown_s: float = float(
+        os.getenv("ROUTER_BREAKER_COOLDOWN_S", "60")
+    )
     xai_api_key: str | None = os.getenv("XAI_API_KEY")
     xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
     default_model: str = os.getenv("DEFAULT_MODEL", "codex/gpt-6.1-sol")
@@ -229,6 +239,12 @@ class Settings(config.Settings):
     llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
     llm_chain_background_deadline_s: float = float(
         os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
+    )
+    # Once a chain switched to its direct entries (Omniroute down), they get
+    # at least this many seconds, even if the hung Omniroute attempts spent
+    # the budget above.
+    llm_chain_direct_reserve_s: float = float(
+        os.getenv("LLM_CHAIN_DIRECT_RESERVE_S", "90")
     )
     # Router combos used as fallbacks, with the model each one tries first
     # ("combo=model,..."). A combo is not used as the fallback of a call whose

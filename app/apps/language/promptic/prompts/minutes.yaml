@@ -13,6 +13,9 @@ name: minutes
 # co-primary. No two adjacent entries share a route.
 # Free tail ($0, 60 s cap per attempt): orcarouter deepseek scored best of
 # the free models; routeway allows 5 req/min, so it is last.
+# direct: entries bypass Omniroute with their own provider key; when
+# Omniroute is down the chain jumps straight to them. Paid ones sit before
+# the free tail (sol is the test winner), the free one ends the chain.
 cost_tier: quality
 models:
   - codex/gpt-6.1-sol
@@ -21,9 +24,12 @@ models:
   - cc/claude-sonnet-5-5
   - opencode-go/deepseek-v4.1-flash
   - agy/gemini-3.8-flash-tiered
+  - direct:openai/gpt-6.1-sol
+  - direct:groq/openai/gpt-oss-120b
   - orcarouter/deepseek/deepseek-v4-flash-free
   - auto/best-free
   - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
 temperature: 0.3
 max_tokens: 8000
 system: |
