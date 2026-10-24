@@ -4,7 +4,7 @@
 # may use and in what order: only those models are tried, the platform
 # chain of DEFAULT_MODEL, FREE_CHAT_MODEL and openrouter/free is never
 # appended, a chunked job stays on the model that served its first part,
-# and a cheap prompt can never fall to a pricier model.
+# and a cheap prompt never lists a model above the cheap-tier price cap.
 #
 # HTTP tests drive the real httpx client through httpx.MockTransport, so
 # classification, routing and logging run end to end.
@@ -285,18 +285,35 @@ def test_every_listed_model_has_a_list_price(prompt: Path) -> None:
         assert prices[model]["source"]
 
 
+# Cost cap for the cheap tier (owner decision on PR #27, 2026-10-24): every
+# model of a cheap chain, primary or fallback, must list at or below these
+# prices (USD per 1M tokens). The quality tier has no cap.
+CHEAP_TIER_MAX_INPUT_USD = 1.00
+CHEAP_TIER_MAX_OUTPUT_USD = 4.00
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
-def test_cheap_prompt_never_falls_to_a_pricier_model(prompt: Path) -> None:
+def test_cheap_prompt_models_stay_under_the_price_cap(prompt: Path) -> None:
     raw = yaml.safe_load(prompt.read_text(encoding="utf-8"))
     if raw.get("cost_tier") != "cheap":
         pytest.skip("quality prompt")
     prices = _prices()
-    primary, *fallbacks = PromptEngine().load_model_config(prompt)["models"]
 
-    for model in fallbacks:
-        assert prices[model]["input"] <= prices[primary]["input"], model
-        assert prices[model]["output"] <= prices[primary]["output"], model
+    for model in PromptEngine().load_model_config(prompt)["models"]:
+        assert prices[model]["input"] <= CHEAP_TIER_MAX_INPUT_USD, model
+        assert prices[model]["output"] <= CHEAP_TIER_MAX_OUTPUT_USD, model
+
+
+@pytest.mark.unit
+def test_price_cap_rejects_a_premium_model() -> None:
+    # The cap is a real guard: the quality primaries would not pass it.
+    prices = _prices()
+    for model in ("codex/gpt-6.1-sol", "cc/claude-opus-5-5"):
+        assert (
+            prices[model]["input"] > CHEAP_TIER_MAX_INPUT_USD
+            or prices[model]["output"] > CHEAP_TIER_MAX_OUTPUT_USD
+        )
 
 
 @pytest.mark.unit
@@ -310,11 +327,8 @@ def test_owner_cheap_prompts_are_tagged_cheap(name: str) -> None:
 
 # Chain shape the owner asked for (PR #27 review): every prompt gets a long,
 # multi-provider chain so one provider outage is skipped fast. Enforced per
-# cost tier: the quality lists are final (2026-10-24 blind test). The cheap
-# list proposed with them has fallbacks pricier than gpt-6-luna, which the
-# cost guard above forbids, so cheap prompts report as xfail until that
-# list is agreed. Add "cheap" here then.
-CHAIN_SHAPE_ENFORCED_TIERS = frozenset({"quality"})
+# cost tier; a tier left out reports as xfail while its lists are drafted.
+CHAIN_SHAPE_ENFORCED_TIERS = frozenset({"quality", "cheap"})
 MIN_CHAIN_LENGTH = 5
 MIN_DISTINCT_ROUTES = 4
 
@@ -954,3 +968,58 @@ async def test_ocr_refine_calls_use_one_shared_chain(tmp_path: Path) -> None:
     assert meta["models"] == ["x/one", "y/two"]
     chains = {id(c.kwargs["fallback_models"]) for c in call.await_args_list}
     assert len(chains) == 1  # briefing and chunks share one sticky chain
+
+
+@pytest.mark.unit
+def test_model_chain_advance() -> None:
+    chain = or_client.ModelChain(("a", "b"))
+    assert chain.advance() is True
+    assert chain.current == "b"
+    assert chain.advance() is False
+    assert chain.current == "b"
+
+
+async def _title_with(replies: list[str]) -> tuple[object, AsyncMock]:
+    from apps.language.chat import services as chat_services
+
+    thread = MagicMock()
+    thread.user_id = "u1"
+    seen: list[str] = []
+
+    async def call(*_args: object, **kwargs: object) -> tuple[str, dict]:
+        seen.append(kwargs["fallback_models"].current)
+        return replies[len(seen) - 1], {"model": seen[-1]}
+
+    mock = AsyncMock(side_effect=call)
+    with (
+        patch.object(
+            chat_services,
+            "messages_as_openrouter",
+            AsyncMock(return_value=[{"role": "user", "content": "سلام"}]),
+        ),
+        patch.object(chat_services, "call_openrouter", mock),
+        patch.object(chat_services.finance, "meter_cost", AsyncMock()),
+    ):
+        result = await chat_services.evaluate_session_title(user_id="u1", thread=thread)
+    mock.seen = seen
+    return result, mock
+
+
+@pytest.mark.unit
+async def test_session_title_skips_a_model_that_ignores_json() -> None:
+    title_json = '{"session_title": {"has_title": true, "title": "عنوان"}}'
+    result, call = await _title_with(["Sure! The title is: عنوان", title_json])
+
+    expected = PromptEngine().load_model_config(PROMPTS_DIR / "chat_session_title.yaml")
+    assert result.title == "عنوان"
+    assert call.seen == expected["models"][:2]
+
+
+@pytest.mark.unit
+async def test_session_title_gives_up_after_the_last_model() -> None:
+    expected = PromptEngine().load_model_config(PROMPTS_DIR / "chat_session_title.yaml")
+    replies = ["not json", "[1, 2]", "still prose", "{bad", "nope"]
+    result, call = await _title_with(replies[: len(expected["models"])])
+
+    assert result.has_title is False
+    assert call.seen == expected["models"]

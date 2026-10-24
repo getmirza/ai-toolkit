@@ -10,8 +10,10 @@ is never added to it.
 cost_tier: cheap        # cheap | quality
 models:
   - codex/gpt-6-luna    # primary
-  - cursor/claude-haiku-5-5
-  - cinf/deepseek-v4-flash
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
 ```
 
 The prompt files are mounted read-only into the container, so a change to
@@ -62,8 +64,12 @@ same model when the Omniroute route is a subscription with no price.
 `tests/unit/test_prompt_model_chains.py` fails when:
 
 - a prompt lists a model that has no price entry;
-- a `cost_tier: cheap` prompt lists a fallback whose input or output price
-  is above its primary's;
+- a `cost_tier: cheap` prompt lists any model, primary or fallback, whose
+  list price is above the cheap-tier cap: **$1.00 input or $4.00 output per
+  1M tokens** (`CHEAP_TIER_MAX_INPUT_USD` / `CHEAP_TIER_MAX_OUTPUT_USD` in
+  the test; owner decision, 2026-10-24). The cap is fixed rather than tied
+  to the primary, so a cheap primary does not forbid every fallback, while
+  premium models are still kept out. The quality tier has no cap;
 - a list is empty or has a duplicate, or a file still uses a bare `model:`;
 - a listed id is in neither `app/tests/fixtures/omniroute_model_ids.txt`
   (a snapshot of Omniroute `/v1/models`, refresh it when you add a model)
@@ -71,8 +77,8 @@ same model when the Omniroute route is a subscription with no price.
   `openrouter/free`).
 
 Chain shape checks, enforced for the cost tiers in
-`CHAIN_SHAPE_ENFORCED_TIERS` (now `quality`; `cheap` reports as xfail until
-its list is agreed, see below):
+`CHAIN_SHAPE_ENFORCED_TIERS` (both `quality` and `cheap`; a tier left out
+reports as xfail):
 
 - at least 5 models from at least 4 distinct routes. A route is the
   Omniroute connection, so the aliases `agy`/`antigravity`, `cc`/`claude`,
@@ -106,27 +112,33 @@ blog_article, chat_with_context):
   872k context, and there is no evidence specific to minutes that would
   put Opus first.
 
-**Cheap class** (translate and the other cheap prompts): the proposed list
-is `codex/gpt-6-luna` → `opencode-go/deepseek-v4.1-flash` →
-`codex/gpt-5.6-luna` → `agy/gemini-3.8-flash-tiered` →
-`cinf/deepseek-v4.1-flash`. gpt-6-luna won translate and gpt-5.6-luna came
-second. It is **not applied yet**: every fallback in it costs more than
-gpt-6-luna ($0.10/$0.50) at list price, which the cost guard forbids:
+**Cheap class** (translate, cleanup, cleanup_accuracy, transcribe_cleanup,
+ocr_cleanup, ocr_refine, quiz, chat_session_title, quick_answer):
 
-| Fallback | List price (in/out) |
-|---|---|
-| gpt-5.6-luna | $0.20/$1.20 |
-| deepseek-v4.1-flash | $0.30/$1.20 |
-| gemini-3.8-flash | $0.75/$3.75 |
+| # | Model | List price (in/out) | Why here |
+|---|---|---|---|
+| 1 | `codex/gpt-6-luna` | $0.10/$0.50 | Won translate (mean rank 2.25, 6 of 16 wins) |
+| 2 | `opencode-go/deepseek-v4.1-flash` | $0.30/$1.20 | Accurate and keeps Markdown, but its Persian is stiffer; another route after codex |
+| 3 | `codex/gpt-5.6-luna` | $0.20/$1.20 | Second in translate |
+| 4 | `agy/gemini-3.8-flash-tiered` | $0.75/$3.75 | Adds glosses in parentheses, so it comes late |
+| 5 | `cinf/deepseek-v4.1-flash` | $0.30/$1.20 | A 4th route, on paid credits |
 
-The cheap prompts keep their earlier 3-model chains until that is decided.
+- Every entry is under the cheap-tier cap. The highest is Gemini at
+  $0.75/$3.75.
+- `chat_session_title` needs JSON. Every model's underlying model lists
+  structured outputs on OpenRouter, but this is not verified through
+  Omniroute. If a model answers anything other than a JSON object, the
+  next model in the chain is asked (`evaluate_session_title`, via
+  `ModelChain.advance`). After the last model, the title is simply not set
+  this time; it is retried on the next message. A call whose reply could
+  not be parsed is not metered.
 
 ## Logging
 
 Each call logs one line, with no prompt text and no secrets:
 
 ```
-llm.chain trace_id=… prompt=translate chain=codex/gpt-6-luna>cursor/claude-haiku-5-5>cinf/deepseek-v4-flash served_by=cursor/claude-haiku-5-5 skipped=codex/gpt-6-luna:429/rate_limited
+llm.chain trace_id=… prompt=translate chain=codex/gpt-6-luna>opencode-go/deepseek-v4.1-flash>codex/gpt-5.6-luna>agy/gemini-3.8-flash-tiered>cinf/deepseek-v4.1-flash served_by=opencode-go/deepseek-v4.1-flash skipped=codex/gpt-6-luna:429/rate_limited
 ```
 
 The level is INFO when the first model served with nothing skipped, and

@@ -2,16 +2,21 @@ name: chat_session_title
 # models: tried in this order, and only these (no global fallback chain).
 # The next one is used only when the one before fails with 402/408/429/5xx,
 # a connection or account error, or "unknown model". A chunked job stays on
-# the model that served its first part. cost_tier cheap: no entry may cost
-# more than the first (tests/unit/test_prompt_model_chains.py,
-# apps/language/promptic/model_prices.yaml).
-# Why: a few-word title (JSON) -> cheapest; free Groq gpt-oss supports the
-# JSON schema output.
+# the model that served its first part. cost_tier cheap: every entry must
+# have a list price <= $1.00 input and <= $4.00 output per 1M tokens
+# (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
+# cost_tier quality has no cap.
+# Why: cheap class order (2026-10-24 blind test). The reply must be JSON;
+# a model that ignores response_format is skipped for the next one
+# (chat/services.evaluate_session_title).
+# No two adjacent entries share a route.
 cost_tier: cheap
 models:
   - codex/gpt-6-luna
-  - groq/openai/gpt-oss-120b
-  - cinf/deepseek-v4-flash
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
 temperature: 0.3
 max_tokens: 80
 

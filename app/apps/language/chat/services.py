@@ -22,7 +22,7 @@ from apps.language.shared.exceptions import (
 from server.config import Settings
 from utils.billing import finance
 from utils.integrations import openrouter as openrouter_client
-from utils.integrations.openrouter import OpenRouterCreditsExhaustedError
+from utils.integrations.openrouter import ModelChain, OpenRouterCreditsExhaustedError
 
 from . import free_engine
 from .models import ChatMessage, ChatSession, ChatThread
@@ -73,6 +73,69 @@ async def bootstrap_session(
     return session, thread
 
 
+class SessionTitleFormatError(ValueError):
+    """Raised when a title reply is not the expected JSON object."""
+
+
+def _parse_session_title(raw_content: str) -> tuple[bool, str | None]:
+    """Return ``(has_title, title)`` from a title reply; raise if not JSON."""
+    parsed = json.loads(raw_content)
+    block = parsed.get("session_title", parsed) if isinstance(parsed, dict) else None
+    if not isinstance(block, dict):
+        error = SessionTitleFormatError("session title reply is not a JSON object")
+        raise error
+    title = (block.get("title") or "").strip().strip("\"'") or None
+    return bool(block.get("has_title")), title
+
+
+async def _request_session_title(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    model: str,
+    chain: ModelChain | None,
+    temperature: float,
+    max_tokens: int | None,
+    response_format: dict | None,
+) -> tuple[bool, str | None, dict]:
+    """
+    Ask for a session title; return ``(has_title, title, provider_meta)``.
+
+    A fallback model may ignore response_format and answer in prose. Then
+    the next model of the chain is asked, until one answers a JSON object
+    or the chain ends (the last parse error is raised).
+    """
+    attempts = len(chain.models) if chain is not None else 1
+    for attempt in range(1, attempts + 1):
+        result = await call_openrouter(
+            system_prompt,
+            user_prompt,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            fallback_models=chain,
+            return_meta=True,
+        )
+        raw_content, provider_meta = (
+            result if isinstance(result, tuple) else (result, {})
+        )
+        try:
+            has_title, title = _parse_session_title(raw_content)
+        except (ValueError, TypeError):
+            if chain is None or attempt >= attempts or not chain.advance():
+                raise
+            logger.warning(
+                "chat_session_title.unparsable model=%s next_model=%s",
+                provider_meta.get("model") or "-",
+                chain.current,
+            )
+        else:
+            return has_title, title, provider_meta
+    error = SessionTitleFormatError("no model answered a JSON title")
+    raise error  # pragma: no cover - the loop returns or raises
+
+
 async def evaluate_session_title(
     *,
     user_id: str,
@@ -111,26 +174,15 @@ async def evaluate_session_title(
         if max_tokens is not None:
             max_tokens = int(max_tokens)
 
-        openrouter_result = await call_openrouter(
+        has_title, title, provider_meta = await _request_session_title(
             system_prompt,
             user_prompt,
             model=model,
+            chain=chain,
             temperature=temperature,
             max_tokens=max_tokens,
             response_format=response_format,
-            fallback_models=chain,
-            return_meta=True,
         )
-        if isinstance(openrouter_result, tuple):
-            raw_content, provider_meta = openrouter_result
-        else:
-            raw_content = openrouter_result
-            provider_meta = {}
-
-        parsed = json.loads(raw_content)
-        block = parsed.get("session_title", parsed)
-        has_title = bool(block.get("has_title"))
-        title = (block.get("title") or "").strip().strip("\"'") or None
 
         provider_usage = provider_meta.get("usage")
         raw_cost = provider_meta.get("raw_cost")

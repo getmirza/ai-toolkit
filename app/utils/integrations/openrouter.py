@@ -651,6 +651,18 @@ class ModelChain:
         """The model the next call starts with."""
         return self.models[self.start]
 
+    def advance(self) -> bool:
+        """
+        Move past the current model, which answered but unusably.
+
+        For callers that validate the reply themselves (e.g. JSON a model
+        returned as prose). Return False when there is no next model.
+        """
+        if self.start + 1 >= len(self.models):
+            return False
+        self.start += 1
+        return True
+
     def served(self, model: str) -> None:
         """Make later calls start at ``model`` (never move back up the list)."""
         with suppress(ValueError):
