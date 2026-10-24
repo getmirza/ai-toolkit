@@ -11,7 +11,7 @@ from apps.language.promptic.engine.chunking import split_into_chunks
 from apps.language.promptic.services import call_openrouter
 from server.config import Settings
 from utils.billing import finance
-from utils.integrations.openrouter import ModelChain
+from utils.integrations.openrouter import ModelChain, billed_model
 
 from .schemas import OcrRefineMode
 
@@ -77,9 +77,8 @@ def _provider_cost(provider_meta: dict[str, object], *, model: str) -> float:
     usage = provider_meta.get("usage")
     raw_cost = provider_meta.get("raw_cost")
     accepted_raw_cost = raw_cost if isinstance(raw_cost, (int, float, str)) else None
-    served = provider_meta.get("model")
     return finance.estimate_text_cost(
-        model=served if isinstance(served, str) and served else model,
+        model=billed_model(provider_meta, model),
         usage=usage if isinstance(usage, dict) else None,
         raw_cost=accepted_raw_cost,
     )

@@ -185,7 +185,7 @@ def _cost_for(provider_meta: dict[str, object]) -> float:
     """Estimate the coin cost of one OpenRouter call from its provider_meta."""
     usage = provider_meta.get("usage")
     return finance.estimate_text_cost(
-        model=str(provider_meta.get("model") or ""),
+        model=openrouter_client.billed_model(provider_meta),
         usage=usage if isinstance(usage, dict) else None,
         raw_cost=_text_cost_value(provider_meta.get("raw_cost")),
     )

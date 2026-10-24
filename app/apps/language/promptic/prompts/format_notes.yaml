@@ -10,6 +10,8 @@ name: format_notes
 # test, lab/model-choice-2026-10/results.md).
 # codex quota runs out ~23% of the time, so opus via cc is effectively
 # co-primary. No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): orcarouter deepseek scored best of
+# the free models; routeway allows 5 req/min, so it is last.
 cost_tier: quality
 models:
   - codex/gpt-6.1-sol
@@ -18,6 +20,9 @@ models:
   - cc/claude-sonnet-5-5
   - opencode-go/deepseek-v4.1-flash
   - agy/gemini-3.8-flash-tiered
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - auto/best-free
+  - routeway/deepseek-v4-flash:free
 temperature: 0.3
 max_tokens: 8000
 # A long source must produce a correspondingly long booklet -- content

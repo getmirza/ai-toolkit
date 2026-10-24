@@ -12,6 +12,7 @@ from ufaas import exceptions
 
 from server.config import Settings
 
+from .free_models import is_free_model
 from .saas import QuotaSchema, UsageCreateSchema, UsageSchema
 
 # Empty string must become None — SaaS treats "" as a concrete variant and
@@ -155,10 +156,11 @@ def estimate_text_cost(
     raw_cost: float | int | str | None = None,
 ) -> float:
     """Estimate text model cost from provider usage metadata."""
-    # OpenRouter ``:free`` models cost the platform nothing; replies served
-    # by the platform-credits fallback (utils/integrations/openrouter.py)
-    # are not billed, like the grace tier.
-    if (model or "").endswith(":free") or model == "openrouter/free":
+    # Free models cost the platform nothing, so their replies are not
+    # billed, like the grace tier: OpenRouter ``:free`` models and router
+    # (platform-credits fallback) and every $0 entry of the model price
+    # table (the free tail of the per-prompt chains).
+    if is_free_model(model):
         return 0.0
     pricing = pricing_config()["text"]
     markup = _as_float(pricing.get("markup"), 1.0)

@@ -97,7 +97,9 @@ judges), plus 14 days of Omniroute reliability data.
 blog_article, chat_with_context):
 `codex/gpt-6.1-sol` → `cc/claude-opus-5-5` → `opencode-go/grok-4.7` →
 `cc/claude-sonnet-5-5` → `opencode-go/deepseek-v4.1-flash` →
-`agy/gemini-3.8-flash-tiered`.
+`agy/gemini-3.8-flash-tiered`, then the free tail
+`orcarouter/deepseek/deepseek-v4-flash-free` → `auto/best-free` →
+`routeway/deepseek-v4-flash:free` (see "Free tail" below).
 
 - `gpt-6.1-sol` won clearly, both overall and on the Persian texts alone
   (mean rank 2.00, 14 of 24 wins, faithfulness 10/10).
@@ -122,6 +124,7 @@ ocr_cleanup, ocr_refine, quiz, chat_session_title, quick_answer):
 | 3 | `codex/gpt-5.6-luna` | $0.20/$1.20 | Second in translate |
 | 4 | `agy/gemini-3.8-flash-tiered` | $0.75/$3.75 | Adds glosses in parentheses, so it comes late |
 | 5 | `cinf/deepseek-v4.1-flash` | $0.30/$1.20 | A 4th route, on paid credits |
+| 6–8 | `auto/best-free` → `orcarouter/deepseek/deepseek-v4-flash-free` → `routeway/deepseek-v4-flash:free` | $0 | The free tail; `auto/best-free` first because it is the fastest (2 s) |
 
 - Every entry is under the cheap-tier cap. The highest is Gemini at
   $0.75/$3.75.
@@ -132,6 +135,46 @@ ocr_cleanup, ocr_refine, quiz, chat_session_title, quick_answer):
   `ModelChain.advance`). After the last model, the title is simply not set
   this time; it is retried on the next message. A call whose reply could
   not be parsed is not metered.
+
+## Free tail
+
+Every chain ends with free models, so a prompt does not fail because
+subscription quota or paid credits ran out. The source is the free-model
+probe of 2026-10-24 (appendix of `lab/model-choice-2026-10/results.md`).
+
+| Free model | Route | Probe result |
+|---|---|---|
+| `orcarouter/deepseek/deepseek-v4-flash-free` | orcarouter | Best free scores (summary 8.75, translation 9.5); about 10 s |
+| `auto/best-free` | auto | Fastest (2 s; it answered as gpt-oss-120b); translation 9.5 |
+| `routeway/deepseek-v4-flash:free` | routeway | Works, but allows only 5 requests per minute, so it is always last |
+
+All three returned valid JSON in a `json_object` test.
+
+- **Order.** Quality chains try orcarouter first (best quality). Cheap
+  chains try `auto/best-free` first (fastest).
+- **Billing.** These ids have price 0 in `model_prices.yaml`, so
+  `estimate_text_cost` bills them 0 (`utils/billing/free_models.py`). This
+  is driven by the table, not by id spelling; the legacy `:free` suffix and
+  `openrouter/free` stay free. A chain call bills by the chain id that
+  served it (`chain_model` in provider_meta), because the router may name
+  the upstream model instead: `auto/best-free` answers as
+  `openai/gpt-oss-120b`.
+- **Deadline.** A non-streamed attempt at a free model, retries included,
+  is cut after `FREE_TAIL_TIMEOUT_S` (60 s) and counts as a 408 timeout,
+  so the next model is tried. For streams the same value is the httpx
+  per-read timeout: a free model that goes silent fails after 60 s, but a
+  stream that keeps sending is not cut.
+- **Tests** check that:
+  - every chain ends with at least 2 free models from at least 2 routes;
+  - free models appear only at the end, after every paid or subscription
+    model;
+  - routeway, if listed, is the last entry;
+  - `auto` counts as its own route.
+- **Caveats.**
+  - `auto/best-free` is an Omniroute combo, so the model behind it can
+    change and may share a provider with other entries.
+  - The probe was a single snapshot with one judge; re-run it before
+    relying on a specific free route.
 
 ## Logging
 

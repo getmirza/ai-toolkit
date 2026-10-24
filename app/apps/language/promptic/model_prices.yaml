@@ -1,9 +1,11 @@
 # List prices (USD per 1M tokens) of every model a prompt's `models:` list
 # may name. They rank model classes; they are not what the platform pays
-# (codex/cursor/cc/agy routes are subscriptions through Omniroute).
+# (except $0: an id at $0 input and output is billed 0 to the user, see
+# utils/billing/free_models.py). codex/cursor/cc/agy/opencode-go routes are
+# subscriptions through Omniroute.
 # tests/unit/test_prompt_model_chains.py fails when a prompt lists a model
 # that is missing here, or when a `cost_tier: cheap` prompt lists a model
-# whose input or output price is above its first model's.
+# above the cheap-tier cap ($1.00 input, $4.00 output).
 #
 # Sources, read 2026-10-23:
 # - omniroute: GET https://omni.uln.me/v1/models, `pricing` of that exact id.
@@ -70,3 +72,19 @@ models:
     input: 0.30
     output: 1.20
     source: openrouter deepseek/deepseek-v4.1-flash (omniroute has no price)
+  # Free last-resort tail (free-model probe of 2026-10-24,
+  # lab/model-choice-2026-10/results.md, appendix). $0 here means the
+  # call is billed 0 to the user (utils/billing/free_models.py) and capped
+  # at FREE_TAIL_TIMEOUT_S per attempt (utils/integrations/openrouter.py).
+  orcarouter/deepseek/deepseek-v4-flash-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (orcarouter)
+  auto/best-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute auto combo of free models
+  routeway/deepseek-v4-flash:free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (routeway, 5 req/min)

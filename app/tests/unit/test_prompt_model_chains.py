@@ -391,6 +391,8 @@ def _known_model_ids() -> set[str]:
         ("cinf/deepseek-v4-flash", "cheaperinference"),
         ("groq/openai/gpt-oss-120b", "groq"),
         ("openrouter/free", "openrouter"),
+        ("auto/best-free", "auto"),
+        ("routeway/deepseek-v4-flash:free", "routeway"),
         ("mirza-chat", "combo:mirza-chat"),
     ],
 )
@@ -1018,8 +1020,160 @@ async def test_session_title_skips_a_model_that_ignores_json() -> None:
 @pytest.mark.unit
 async def test_session_title_gives_up_after_the_last_model() -> None:
     expected = PromptEngine().load_model_config(PROMPTS_DIR / "chat_session_title.yaml")
-    replies = ["not json", "[1, 2]", "still prose", "{bad", "nope"]
-    result, call = await _title_with(replies[: len(expected["models"])])
+    bad = ["not json", "[1, 2]", "still prose", "{bad"]
+    replies = [bad[i % len(bad)] for i in range(len(expected["models"]))]
+    result, call = await _title_with(replies)
 
     assert result.has_title is False
     assert call.seen == expected["models"]
+
+
+# --------------------------------------------------------------------------
+# Free last-resort tail: billing, deadline, position
+# --------------------------------------------------------------------------
+
+MIN_FREE_TAIL = 2
+RATE_LIMITED_FREE_ROUTE = "routeway"  # 5 req/min: only ever the last entry
+
+
+def _is_free(model: str) -> bool:
+    price = _prices()[model]
+    return price["input"] == 0 and price["output"] == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+def test_chain_ends_with_a_free_tail_from_several_routes(prompt: Path) -> None:
+    models = _chain(prompt)
+    free = [_is_free(model) for model in models]
+    first_free = free.index(True)
+    tail = models[first_free:]
+
+    # Free models only at the end, after every paid or subscription one.
+    assert all(free[first_free:]), models
+    assert len(tail) >= MIN_FREE_TAIL, tail
+    assert len({route_of(model) for model in tail}) >= MIN_FREE_TAIL, tail
+    routeway = [m for m in models if route_of(m) == RATE_LIMITED_FREE_ROUTE]
+    assert routeway in ([], [models[-1]]), models
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "model",
+    [
+        "auto/best-free",
+        "orcarouter/deepseek/deepseek-v4-flash-free",
+        "routeway/deepseek-v4-flash:free",
+        "openrouter/free",
+        "some/model:free",
+    ],
+)
+def test_free_models_are_billed_zero(model: str) -> None:
+    from utils.billing import finance
+
+    usage = {"total_tokens": 10_000}
+    assert finance.estimate_text_cost(model=model, usage=usage) == pytest.approx(0)
+    assert finance.estimate_text_cost(
+        model=model, usage=usage, raw_cost=5
+    ) == pytest.approx(0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", ["codex/gpt-6-luna", "x/paid-free-ish", "", None])
+def test_paid_or_unknown_models_are_billed(model: str | None) -> None:
+    from utils.billing import finance
+    from utils.billing.free_models import is_free_model
+
+    assert is_free_model(model) is False
+    usage = {"total_tokens": 10_000}
+    assert finance.estimate_text_cost(model=model, usage=usage) > 0
+
+
+@pytest.mark.unit
+def test_unreadable_price_table_frees_nothing(tmp_path: Path) -> None:
+    from utils.billing.free_models import zero_priced_models
+
+    assert zero_priced_models(tmp_path / "missing.yaml") == frozenset()
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("models: [", encoding="utf-8")
+    assert zero_priced_models(bad) == frozenset()
+    flat = tmp_path / "flat.yaml"
+    flat.write_text("- a\n", encoding="utf-8")
+    assert zero_priced_models(flat) == frozenset()
+    table = tmp_path / "table.yaml"
+    table.write_text(
+        "models:\n  f: {input: 0, output: 0}\n  p: {input: 0, output: 1}\n  x: 3\n",
+        encoding="utf-8",
+    )
+    assert zero_priced_models(table) == frozenset({"f"})
+
+
+@pytest.mark.unit
+def test_billing_uses_the_chain_id_not_the_upstream_name() -> None:
+    # auto/best-free answers as "openai/gpt-oss-120b"; it must still bill 0.
+    meta = {
+        "model": "openai/gpt-oss-120b",
+        "chain_model": "auto/best-free",
+        "usage": {"total_tokens": 10_000},
+    }
+    assert or_client.billed_model(meta) == "auto/best-free"
+    assert promptic_services._cost_for(meta) == pytest.approx(0)
+    assert promptic_services._cost_for({**meta, "chain_model": None}) > 0
+    assert or_client.billed_model({}, "fallback") == "fallback"
+
+
+@pytest.mark.unit
+async def test_chain_reply_names_the_chain_model(routes) -> None:
+    router = Router({"a": GATEWAY_502, "auto/best-free": _ok("openai/gpt-oss-120b")})
+    with _serve(router):
+        text, meta = await promptic_services.call_openrouter(
+            "s", "u", fallback_models=["a", "auto/best-free"], return_meta=True
+        )
+
+    assert text == "سلام"
+    assert meta["model"] == "openai/gpt-oss-120b"
+    assert meta["chain_model"] == "auto/best-free"
+
+
+@pytest.mark.unit
+def test_free_models_get_a_shorter_attempt_timeout() -> None:
+    assert or_client._attempt_timeout("auto/best-free", 120.0) == pytest.approx(
+        or_client.FREE_TAIL_TIMEOUT_S
+    )
+    assert or_client._attempt_timeout("auto/best-free", 10.0) == pytest.approx(10)
+    assert or_client._attempt_timeout("codex/gpt-6-luna", 120.0) == pytest.approx(120)
+
+
+@pytest.mark.unit
+async def test_slow_free_model_is_cut_and_the_next_one_serves(routes) -> None:
+    import asyncio
+
+    tried: list[tuple[str, float]] = []
+
+    async def post(body: dict, **kwargs: object) -> dict:
+        model = body["model"]
+        tried.append((model, kwargs["http_timeout"]))
+        if model == "auto/best-free":
+            await asyncio.sleep(5)
+        return {"model": model, "choices": [{"message": {"content": "ok"}}]}
+
+    with (
+        patch.object(or_client, "_post_chat_json", post),
+        patch.object(or_client, "FREE_TAIL_TIMEOUT_S", 0.05),
+    ):
+        data = await or_client.complete_chat_json(
+            _body(),
+            fallback_models=[
+                "auto/best-free",
+                "orcarouter/deepseek/deepseek-v4-flash-free",
+            ],
+        )
+
+    assert data["chain_model"] == "orcarouter/deepseek/deepseek-v4-flash-free"
+    assert [model for model, _timeout in tried] == [
+        "auto/best-free",
+        "orcarouter/deepseek/deepseek-v4-flash-free",
+    ]
+    assert tried[0][1] == pytest.approx(0.05)
+    line = _chain_lines(routes)[0][1]
+    assert "auto/best-free:408/timeout" in line

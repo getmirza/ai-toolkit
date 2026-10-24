@@ -8,6 +8,8 @@ name: cleanup_accuracy
 # cost_tier quality has no cap.
 # Why: cheap class, same order as translate (2026-10-24 blind Persian test).
 # No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): auto/best-free is fastest (2 s);
+# routeway allows 5 req/min, so it is last.
 cost_tier: cheap
 models:
   - codex/gpt-6-luna
@@ -15,6 +17,9 @@ models:
   - codex/gpt-5.6-luna
   - agy/gemini-3.8-flash-tiered
   - cinf/deepseek-v4.1-flash
+  - auto/best-free
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - routeway/deepseek-v4-flash:free
 temperature: 0.2
 max_tokens: 1500
 system: |

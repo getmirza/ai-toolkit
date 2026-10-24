@@ -14,6 +14,7 @@ from apps.language.promptic.services import call_openrouter, prompt_model_chain
 from server.config import Settings
 from utils import texttools
 from utils.billing import finance
+from utils.integrations.openrouter import billed_model
 
 from .models import TranslateTask
 
@@ -109,7 +110,7 @@ async def process_translate(task: TranslateTask) -> TranslateTask:
         provider_usage = provider_meta.get("usage") if provider_meta else None
         raw_cost = provider_meta.get("raw_cost")
         amount = finance.estimate_text_cost(
-            model=str(provider_meta.get("model") or model or ""),
+            model=billed_model(provider_meta, model),
             usage=provider_usage if isinstance(provider_usage, dict) else None,
             raw_cost=_text_cost_value(raw_cost),
         )

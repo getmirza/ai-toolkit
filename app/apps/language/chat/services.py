@@ -187,7 +187,7 @@ async def evaluate_session_title(
         provider_usage = provider_meta.get("usage")
         raw_cost = provider_meta.get("raw_cost")
         amount = finance.estimate_text_cost(
-            model=str(provider_meta.get("model") or model),
+            model=openrouter_client.billed_model(provider_meta, model),
             usage=provider_usage if isinstance(provider_usage, dict) else None,
             raw_cost=_text_cost_value(raw_cost),
         )

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from server.config import Settings
+from utils.billing.free_models import is_free_model
 from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,12 @@ _IN_BAND_ERROR_STATUSES: Final = {
     "gateway_timeout": 504,
 }
 _SSE_EVENT_END: Final = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+# One attempt at a free model (the last-resort tail of a prompt's chain) is
+# cut after this many seconds, so a slow-to-fail free route cannot hold the
+# request (a free OpenRouter model took ~40 s to answer 429).
+FREE_TAIL_TIMEOUT_S: Final = 60.0
+# Key of the chain id that served a call, in its response and provider_meta.
+CHAIN_MODEL_KEY: Final = "chain_model"
 # A listed model the router does not know (or has no route for). The
 # platform chain does not fail over on these: a proxy client's typo must
 # get its 404. A per-prompt chain names its models itself, so it moves on.
@@ -836,13 +843,31 @@ class _LlmCall:
 
 def extract_provider_meta(data: dict, *, provider: str) -> dict[str, object]:
     """Return normalized provider usage metadata from a completion response."""
-    return {
+    meta: dict[str, object] = {
         "provider": provider,
         "id": data.get("id"),
         "model": data.get("model"),
         "usage": data.get("usage"),
         "raw_cost": data.get("cost") or data.get("total_cost"),
     }
+    if data.get(CHAIN_MODEL_KEY):
+        meta[CHAIN_MODEL_KEY] = data[CHAIN_MODEL_KEY]
+    return meta
+
+
+def billed_model(provider_meta: dict, default: object = "") -> str:
+    """
+    Return the model id a call is billed as.
+
+    The chain id that served it when the call used a prompt's model list
+    (the router may report another name), else the reported model.
+    """
+    return str(
+        provider_meta.get(CHAIN_MODEL_KEY)
+        or provider_meta.get("model")
+        or default
+        or ""
+    )
 
 
 def parse_sse_delta_line(line: str) -> str | None:
@@ -968,6 +993,43 @@ async def complete_chat_json(
     raise primary_error
 
 
+def _attempt_timeout(model: str, http_timeout: float) -> float:
+    """Return the timeout for one chain attempt; free models get less."""
+    if is_free_model(model):
+        return min(http_timeout, FREE_TAIL_TIMEOUT_S)
+    return http_timeout
+
+
+async def _post_with_deadline(
+    body: dict,
+    *,
+    url: str,
+    headers: dict[str, str],
+    http_timeout: float,
+    step: int,
+) -> dict:
+    """
+    Run _post_chat_json for one chain attempt under an overall deadline.
+
+    A free model (the chain's last resort) may take long to fail; its
+    whole attempt, retries included, is cut at FREE_TAIL_TIMEOUT_S and
+    counts as a timeout, so the next model is tried.
+    """
+    model = str(body.get("model"))
+    timeout = _attempt_timeout(model, http_timeout)
+    post = _post_chat_json(
+        body, url=url, headers=headers, http_timeout=timeout, step=step
+    )
+    if not is_free_model(model):
+        return await post
+    try:
+        return await asyncio.wait_for(post, timeout)
+    except TimeoutError as error:
+        failure = UpstreamFailure(408, "timeout")
+        message = f"{model}: no reply within {timeout:g} s"
+        raise OpenRouterRetryableError(408, message, failure=failure) from error
+
+
 async def _complete_with_chain(
     body: dict,
     chain: ModelChain,
@@ -995,7 +1057,7 @@ async def _complete_with_chain(
             continue
         attempt = {**body, "model": model}
         try:
-            data = await _post_chat_json(
+            data = await _post_with_deadline(
                 attempt,
                 url=chat_completions_url(model=model),
                 headers=build_headers(api_key=api_key, model=model),
@@ -1014,7 +1076,9 @@ async def _complete_with_chain(
             continue
         chain.served(model)
         report.log(model)
-        return data
+        # The router may name the upstream model (auto/best-free answers as
+        # "openai/gpt-oss-120b"); billing needs the chain id that was asked.
+        return {**data, CHAIN_MODEL_KEY: model}
     report.log(None)
     if first_error is None:  # pragma: no cover - a chain is never empty
         error = ModelChainError(f"{chain.name}: no model to try")
@@ -1297,7 +1361,9 @@ async def _stream_with_model_chain[T](
             {**body, "model": model},
             url=chat_completions_url(model=model),
             headers=build_headers(api_key=api_key, model=model),
-            http_timeout=http_timeout,
+            # httpx applies this per read, so a free model that goes
+            # silent fails after FREE_TAIL_TIMEOUT_S.
+            http_timeout=_attempt_timeout(model, http_timeout),
             step=step,
         )
         try:
