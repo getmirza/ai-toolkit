@@ -80,18 +80,24 @@ platform's provider account has none. It is independent of
 `FREE_FALLBACK_ENABLED`.
 
 - **Where.** `utils/integrations/openrouter.py`, the one client that all
-  text LLM calls use: `complete_chat_json` (promptic, chat, titles,
-  translate, OCR refine), `stream_chat_deltas_with_usage` (chat and
-  promptic streams), and the OpenAI-compatible proxy
+  text LLM calls use: `complete_chat_json` and
+  `stream_chat_deltas_with_usage` for calls **without** a per-prompt model
+  list (chat threads), and the OpenAI-compatible proxy
   (`post_chat_completion_unchecked`, `stream_chat_completion_bytes`).
-- **What.** On HTTP 402 the same request is sent again with
-  `FREE_CHAT_MODEL`, then with each `PLATFORM_CREDITS_FALLBACK_MODELS`
-  entry (default `google/gemma-4-26b-a4b-it:free,openrouter/free`). Any
-  error moves to the next model. `openrouter/free` routes to any
-  available free model. Other fields (messages, temperature,
-  `response_format`) do not change. The retries go to
-  `OPENROUTER_BASE_URL` with `OPENROUTER_API_KEY` when that key is set,
-  else to the gateway.
+  Prompts with `models:` in their YAML (promptic, titles, translate, OCR
+  refine) never use this chain. They try only their own list; see
+  [per-prompt-model-chains.md](per-prompt-model-chains.md).
+- **What.** On HTTP 402, and on 408/429/5xx, connection or account
+  errors, the same request is sent again with `DEFAULT_MODEL` (the
+  Omniroute combo, prod `mirza-chat`), then `FREE_CHAT_MODEL`, then each
+  `PLATFORM_CREDITS_FALLBACK_MODELS` entry (default `openrouter/free`).
+  The model that failed is not retried, also not as a combo's first step
+  (`LLM_COMBO_FIRST_STEPS`). Any error moves to the next model.
+  `openrouter/free` routes to any available free model. Other fields
+  (messages, temperature, `response_format`) do not change. Retries for
+  OpenRouter-native ids (`google/`, `deepseek/`, `openrouter/`, …) go to
+  `OPENROUTER_BASE_URL` with `OPENROUTER_API_KEY` when that key is set;
+  the others go to the gateway.
 - **Evidence.** 2026-10-08, in the rebuilt container with a simulated 402:
   both Gemma free models returned 429 (rate-limited upstream);
   `openrouter/free` answered with `nvidia/nemotron-3-super-120b-a12b:free`,
@@ -145,7 +151,8 @@ The thresholds only log. They never reject a task.
 | TTS — Gooya/Piper sidecar | `app/apps/texttospeech/free_engine.py` |
 | STT — Nemotron Farsi sidecar | `app/apps/transcribe/free_engine.py` |
 | OCR — PaddleOCR local | `app/apps/ocr/free_engine.py` |
-| Chat — `google/gemma-4-31b-it:free` | `app/apps/language/chat/free_engine.py` |
+| Chat — `FREE_CHAT_MODEL` (default `opencode-go/deepseek-v4.1-flash`) | `app/apps/language/chat/free_engine.py` |
+| Per-prompt model lists (promptic, translate, titles, OCR refine) | `docs/per-prompt-model-chains.md` |
 
 Wired gates: `process_tts`; `process_transcribe` (main Soniox gate); OCR
 fast-lang, legacy, pipeline, and document-intelligence gates;

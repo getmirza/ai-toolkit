@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -12,7 +12,9 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.free_models import is_free_model
 from utils.integrations import openrouter as openrouter_client
+from utils.integrations.openrouter import ModelChain
 
 from .engine import PromptEngine
 from .engine.chunking import split_into_chunks
@@ -73,6 +75,7 @@ async def call_openrouter(
     max_tokens: int | None = None,
     temperature: float = 0.2,
     response_format: dict | None = None,
+    fallback_models: ModelChain | Sequence[str] | None = None,
     return_meta: Literal[False] = False,
 ) -> str: ...
 
@@ -87,6 +90,7 @@ async def call_openrouter(
     max_tokens: int | None = None,
     temperature: float = 0.2,
     response_format: dict | None = None,
+    fallback_models: ModelChain | Sequence[str] | None = None,
     return_meta: Literal[True],
 ) -> tuple[str, dict[str, object]]: ...
 
@@ -100,10 +104,17 @@ async def call_openrouter(
     max_tokens: int | None = None,
     temperature: float = 0.2,
     response_format: dict | None = None,
+    fallback_models: ModelChain | Sequence[str] | None = None,
     return_meta: bool = False,
 ) -> str | tuple[str, dict[str, object]]:
-    """Call OpenRouter API and optionally return provider metadata."""
-    model = model or Settings.default_model
+    """
+    Call OpenRouter API and optionally return provider metadata.
+
+    ``fallback_models`` (a prompt's ``models:`` list, or the ModelChain of
+    one job) replaces ``model``: only those models are tried, in order.
+    """
+    chain = ModelChain.of(fallback_models)
+    model = chain.current if chain is not None else model or Settings.default_model
     body: dict = {
         "model": model,
         "messages": [
@@ -117,7 +128,9 @@ async def call_openrouter(
     if response_format:
         body["response_format"] = response_format
 
-    data = await openrouter_client.complete_chat_json(body, api_key=api_key)
+    data = await openrouter_client.complete_chat_json(
+        body, api_key=api_key, fallback_models=chain
+    )
 
     choices = data.get("choices")
     if not choices:
@@ -140,15 +153,18 @@ async def call_openrouter_stream(
     model: str | None = None,
     max_tokens: int | None = None,
     temperature: float = 0.2,
+    fallback_models: ModelChain | Sequence[str] | None = None,
 ) -> AsyncIterator[tuple[str, dict | None]]:
     """
     Call OpenRouter API with streaming.
 
     Yields ``(text_delta, usage)`` pairs -- ``usage`` is ``None`` on every
     chunk except the terminal one, so callers can bill the real reported
-    cost of a streamed call instead of an estimate.
+    cost of a streamed call instead of an estimate. ``fallback_models``
+    works as in call_openrouter.
     """
-    model = model or Settings.default_model
+    chain = ModelChain.of(fallback_models)
+    model = chain.current if chain is not None else model or Settings.default_model
     body: dict = {
         "model": model,
         "messages": [
@@ -161,7 +177,7 @@ async def call_openrouter_stream(
         body["max_tokens"] = max_tokens
 
     async for delta, usage in openrouter_client.stream_chat_deltas_with_usage(
-        body, api_key=api_key
+        body, api_key=api_key, fallback_models=chain
     ):
         yield delta, usage
 
@@ -170,10 +186,33 @@ def _cost_for(provider_meta: dict[str, object]) -> float:
     """Estimate the coin cost of one OpenRouter call from its provider_meta."""
     usage = provider_meta.get("usage")
     return finance.estimate_text_cost(
-        model=str(provider_meta.get("model") or ""),
+        model=openrouter_client.billed_model(provider_meta),
         usage=usage if isinstance(usage, dict) else None,
         raw_cost=_text_cost_value(provider_meta.get("raw_cost")),
     )
+
+
+def _stream_cost(
+    model: object, last_usage: dict | None, estimated: float
+) -> tuple[str, float]:
+    """
+    Return ``(model, amount)`` to bill a finished stream.
+
+    The model is the one that served (platform-credits or chain fallback),
+    named by the stream's last usage item. Real token counts are billed as
+    such; without them a free model costs 0 and a paid one the pre-flight
+    estimate.
+    """
+    served = (
+        openrouter_client.billed_model(last_usage, model)
+        if last_usage
+        else str(model or "")
+    )
+    if openrouter_client.usage_has_tokens(last_usage):
+        return served, finance.estimate_text_cost(model=served, usage=last_usage)
+    if is_free_model(served):
+        return served, 0.0
+    return served, estimated
 
 
 def _estimate_preflight_cost(model_cfg: dict, input_variables: dict) -> float:
@@ -220,8 +259,31 @@ def _parse_document_context(raw: str) -> tuple[str, str]:
     return briefing, glossary
 
 
+def prompt_model_chain(
+    model_cfg: dict, prompt_name: str, *, background: bool = False
+) -> ModelChain | None:
+    """
+    Return the ModelChain of a prompt's ``models:`` list, or None.
+
+    One chain is shared by every call of one job, so a chunked job keeps
+    to the model that served its earlier parts (see ModelChain.served).
+    ``background`` work nobody waits on interactively (chunk parts,
+    translate tasks) gets LLM_CHAIN_BACKGROUND_DEADLINE_S per call instead
+    of LLM_CHAIN_DEADLINE_S.
+    """
+    models = model_cfg.get("models")
+    if not models:
+        return None
+    deadline = Settings.llm_chain_background_deadline_s if background else None
+    return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
+
+
 async def _build_document_context(
-    content: str, *, language: str | None, model: str | None
+    content: str,
+    *,
+    language: str | None,
+    model: str | None,
+    chain: ModelChain | None = None,
 ) -> tuple[str, str, dict[str, object]]:
     """Extract a short briefing and term glossary from a document prefix."""
     target = ""
@@ -235,6 +297,7 @@ async def _build_document_context(
         model=model,
         max_tokens=2000,
         temperature=0.1,
+        fallback_models=chain,
         return_meta=True,
     )
     text, provider_meta = result
@@ -282,6 +345,8 @@ async def _process_chunk(
     total: int,
     glossary: str,
     briefing: str,
+    *,
+    chain: ModelChain | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Run one chunk of a long document through the prompt template."""
     chunk_vars = {**task.input_variables, "content": chunk}
@@ -298,6 +363,7 @@ async def _process_chunk(
         max_tokens=model_cfg.get("max_tokens"),
         response_format=response_format,
         temperature=model_cfg.get("temperature", 0.2),
+        fallback_models=chain,
         return_meta=True,
     )
     return result
@@ -317,22 +383,32 @@ async def _process_chunked(
     a whole long document needs, no matter how high max_tokens is set --
     translating (or turning into study notes) an entire book requires
     many calls, one per chunk, run in original order.
+
+    With a ``models:`` chain the first call (the glossary pass, else the
+    first chunk) runs alone, so the remaining chunks start at the model
+    that served it instead of each finding a fallback on its own.
     """
     chunk_max_chars = int(model_cfg["chunk_max_chars"])
     chunks = split_into_chunks(content, chunk_max_chars)
     total = len(chunks)
+    chain = prompt_model_chain(
+        model_cfg, getattr(task, "prompt_name", "-"), background=True
+    )
 
     briefing = ""
     glossary = ""
     chunk_metas: list[dict[str, object]] = []
+    probed = False
     if model_cfg.get("use_glossary"):
         language = task.input_variables.get("language")
         briefing, glossary, context_meta = await _build_document_context(
             content,
             language=language if isinstance(language, str) else None,
             model=model_cfg.get("model"),
+            chain=chain,
         )
         chunk_metas.append(context_meta)
+        probed = True
 
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CHUNKS)
 
@@ -348,10 +424,17 @@ async def _process_chunked(
                 total,
                 glossary,
                 briefing,
+                chain=chain,
             )
 
-    chunk_results = await asyncio.gather(
-        *(_run(i, chunk) for i, chunk in enumerate(chunks))
+    chunk_results: list[tuple[str, dict[str, object]]] = []
+    if chain is not None and not probed:
+        chunk_results.append(await _run(0, chunks[0]))
+    first = len(chunk_results)
+    chunk_results.extend(
+        await asyncio.gather(
+            *(_run(i, chunk) for i, chunk in enumerate(chunks) if i >= first)
+        )
     )
     texts = [text for text, _meta in chunk_results]
     chunk_metas.extend(meta for _text, meta in chunk_results)
@@ -412,6 +495,7 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
             model=model,
             max_tokens=model_cfg.get("max_tokens"),
             temperature=model_cfg.get("temperature", 0.2),
+            fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
         ):
             if usage is not None:
                 last_usage = usage
@@ -419,13 +503,7 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
                 full_response += chunk
                 yield chunk
 
-        if last_usage and last_usage.get("model"):
-            model = str(last_usage["model"])  # platform-credits fallback
-        amount = (
-            finance.estimate_text_cost(model=str(model or ""), usage=last_usage)
-            if last_usage
-            else estimated
-        )
+        model, amount = _stream_cost(model, last_usage, estimated)
         # A billing-recording failure must never discard an
         # already-produced streamed response -- see process_promptic.
         try:
@@ -528,6 +606,7 @@ async def process_promptic(
                 max_tokens=model_cfg.get("max_tokens"),
                 response_format=response_format,
                 temperature=model_cfg.get("temperature", 0.2),
+                fallback_models=prompt_model_chain(model_cfg, task.prompt_name),
                 return_meta=True,
             )
             amount = _cost_for(provider_meta)

@@ -59,6 +59,13 @@ class Settings(config.Settings):
     # Leave unset to keep the Insights API closed rather than accepting events
     # anonymously in a partially configured deployment.
     mirza_events_api_key: str | None = os.getenv("MIRZA_EVENTS_API_KEY")
+    # Back-office judges for the gist comparison tool (comma-separated USSO user
+    # ids). Admins on the AI service (admin:ai/*) are always allowed.
+    gist_judge_user_ids: ClassVar[list[str]] = [
+        uid.strip()
+        for uid in os.getenv("GIST_JUDGE_USER_IDS", "").split(",")
+        if uid.strip()
+    ]
 
     youtube_transcript_api_key: str | None = os.getenv("YOUTUBE_TRANSCRIPT_API_KEY")
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
@@ -143,7 +150,6 @@ class Settings(config.Settings):
     # Unset disables routing entirely (legacy behavior; rollback = unset env).
     ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "codex/gpt-6.1-sol")
     ocr_refine_briefing_max_chars: int = int(
         os.getenv("OCR_REFINE_BRIEFING_MAX_CHARS", "24000")
     )
@@ -215,6 +221,15 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
+    # Overall deadline (seconds) of one call through a prompt's model chain,
+    # all attempts included (docs/per-prompt-model-chains.md). Calls a user
+    # waits on (dictation, streams, titles, single promptic runs) get the
+    # first; background work (chunk parts, translate tasks, OCR refine) the
+    # second.
+    llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
+    llm_chain_background_deadline_s: float = float(
+        os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
+    )
     # Router combos used as fallbacks, with the model each one tries first
     # ("combo=model,..."). A combo is not used as the fallback of a call whose
     # failed model is its first step, since the router would call it again.

@@ -6,7 +6,7 @@ import logging
 import re
 import time
 from asyncio import Queue, create_task
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, NoReturn
@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from server.config import Settings
+from utils.billing.free_models import is_free_model
 from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,58 @@ _IN_BAND_ERROR_STATUSES: Final = {
     "gateway_timeout": 504,
 }
 _SSE_EVENT_END: Final = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+# Deadline of one attempt at a free model (the last-resort tail of a
+# prompt's chain), so a slow-to-fail free route cannot hold the request (a
+# free OpenRouter model took ~40 s to answer 429) while long legitimate work
+# still fits. It scales with the request (see free_tail_deadline):
+#   clamp(BASE + PER_1K * (input tokens + max_tokens) / 1000, MIN, MAX)
+# Input tokens are estimated as message characters / 4; a request without
+# max_tokens counts FREE_TAIL_DEFAULT_MAX_TOKENS. PER_1K = 20 s allows
+# ~50 output tokens/s, the slowest free route measured (routeway, ~16 s
+# for a ~600-token translation) with headroom. Examples: a title (~300 in,
+# 80 out) gets 60 s; a 12,000-character chunk with max_tokens 8000
+# (~3,000 + 8,000 tokens) gets 250 s.
+FREE_TAIL_TIMEOUT_S: Final = 60.0  # floor (MIN)
+FREE_TAIL_BASE_S: Final = 30.0
+FREE_TAIL_S_PER_1K_TOKENS: Final = 20.0
+FREE_TAIL_MAX_TIMEOUT_S: Final = 600.0
+FREE_TAIL_DEFAULT_MAX_TOKENS: Final = 4000
+_CHARS_PER_TOKEN: Final = 4
+# Key of the chain id that served a call, in its response and provider_meta.
+CHAIN_MODEL_KEY: Final = "chain_model"
+# A chain stops walking after this many consecutive attempts the router did
+# not answer at all (connection error or our own deadline): the router is
+# down and every further entry would wait the same way.
+ROUTER_DOWN_AFTER: Final = 2
+_ROUTER_SILENCE_REASONS: Final = frozenset({"connection", "deadline"})
+# A listed model the router does not know (or has no route for). The
+# platform chain does not fail over on these: a proxy client's typo must
+# get its 404. A per-prompt chain names its models itself, so it moves on.
+_UNAVAILABLE_MODEL_STATUSES: Final = frozenset({400, 404, 422})
+# Phrases that by themselves name an unknown or unavailable model.
+_UNAVAILABLE_MODEL_MARKERS: Final = (
+    "model_not_found",
+    "model_not_available",
+    "unknown model",
+    "invalid model",
+    "no such model",
+    "not a valid model",
+    "unsupported model",
+    "model is not supported",
+    # Omniroute 3.8.52, 2026-10-24: "Model 'x' is not available in the
+    # active live catalog for provider 'codex'." (HTTP 400)
+    "not available in the active live catalog",
+)
+# Generic phrases count only when they follow the word "model" on the same
+# line, within 160 characters ("The model `gpt-6.1-sol` does not exist"), so
+# "file does not exist" or a context-length / parameter error never fails
+# over.
+_UNAVAILABLE_MODEL_PATTERNS: Final = (
+    re.compile(
+        r"\bmodel\b[^\n]{0,160}?\b(?:not found|does not exist|doesn't exist"
+        r"|is not available|not available|is unavailable|was not found)\b"
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +153,8 @@ class UpstreamFailure:
 
 _CREDITS_FAILURE: Final = UpstreamFailure(402, "credits")
 _CONNECTION_FAILURE: Final = UpstreamFailure(503, "connection")
+# Our own per-attempt deadline ran out before any HTTP answer came back.
+_DEADLINE_FAILURE: Final = UpstreamFailure(408, "deadline")
 
 
 class OpenRouterError(Exception):
@@ -159,6 +214,18 @@ class OpenRouterRetryableError(OpenRouterRequestError):
             or UpstreamFailure(status_code, "retryable")
         )
         super().__init__(detail)
+
+
+class RouterUnavailableError(OpenRouterRetryableError):
+    """
+    The router itself stopped answering: a chain gave up early.
+
+    Raised after ROUTER_DOWN_AFTER consecutive attempts through the router
+    ended in a connection error or our own deadline (no HTTP answer at
+    all). The router normally answers an upstream failure with its own
+    status, so silence means the router is down and the rest of the chain
+    would only wait the same way.
+    """
 
 
 def upstream_error_fields(detail: object) -> tuple[str, str, str]:
@@ -243,6 +310,26 @@ def classify_upstream_failure(
         if status == 400 and _header(headers, "retry-after") is not None:
             return UpstreamFailure(status, "cooldown")
     return None
+
+
+def names_unavailable_model(status: object, detail: object = "") -> bool:
+    """
+    Return True when an upstream error says the requested model is unknown.
+
+    Any 404 from chat/completions names a missing model or route; a 400/422
+    does only when its error type, code or message says so.
+    """
+    if not isinstance(status, int) or isinstance(status, bool):
+        return False
+    if status not in _UNAVAILABLE_MODEL_STATUSES:
+        return False
+    if status == 404:
+        return True
+    error_type, code, message = upstream_error_fields(detail)
+    text = f"{error_type} {code} {message}".casefold()
+    if any(marker in text for marker in _UNAVAILABLE_MODEL_MARKERS):
+        return True
+    return any(pattern.search(text) for pattern in _UNAVAILABLE_MODEL_PATTERNS)
 
 
 def _upstream_request_error(
@@ -568,6 +655,187 @@ def _error_summary(error: object, *, status: int | None = None) -> str:
     return _log_text(summary)
 
 
+class ModelChainError(ValueError):
+    """Raised for an empty or malformed per-prompt model list."""
+
+
+@dataclass(slots=True)
+class ModelChain:
+    """
+    A prompt's ordered model list (primary first), shared by one job's calls.
+
+    Only these models are tried, in this order; the platform chain
+    (DEFAULT_MODEL, FREE_CHAT_MODEL, ...) is not appended. Once a model
+    serves a call, later calls of the same job start at that model
+    (``start``), so the parts of one chunked document are not written by a
+    mix of models.
+    """
+
+    models: tuple[str, ...]
+    name: str = "-"
+    start: int = 0
+    # Overall deadline of one call through the chain, all attempts included;
+    # None means Settings.llm_chain_deadline_s (interactive calls).
+    deadline_s: float | None = None
+
+    @property
+    def budget_s(self) -> float:
+        """Seconds one call through this chain may take in total."""
+        return self.deadline_s or Settings.llm_chain_deadline_s
+
+    def __post_init__(self) -> None:
+        """Reject an empty list, non-string entries and duplicates."""
+        models = tuple(self.models)
+        if not models:
+            error = ModelChainError(f"{self.name}: model list is empty")
+            raise error
+        for model in models:
+            if not isinstance(model, str) or not model.strip():
+                error = ModelChainError(f"{self.name}: invalid model {model!r}")
+                raise error
+        if len(set(models)) != len(models):
+            error = ModelChainError(f"{self.name}: duplicate model in {models}")
+            raise error
+        self.models = models
+
+    @classmethod
+    def of(
+        cls, models: "ModelChain | Sequence[str] | None", *, name: str | None = None
+    ) -> "ModelChain | None":
+        """Return ``models`` as a chain; a plain list gets a fresh chain."""
+        if models is None or isinstance(models, ModelChain):
+            return models
+        return cls(tuple(models), name=name or "-")
+
+    @property
+    def current(self) -> str:
+        """The model the next call starts with."""
+        return self.models[self.start]
+
+    def advance(self) -> bool:
+        """
+        Move past the current model, which answered but unusably.
+
+        For callers that validate the reply themselves (e.g. JSON a model
+        returned as prose). Return False when there is no next model.
+        """
+        if self.start + 1 >= len(self.models):
+            return False
+        self.start += 1
+        return True
+
+    def served(self, model: str) -> None:
+        """Make later calls start at ``model`` (never move back up the list)."""
+        with suppress(ValueError):
+            self.start = max(self.start, self.models.index(model))
+
+
+def chain_failure(error: object) -> UpstreamFailure | None:
+    """
+    Return why a per-prompt chain may try its next model after ``error``.
+
+    The platform failover reasons (classify_upstream_failure) plus a model
+    the router does not know (404, or 400/422 naming an unknown model).
+    """
+    failure = getattr(error, "failure", None)
+    if isinstance(failure, UpstreamFailure):
+        return failure
+    status = getattr(error, "status_code", None)
+    if names_unavailable_model(status, _upstream_body(error) or ""):
+        return UpstreamFailure(status, "model_unavailable")
+    return None
+
+
+@dataclass(slots=True)
+class _ChainReport:
+    """Collects why chain models were skipped; logs one ``llm.chain`` line."""
+
+    chain: ModelChain
+    skipped: list[str] = field(default_factory=list)
+    stopped: str | None = None
+    # Consecutive attempts the router did not answer at all.
+    router_silences: int = 0
+
+    def sticky(self) -> None:
+        """Record the models a previous call of this job already moved past."""
+        self.skipped.extend(
+            f"{model}:sticky" for model in self.chain.models[: self.chain.start]
+        )
+
+    def failed(
+        self, model: str, error: object, failure: UpstreamFailure | None
+    ) -> None:
+        """Record one model that could not serve the call."""
+        status = getattr(error, "status_code", None)
+        if failure is not None:
+            reason = f"{failure.status}/{failure.reason}"
+        elif status is not None:
+            reason = f"{status}/request_error"
+        else:
+            reason = type(error).__name__
+        self.skipped.append(f"{model}:{reason}")
+
+    def combo_skipped(self, model: str) -> None:
+        """Record a combo whose first step is the model that just failed."""
+        self.skipped.append(f"{model}:combo_first_step_failed")
+
+    def router_silent(self, model: str, failure: UpstreamFailure | None) -> bool:
+        """
+        Count an attempt the router did not answer; True when it looks down.
+
+        Only connection errors and our own deadline count (no HTTP status
+        came back), only through the gateway (not direct OpenRouter), and
+        only ROUTER_DOWN_AFTER in a row; any HTTP answer resets the count.
+        """
+        silent = (
+            failure is not None
+            and failure.reason in _ROUTER_SILENCE_REASONS
+            and not _routes_to_openrouter(model)
+        )
+        self.router_silences = self.router_silences + 1 if silent else 0
+        if self.router_silences >= ROUTER_DOWN_AFTER:
+            self.stopped = "router_unreachable"
+            return True
+        return False
+
+    def log(self, served_by: str | None) -> None:
+        """Log the chain, the model that served and why earlier ones were skipped."""
+        # A model a previous part of the same job moved past is expected,
+        # not a failure of this call.
+        only_sticky = all(entry.endswith(":sticky") for entry in self.skipped)
+        level = logging.INFO if served_by and only_sticky else logging.WARNING
+        logger.log(
+            level,
+            "llm.chain trace_id=%s prompt=%s chain=%s served_by=%s skipped=%s%s",
+            get_trace_id() or "-",
+            _log_text(self.chain.name),
+            ">".join(self.chain.models),
+            served_by or "-",
+            ",".join(self.skipped) or "-",
+            f" stopped={self.stopped}" if self.stopped else "",
+        )
+
+    def out_of_time(self, remaining: float) -> bool:
+        """Return True (and record it) when the chain's deadline has passed."""
+        if remaining > 0:
+            return False
+        self.stopped = "chain_deadline"
+        return True
+
+
+def _chain_candidates(chain: ModelChain, *, api_key: str | None) -> list[str]:
+    """
+    Models to try for one call: the chain from its sticky start.
+
+    Like the platform chain, a caller-supplied API key or
+    PLATFORM_CREDITS_FALLBACK_ENABLED=false keeps the call on one model.
+    """
+    candidates = list(chain.models[chain.start :])
+    if api_key is not None or not Settings.platform_credits_fallback_enabled:
+        return candidates[:1]
+    return candidates
+
+
 @dataclass(slots=True)
 class _LlmCall:
     """One HTTP attempt at an LLM route, logged once as an ``llm.call`` line."""
@@ -662,13 +930,31 @@ class _LlmCall:
 
 def extract_provider_meta(data: dict, *, provider: str) -> dict[str, object]:
     """Return normalized provider usage metadata from a completion response."""
-    return {
+    meta: dict[str, object] = {
         "provider": provider,
         "id": data.get("id"),
         "model": data.get("model"),
         "usage": data.get("usage"),
         "raw_cost": data.get("cost") or data.get("total_cost"),
     }
+    if data.get(CHAIN_MODEL_KEY):
+        meta[CHAIN_MODEL_KEY] = data[CHAIN_MODEL_KEY]
+    return meta
+
+
+def billed_model(provider_meta: dict, default: object = "") -> str:
+    """
+    Return the model id a call is billed as.
+
+    The chain id that served it when the call used a prompt's model list
+    (the router may report another name), else the reported model.
+    """
+    return str(
+        provider_meta.get(CHAIN_MODEL_KEY)
+        or provider_meta.get("model")
+        or default
+        or ""
+    )
 
 
 def parse_sse_delta_line(line: str) -> str | None:
@@ -743,6 +1029,7 @@ async def complete_chat_json(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
+    fallback_models: ModelChain | Sequence[str] | None = None,
 ) -> dict:
     """
     POST chat/completions and return parsed JSON (raises on HTTP errors).
@@ -752,7 +1039,16 @@ async def complete_chat_json(
     and provider account errors) can be served by the configured fallback
     route (see platform_fallback_bodies). Explicit caller API keys never
     receive a free platform fallback.
+
+    With ``fallback_models`` (a prompt's ``models:`` list) only those
+    models are tried, in order, and ``body["model"]`` is ignored; see
+    _complete_with_chain.
     """
+    chain = ModelChain.of(fallback_models)
+    if chain is not None:
+        return await _complete_with_chain(
+            body, chain, api_key=api_key, http_timeout=http_timeout
+        )
     try:
         body_model = body.get("model")
         return await _post_chat_json(
@@ -782,6 +1078,160 @@ async def complete_chat_json(
             return data
     _report_fallback_exhausted(body)
     raise primary_error
+
+
+def _request_tokens(body: dict) -> int:
+    """Estimate input tokens + max_tokens of a chat request (no tokenizer)."""
+    chars = 0
+    for message in body.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            chars += sum(
+                len(part["text"])
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+    max_tokens = body.get("max_tokens")
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+        max_tokens = FREE_TAIL_DEFAULT_MAX_TOKENS
+    return chars // _CHARS_PER_TOKEN + max(max_tokens, 0)
+
+
+def free_tail_deadline(body: dict) -> float:
+    """Return the overall deadline of one free-model attempt for ``body``."""
+    scaled = FREE_TAIL_BASE_S + FREE_TAIL_S_PER_1K_TOKENS * (
+        _request_tokens(body) / 1000
+    )
+    return min(FREE_TAIL_MAX_TIMEOUT_S, max(FREE_TAIL_TIMEOUT_S, scaled))
+
+
+def _attempt_timeout(model: str, http_timeout: float, body: dict) -> float:
+    """
+    Return the time one chain attempt at ``model`` may take.
+
+    A free model gets free_tail_deadline(body), which scales with the
+    request and may exceed the caller's http_timeout, so a long free
+    answer is not cut at the default 120 s. Others keep http_timeout.
+    The chain's remaining budget caps both (see _post_with_deadline).
+    """
+    if is_free_model(model):
+        return free_tail_deadline(body)
+    return http_timeout
+
+
+async def _post_with_deadline(
+    body: dict,
+    *,
+    url: str,
+    headers: dict[str, str],
+    http_timeout: float,
+    step: int,
+    remaining: float,
+) -> dict:
+    """
+    Run _post_chat_json for one chain attempt under a hard deadline.
+
+    The deadline is the attempt's own timeout (_attempt_timeout), capped by
+    what is left of the chain's overall budget. The same value is the
+    httpx timeout, and asyncio.wait_for enforces it over the whole attempt,
+    retries included. When it runs out, the attempt fails as our own
+    "deadline" (no HTTP answer), so the next model is tried.
+    """
+    model = str(body.get("model"))
+    deadline = min(_attempt_timeout(model, http_timeout, body), remaining)
+    post = _post_chat_json(
+        body, url=url, headers=headers, http_timeout=deadline, step=step
+    )
+    try:
+        return await asyncio.wait_for(post, deadline)
+    except TimeoutError as error:
+        message = f"{model}: no reply within {deadline:g} s"
+        raise OpenRouterRetryableError(
+            408, message, failure=_DEADLINE_FAILURE
+        ) from error
+
+
+def _router_unavailable(
+    chain: ModelChain, report: "_ChainReport", failure: UpstreamFailure | None
+) -> RouterUnavailableError:
+    """Build the error that ends a chain whose router stopped answering."""
+    report.log(None)
+    message = (
+        f"{chain.name}: router did not answer {report.router_silences} attempts "
+        "in a row"
+    )
+    return RouterUnavailableError(503, message, failure=failure)
+
+
+async def _complete_with_chain(
+    body: dict,
+    chain: ModelChain,
+    *,
+    api_key: str | None,
+    http_timeout: float,
+) -> dict:
+    """
+    Serve ``body`` with the first model of ``chain`` that answers.
+
+    The first model tried moves on only for a failover reason (chain_failure:
+    credits, 408/429, 5xx, connection, account, unknown model); any other
+    error is a bad request and is raised at once. A later model moves on
+    for any request error, as the platform chain does. When all fail, the
+    first model's error is raised.
+
+    The whole walk is bounded by ``chain.budget_s``: no attempt starts
+    after it, and the running one is cut at it. After ROUTER_DOWN_AFTER
+    consecutive attempts the router did not answer at all, the walk stops
+    with RouterUnavailableError.
+    """
+    report = _ChainReport(chain)
+    report.sticky()
+    loop = asyncio.get_running_loop()
+    ends_at = loop.time() + chain.budget_s
+    first_error: OpenRouterRequestError | None = None
+    failed_model: str | None = None
+    failure: UpstreamFailure | None = None
+    for step, model in enumerate(_chain_candidates(chain, api_key=api_key)):
+        if failed_model is not None and _skipped_combo(model, failed_model, failure):
+            report.combo_skipped(model)
+            continue
+        remaining = ends_at - loop.time()
+        # The first attempt always runs; later ones only within the budget.
+        if first_error is not None and report.out_of_time(remaining):
+            break
+        try:
+            data = await _post_with_deadline(
+                {**body, "model": model},
+                url=chat_completions_url(model=model),
+                headers=build_headers(api_key=api_key, model=model),
+                http_timeout=http_timeout,
+                step=step,
+                remaining=remaining,
+            )
+        except OpenRouterRequestError as error:
+            failure = chain_failure(error)
+            report.failed(model, error, failure)
+            if first_error is None:
+                first_error = error
+                if failure is None:
+                    report.log(None)
+                    raise
+            if report.router_silent(model, failure):
+                raise _router_unavailable(chain, report, failure) from error
+            failed_model = model
+            continue
+        chain.served(model)
+        report.log(model)
+        # The router may name the upstream model (auto/best-free answers as
+        # "openai/gpt-oss-120b"); billing needs the chain id that was asked.
+        return {**data, CHAIN_MODEL_KEY: model}
+    report.log(None)
+    if first_error is None:  # pragma: no cover - a chain is never empty
+        error = ModelChainError(f"{chain.name}: no model to try")
+        raise error
+    raise first_error
 
 
 async def _check_stream_status(resp: httpx.Response, call: _LlmCall | None) -> None:
@@ -855,10 +1305,14 @@ async def stream_chat_deltas(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
+    fallback_models: ModelChain | Sequence[str] | None = None,
 ) -> AsyncGenerator[str]:
     """Stream chat/completions and yield text content deltas."""
     pairs = stream_chat_deltas_with_usage(
-        body, api_key=api_key, http_timeout=http_timeout
+        body,
+        api_key=api_key,
+        http_timeout=http_timeout,
+        fallback_models=fallback_models,
     )
     try:
         async for delta, _usage in pairs:
@@ -873,6 +1327,7 @@ async def stream_chat_deltas_with_usage(
     *,
     api_key: str | None = None,
     http_timeout: float = 120.0,
+    fallback_models: ModelChain | Sequence[str] | None = None,
 ) -> AsyncGenerator[tuple[str, dict | None]]:
     """
     Stream chat/completions, yielding ``(text_delta, usage)`` per chunk.
@@ -883,17 +1338,52 @@ async def stream_chat_deltas_with_usage(
     reported cost, not an estimate, should keep the last non-None usage
     seen across the iteration. Usage also carries ``model``: the model
     that served the reply, which differs after a platform-credits fallback.
+
+    With ``fallback_models`` only the prompt's own models are tried, in
+    order (see _stream_with_model_chain).
     """
-    pairs = _stream_with_platform_fallback(
-        _iter_chat_deltas, body, api_key=api_key, http_timeout=http_timeout
+    chain = ModelChain.of(fallback_models)
+    pairs = (
+        _stream_with_model_chain(
+            _iter_chat_deltas,
+            body,
+            chain,
+            api_key=api_key,
+            http_timeout=http_timeout,
+        )
+        if chain is not None
+        else _stream_with_platform_fallback(
+            _iter_chat_deltas, body, api_key=api_key, http_timeout=http_timeout
+        )
     )
+    usage_seen = False
     try:
-        async for pair in pairs:
-            yield pair
+        async for delta, usage in pairs:
+            if usage is not None and chain is not None:
+                usage_seen = True
+                # The chain id that served (body model of the attempt).
+                usage = {**usage, CHAIN_MODEL_KEY: usage.get("model")}
+            yield delta, usage
     finally:
         # A consumer that stops early closes the upstream stream now, not
         # whenever the generator is garbage collected.
         await pairs.aclose()
+    if chain is not None and not usage_seen:
+        # A stream without a usage chunk still names the model that served
+        # it, so billing does not fall back to the primary model's price
+        # (a free tail model must bill 0). No token counts: callers keep
+        # their estimate for paid models.
+        yield "", {"model": chain.current, CHAIN_MODEL_KEY: chain.current}
+
+
+def usage_has_tokens(usage: dict | None) -> bool:
+    """Return True when a stream usage dict carries real token counts."""
+    if not usage:
+        return False
+    return any(
+        isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+        for key in ("total_tokens", "prompt_tokens", "completion_tokens")
+    )
 
 
 class KeepaliveBytes(bytes):
@@ -1008,6 +1498,78 @@ async def _stream_with_platform_fallback[T](
             await items.aclose()
     _report_fallback_exhausted(body)
     raise primary_error
+
+
+async def _stream_with_model_chain[T](
+    open_stream: Callable[..., AsyncGenerator[T]],
+    body: dict,
+    chain: ModelChain,
+    *,
+    api_key: str | None,
+    http_timeout: float,
+) -> AsyncGenerator[T]:
+    """
+    Stream ``body`` with the first model of ``chain`` that starts a reply.
+
+    Same rules as _complete_with_chain. Only failures before the first
+    reply item move on (router keepalives are not reply items), so a reply
+    that started is never restarted on another model.
+
+    The chain budget bounds the time to the first reply: no attempt starts
+    after it, and each attempt's httpx (per-read) timeout is capped by what
+    is left. A reply that has started is not cut.
+    """
+    report = _ChainReport(chain)
+    report.sticky()
+    loop = asyncio.get_running_loop()
+    ends_at = loop.time() + chain.budget_s
+    first_error: OpenRouterError | OpenRouterRequestError | None = None
+    failed_model: str | None = None
+    failure: UpstreamFailure | None = None
+    for step, model in enumerate(_chain_candidates(chain, api_key=api_key)):
+        if failed_model is not None and _skipped_combo(model, failed_model, failure):
+            report.combo_skipped(model)
+            continue
+        remaining = ends_at - loop.time()
+        # The first attempt always runs; later ones only within the budget.
+        if first_error is not None and report.out_of_time(remaining):
+            break
+        started = False
+        items = _logged_stream(
+            open_stream,
+            {**body, "model": model},
+            url=chat_completions_url(model=model),
+            headers=build_headers(api_key=api_key, model=model),
+            # httpx applies this per read: a model that goes silent fails
+            # within it, a stream that keeps sending is not cut.
+            http_timeout=min(_attempt_timeout(model, http_timeout, body), remaining),
+            step=step,
+        )
+        try:
+            async for item in items:
+                started = started or _opens_reply(item)
+                yield item
+        except (OpenRouterError, OpenRouterRequestError) as error:
+            failure = None if started else chain_failure(error)
+            report.failed(model, error, failure)
+            if started or (first_error is None and failure is None):
+                report.log(None)
+                raise
+            first_error = first_error or error
+            if report.router_silent(model, failure):
+                raise _router_unavailable(chain, report, failure) from error
+            failed_model = model
+            continue
+        finally:
+            await items.aclose()
+        chain.served(model)
+        report.log(model)
+        return
+    report.log(None)
+    if first_error is None:  # pragma: no cover - a chain is never empty
+        error = ModelChainError(f"{chain.name}: no model to try")
+        raise error
+    raise first_error
 
 
 def _delta_and_usage(chunk_data: dict, body: dict) -> tuple[str, dict | None]:

@@ -1,0 +1,93 @@
+# List prices (USD per 1M tokens) of every model a prompt's `models:` list
+# may name. They rank model classes; they are not what the platform pays
+# (except $0: an id at $0 input and output is billed 0 to the user, see
+# utils/billing/free_models.py). codex/cursor/cc/agy/opencode-go routes are
+# subscriptions through Omniroute.
+# tests/unit/test_prompt_model_chains.py fails when a prompt lists a model
+# that is missing here, or when a `cost_tier: cheap` prompt lists a model
+# above the cheap-tier cap ($1.00 input, $4.00 output).
+#
+# Sources, read 2026-10-23:
+# - omniroute: GET https://omni.uln.me/v1/models, `pricing` of that exact id.
+# - openrouter: GET https://openrouter.ai/api/v1/models, the same model
+#   (the Omniroute id has no `pricing` because the route is a subscription).
+models:
+  codex/gpt-6-luna:
+    input: 0.10
+    output: 0.50
+    source: openrouter openai/gpt-6-luna
+  codex/gpt-6.1-sol:
+    input: 2.00
+    output: 10.00
+    source: openrouter openai/gpt-6.1-sol
+  cursor/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cc/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cursor/claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    source: openrouter anthropic/claude-haiku-5.5
+  agy/gemini-3.8-flash-high:
+    input: 0.75
+    output: 3.75
+    source: omniroute
+  cinf/deepseek-v4-flash:
+    input: 0.098
+    output: 0.196
+    source: omniroute
+  # Omniroute lists groq at $0, but nothing shows the groq key is on a
+  # free plan (the provider connection is a plain API key, no plan data),
+  # so it carries the public list price and is billed like a paid model.
+  groq/openai/gpt-oss-120b:
+    input: 0.15
+    output: 0.60
+    source: openrouter openai/gpt-oss-120b (omniroute says 0; plan unknown)
+  # Added 2026-10-24 for the chains from the blind test
+  # (lab/model-choice-2026-10). cc/, codex/, opencode-go/ and agy/ are
+  # subscription routes (no per-token charge to the platform); cinf/ is
+  # paid credits.
+  cc/claude-opus-5-5:
+    input: 4.00
+    output: 20.00
+    source: openrouter anthropic/claude-opus-5.5
+  opencode-go/grok-4.7:
+    input: 2.00
+    output: 6.00
+    source: openrouter x-ai/grok-4.7
+  opencode-go/deepseek-v4.1-flash:
+    input: 0.30
+    output: 1.20
+    source: openrouter deepseek/deepseek-v4.1-flash
+  agy/gemini-3.8-flash-tiered:
+    input: 0.75
+    output: 3.75
+    source: omniroute
+  codex/gpt-5.6-luna:
+    input: 0.20
+    output: 1.20
+    source: openrouter openai/gpt-5.6-luna
+  cinf/deepseek-v4.1-flash:
+    input: 0.30
+    output: 1.20
+    source: openrouter deepseek/deepseek-v4.1-flash (omniroute has no price)
+  # Free last-resort tail (free-model probe of 2026-10-24,
+  # lab/model-choice-2026-10/results.md, appendix). $0 here means the
+  # call is billed 0 to the user (utils/billing/free_models.py) and capped
+  # at FREE_TAIL_TIMEOUT_S per attempt (utils/integrations/openrouter.py).
+  orcarouter/deepseek/deepseek-v4-flash-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (orcarouter)
+  auto/best-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute auto combo of free models
+  routeway/deepseek-v4-flash:free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (routeway, 5 req/min)

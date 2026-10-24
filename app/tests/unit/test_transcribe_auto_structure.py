@@ -215,7 +215,14 @@ class TestSaveResultAutoStructure:
         assert task.provider_meta["usage"]["audio_duration_seconds"] == pytest.approx(
             700
         )
-        task.update_and_emit.assert_awaited_once()
+        # v0.1.85 added progress phases: a long transcript first announces
+        # "structuring" (the notes take an LLM call), then completes.
+        emits = task.update_and_emit.await_args_list
+        assert [call.kwargs for call in emits] == [
+            {"processing_phase": "structuring"},
+            {"task_report": "Task processed successfully"},
+        ]
+        assert task.processing_phase == "completed"
 
     async def test_short_audio_provider_meta_has_no_notes(self) -> None:
         task = _task(audio_duration_seconds=30, audio_duration=30)

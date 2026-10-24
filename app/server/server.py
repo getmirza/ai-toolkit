@@ -15,6 +15,7 @@ from apps.converter.errors import (
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
 from apps.dictation.routes import router as dictation_router
+from apps.gistjudge.routes import router as gistjudge_router
 from apps.imagination.routes import router as imagination_router
 from apps.insights.routes import router as insights_router
 from apps.language.chat.routes import router as chat_router
@@ -101,6 +102,7 @@ for router in [
     audio_exports_router,
     dictation_router,
     estimates_router,
+    gistjudge_router,
     prompts_router,
     promptic_router,
     chat_router,

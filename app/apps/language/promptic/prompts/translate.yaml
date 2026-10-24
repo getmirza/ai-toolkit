@@ -1,5 +1,28 @@
 name: translate
-model: codex/gpt-6.1-sol
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: every entry must
+# have a list price <= $1.00 input and <= $4.00 output per 1M tokens
+# (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
+# cost_tier quality has no cap.
+# Why: whole books -> cheap models only. Order from the blind Persian test of
+# 2026-10-24 (lab/model-choice-2026-10/results.md): gpt-6-luna won translate,
+# gpt-5.6-luna second, deepseek accurate but stiffer Persian, gemini adds
+# glosses; cinf is a 4th route.
+# No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): auto/best-free is fastest (2 s);
+# routeway allows 5 req/min, so it is last.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
+  - auto/best-free
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - routeway/deepseek-v4-flash:free
 temperature: 0.2
 max_tokens: 8000
 # A whole book must come out translated end-to-end, not a truncated
