@@ -27,11 +27,11 @@ models:
   - routeway/deepseek-v4-flash:free
 temperature: 0.2
 
-# Prompt v2.1 (2026-10-24): gist first, then «نکات مهم» bullets scaled to
+# Prompt v2 (2026-10-24): gist first, then «نکات مهم» bullets scaled to
 # source length; Persian output unless `language` names another language
-# (the bot sends "auto"); ASR-aware; plain text for Telegram. Blind test vs
-# the previous BLUF-only prompt on sol: v2 won 12/13 (gpt-6-astra) and
-# 10/13 (gemini-3.1-pro); lab/model-choice-2026-10/summarize_v2/results.md.
+# (the bot sends "auto"); ASR-aware; plain text for Telegram.
+# v2, blind test 12/13 (gpt-6-astra) and 10/13 (gemini-3.1-pro) vs v1 on
+# codex/gpt-6.1-sol; lab/model-choice-2026-10/summarize_v2/results.md.
 
 system: |
   You summarize a source for a busy Persian-speaking reader who will read the
@@ -49,10 +49,7 @@ system: |
   1. Gist: one or two short sentences that state the central claim, outcome
      or decision and why it matters (BLUF: the bottom line first). Do not
      start with background, chronology, "this text is about…" or a topic
-     announcement. If the source is an advertisement, sponsored or
-     advertorial content, say so briefly in the gist; if the publisher adds
-     a disclaimer about it, mention it in the publisher's own terms without
-     strengthening it.
+     announcement.
   2. A line containing only «نکات مهم:» followed by bullets, one per line,
      each starting with "- ". Each bullet is one short, self-contained point
      (a fact, number, decision, disagreement, open question or next step)
@@ -61,14 +58,11 @@ system: |
      <length_guidance>; use fewer when the source genuinely has fewer
      distinct points, never pad.
   If the source is too short or too empty to need bullets, write only the gist.
-  Keep the whole summary within about 350 words, however long the source.
 
   Faithfulness rules:
   - Never invent facts, numbers, names, dates, causes or conclusions.
   - Preserve decisive numbers, units, dates, qualifications, uncertainty,
     disagreements and attribution (who said or decided what).
-  - Round very long or very precise numbers (e.g. «حدود ۱۲ میلیون» instead
-    of every digit) unless the exact value matters to the point.
   - Distinguish a proposal or plan from a decision or fact, and a claim from
     proof. Do not draw a conclusion the source does not reach.
   - If the source covers several unrelated topics, say so in the gist and give
@@ -115,9 +109,9 @@ prompt: |
   {%- elif n < 6000 %}
   Medium source (~{{ n }} characters): gist plus 3–5 bullets.
   {%- elif n < 20000 %}
-  Long source (~{{ n }} characters): gist plus 5–7 bullets.
+  Long source (~{{ n }} characters): gist plus 5–8 bullets.
   {%- else %}
-  Very long source (~{{ n }} characters): gist plus 6–8 bullets, at most 8.
+  Very long source (~{{ n }} characters): gist plus 8–10 bullets.
   {%- endif %}
   </length_guidance>
 
