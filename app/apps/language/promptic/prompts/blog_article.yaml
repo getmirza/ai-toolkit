@@ -24,7 +24,6 @@ models:
   - opencode-go/deepseek-v4.1-flash
   - agy/gemini-3.8-flash-tiered
   - direct:openai/gpt-6.1-sol
-  - direct:gemini/gemini-3.8-flash
   - orcarouter/deepseek/deepseek-v4-flash-free
   - auto/best-free
   - routeway/deepseek-v4-flash:free

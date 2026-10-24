@@ -615,3 +615,13 @@ def test_cheap_chains_start_their_direct_section_with_openai_luna(
     if raw["cost_tier"] != "cheap":
         pytest.skip("quality prompt")
     assert _direct_entries(prompt)[0] == "direct:openai/gpt-6-luna"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+def test_no_shipped_chain_uses_the_gemini_free_tier_key(prompt: Path) -> None:
+    # Owner decision 2026-10-24: the Gemini key is free tier (429s, and the
+    # free-tier terms let Google use prompts); gemini-3.8-flash also spent
+    # 105 s thinking and returned a truncated reply. Provider support stays.
+    providers = {direct.split_direct(m)[0] for m in _direct_entries(prompt)}
+    assert "gemini" not in providers

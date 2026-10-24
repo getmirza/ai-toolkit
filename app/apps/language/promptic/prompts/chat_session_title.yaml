@@ -23,7 +23,6 @@ models:
   - agy/gemini-3.8-flash-tiered
   - cinf/deepseek-v4.1-flash
   - direct:openai/gpt-6-luna
-  - direct:gemini/gemini-3.1-flash-lite
   - direct:groq/openai/gpt-oss-120b
   - auto/best-free
   - orcarouter/deepseek/deepseek-v4-flash-free
