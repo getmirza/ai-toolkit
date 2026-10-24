@@ -15,7 +15,9 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-MANIFEST_URL = os.getenv("QALAM_RELEASE_MANIFEST_URL", "http://mirza-downloads/app/latest.json")
+MANIFEST_URL = os.getenv(
+    "QALAM_RELEASE_MANIFEST_URL", "http://mirza-downloads/app/latest.json"
+)
 CACHE_SECONDS = 60
 FIELDS = ("latest_version", "min_version", "update_url", "changelog")
 FALLBACK: dict[str, Any] = {
@@ -37,9 +39,21 @@ def _valid(data: object) -> dict[str, Any] | None:
         return None
     if not out["update_url"].startswith("https://getmirza.ir/"):
         return None
-    out["min_version"] = out["min_version"] if isinstance(out["min_version"], str) else FALLBACK["min_version"]
-    out["changelog"] = out["changelog"] if isinstance(out["changelog"], str) else ""
+    if not isinstance(out["min_version"], str):
+        out["min_version"] = FALLBACK["min_version"]
+    if not isinstance(out["changelog"], str):
+        out["changelog"] = ""
     return out
+
+
+async def _fetch(client: httpx.AsyncClient | None) -> dict[str, Any] | None:
+    if client is None:
+        async with httpx.AsyncClient(timeout=3) as c:
+            res = await c.get(MANIFEST_URL)
+    else:
+        res = await client.get(MANIFEST_URL)
+    res.raise_for_status()
+    return _valid(res.json())
 
 
 async def latest_release(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
@@ -48,18 +62,12 @@ async def latest_release(client: httpx.AsyncClient | None = None) -> dict[str, A
     if _cache["data"] is not None and now - _cache["at"] < CACHE_SECONDS:
         return _cache["data"]
     try:
-        if client is None:
-            async with httpx.AsyncClient(timeout=3) as c:
-                res = await c.get(MANIFEST_URL)
-        else:
-            res = await client.get(MANIFEST_URL)
-        res.raise_for_status()
-        data = _valid(res.json())
-        if data is None:
-            raise ValueError("manifest has no valid latest_version/update_url")
-        _cache.update(at=now, data=data)
-        return data
-    except Exception as exc:  # noqa: BLE001 - the app config must always answer
+        data = await _fetch(client)
+    except Exception as exc:  # the app config must always answer
         logger.warning("Qalam release manifest unavailable: %s", exc)
-        _cache["at"] = now  # retry after CACHE_SECONDS, not on every request
+        data = None
+    _cache["at"] = now  # on failure, retry after CACHE_SECONDS, not every request
+    if data is None:
         return _cache["data"] or dict(FALLBACK)
+    _cache["data"] = data
+    return data
