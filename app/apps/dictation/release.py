@@ -1,4 +1,5 @@
-"""Latest Mirza Qalam release, read from the public downloads manifest.
+"""
+Latest Mirza Qalam release, read from the public downloads manifest.
 
 `mirza-flow/scripts/publish-release.sh` writes `latest.json` next to the APK
 (served at https://getmirza.ir/app/). Reading it here means a new app release

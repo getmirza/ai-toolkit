@@ -51,7 +51,9 @@ async def test_falls_back_when_unreachable(httpx_mock) -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_keeps_last_good_when_manifest_breaks(httpx_mock, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_keeps_last_good_when_manifest_breaks(
+    httpx_mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     httpx_mock.add_response(url=release.MANIFEST_URL, json=GOOD)
     await release.latest_release()
     monkeypatch.setitem(release._cache, "at", -1e9)  # expire
@@ -62,7 +64,10 @@ async def test_keeps_last_good_when_manifest_breaks(httpx_mock, monkeypatch: pyt
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_rejects_foreign_update_url(httpx_mock) -> None:
-    httpx_mock.add_response(url=release.MANIFEST_URL, json={**GOOD, "update_url": "https://evil.example/x.apk"})
+    httpx_mock.add_response(
+        url=release.MANIFEST_URL,
+        json={**GOOD, "update_url": "https://evil.example/x.apk"},
+    )
     assert await release.latest_release() == release.FALLBACK
 
 
