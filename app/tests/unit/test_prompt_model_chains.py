@@ -1082,8 +1082,11 @@ def test_chain_ends_with_a_free_tail_from_several_routes(prompt: Path) -> None:
     assert all(free[first_free:]), models
     assert len(tail) >= MIN_FREE_TAIL, tail
     assert len({route_of(model) for model in tail}) >= MIN_FREE_TAIL, tail
-    routeway = [m for m in models if route_of(m) == RATE_LIMITED_FREE_ROUTE]
-    assert routeway in ([], [models[-1]]), models
+    # routeway (5 req/min) is the last Omniroute entry; only direct entries
+    # (another network path, used when Omniroute is down) may follow it.
+    omniroute = [m for m in models if not m.startswith("direct:")]
+    routeway = [m for m in omniroute if route_of(m) == RATE_LIMITED_FREE_ROUTE]
+    assert routeway in ([], [omniroute[-1]]), models
 
 
 @pytest.mark.unit

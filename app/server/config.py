@@ -85,6 +85,16 @@ class Settings(config.Settings):
     speechmatics_base_url: str = os.getenv(
         "SPEECHMATICS_BASE_URL", "https://asr.api.speechmatics.com/v2"
     )
+    # Direct providers for prompt chains (direct:<provider>/<model>), used
+    # when Omniroute is down (utils/integrations/direct_providers.py).
+    cerebras_api_key: str | None = os.getenv("CEREBRAS_API_KEY")
+    mistral_api_key: str | None = os.getenv("MISTRAL_API_KEY")
+    deepseek_api_key: str | None = os.getenv("DEEPSEEK_API_KEY")
+    # After Omniroute stopped answering, new prompt chains start at their
+    # direct entries for this many seconds; then Omniroute is probed again.
+    router_breaker_cooldown_s: float = float(
+        os.getenv("ROUTER_BREAKER_COOLDOWN_S", "60")
+    )
     xai_api_key: str | None = os.getenv("XAI_API_KEY")
     xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
     default_model: str = os.getenv("DEFAULT_MODEL", "codex/gpt-6.1-sol")

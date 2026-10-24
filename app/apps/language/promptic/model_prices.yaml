@@ -91,3 +91,27 @@ models:
     input: 0.0
     output: 0.0
     source: omniroute free route (routeway, 5 req/min)
+  # Direct providers (bypass Omniroute, docs/per-prompt-model-chains.md).
+  # Billed with the provider's own key; ids verified with a read-only
+  # GET /models on each provider (2026-10-24). Prices: OpenRouter list
+  # prices of the same model.
+  direct:openai/gpt-6.1-sol:
+    input: 2.00
+    output: 10.00
+    source: openrouter openai/gpt-6.1-sol (OpenAI API, OPENAI_DIRECT_API_KEY)
+  direct:gemini/gemini-3.8-flash:
+    input: 0.825
+    output: 4.125
+    source: openrouter google/gemini-3.8-flash (Gemini API, GEMINI_API_KEY)
+  direct:gemini/gemini-3.1-flash-lite:
+    input: 0.25
+    output: 1.50
+    source: openrouter google/gemini-3.1-flash-lite (Gemini API, GEMINI_API_KEY)
+  direct:groq/openai/gpt-oss-120b:
+    input: 0.15
+    output: 0.60
+    source: openrouter openai/gpt-oss-120b (Groq API, GROQ_API_KEY)
+  direct:openrouter/openrouter/free:
+    input: 0.0
+    output: 0.0
+    source: openrouter openrouter/free, free router (OPENROUTER_API_KEY)

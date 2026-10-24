@@ -238,6 +238,61 @@ rules bound this.
   - Ids sent straight to OpenRouter do not count.
   - This is where a later direct-provider bypass will hook in.
 
+## Direct providers (Omniroute down)
+
+A chain entry `direct:<provider>/<model>` skips Omniroute: it calls that
+provider's OpenAI-compatible endpoint with the provider's own key. The
+registry is in `utils/integrations/direct_providers.py`:
+
+| Provider | Endpoint | Key env var | Key on uln (2026-10-24) |
+|---|---|---|---|
+| `openrouter` | `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`) | `OPENROUTER_API_KEY` | set; paid credits ($48 of $50 left) and `:free` models |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_DIRECT_API_KEY` | set |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | set |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | set |
+| `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` | not set (Omniroute has one) |
+| `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | not set (Omniroute has one) |
+| `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | not set (none anywhere) |
+
+- **Keys.** The four set keys answered a read-only `GET /models`. `XAI_API_KEY` returned 403 and is not used.
+- **Endpoint override.** `DIRECT_<PROVIDER>_BASE_URL` replaces an endpoint.
+- **Missing key.** An entry whose provider has no key is skipped, with `<entry>:no_key` in the `llm.chain` line. One `llm.direct.no_key` warning is logged per provider per process.
+
+**When direct entries run:**
+
+- **In list order, as normal fallbacks.** This happens when Omniroute is up but the entries before them failed.
+- **Omniroute unreachable.** After 2 attempts in a row with no HTTP answer (see "Chain deadline and router down"), the chain skips every remaining Omniroute entry (`<entry>:router_down`) and goes straight to the direct entries, logging `bypass=router_unreachable`. With no usable direct entry left, it raises `RouterUnavailableError` as before. Direct entries never count as router silence.
+- **Breaker.**
+  - Opening the bypass also opens a process-wide breaker for `ROUTER_BREAKER_COOLDOWN_S` (default 60 s).
+  - While it is open, new chains with usable direct entries start there directly (`bypass=breaker_open`), so they don't wait for Omniroute again.
+  - After the cooldown the next chain probes Omniroute. Any HTTP answer from Omniroute closes the breaker.
+  - Chains without usable direct entries keep trying Omniroute.
+- **Streams.** The same rules apply; a stream's usage names the direct chain entry for billing.
+
+**Where the direct entries sit.** Paid direct entries come right after the Omniroute paid entries and **before** the free Omniroute tail; one free direct entry ends every chain.
+
+- When Omniroute is down, position does not matter: the chain jumps to the direct entries anyway.
+- When Omniroute is up, a strong or cheap paid direct model is better than free models, so it comes before the free tail.
+- This keeps "free models only at the end", and the cheap-tier price cap still holds.
+
+| Class | Direct entries | Why |
+|---|---|---|
+| quality | `direct:openai/gpt-6.1-sol` ($2/$10) → `direct:gemini/gemini-3.8-flash` ($0.83/$4.13) → … free tail … → `direct:openrouter/openrouter/free` ($0) | The blind-test winner on its own API, Gemini Flash on Google's API, then OpenRouter's free router. |
+| cheap | `direct:gemini/gemini-3.1-flash-lite` ($0.25/$1.50) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | All under the cheap cap. All three return JSON for `chat_session_title`. |
+
+**Billing.**
+
+- `direct:openrouter/openrouter/free` is priced $0 and billed 0.
+- The other direct entries carry list prices in `model_prices.yaml`.
+- The Gemini key may be on Google's free tier, but that is not certain, so it is billed at list price.
+
+**Tests check that:**
+
+- every chain has direct entries on at least 2 providers, all known to the registry;
+- every chain ends with a free direct entry;
+- quality chains include `direct:openai/gpt-6.1-sol`;
+- routeway is the last Omniroute entry, and only direct entries may follow it.
+
 ## Logging
 
 Each call logs one line, with no prompt text and no secrets:
