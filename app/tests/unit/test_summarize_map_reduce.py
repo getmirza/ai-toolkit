@@ -306,6 +306,15 @@ def test_summarize_prompt_never_forces_persian_on_auto() -> None:
 
 
 @pytest.mark.unit
+def test_no_prompt_except_translate_forces_persian_output() -> None:
+    """Only translate may change the language; others keep the source's."""
+    for name in ("minutes", "quiz", "structure", "format_notes", "summarize"):
+        raw = (PROMPTS_DIR / f"{name}.yaml").read_text(encoding="utf-8")
+        assert "Write in Persian" not in raw, name
+        assert "questions in Persian" not in raw, name
+
+
+@pytest.mark.unit
 async def test_stream_path_sends_the_finished_summary_once() -> None:
     fake = _FakeLLM()
     task = _task(_transcript(250_000))
