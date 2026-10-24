@@ -6,12 +6,12 @@ name: summarize
 # have a list price <= $1.00 input and <= $4.00 output per 1M tokens
 # (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
 # cost_tier quality has no cap.
-# Why: the gist is the core output -> quality first. Order from the blind
-# Persian test of 2026-10-24 (lab/model-choice-2026-10/results.md): sol won
-# clearly (also on Persian-only), opus-5.5 second, grok and sonnet close;
-# deepseek is the fast cheap fallback; gemini flash adds claims, so last.
-# codex quota runs out ~23% of the time, so opus via cc is effectively
-# co-primary. No two adjacent entries share a route.
+# Why: the gist is the core output -> quality first.
+# Order: owner prefers opus-5.5 first (2026-10-24); sol second (it won the
+# blind Persian test of 2026-10-24, lab/model-choice-2026-10/results.md,
+# with opus-5.5 second); grok and sonnet close behind; deepseek is the fast
+# cheap fallback; gemini flash adds claims, so last. No two adjacent
+# entries share a route.
 # Free tail ($0, 60 s cap per attempt): orcarouter deepseek scored best of
 # the free models; routeway allows 5 req/min, so it is last.
 # direct: entries bypass Omniroute with their own provider key; when
@@ -19,8 +19,8 @@ name: summarize
 # the free tail (sol is the test winner), the free one ends the chain.
 cost_tier: quality
 models:
-  - codex/gpt-6.1-sol
   - cc/claude-opus-5-5
+  - codex/gpt-6.1-sol
   - opencode-go/grok-4.7
   - cc/claude-sonnet-5-5
   - opencode-go/deepseek-v4.1-flash
