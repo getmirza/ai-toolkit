@@ -83,7 +83,9 @@ def _patches(fake: _FakeLLM, prompts_dir: Path = PROMPTS_DIR) -> tuple:
     settings = patch("apps.language.promptic.services.Settings")
     return (
         settings,
-        patch("apps.language.promptic.services.call_openrouter", side_effect=fake),
+        patch(
+            "apps.language.promptic.services.call_openrouter", side_effect=fake.__call__
+        ),
         patch(
             "apps.language.promptic.services.finance.check_quota",
             new_callable=AsyncMock,
