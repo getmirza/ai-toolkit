@@ -293,7 +293,7 @@ registry is in `utils/integrations/direct_providers.py`:
 
 | Class | Direct entries | Why |
 |---|---|---|
-| quality | `direct:openai/gpt-6.1-sol` ($2/$10) → … free tail … → `direct:openrouter/openrouter/free` ($0) | The blind-test winner on its own API, then OpenRouter's free router. |
+| quality | `direct:openai/gpt-6.1-sol` ($2/$10) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | The blind-test winner on its own API; Groq gpt-oss (0.5 s live) as a second working provider when Omniroute and OpenAI are both down; then OpenRouter's free router. |
 | cheap | `direct:openai/gpt-6-luna` ($0.10/$0.50) → `direct:groq/openai/gpt-oss-120b` ($0.15/$0.60) → … free tail … → `direct:openrouter/openrouter/free` ($0) | gpt-6-luna won the translate test; OpenAI and Groq direct both answered in the live check on 0.1.90 (OpenRouter's balance is negative, so it answers 402 even for free models). All entries are under the cheap cap and return JSON for `chat_session_title`. |
 
 **No Gemini entries (owner decision, 2026-10-24).** The Gemini key is on the free tier: it hits 429 quickly, and the free-tier terms let Google use the prompts. In the live check, `gemini-3.8-flash` also spent 105 s thinking and returned a truncated reply. Provider support stays in the code, and a test keeps `direct:gemini/*` out of the shipped chains.
