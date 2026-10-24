@@ -309,17 +309,33 @@ def test_owner_cheap_prompts_are_tagged_cheap(name: str) -> None:
 
 
 # Chain shape the owner asked for (PR #27 review): every prompt gets a long,
-# multi-provider chain so one provider outage is skipped fast. The final
-# per-prompt lists are still being chosen; until they land these checks
-# report as xfail. Flip CHAIN_SHAPE_ENFORCED to True with the new lists.
-CHAIN_SHAPE_ENFORCED = False
+# multi-provider chain so one provider outage is skipped fast. Enforced per
+# cost tier: the quality lists are final (2026-10-24 blind test). The cheap
+# list proposed with them has fallbacks pricier than gpt-6-luna, which the
+# cost guard above forbids, so cheap prompts report as xfail until that
+# list is agreed. Add "cheap" here then.
+CHAIN_SHAPE_ENFORCED_TIERS = frozenset({"quality"})
 MIN_CHAIN_LENGTH = 5
 MIN_DISTINCT_ROUTES = 4
-_SHAPE_PENDING = pytest.mark.xfail(
-    not CHAIN_SHAPE_ENFORCED,
-    reason="per-prompt lists pending (CHAIN_SHAPE_ENFORCED=False)",
-    strict=False,
-)
+
+
+def _tier(prompt: Path) -> str:
+    return yaml.safe_load(prompt.read_text(encoding="utf-8")).get("cost_tier", "")
+
+
+_SHAPE_CASES = [
+    pytest.param(
+        prompt,
+        id=prompt.stem,
+        marks=()
+        if _tier(prompt) in CHAIN_SHAPE_ENFORCED_TIERS
+        else pytest.mark.xfail(
+            reason=f"{_tier(prompt)} chain pending (CHAIN_SHAPE_ENFORCED_TIERS)",
+            strict=False,
+        ),
+    )
+    for prompt in PROMPT_FILES
+]
 MODEL_IDS = Path(__file__).resolve().parents[1] / "fixtures/omniroute_model_ids.txt"
 # Omniroute accepts several prefixes for one upstream connection; diversity
 # counts the route (connection), not the prefix spelling.
@@ -379,8 +395,7 @@ def test_every_listed_model_id_is_known(prompt: Path) -> None:
 
 
 @pytest.mark.unit
-@_SHAPE_PENDING
-@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+@pytest.mark.parametrize("prompt", _SHAPE_CASES)
 def test_chain_is_long_and_spans_providers(prompt: Path) -> None:
     models = _chain(prompt)
     routes = {route_of(model) for model in models}
@@ -391,8 +406,7 @@ def test_chain_is_long_and_spans_providers(prompt: Path) -> None:
 
 
 @pytest.mark.unit
-@_SHAPE_PENDING
-@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda path: path.stem)
+@pytest.mark.parametrize("prompt", _SHAPE_CASES)
 def test_adjacent_models_use_different_routes(prompt: Path) -> None:
     # One provider outage should cost one failed attempt, not several.
     routes = [route_of(model) for model in _chain(prompt)]

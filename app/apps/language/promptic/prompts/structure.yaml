@@ -5,12 +5,18 @@ name: structure
 # the model that served its first part. cost_tier cheap: no entry may cost
 # more than the first (tests/unit/test_prompt_model_chains.py,
 # apps/language/promptic/model_prices.yaml).
-# Why: restructuring must keep every detail of a long source -> quality.
+# Why: quality class, same order as summarize (2026-10-24 blind Persian
+# test, lab/model-choice-2026-10/results.md).
+# codex quota runs out ~23% of the time, so opus via cc is effectively
+# co-primary. No two adjacent entries share a route.
 cost_tier: quality
 models:
   - codex/gpt-6.1-sol
-  - cursor/claude-sonnet-5-5
-  - agy/gemini-3.8-flash-high
+  - cc/claude-opus-5-5
+  - opencode-go/grok-4.7
+  - cc/claude-sonnet-5-5
+  - opencode-go/deepseek-v4.1-flash
+  - agy/gemini-3.8-flash-tiered
 temperature: 0.3
 max_tokens: 8000
 # Preserving "all original information" means output length tracks

@@ -5,14 +5,20 @@ name: summarize
 # the model that served its first part. cost_tier cheap: no entry may cost
 # more than the first (tests/unit/test_prompt_model_chains.py,
 # apps/language/promptic/model_prices.yaml).
-# Why: the gist is the product's core output -> quality first, 4 deep, each
-# fallback strong in Persian and on a different provider after codex.
+# Why: the gist is the core output -> quality first. Order from the blind
+# Persian test of 2026-10-24 (lab/model-choice-2026-10/results.md): sol won
+# clearly (also on Persian-only), opus-5.5 second, grok and sonnet close;
+# deepseek is the fast cheap fallback; gemini flash adds claims, so last.
+# codex quota runs out ~23% of the time, so opus via cc is effectively
+# co-primary. No two adjacent entries share a route.
 cost_tier: quality
 models:
-  - codex/gpt-6-luna
   - codex/gpt-6.1-sol
-  - cursor/claude-sonnet-5-5
-  - agy/gemini-3.8-flash-high
+  - cc/claude-opus-5-5
+  - opencode-go/grok-4.7
+  - cc/claude-sonnet-5-5
+  - opencode-go/deepseek-v4.1-flash
+  - agy/gemini-3.8-flash-tiered
 temperature: 0.2
 
 system: |

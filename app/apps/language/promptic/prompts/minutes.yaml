@@ -5,15 +5,19 @@ name: minutes
 # the model that served its first part. cost_tier cheap: no entry may cost
 # more than the first (tests/unit/test_prompt_model_chains.py,
 # apps/language/promptic/model_prices.yaml).
-# Why: meeting minutes need quality; Claude Sonnet first (was the
-# anthropic/claude-5-sonnet combo, now listed as concrete routes), then GPT
-# and Gemini on other providers.
+# Why: same order as summarize. sol had the best faithfulness in the
+# 2026-10-24 blind test (10.0/10.0) and an 872k context, which covers long
+# meetings; there is no minutes-specific evidence that puts opus first.
+# codex quota runs out ~23% of the time, so opus via cc is effectively
+# co-primary. No two adjacent entries share a route.
 cost_tier: quality
 models:
-  - cursor/claude-sonnet-5-5
-  - cc/claude-sonnet-5-5
   - codex/gpt-6.1-sol
-  - agy/gemini-3.8-flash-high
+  - cc/claude-opus-5-5
+  - opencode-go/grok-4.7
+  - cc/claude-sonnet-5-5
+  - opencode-go/deepseek-v4.1-flash
+  - agy/gemini-3.8-flash-tiered
 temperature: 0.3
 max_tokens: 8000
 system: |

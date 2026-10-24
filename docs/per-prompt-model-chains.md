@@ -70,9 +70,9 @@ same model when the Omniroute route is a subscription with no price.
   nor `model_prices.yaml` (for ids routed straight to OpenRouter, such as
   `openrouter/free`).
 
-Chain shape checks (pending: they report as xfail until
-`CHAIN_SHAPE_ENFORCED = True` in the test, which is set together with the
-final per-prompt lists):
+Chain shape checks, enforced for the cost tiers in
+`CHAIN_SHAPE_ENFORCED_TIERS` (now `quality`; `cheap` reports as xfail until
+its list is agreed, see below):
 
 - at least 5 models from at least 4 distinct routes. A route is the
   Omniroute connection, so the aliases `agy`/`antigravity`, `cc`/`claude`,
@@ -80,6 +80,46 @@ final per-prompt lists):
   count as one route each. The same model through two routes counts as two;
 - no two adjacent entries on the same route, so that one provider outage
   costs only one failed attempt.
+
+## Why this order
+
+The source is a blind Persian quality test of 2026-10-24
+(`lab/model-choice-2026-10/results.md`: 12 summaries, 8 translations, two
+judges), plus 14 days of Omniroute reliability data.
+
+**Quality class** (summarize, minutes, structure, format_notes,
+blog_article, chat_with_context):
+`codex/gpt-6.1-sol` → `cc/claude-opus-5-5` → `opencode-go/grok-4.7` →
+`cc/claude-sonnet-5-5` → `opencode-go/deepseek-v4.1-flash` →
+`agy/gemini-3.8-flash-tiered`.
+
+- `gpt-6.1-sol` won clearly, both overall and on the Persian texts alone
+  (mean rank 2.00, 14 of 24 wins, faithfulness 10/10).
+- Opus 5.5 came second. Codex quota runs out about 23 % of the time, so
+  Opus through `cc` is in practice a co-primary.
+- Grok and Sonnet were close behind.
+- DeepSeek Flash is the fast, cheap fallback.
+- Gemini Flash is the last resort because it adds claims (faithfulness
+  6.8 from one judge).
+- No two adjacent entries share a route.
+- Minutes uses the same order: sol had the best faithfulness and has an
+  872k context, and there is no evidence specific to minutes that would
+  put Opus first.
+
+**Cheap class** (translate and the other cheap prompts): the proposed list
+is `codex/gpt-6-luna` → `opencode-go/deepseek-v4.1-flash` →
+`codex/gpt-5.6-luna` → `agy/gemini-3.8-flash-tiered` →
+`cinf/deepseek-v4.1-flash`. gpt-6-luna won translate and gpt-5.6-luna came
+second. It is **not applied yet**: every fallback in it costs more than
+gpt-6-luna ($0.10/$0.50) at list price, which the cost guard forbids:
+
+| Fallback | List price (in/out) |
+|---|---|
+| gpt-5.6-luna | $0.20/$1.20 |
+| deepseek-v4.1-flash | $0.30/$1.20 |
+| gemini-3.8-flash | $0.75/$3.75 |
+
+The cheap prompts keep their earlier 3-model chains until that is decided.
 
 ## Logging
 
