@@ -7,7 +7,7 @@ system name; ``/results`` and ``/export`` answer 409 before that.
 """
 
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Query
 from fastapi_mongo_base.utils import timezone
@@ -22,6 +22,7 @@ from .schemas import (
     BatchBundle,
     BatchDetail,
     BatchSummary,
+    Dimension,
     ImportResult,
     JudgmentIn,
     JudgmentView,
@@ -29,6 +30,7 @@ from .schemas import (
     PairView,
     SourceView,
     TextProgress,
+    Verdict,
 )
 
 router = APIRouter(prefix="/backoffice/compare", tags=["Back-office: gist judging"])
@@ -51,8 +53,8 @@ def _judgment_view(j: GistJudgment) -> JudgmentView:
     return JudgmentView(
         pair=j.pair,
         sid=j.sid,
-        verdict=j.verdict,  # type: ignore[arg-type]
-        dimension=j.dimension,  # type: ignore[arg-type]
+        verdict=cast("Verdict", j.verdict),
+        dimension=cast("Dimension | None", j.dimension),
         reason=j.reason,
         scores=j.scores,
         updated_at=j.updated_at.isoformat(),
