@@ -182,17 +182,18 @@ def test_summarize_yaml_enables_map_reduce() -> None:
 
 
 @pytest.mark.unit
-def test_length_guidance_uses_original_source_length() -> None:
+def test_v3_length_follows_content_not_source_size() -> None:
+    """v3 has no <length_guidance>; the cap is one Telegram message."""
     engine = PromptEngine(base_dir=PROMPTS_DIR)
-    _system, user, _fmt = engine.generate(
-        PROMPTS_DIR / "summarize.yaml",
+    for variables in (
         {"content": "- short notes", "language": "auto", "source_chars": 150_000},
-    )
-    assert "Very long source (~150000 characters)" in user
-    _system, user, _fmt = engine.generate(
-        PROMPTS_DIR / "summarize.yaml", {"content": "x" * 100, "language": "auto"}
-    )
-    assert "Short source (~100 characters)" in user
+        {"content": "x" * 100, "language": "auto"},
+    ):
+        system, user, _fmt = engine.generate(PROMPTS_DIR / "summarize.yaml", variables)
+        assert "<length_guidance>" not in user
+        assert "source (~" not in user
+        assert "about 3,000 characters" in system
+        assert "decide it from the content, not from the source's size" in system
 
 
 # ---------- services ----------
@@ -205,7 +206,11 @@ async def test_below_threshold_is_one_call_even_above_part_size() -> None:
     assert result.task_status == TaskStatusEnum.completed
     assert fake.maps == []
     assert len(fake.reduces) == 1
-    assert "Very long source" in fake.reduces[0][1]
+    # one call with the summary prompt over the whole source, not notes
+    system, user = fake.reduces[0]
+    assert "Summarize this source faithfully" in user
+    assert "point number 0 about budget item 0" in user
+    assert "notes taken" not in system
 
 
 @pytest.mark.unit
@@ -227,7 +232,8 @@ async def test_long_source_maps_each_part_then_reduces_once() -> None:
     system, user = fake.reduces[0]
     assert MAP_MARK not in system
     assert f"notes taken\nfrom {parts} consecutive parts" in system
-    assert f"Very long source (~{len(content)} characters)" in user
+    # the original source length reaches the reduce step via reduce_system
+    assert f"a source of about {len(content)}" in system
     positions = [user.index(f"note of part {i}") for i in range(1, parts + 1)]
     assert positions == sorted(positions)
     # billing: the sum of every call (maps + reduce)
@@ -304,7 +310,9 @@ def test_summarize_prompt_never_forces_persian_on_auto() -> None:
     """A summary keeps the source's language; it must not silently translate."""
     raw = (PROMPTS_DIR / "summarize.yaml").read_text(encoding="utf-8")
     assert "write in Persian unless" not in raw
-    assert "SAME language as the source" in raw
+    assert "Output language: the source's language" in raw
+    assert "Summarizing is not translating" in raw
+    assert "switch only if <output_language>" in raw
     assert "Same language as the source (do not translate)" in raw
 
 
@@ -354,7 +362,7 @@ async def test_failed_one_call_on_long_source_falls_back_to_map_reduce() -> None
     meta = result.provider_meta
     assert meta["chunk_mode"] == "map_reduce"
     assert "context length" in meta["single_call_error"]
-    assert f"Very long source (~{len(content)} characters)" in fake.reduces[0][1]
+    assert f"a source of about {len(content)}" in fake.reduces[0][0]
     assert meter.call_args.args[1] == pytest.approx(6)  # failed call is not billed
 
 
