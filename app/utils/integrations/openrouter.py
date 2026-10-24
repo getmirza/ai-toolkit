@@ -115,17 +115,29 @@ _ROUTER_SILENCE_REASONS: Final = frozenset({"connection", "deadline"})
 # platform chain does not fail over on these: a proxy client's typo must
 # get its 404. A per-prompt chain names its models itself, so it moves on.
 _UNAVAILABLE_MODEL_STATUSES: Final = frozenset({400, 404, 422})
+# Phrases that by themselves name an unknown or unavailable model.
 _UNAVAILABLE_MODEL_MARKERS: Final = (
     "model_not_found",
-    "model not found",
+    "model_not_available",
     "unknown model",
     "invalid model",
     "no such model",
     "not a valid model",
     "unsupported model",
     "model is not supported",
-    "model does not exist",
-    "does not exist",
+    # Omniroute 3.8.52, 2026-10-24: "Model 'x' is not available in the
+    # active live catalog for provider 'codex'." (HTTP 400)
+    "not available in the active live catalog",
+)
+# Generic phrases count only when they follow the word "model" on the same
+# line, within 160 characters ("The model `gpt-6.1-sol` does not exist"), so
+# "file does not exist" or a context-length / parameter error never fails
+# over.
+_UNAVAILABLE_MODEL_PATTERNS: Final = (
+    re.compile(
+        r"\bmodel\b[^\n]{0,160}?\b(?:not found|does not exist|doesn't exist"
+        r"|is not available|not available|is unavailable|was not found)\b"
+    ),
 )
 
 
@@ -315,7 +327,9 @@ def names_unavailable_model(status: object, detail: object = "") -> bool:
         return True
     error_type, code, message = upstream_error_fields(detail)
     text = f"{error_type} {code} {message}".casefold()
-    return any(marker in text for marker in _UNAVAILABLE_MODEL_MARKERS)
+    if any(marker in text for marker in _UNAVAILABLE_MODEL_MARKERS):
+        return True
+    return any(pattern.search(text) for pattern in _UNAVAILABLE_MODEL_PATTERNS)
 
 
 def _upstream_request_error(

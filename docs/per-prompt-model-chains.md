@@ -25,8 +25,12 @@ a list takes effect on the next call. No rebuild is needed.
   platform chain (`classify_upstream_failure`): 402 credits, 408, 429, any
   5xx, a connection error, and a provider account error (401, or 400/403
   that names one). A per-prompt chain also moves on when the router does
-  not know the model: a 404, or a 400/422 whose error says
-  `model_not_found` / "unknown model" / "does not exist".
+  not know the model: a 404, or a 400/422 whose error names an unknown or
+  unavailable model (`model_not_found`, "unknown model", "no such model",
+  "unsupported model", Omniroute's "is not available in the active live
+  catalog", or "model ... not found / does not exist / is not available").
+  The generic phrases count only after the word "model", so other bad
+  requests (context length, unsupported parameters) never fail over.
 - **When it is not.** Any other error on the first model tried (our own
   bad request, such as an oversized context) is raised at once. A later
   model moves on for any request error. When every model fails, the first

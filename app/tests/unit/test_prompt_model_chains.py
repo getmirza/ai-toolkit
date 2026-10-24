@@ -56,6 +56,19 @@ BAD_REQUEST_400 = (
     {"error": {"message": "Invalid request body", "type": "invalid_request_error"}},
     {},
 )
+# Exact Omniroute 3.8.52 answer seen in a live failover probe (2026-10-24):
+# a model dropped from the catalog must fail over, not stop the chain.
+OMNIROUTE_NOT_IN_CATALOG = (
+    400,
+    {
+        "error": {
+            "message": "Model 'does-not-exist-xyz' is not available in the active "
+            "live catalog for provider 'codex'.",
+            "type": "invalid_request_error",
+        }
+    },
+    {},
+)
 AUTH_401 = (401, {"error": {"message": "expired", "type": "authentication_error"}}, {})
 
 
@@ -479,6 +492,22 @@ def test_model_chain_of() -> None:
         (400, {"error": {"code": "model_not_found", "message": "x"}}, True),
         (400, {"error": {"message": "Unknown model 'x/y'"}}, True),
         (422, {"error": {"message": "The model `x` does not exist"}}, True),
+        (OMNIROUTE_NOT_IN_CATALOG[0], OMNIROUTE_NOT_IN_CATALOG[1], True),
+        (400, {"error": {"message": "The model `gpt-6.1-sol` does not exist"}}, True),
+        (400, {"error": {"message": "No such model: foo/bar"}}, True),
+        (400, {"error": {"message": "Model foo/bar was not found"}}, True),
+        (400, {"error": {"message": "Unsupported model: x"}}, True),
+        (400, {"error": {"message": "File does not exist"}}, False),
+        (
+            400,
+            {"error": {"message": "This model's maximum context length is 128000"}},
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "'temperature' is not supported with this model."}},
+            False,
+        ),
         (400, {"error": {"message": "Invalid request body"}}, False),
         (400, {"error": {"code": "context_length_exceeded"}}, False),
         (500, {"error": {"message": "model not found"}}, False),
@@ -1495,3 +1524,38 @@ async def test_paid_model_stream_without_usage_keeps_the_estimate(
     assert meter.await_args.args[1] > 0
     meta = meter.await_args.kwargs["meta_data"]["provider_meta"]
     assert meta["model"] == "codex/gpt-6-luna"
+
+
+@pytest.mark.unit
+async def test_model_missing_from_the_omniroute_catalog_fails_over(routes) -> None:
+    router = Router({
+        "codex/does-not-exist-xyz": OMNIROUTE_NOT_IN_CATALOG,
+        "codex/gpt-6-luna": _ok("gpt-6-luna"),
+    })
+    with _serve(router):
+        data = await or_client.complete_chat_json(
+            _body(), fallback_models=["codex/does-not-exist-xyz", "codex/gpt-6-luna"]
+        )
+
+    assert data["chain_model"] == "codex/gpt-6-luna"
+    assert router.models == ["codex/does-not-exist-xyz", "codex/gpt-6-luna"]
+    line = _chain_lines(routes)[0][1]
+    assert "codex/does-not-exist-xyz:400/model_unavailable" in line
+
+
+@pytest.mark.unit
+async def test_stream_model_missing_from_the_catalog_fails_over(routes) -> None:
+    router = Router({
+        "codex/does-not-exist-xyz": OMNIROUTE_NOT_IN_CATALOG,
+        "codex/gpt-6-luna": _sse("gpt-6-luna", "ok"),
+    })
+    with _serve(router):
+        deltas = [
+            d
+            async for d in or_client.stream_chat_deltas(
+                _body(),
+                fallback_models=["codex/does-not-exist-xyz", "codex/gpt-6-luna"],
+            )
+        ]
+
+    assert deltas == ["ok"]
