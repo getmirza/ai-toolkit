@@ -7,6 +7,8 @@ from pathlib import Path
 import yaml
 from jinja2 import Template
 
+from .output_language import resolve_output_language, uses_source_language
+
 
 class PromptDataError(ValueError):
     """Raised when prompt data is invalid or unsupported."""
@@ -112,6 +114,15 @@ def extract_model_config(main_config: dict, *, source: Path | str = "prompt") ->
             raise error
         config["models"] = models
         config["model"] = models[0]
+    policy = main_config.get("output_language")
+    if policy is not None:
+        if policy != "source":
+            error = PromptDataError(
+                f"{Path(source).name}: output_language must be 'source', "
+                f"got {policy!r}"
+            )
+            raise error
+        config["output_language"] = policy
     return config
 
 
@@ -339,6 +350,12 @@ class PromptEngine:
         if not isinstance(main_config, dict):
             error = PromptDataTypeError("Prompt file must yield a dict or string")
             raise error
+
+        if uses_source_language(main_config):
+            # The output language is chosen here, never by the model.
+            render_ctx["language"] = resolve_output_language(
+                render_ctx.get("language"), render_ctx.get("content")
+            )
 
         task_cfg = main_config.get("task", {})
         system_cfg = task_cfg.get("system") or main_config.get("system", {})

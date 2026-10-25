@@ -19,6 +19,10 @@ from utils.integrations.openrouter import ModelChain
 
 from .engine import PromptEngine
 from .engine.chunking import overlap_tail, split_balanced, split_into_chunks
+from .engine.output_language import (
+    detect_source_language,
+    resolve_language_variables,
+)
 
 if TYPE_CHECKING:
     from .models import PrompticTask
@@ -474,10 +478,13 @@ async def invoke_stream(task: "PrompticTask") -> AsyncIterator[str]:
 
     try:
         engine = PromptEngine(base_dir=prompts_dir)
+        model_cfg = engine.load_model_config(prompt_path)
+        task.input_variables = resolve_language_variables(
+            model_cfg, task.input_variables
+        )
         system_prompt, user_prompt, _ = engine.generate(
             prompt_path, task.input_variables
         )
-        model_cfg = engine.load_model_config(prompt_path)
 
         # Same pre-flight gate as the non-streaming path -- a streamed
         # call is just as billable as any other, and must not be
@@ -572,6 +579,12 @@ async def process_promptic(
     try:
         engine = PromptEngine(base_dir=prompts_dir)
         model_cfg = engine.load_model_config(prompt_path)
+        # Settle the output language before any call (summaries: the
+        # source's own language unless the caller named one), so every
+        # path below and the stored task see the same explicit value.
+        task.input_variables = resolve_language_variables(
+            model_cfg, task.input_variables
+        )
 
         # Gate on quota BEFORE spending anything -- a chunked job can be
         # dozens of calls (a whole book), so discovering insufficient
@@ -725,15 +738,6 @@ def _render(template: str, variables: dict) -> str:
     return Template(template).render(variables).strip()
 
 
-def _mostly_persian(text: str) -> bool:
-    """Whether most letters of ``text`` are Persian/Arabic script."""
-    letters = [ch for ch in text[:20000] if ch.isalpha()]
-    if not letters:
-        return True
-    arabic_script = sum(1 for ch in letters if "؀" <= ch <= "ۿ")
-    return arabic_script / len(letters) >= 0.3
-
-
 def _missing_parts_notice(
     missing: list[int], total: int, language: object, source: str = ""
 ) -> str:
@@ -746,7 +750,7 @@ def _missing_parts_notice(
     numbers = sorted(missing)
     lang = str(language or "").strip().lower()
     if lang in ("", "auto", "auto-detect"):
-        lang = "persian" if _mostly_persian(source) else "english"
+        lang = (detect_source_language(source) or "Persian").lower()
     if lang in ("english", "en"):
         which = ", ".join(str(n) for n in numbers)
         noun = "part" if len(numbers) == 1 else "parts"
