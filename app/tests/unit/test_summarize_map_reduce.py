@@ -310,10 +310,11 @@ def test_summarize_prompt_never_forces_persian_on_auto() -> None:
     """A summary keeps the source's language; it must not silently translate."""
     raw = (PROMPTS_DIR / "summarize.yaml").read_text(encoding="utf-8")
     assert "write in Persian unless" not in raw
-    assert "Output language: the source's language" in raw
-    assert "Summarizing is not translating" in raw
-    assert "switch only if <output_language>" in raw
-    assert "Same language as the source (do not translate)" in raw
+    assert "output_language: source" in raw
+    assert "Output language: {{ language }}" in raw
+    # the model never detects the language itself: no "auto" branch is left
+    assert "Same language as the source" not in raw
+    assert "if language and language not in" not in raw
 
 
 @pytest.mark.unit
