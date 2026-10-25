@@ -118,8 +118,7 @@ def extract_model_config(main_config: dict, *, source: Path | str = "prompt") ->
     if policy is not None:
         if policy != "source":
             error = PromptDataError(
-                f"{Path(source).name}: output_language must be 'source', "
-                f"got {policy!r}"
+                f"{Path(source).name}: output_language must be 'source', got {policy!r}"
             )
             raise error
         config["output_language"] = policy
