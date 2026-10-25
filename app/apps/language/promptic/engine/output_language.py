@@ -53,21 +53,22 @@ _LANGUAGE_NAMES = {
 
 _SAMPLE_CHARS = 20000
 _ARABIC_SCRIPT = re.compile(
-    r"[؀-ۿݐ-ݿࢠ-ࣿﭐ-﷿ﹰ-﻿]"
+    r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]"
 )
-_LATIN = re.compile(r"[A-Za-zÀ-ɏ]")
+_LATIN = re.compile(r"[A-Za-z\u00c0-\u024f]")
 # Persian against Arabic inside the Arabic script: letters only Persian has
 # (plus Persian kaf/yeh) versus letters only Arabic has (plus tanwin).
 _PERSIAN_ONLY = re.compile(r"[پچژگ]")
-_PERSIAN_KAF_YEH = re.compile(r"[کی]")
-_ARABIC_ONLY = re.compile(r"[ةكيى]")
-_TANWIN = re.compile(r"[ً-ٍ]")
+_PERSIAN_KAF_YEH = re.compile(r"[\u06a9\u06cc]")
+_ARABIC_ONLY = re.compile(r"[\u0629\u0643\u064a\u0649]")
+_TANWIN = re.compile(r"[\u064b-\u064d]")
 _WORD = re.compile(r"[a-z']+")
-_ENGLISH_STOPWORDS = frozenset(
-    "the and of to in is that it for with as was on are this be by not or "
-    "have from at which but we you they their has were an a its can will "
-    "would".split()
-)
+_ENGLISH_STOPWORDS = frozenset({
+    "the", "and", "of", "to", "in", "is", "that", "it", "for", "with", "as",
+    "was", "on", "are", "this", "be", "by", "not", "or", "have", "from", "at",
+    "which", "but", "we", "you", "they", "their", "has", "were", "an", "a",
+    "its", "can", "will", "would",
+})
 
 
 def normalize_language(value: object) -> str | None:
@@ -124,7 +125,7 @@ def _looks_english(sample: str) -> bool:
 
 
 def resolve_output_language(language: object, content: object) -> str:
-    """The language the template names: the caller's, else the source's."""
+    """Return the language the template names: the caller's, else the source's."""
     explicit = normalize_language(language)
     if explicit:
         return explicit
