@@ -17,7 +17,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
@@ -38,6 +38,16 @@ from .subtitles import (
     from_stored,
     parse_timestamped_transcript,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from apps.youtube.models import YoutubeTranscriptTask
+    from utils.integrations.openrouter import ModelChain
+
+    from .models import TranscribeTask
+
+    SubtitleTask = TranscribeTask | YoutubeTranscriptTask
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +102,8 @@ class SubtitleExport:
         }
 
 
-def task_cues(task: Any) -> list[SubtitleCue]:
-    """Timed lines of a task: stored cues, else a timestamped transcript."""
+def task_cues(task: SubtitleTask) -> list[SubtitleCue]:
+    """Return a task's stored cues, else those of a timestamped transcript."""
     stored = getattr(task, "subtitle_cues", None)
     if stored:
         return from_stored(stored)
@@ -103,7 +113,7 @@ def task_cues(task: Any) -> list[SubtitleCue]:
         return []
 
 
-def export_filename(task: Any, language: str) -> str:
+def export_filename(task: SubtitleTask, language: str) -> str:
     """Name the file after the video title when known, else the task id."""
     meta = getattr(task, "provider_meta", None) or {}
     title = str(meta.get("title") or getattr(task, "video_id", "") or task.uid)
@@ -111,7 +121,9 @@ def export_filename(task: Any, language: str) -> str:
     return f"{base}.{language}.srt"
 
 
-async def export_subtitles(task: Any, language: str | None) -> SubtitleExport:
+async def export_subtitles(
+    task: SubtitleTask, language: str | None
+) -> SubtitleExport:
     """Return the SRT of a completed task, translated into ``language`` if given."""
     key = language or ORIGINAL
     if language is not None and language not in LANGUAGES:
@@ -138,9 +150,9 @@ async def export_subtitles(task: Any, language: str | None) -> SubtitleExport:
 
 
 async def translate_cues(
-    task: Any, cues: list[SubtitleCue], language: str
+    task: SubtitleTask, cues: list[SubtitleCue], language: str
 ) -> tuple[list[SubtitleCue], float]:
-    """Translate cue texts in numbered batches; return new cues and the billed amount."""
+    """Translate cue texts in numbered batches; return new cues and the amount."""
     prompt_path = Settings.prompts_dir / f"{PROMPT_NAME}.yaml"
     engine = PromptEngine(base_dir=Settings.prompts_dir)
     model_cfg = engine.load_model_config(prompt_path)
@@ -200,9 +212,9 @@ async def translate_cues(
 
 async def _translate_batch(
     engine: PromptEngine,
-    prompt_path: Any,
+    prompt_path: Path,
     model_cfg: dict,
-    chain: Any,
+    chain: ModelChain | None,
     batch: list[SubtitleCue],
     language_name: str,
 ) -> tuple[list[str], list[dict]]:

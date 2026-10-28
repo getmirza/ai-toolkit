@@ -176,7 +176,7 @@ class TestExportSubtitles:
         llm.assert_not_awaited()
         assert export.filename == "Learn Arabic lesson 1.orig.srt"
         assert export.content.startswith("1\n00:00:00,000 --> 00:00:01,500\nHello")
-        assert export.usage_amount == 0.0
+        assert export.usage_amount == pytest.approx(0.0)
 
     async def test_translation_keeps_timing_and_retries_missing_lines(self) -> None:
         task = _task(CUES)
@@ -193,9 +193,9 @@ class TestExportSubtitles:
             "2\n00:00:01,500 --> 00:00:04,000\nامروز یک کلمه یاد می‌گیریم.\n\n"
             "3\n00:00:04,000 --> 00:00:06,000\nیعنی سلاح.\n"
         )
-        assert export.usage_amount == 1.0
+        assert export.usage_amount == pytest.approx(1.0)
         metered.assert_awaited_once()
-        assert metered.await_args.args[1] == 1.0
+        assert metered.await_args.args[1] == pytest.approx(1.0)
         assert task.subtitle_exports == {"fa": export.content}
         task.save.assert_awaited_once()
 
@@ -260,7 +260,9 @@ class TestExportSubtitles:
             (_task(CUES, task_status=TaskStatusEnum.processing), None, "not_completed"),
         ],
     )
-    async def test_refusals(self, task: object, language: str | None, code: str) -> None:
+    async def test_refusals(
+        self, task: object, language: str | None, code: str
+    ) -> None:
         with pytest.raises(SubtitleExportError) as error:
             await subtitle_export.export_subtitles(task, language)
 
