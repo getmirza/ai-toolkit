@@ -37,6 +37,7 @@ from . import eta
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
+from .subtitles import SubtitleCue, cues_from_tokens, from_stored, to_stored
 from .x_media import XMediaDownloadError, download_x_audio
 from .x_post import XPost, XPostUnavailableError, fetch_x_post
 from .x_url import is_social_video_url, is_x_video_url
@@ -648,7 +649,17 @@ async def _process_chunked_transcribe(
         combined_text,
         float(usage.amount) if usage else total_cost,
         usage.uid if usage else None,
+        cues=[cue for result in ordered_results for cue in from_stored(result.cues)],
     )
+
+
+def _safe_cues(transcript: object, offset_ms: int = 0) -> list[SubtitleCue]:
+    """Subtitle cues from a Soniox result; a failure here never fails the task."""
+    try:
+        return cues_from_tokens(getattr(transcript, "tokens", None) or [], offset_ms)
+    except Exception:
+        logging.exception("transcribe.subtitle_cues_failed")
+        return []
 
 
 async def _transcribe_chunks(
@@ -690,6 +701,7 @@ async def _transcribe_chunks(
                     job_result.audio_duration_ms or audio_chunk.duration_ms
                 ),
                 transcription_cost=transcription_cost,
+                cues=to_stored(_safe_cues(transcript, audio_chunk.start_ms)),
             )
 
     tasks = [asyncio.create_task(run_chunk(chunk)) for chunk in chunk_plan.chunks]
@@ -815,12 +827,16 @@ async def save_result(
     result: str,
     usage_amount: float | None = None,
     usage_id: str | None = None,
+    *,
+    cues: Sequence[SubtitleCue] | None = None,
 ) -> TranscribeTask:
     """Save successful result for a transcription task."""
     transcript = texttools.normalize_text(result)
     task.result = transcript
     task.usage_amount = usage_amount
     task.usage_id = usage_id
+    if cues:
+        task.subtitle_cues = to_stored(cues)
     provider_meta: dict[str, object] = {
         "provider": task.provider,
         "model": task.model,
@@ -911,6 +927,7 @@ async def process_transcription_webhook(
         result.text,
         float(usage.amount) if usage else transcription_cost,
         usage.uid if usage else None,
+        cues=_safe_cues(result),
     )
 
 
