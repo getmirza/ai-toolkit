@@ -90,3 +90,11 @@ venv/
 
 # logs
 logs/
+
+# Not needed at runtime: tests, coverage, lab/benchmark output, local tooling
+tests/
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
