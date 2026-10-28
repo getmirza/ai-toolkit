@@ -2,8 +2,9 @@ name: translate_subtitles
 # Subtitle lines, translated line by line for an SRT file. Called by
 # apps/transcribe/subtitle_export.py in batches of numbered lines; the timing
 # stays in code, the model only sees text.
-# models: the same chain and order as translate.yaml (cheap tier, blind
-# Persian test of 2026-10-24); see that file for the reasons and the rules
+# models: tried in this order, and only these (no global fallback chain).
+# The same chain and order as translate.yaml (cheap tier, blind Persian test
+# of 2026-10-24); see that file for the reasons and the rules
 # tests/unit/test_prompt_model_chains.py enforces.
 cost_tier: cheap
 models:

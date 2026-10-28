@@ -182,8 +182,11 @@ class TestExportSubtitles:
         task = _task(CUES)
         llm = _llm("1|سلام به همه.\n3|یعنی سلاح.", "2|امروز یک کلمه یاد می‌گیریم.")
         quota, meter, cost = _billing()
-        with quota, meter as metered, cost, patch.object(
-            subtitle_export, "call_openrouter", llm
+        with (
+            quota,
+            meter as metered,
+            cost,
+            patch.object(subtitle_export, "call_openrouter", llm),
         ):
             export = await subtitle_export.export_subtitles(task, "fa")
 
@@ -212,8 +215,11 @@ class TestExportSubtitles:
         task = _task(CUES, subtitle_exports={"fa": "cached srt"})
         llm = _llm()
         quota, meter, cost = _billing()
-        with quota, meter as metered, cost, patch.object(
-            subtitle_export, "call_openrouter", llm
+        with (
+            quota,
+            meter as metered,
+            cost,
+            patch.object(subtitle_export, "call_openrouter", llm),
         ):
             export = await subtitle_export.export_subtitles(task, "fa")
 

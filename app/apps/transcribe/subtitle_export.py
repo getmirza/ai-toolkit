@@ -121,9 +121,7 @@ def export_filename(task: SubtitleTask, language: str) -> str:
     return f"{base}.{language}.srt"
 
 
-async def export_subtitles(
-    task: SubtitleTask, language: str | None
-) -> SubtitleExport:
+async def export_subtitles(task: SubtitleTask, language: str | None) -> SubtitleExport:
     """Return the SRT of a completed task, translated into ``language`` if given."""
     key = language or ORIGINAL
     if language is not None and language not in LANGUAGES:
