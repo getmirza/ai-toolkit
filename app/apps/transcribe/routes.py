@@ -33,7 +33,8 @@ from .schemas import (
     TranscribeTaskSchemaCreate,
     TranscribeTaskUploadFormSchema,
 )
-from .subtitles import format_srt, format_vtt, parse_timestamped_transcript
+from .subtitle_export import task_cues
+from .subtitles import format_srt, format_vtt
 from .webhook_auth import verify_webhook_request
 
 
@@ -167,7 +168,7 @@ class TranscribeRouter(AbstractTaskUSSORouter):
                 status_code=409,
             )
 
-        cues = parse_timestamped_transcript(task.result or "")
+        cues = task_cues(task)
         if not cues:
             return PlainTextResponse(
                 "This transcription has no word-level timestamps for subtitles.",

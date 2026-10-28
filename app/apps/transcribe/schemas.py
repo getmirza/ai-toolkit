@@ -17,6 +17,8 @@ from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
+from .subtitles import StoredCue
+
 
 class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     """Schema for creating a new transcription task."""
@@ -168,6 +170,11 @@ class TranscribeTaskSchema(
     estimated_range_seconds: list[int] | None = None
     estimated_completion_at: datetime | None = None
     estimate_basis: str | None = None
+    # Timed lines for subtitle export; kept out of webhooks (see models.py).
+    subtitle_cues: list[StoredCue] | None = None
+    # Finished subtitle files by language ("orig" or a code), so a repeat tap
+    # is answered from here and never billed twice.
+    subtitle_exports: dict[str, str] | None = None
 
     async def file_content(self) -> BytesIO:
         """Fetch and return audio file content from URL."""
