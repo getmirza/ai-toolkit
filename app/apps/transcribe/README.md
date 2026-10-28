@@ -70,7 +70,37 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    | `{"type":"finished","final_audio_proc_ms":...,"total_audio_proc_ms":...}` | session end; includes `task_uid` / `file_url` when the recording was persisted |
    | `{"type":"error","detail":...}` | failure (bad config, buffer overflow, upstream) |
 
+   Errors may also carry `code` (`provider_error`, `internal_error`,
+   `audio_buffer_limit`, `invalid_control`) and `retryable`. A session that
+   failed upstream ends with one `provider_error` (`provider`, `reason`,
+   `retryable: true`, `task_uid`) and no `finished`; its recording and partial
+   text are stored as an `error` task.
+
    Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`.
+
+### Providers and failover
+
+Soniox is primary; Speechmatics is the backup for raw `pcm_s16le`/`pcm_f32le`/
+`mulaw` mono audio with a `sample_rate`, and for `wav/mp3/ogg/flac/aac/m4a/mp4/
+mpeg/amr`. `auto`/`webm` (browser MediaRecorder) always stay on Soniox. If the
+serving provider errors or closes mid-session, the bridge reconnects to the
+other one and replays the audio that is not final yet (raw audio: from the
+last finalized point, at most 60 s, paced at up to 4x real time; containers:
+the whole recording, unpaced, and only before the first final), logging
+`stt.session_failover`. The provider must end the transcript within 15 s of
+end of stream plus its measured backlog (raw audio, up to 60 s more). The
+circuit breaker routes *new* sessions away from a provider after 3 failed
+sessions (120 s); rejections of one session's own request (Soniox 400/408,
+Speechmatics `invalid_*`, `protocol_error`, `idle_timeout`) still fail over
+but are not counted. Its latency rule compares audio sent
+with `total_audio_proc_ms` (raw audio only) and is controlled by
+`STT_BREAKER_LATENCY_MODE` (`shadow` by default: logged and counted, routing
+unchanged). Each session logs one `Realtime session end` line (provider,
+outcome, audio, backlog max/p95, provider message gaps). Metrics:
+`mirza_toolkit_stt_breaker_trips_total`, `mirza_toolkit_stt_breaker_open`,
+`mirza_toolkit_stt_sustained_backlog_total`,
+`mirza_toolkit_stt_realtime_sessions_total`,
+`mirza_toolkit_stt_session_failover_total`.
 
 ## Operations (2026-10)
 

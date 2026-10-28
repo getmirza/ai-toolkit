@@ -26,7 +26,10 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
 
         # Persist the state before enqueueing: a worker may claim the job at once.
         self.task_status = TaskStatusEnum.init
-        await self.update_and_emit(task_report="Queued for transcription")
+        self.processing_phase = "queued"
+        await self.update_and_emit(
+            task_report="Queued for transcription", processing_phase="queued"
+        )
         worker = queue_worker.get_worker()
         blocking = bool(kwargs.get("blocking"))
         await worker.submit(queue_worker.make_job(self, blocking=blocking))

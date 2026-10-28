@@ -154,6 +154,14 @@ class TranscribeTaskSchema(
     usage_id: str | None = None
     provider_meta: dict | None = None
     transcription_job_id: str | None = None
+    # Current persisted work phase exposed to the bot poller and callbacks.
+    processing_phase: str | None = None
+    # Provider failure state is persisted for support/analytics, not only
+    # collapsed into the generic task_report string.
+    failure_stage: str | None = None
+    failure_code: str | None = None
+    failure_detail: str | None = None
+    attempt_count: int = 0
     chunks: list[ChunkMetadata] | None = None
     # Shown to the user when the task is accepted (see eta.py for the model).
     estimated_seconds: int | None = None

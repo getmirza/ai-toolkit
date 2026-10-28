@@ -229,3 +229,74 @@ def split_into_chunks(content: str, max_chars: int) -> list[str]:
     if not markdown_spans:
         return _split_paragraphs(content, max_chars)
     return _pack_units(_build_units(content, markdown_spans), max_chars)
+
+
+# Boundaries a map/reduce split may cut at, best first: a blank line, a line
+# break (speaker turns of a transcript), a sentence end, then any space.
+_CUT_PATTERNS = (
+    re.compile(r"\n\s*\n"),
+    re.compile(r"\n"),
+    re.compile(r"[.!?؟。…][\"'»”)]*\s"),
+    re.compile(r"\s"),
+)
+
+
+def _best_cut(content: str, lo: int, hi: int) -> int:
+    """Return an index in (lo, hi] just after the best boundary, else ``hi``."""
+    for pattern in _CUT_PATTERNS:
+        last = None
+        for match in pattern.finditer(content, lo, hi):
+            last = match
+        if last is not None:
+            return last.end()
+    return hi
+
+
+def split_balanced(content: str, max_chars: int) -> list[str]:
+    """
+    Split plain text (a transcript, a book) into near-equal parts.
+
+    Every part is at most ``max_chars`` long. The number of parts is the
+    smallest that fits, and each cut falls at the best boundary in the last
+    quarter before the target length, so no part ends mid-word (unless the
+    text has no whitespace at all) and the last part is not a tiny tail.
+    Joining the parts gives back ``content`` exactly.
+    """
+    if not content:
+        return []
+    if max_chars <= 0:
+        error = ValueError("max_chars must be positive")
+        raise error
+    if len(content) <= max_chars:
+        return [content]
+
+    parts: list[str] = []
+    start = 0
+    while start < len(content):
+        remaining = len(content) - start
+        if remaining <= max_chars:
+            parts.append(content[start:])
+            break
+        count = -(-remaining // max_chars)  # ceil
+        target = min(max_chars, -(-remaining // count))
+        hi = start + target
+        lo = start + max(1, (target * 3) // 4)
+        cut = _best_cut(content, lo, hi)
+        parts.append(content[start:cut])
+        start = cut
+    return parts
+
+
+def overlap_tail(text: str, overlap_chars: int) -> str:
+    """
+    Return the last ~``overlap_chars`` of ``text``, shown before the next part.
+
+    It starts at a boundary so it does not open mid-word or mid-sentence.
+    """
+    if overlap_chars <= 0 or not text:
+        return ""
+    if len(text) <= overlap_chars:
+        return text
+    lo = len(text) - overlap_chars
+    hi = min(len(text), lo + overlap_chars // 2)
+    return text[_best_cut(text, lo, hi) :]

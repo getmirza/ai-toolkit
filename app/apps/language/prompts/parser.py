@@ -105,7 +105,9 @@ def parse_prompt_file(prompt_path: Path) -> dict[str, Any]:
     name = content.get("name", prompt_path.stem)
     description = content.get("description", "")
     tags = content.get("tags", [])
-    model = content.get("model", "google/gemini-3.0-flash-preview")
+    models = content.get("models")
+    primary = models[0] if isinstance(models, list) and models else None
+    model = content.get("model") or primary or "google/gemini-3.0-flash-preview"
     config = content.get("config", {})
 
     # Extract messages

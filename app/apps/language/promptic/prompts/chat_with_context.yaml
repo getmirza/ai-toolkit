@@ -1,5 +1,34 @@
 name: chat_with_context
-model: codex/gpt-6.1-sol
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: every entry must
+# have a list price <= $1.00 input and <= $4.00 output per 1M tokens
+# (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
+# cost_tier quality has no cap.
+# Why: quality class, same order as summarize (2026-10-24 blind Persian
+# test, lab/model-choice-2026-10/results.md).
+# codex quota runs out ~23% of the time, so opus via cc is effectively
+# co-primary. No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): orcarouter deepseek scored best of
+# the free models; routeway allows 5 req/min, so it is last.
+# direct: entries bypass Omniroute with their own provider key; when
+# Omniroute is down the chain jumps straight to them. Paid ones sit before
+# the free tail (sol is the test winner), the free one ends the chain.
+cost_tier: quality
+models:
+  - codex/gpt-6.1-sol
+  - cc/claude-opus-5-5
+  - opencode-go/grok-4.7
+  - cc/claude-sonnet-5-5
+  - opencode-go/deepseek-v4.1-flash
+  - agy/gemini-3.8-flash-tiered
+  - direct:openai/gpt-6.1-sol
+  - direct:groq/openai/gpt-oss-120b
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - auto/best-free
+  - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
 temperature: 0.7
 metadata:
   id: task.chat_with_context.v1

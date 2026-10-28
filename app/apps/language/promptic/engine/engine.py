@@ -7,6 +7,8 @@ from pathlib import Path
 import yaml
 from jinja2 import Template
 
+from .output_language import resolve_output_language, uses_source_language
+
 
 class PromptDataError(ValueError):
     """Raised when prompt data is invalid or unsupported."""
@@ -56,6 +58,71 @@ def _yaml_schema_to_json_schema(schema: dict) -> dict:
         return {"type": "string"}
 
     return _convert_value(schema)
+
+
+def parse_model_list(value: object, *, source: Path | str = "prompt") -> list[str]:
+    """
+    Validate a prompt's ``models:`` value: a non-empty list of unique ids.
+
+    Raises PromptDataError so a broken prompt file fails its call loudly
+    instead of silently using some other model.
+    """
+    name = Path(source).name
+    if not isinstance(value, list) or not value:
+        error = PromptDataError(f"{name}: models must be a non-empty list")
+        raise error
+    models: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            error = PromptDataError(f"{name}: invalid model entry {entry!r}")
+            raise error
+        model = entry.strip()
+        if model in models:
+            error = PromptDataError(f"{name}: duplicate model {model!r}")
+            raise error
+        models.append(model)
+    return models
+
+
+def extract_model_config(main_config: dict, *, source: Path | str = "prompt") -> dict:
+    """
+    Return the model keys of an already loaded prompt mapping.
+
+    See PromptEngine.load_model_config; ``models:`` sets both ``models``
+    and ``model`` (its first entry).
+    """
+    config = {
+        key: main_config[key]
+        for key in (
+            "model",
+            "temperature",
+            "max_tokens",
+            "chunk_max_chars",
+            "use_glossary",
+            "chunk_mode",
+            "map_reduce",
+        )
+        if key in main_config
+    }
+    if "models" in main_config:
+        models = parse_model_list(main_config["models"], source=source)
+        if "model" in config and config["model"] != models[0]:
+            error = PromptDataError(
+                f"{Path(source).name}: model {config['model']!r} must be the "
+                f"first entry of models {models}"
+            )
+            raise error
+        config["models"] = models
+        config["model"] = models[0]
+    policy = main_config.get("output_language")
+    if policy is not None:
+        if policy != "source":
+            error = PromptDataError(
+                f"{Path(source).name}: output_language must be 'source', got {policy!r}"
+            )
+            raise error
+        config["output_language"] = policy
+    return config
 
 
 def _render_value(value: object) -> str:
@@ -245,28 +312,28 @@ class PromptEngine:
         completion request rather than falling back to a single global
         default for every prompt.
 
+        ``chunk_mode: map_reduce`` with a ``map_reduce:`` block (summaries) runs
+        very long inputs as map -> reduce instead; see
+        services._process_map_reduce.
+
         ``chunk_max_chars:``/``use_glossary:`` opt a prompt into
         multi-part processing for inputs whose required output is
         proportional to input length (translate, notes, ...) -- a
         single completion call has an output-token ceiling far below
         what a whole long document needs, no matter how high
         max_tokens is set.
+
+        ``models:`` is the prompt's ordered model list (primary first) and
+        the only models its calls may use (see openrouter.ModelChain). The
+        result then has ``models`` (the list) and ``model`` (its first
+        entry). A file with only ``model: X`` keeps the platform fallback
+        chain (DEFAULT_MODEL, FREE_CHAT_MODEL, ...).
         """
         prompt_path = Path(prompt_path)
         main_config = load_data(prompt_path)
         if not isinstance(main_config, dict):
             return {}
-        return {
-            key: main_config[key]
-            for key in (
-                "model",
-                "temperature",
-                "max_tokens",
-                "chunk_max_chars",
-                "use_glossary",
-            )
-            if key in main_config
-        }
+        return extract_model_config(main_config, source=prompt_path)
 
     def generate(
         self, prompt_path: Path | str, input_data: dict
@@ -282,6 +349,12 @@ class PromptEngine:
         if not isinstance(main_config, dict):
             error = PromptDataTypeError("Prompt file must yield a dict or string")
             raise error
+
+        if uses_source_language(main_config):
+            # The output language is chosen here, never by the model.
+            render_ctx["language"] = resolve_output_language(
+                render_ctx.get("language"), render_ctx.get("content")
+            )
 
         task_cfg = main_config.get("task", {})
         system_cfg = task_cfg.get("system") or main_config.get("system", {})

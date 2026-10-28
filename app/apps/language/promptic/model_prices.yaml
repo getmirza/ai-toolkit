@@ -1,0 +1,121 @@
+# List prices (USD per 1M tokens) of every model a prompt's `models:` list
+# may name. They rank model classes; they are not what the platform pays
+# (except $0: an id at $0 input and output is billed 0 to the user, see
+# utils/billing/free_models.py). codex/cursor/cc/agy/opencode-go routes are
+# subscriptions through Omniroute.
+# tests/unit/test_prompt_model_chains.py fails when a prompt lists a model
+# that is missing here, or when a `cost_tier: cheap` prompt lists a model
+# above the cheap-tier cap ($1.00 input, $4.00 output).
+#
+# Sources, read 2026-10-23:
+# - omniroute: GET https://omni.uln.me/v1/models, `pricing` of that exact id.
+# - openrouter: GET https://openrouter.ai/api/v1/models, the same model
+#   (the Omniroute id has no `pricing` because the route is a subscription).
+models:
+  codex/gpt-6-luna:
+    input: 0.10
+    output: 0.50
+    source: openrouter openai/gpt-6-luna
+  codex/gpt-6.1-sol:
+    input: 2.00
+    output: 10.00
+    source: openrouter openai/gpt-6.1-sol
+  cursor/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cc/claude-sonnet-5-5:
+    input: 2.00
+    output: 10.00
+    source: openrouter anthropic/claude-sonnet-5.5
+  cursor/claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    source: openrouter anthropic/claude-haiku-5.5
+  agy/gemini-3.8-flash-high:
+    input: 0.75
+    output: 3.75
+    source: omniroute
+  cinf/deepseek-v4-flash:
+    input: 0.098
+    output: 0.196
+    source: omniroute
+  # Omniroute lists groq at $0, but nothing shows the groq key is on a
+  # free plan (the provider connection is a plain API key, no plan data),
+  # so it carries the public list price and is billed like a paid model.
+  groq/openai/gpt-oss-120b:
+    input: 0.15
+    output: 0.60
+    source: openrouter openai/gpt-oss-120b (omniroute says 0; plan unknown)
+  # Added 2026-10-24 for the chains from the blind test
+  # (lab/model-choice-2026-10). cc/, codex/, opencode-go/ and agy/ are
+  # subscription routes (no per-token charge to the platform); cinf/ is
+  # paid credits.
+  cc/claude-opus-5-5:
+    input: 4.00
+    output: 20.00
+    source: openrouter anthropic/claude-opus-5.5
+  opencode-go/grok-4.7:
+    input: 2.00
+    output: 6.00
+    source: openrouter x-ai/grok-4.7
+  opencode-go/deepseek-v4.1-flash:
+    input: 0.30
+    output: 1.20
+    source: openrouter deepseek/deepseek-v4.1-flash
+  agy/gemini-3.8-flash-tiered:
+    input: 0.75
+    output: 3.75
+    source: omniroute
+  codex/gpt-5.6-luna:
+    input: 0.20
+    output: 1.20
+    source: openrouter openai/gpt-5.6-luna
+  cinf/deepseek-v4.1-flash:
+    input: 0.30
+    output: 1.20
+    source: openrouter deepseek/deepseek-v4.1-flash (omniroute has no price)
+  # Free last-resort tail (free-model probe of 2026-10-24,
+  # lab/model-choice-2026-10/results.md, appendix). $0 here means the
+  # call is billed 0 to the user (utils/billing/free_models.py) and capped
+  # at FREE_TAIL_TIMEOUT_S per attempt (utils/integrations/openrouter.py).
+  orcarouter/deepseek/deepseek-v4-flash-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (orcarouter)
+  auto/best-free:
+    input: 0.0
+    output: 0.0
+    source: omniroute auto combo of free models
+  routeway/deepseek-v4-flash:free:
+    input: 0.0
+    output: 0.0
+    source: omniroute free route (routeway, 5 req/min)
+  # Direct providers (bypass Omniroute, docs/per-prompt-model-chains.md).
+  # Billed with the provider's own key; ids verified with a read-only
+  # GET /models on each provider (2026-10-24). Prices: OpenRouter list
+  # prices of the same model.
+  direct:openai/gpt-6.1-sol:
+    input: 2.00
+    output: 10.00
+    source: openrouter openai/gpt-6.1-sol (OpenAI API, OPENAI_DIRECT_API_KEY)
+  direct:openai/gpt-6-luna:
+    input: 0.10
+    output: 0.50
+    source: openrouter openai/gpt-6-luna (OpenAI API, OPENAI_DIRECT_API_KEY)
+  direct:gemini/gemini-3.8-flash:
+    input: 0.825
+    output: 4.125
+    source: openrouter google/gemini-3.8-flash (Gemini API, GEMINI_API_KEY)
+  direct:gemini/gemini-3.1-flash-lite:
+    input: 0.25
+    output: 1.50
+    source: openrouter google/gemini-3.1-flash-lite (Gemini API, GEMINI_API_KEY)
+  direct:groq/openai/gpt-oss-120b:
+    input: 0.15
+    output: 0.60
+    source: openrouter openai/gpt-oss-120b (Groq API, GROQ_API_KEY)
+  direct:openrouter/openrouter/free:
+    input: 0.0
+    output: 0.0
+    source: openrouter openrouter/free, free router (OPENROUTER_API_KEY)
