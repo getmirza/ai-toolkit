@@ -111,6 +111,7 @@ async def create_and_start_task(
     *,
     blocking: bool = False,
     extra: dict[str, object] | None = None,
+    refresh: bool = False,
 ) -> BaseEntity:
     """Authorize, persist, and start a task from a create schema."""
     user = await router.get_user(request)
@@ -129,6 +130,16 @@ async def create_and_start_task(
         **(extra or {}),
         **_fallback_denied_fields(router.model, request, user),
     })
+    from utils import content_cache
+
+    if await content_cache.reuse_or_register(
+        item, refresh=refresh
+    ):
+        if blocking:
+            await content_cache.resolve_follower(item)
+        else:
+            background_tasks.add_task(content_cache.resolve_follower, item)
+        return item
     if blocking:
         hint = (
             {"blocking": True} if getattr(item, "accepts_blocking_hint", False) else {}

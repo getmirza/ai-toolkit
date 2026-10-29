@@ -63,6 +63,9 @@ class StoredTaskMixin(BaseModel):
     # UTC timestamps, trace ID and attempt per lifecycle boundary
     # (see utils/task_metrics.py); written by save_and_emit.
     task_timeline: dict[str, str] | None = None
+    content_cache_key: str | None = None
+    content_source: str | None = None
+    cache_source_uid: str | None = None
 
     @property
     def webhook_exclude_fields(self) -> set[str] | None:

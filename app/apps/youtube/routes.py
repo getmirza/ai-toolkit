@@ -48,10 +48,11 @@ class YoutubeRouter(AbstractTaskUSSORouter):
         data: YoutubeTranscriptTaskSchemaCreate,
         background_tasks: BackgroundTasks,
         blocking: bool = False,
+        refresh: bool = False,
     ) -> YoutubeTranscriptTask:
         """Create a new YouTube transcription task."""
         item = await create_and_start_task(
-            self, request, data, background_tasks, blocking=blocking
+            self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         return cast(YoutubeTranscriptTask, item)
 
