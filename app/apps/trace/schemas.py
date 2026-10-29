@@ -30,6 +30,7 @@ class InvalidTraceIdError(ValueError):
     """A trace id that is not a UUID."""
 
     def __init__(self) -> None:
+        """Carry the fixed validation message."""
         super().__init__("trace_id must be a UUID")
 
 
