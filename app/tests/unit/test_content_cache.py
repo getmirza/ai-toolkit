@@ -114,6 +114,34 @@ async def test_failed_or_empty_results_are_not_cached(db, owner, status, result)
     assert not await content_cache.reuse_or_register(target)
 
 
+async def test_free_tier_result_is_not_reused_later(db, owner):
+    source = await make_task(owner)
+    await content_cache.reuse_or_register(source)
+    source.task_status, source.result = "completed", "weak engine text"
+    source.is_free_fallback, source.fallback_state = True, "completed"
+    await source.save()
+    target = await make_task(owner)
+    assert not await content_cache.reuse_or_register(target)
+
+
+async def test_waiter_of_a_free_tier_run_keeps_the_notice(db, owner):
+    source, target = await make_task(owner), await make_task(owner)
+    await content_cache.reuse_or_register(source)
+    assert await content_cache.reuse_or_register(target)
+    source.task_status, source.result = "completed", "weak engine text"
+    source.is_free_fallback, source.fallback_tier = True, "grace"
+    source.fallback_state, source.fallback_notice = "completed", "top up"
+    await source.save()
+    assert await content_cache.resolve_follower(target)
+    saved = await TranscribeTask.get(target.id)
+    assert saved.result == "weak engine text"
+    assert saved.is_free_fallback
+    assert saved.fallback_tier == "grace"
+    assert saved.fallback_state == "completed"
+    assert saved.fallback_notice == "top up"
+    assert saved.usage_amount == 0
+
+
 async def test_waiter_fails_clearly_when_source_fails(db, owner):
     source, target = await make_task(owner), await make_task(owner)
     await content_cache.reuse_or_register(source)

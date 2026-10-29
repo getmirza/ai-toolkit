@@ -38,6 +38,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 REVISION = 1
 WAIT_LIMIT = timedelta(hours=2)
+FREE_FALLBACK_FIELDS = (
+    "is_free_fallback",
+    "fallback_tier",
+    "fallback_state",
+    "fallback_notice",
+)
 KINDS = {
     "TranscribeTask": "file_url",
     "OcrTask": "file_url",
@@ -198,6 +204,12 @@ def _lifetime(task: ExtractionTask) -> timedelta:
 
 def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.is_deleted:
+        return False
+    # A free-tier result came from the weaker engine. Handing it out later
+    # would give a user who has since topped up the weak text for free.
+    if source.task_status == TaskStatusEnum.completed and getattr(
+        source, "is_free_fallback", False
+    ):
         return False
     age = now - _utc(source.created_at)
     if source.task_status == TaskStatusEnum.completed:
@@ -373,6 +385,13 @@ async def resolve_follower(
         "task_end_at": now,
         "updated_at": now,
     }
+    if success:
+        # A waiter that shared a free-tier run keeps its notice and top-up hint.
+        fields.update({
+            name: getattr(source, name)
+            for name in FREE_FALLBACK_FIELDS
+            if hasattr(source, name)
+        })
     doc = (
         await type(task)
         .get_pymongo_collection()
