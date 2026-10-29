@@ -44,7 +44,7 @@ def _status(task: TranscribeTask) -> str:
 
 
 def wanted(task: TranscribeTask) -> bool:
-    """A standard-tier short voice, with the hedge and Shenava configured."""
+    """Tell whether to hedge: a short standard-tier voice, hedge and Shenava on."""
     seconds = task.audio_duration
     return bool(
         Settings.transcribe_hedge_after_seconds > 0
@@ -122,7 +122,7 @@ async def _hedge(uid: str) -> None:
 
 
 async def _apply_held_soniox_error(uid: str) -> None:
-    """A Soniox error that arrived while the hedge ran is applied now."""
+    """Apply a Soniox error that arrived while the hedge was running."""
     from . import services
 
     task = await _load(uid)
