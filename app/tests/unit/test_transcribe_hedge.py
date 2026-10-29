@@ -76,7 +76,7 @@ async def test_shenava_wins_a_slow_soniox_and_bills_economy(db: None, hedge_on: 
         patch.object(TranscribeTask, "file_content", AsyncMock(return_value=BytesIO(b"OGG"))),
         patch.object(hedge.finance, "meter_cost", meter),
         patch.object(services, "maybe_structure_long_transcript", AsyncMock(return_value=None)),
-        patch.object(TranscribeTask, "update_and_emit", AsyncMock()),
+        patch.object(TranscribeTask, "emit_signals", AsyncMock()),  # no webhook
     ):
         await hedge._hedge(task.uid)
     assert meter.await_args.kwargs["meta_data"]["provider"] == "shenava"
