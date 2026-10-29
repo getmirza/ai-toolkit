@@ -270,6 +270,20 @@ async def test_new_task_keeps_active_trace() -> None:
     assert task.meta_data["trace_id"] == own
 
 
+async def test_loaded_task_is_not_restamped() -> None:
+    from apps.language.promptic.models import PrompticTask as Stored
+
+    task = await Stored.create_item({
+        "prompt_name": "summarize", "user_id": "u1", "tenant_id": "t1",
+        "idempotency_key": new_trace_id(), "meta_data": {"source": "old"},
+    })  # fmt: skip
+    assert "trace_id" not in task.meta_data  # created outside any request
+    with trace_scope(new_trace_id()):
+        loaded = await Stored.get_item(uid=task.uid, user_id="u1", tenant_id="t1")
+    assert loaded is not None
+    assert "trace_id" not in (loaded.meta_data or {})
+
+
 # ------------------------------------------------------------- client
 
 

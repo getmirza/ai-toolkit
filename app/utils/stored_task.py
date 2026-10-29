@@ -10,7 +10,7 @@ use this mixin instead of ``TaskMixin`` so Beanie models can still inherit
 import time
 from collections.abc import Callable
 from datetime import datetime
-from typing import Self, cast
+from typing import cast
 
 from fastapi_mongo_base.i18n.timezone import serialize_response_datetime
 from fastapi_mongo_base.tasks import (
@@ -19,7 +19,13 @@ from fastapi_mongo_base.tasks import (
     TaskReferenceList,
     TaskStatusEnum,
 )
-from pydantic import BaseModel, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from utils import task_metrics
 from utils.tracing import stamp_meta
@@ -112,18 +118,23 @@ class StoredTaskMixin(BaseModel):
             return None
         return serialize_response_datetime(dt)
 
+    @model_validator(mode="before")
     @classmethod
-    async def create_item(cls, data: dict) -> Self:
+    def _keep_request_trace(cls, data: object) -> object:
         """
-        Create the task under the active trace.
+        Build a new task under the active trace.
 
-        Every creation path (task routes, auto-structure, dictation, realtime)
-        keeps the request's trace, so the task's later steps join it.
+        Covers every creation path (task routes, auto-structure, dictation,
+        realtime) whatever the class's base order. A row loaded from Mongo
+        (``_id``/``id``) or a dump of an existing task (``uid``) is left
+        exactly as stored.
         """
+        if not isinstance(data, dict) or any(data.get(k) for k in ("_id", "id", "uid")):
+            return data
         stamped = stamp_meta(data.get("meta_data"))
-        if stamped:
-            data = {**data, "meta_data": stamped}
-        return await super().create_item(data)  # type: ignore[misc]
+        if not stamped:
+            return data
+        return {**data, "meta_data": stamped}
 
     @classmethod
     def signals(cls) -> object:
