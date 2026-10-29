@@ -188,6 +188,21 @@ class Settings(config.Settings):
     ocr_di_output_debug: bool = (
         os.getenv("OCR_DI_OUTPUT_DEBUG", "false").lower() == "true"
     )
+    # "element" (default): layout detection, then one VLM call per element.
+    # "page": one VLM call per page through OCR_PAGE_MODELS, no layout model
+    # (apps/ocr/document_intelligence/page_reader.py). Rollback: unset.
+    ocr_di_mode: str = os.getenv("OCR_DI_MODE", "element").strip().lower()
+    # Page-mode model chain, primary first; entries as in per-prompt chains
+    # (docs/per-prompt-model-chains.md), direct: entries skip Omniroute.
+    ocr_page_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "OCR_PAGE_MODELS",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,mirza-chat",
+        ).split(",")
+        if model.strip()
+    ]
+    ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
 
     # Free / grace tier fallback (docs/free-fallback.md, SPEC_FREE_FALLBACK).
     # Off by default; rollback = unset FREE_FALLBACK_ENABLED. A capability
@@ -210,15 +225,6 @@ class Settings(config.Settings):
     )
     free_fallback_job_timeout_seconds: float = float(
         os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
-    )
-    # A short voice Soniox has not finished after this long is also sent to
-    # the Shenava sidecar; the first transcript wins (owner, 2026-10-29: a
-    # 23 s voice waited 4 min 13 s on Soniox). 0 turns the hedge off.
-    transcribe_hedge_after_seconds: float = float(
-        os.getenv("TRANSCRIBE_HEDGE_AFTER_SECONDS", "60")
-    )
-    transcribe_hedge_max_audio_seconds: float = float(
-        os.getenv("TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS", "120")
     )
     free_chat_model: str = os.getenv(
         "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"

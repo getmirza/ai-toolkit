@@ -827,7 +827,8 @@ async def _process_with_document_intelligence(
         "provider": "ocr",
         "engine": engine.value,
         "pipeline": "document_intelligence_v1",
-        "model": Settings.ocr_vlm_model,
+        "mode": di_pipeline.mode,
+        "model": di_pipeline.model_label,
         "usage": {"pages": page_count},
         "stats": summarize_stats(
             result.stats,

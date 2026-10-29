@@ -552,6 +552,17 @@ def test_streams_ask_for_usage_where_supported(provider: str, asks_usage: bool) 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider", "kept"), [("openai", True), ("gemini", False), ("groq", False)]
+)
+def test_reasoning_effort_reaches_only_openai(provider: str, kept: bool) -> None:
+    body = {"messages": [], "reasoning_effort": "none"}
+    sent = direct.adapt_request(provider, "gpt-6-luna", body, stream=False)
+    assert ("reasoning_effort" in sent) is kept
+    assert body["reasoning_effort"] == "none"  # the shared chain body is untouched
+
+
+@pytest.mark.unit
 def test_openai_default_temperature_is_kept() -> None:
     sent = direct.adapt_request(
         "openai", "gpt-6.1-sol", {"temperature": 1, "max_tokens": 5000}, stream=False

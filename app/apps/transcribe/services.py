@@ -544,9 +544,6 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
     task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
     if not sync:
-        from . import hedge
-
-        hedge.schedule(task)
         return task
 
     await conditions.get_conditions().wait_condition(task.uid)
@@ -891,13 +888,6 @@ async def process_transcription_webhook(
     if data.status == TranscriptionJobStatus.ERROR:
         return await process_error_webhook(task, "Transcription job status is error")
 
-    from . import hedge
-
-    if not await hedge.claim(task.uid, hedge.SONIOX):
-        # The Shenava hedge already delivered (or is saving) this task.
-        logging.info("Soniox result dropped: hedge won task %s", task.uid)
-        return task
-
     soniox = get_soniox_client()
     job_result = await soniox.get_transcription_job_async(task.transcription_job_id)
     # Fetch the transcript before metering: if this raises, the reconciler retries
@@ -956,21 +946,6 @@ async def process_error_webhook(
     task: TranscribeTask, message: str = ""
 ) -> TranscribeTask:
     """Process error webhook for a failed transcription task."""
-    from . import hedge
-
-    if task.uid in hedge.running:
-        # Shenava is working on it: its result wins; if it fails, it applies
-        # this error itself.
-        task.meta_data = {
-            **(task.meta_data or {}),
-            "held_soniox_error": message or "transcription_provider_failed",
-        }
-        await task.save()
-        logging.info("Soniox error held while hedge runs task %s", task.uid)
-        return task
-    if task.completion_claim == hedge.SHENAVA:
-        logging.info("Soniox error ignored: hedge delivered task %s", task.uid)
-        return task
     if not task.transcription_job_id:
         return await save_error(
             task,

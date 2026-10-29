@@ -608,14 +608,6 @@ class TestProcessTranscribe:
 class TestTranscriptionQuotaAndMetering:
     """Tests for transcription quota checking and usage metering."""
 
-    @pytest.fixture(autouse=True)
-    def _soniox_wins_the_claim(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # These tasks are mocks, not stored rows; the hedge claim is covered
-        # in test_transcribe_hedge.py.
-        from apps.transcribe import hedge
-
-        monkeypatch.setattr(hedge, "claim", AsyncMock(return_value=True))
-
     async def test_checks_quota_before_processing(self) -> None:
         """process_transcribe should check quota before starting transcription."""
         from apps.transcribe.services import process_transcribe

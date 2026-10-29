@@ -156,9 +156,6 @@ class TranscribeTaskSchema(
     usage_id: str | None = None
     provider_meta: dict | None = None
     transcription_job_id: str | None = None
-    # Who may write the result ("soniox" or "shenava" when a slow Soniox job
-    # is hedged); the first to claim it wins and the other is dropped.
-    completion_claim: str | None = None
     # Current persisted work phase exposed to the bot poller and callbacks.
     processing_phase: str | None = None
     # Provider failure state is persisted for support/analytics, not only
