@@ -34,6 +34,7 @@ from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
 from apps.transcribe.subtitle_routes import router as subtitle_exports_router
+from apps.trace.routes import router as trace_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router
@@ -117,6 +118,7 @@ for router in [
     # Before transcribe_router: /transcribes/realtime must win over /transcribes/{uid}.
     realtime_sessions_router,
     transcribe_router,
+    trace_router,
     translate_router,
     videogen_router,
     voicemorph_router,

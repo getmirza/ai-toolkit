@@ -209,12 +209,46 @@ def on_transition(task: Any) -> None:
         logger.warning("task metrics failed", exc_info=True)
 
 
+def _event(task: Any, step: str, **fields: Any) -> None:
+    """Add one step of this task to its request's event log (never raises)."""
+    try:
+        from apps.trace.services import emit
+
+        meta = getattr(task, "meta_data", None) or {}
+        refs = [f"task:{getattr(task, 'uid', '')}"]
+        if meta.get("task_uid"):  # chained task: the parent task
+            refs.append(f"task:{meta['task_uid']}")
+        emit(
+            f"{task_type_of(task)}.{step}",
+            trace_id=meta.get("trace_id"),
+            parent_trace_id=meta.get("parent_trace_id"),
+            client=meta.get("client"),
+            refs=refs,
+            **fields,
+        )
+    except Exception:
+        logger.warning("task event failed", exc_info=True)
+
+
+def _failure_note(task: Any) -> str | None:
+    """Short, scrubbed reason for a failed task (no user text is stored there)."""
+    report = getattr(task, "task_report", None)
+    if not report:
+        return None
+    from utils.secret_scrub import scrub_text
+
+    return scrub_text(str(report))[:160]
+
+
 def _record(task: Any) -> None:
     status = _status(task)
     if status not in _STARTED and status not in _TERMINAL:
         return
     if status in _STARTED:
+        first = "started_utc" not in (getattr(task, "task_timeline", None) or {})
         mark_started(task)
+        if first:
+            _event(task, "start", status="start")
         return
     timeline = _base(task)
     task_type = task_type_of(task)
@@ -238,6 +272,13 @@ def _record(task: Any) -> None:
     TERMINAL_TOTAL.inc(task_type=task_type, outcome=outcome)
     _mono.pop(uid, None)
     task.task_timeline = timeline
+    _event(
+        task,
+        "done",
+        status="ok" if outcome == "completed" else "fail",
+        duration_ms=None if process is None else round(process * 1000),
+        detail=None if outcome == "completed" else _failure_note(task),
+    )
     logger.info(
         "task terminal task_type=%s outcome=%s attempt=%s process_seconds=%s",
         task_type, outcome, timeline.get("attempt"),
@@ -267,9 +308,16 @@ def record_webhook(task: Any, seconds: float, errors_before: int) -> None:
         task_type = task_type_of(task)
         if not has_webhook(task):
             WEBHOOK_TOTAL.inc(task_type=task_type, outcome="none")
+            _event(task, "webhook", status="skip", detail="no webhook url")
             return
         outcome = "error" if webhook_errors(task) > errors_before else "ok"
         WEBHOOK_TOTAL.inc(task_type=task_type, outcome=outcome)
+        _event(
+            task,
+            "webhook",
+            status="ok" if outcome == "ok" else "fail",
+            duration_ms=round(seconds * 1000),
+        )
         STAGE_SECONDS.observe(seconds, task_type=task_type, stage="webhook_delivery", outcome=outcome)
     except Exception:
         logger.warning("task webhook metrics failed", exc_info=True)

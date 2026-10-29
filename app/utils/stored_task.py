@@ -10,7 +10,7 @@ use this mixin instead of ``TaskMixin`` so Beanie models can still inherit
 import time
 from collections.abc import Callable
 from datetime import datetime
-from typing import cast
+from typing import Self, cast
 
 from fastapi_mongo_base.i18n.timezone import serialize_response_datetime
 from fastapi_mongo_base.tasks import (
@@ -22,6 +22,7 @@ from fastapi_mongo_base.tasks import (
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
 from utils import task_metrics
+from utils.tracing import stamp_meta
 
 
 def _as_task(task: object) -> TaskMixin:
@@ -110,6 +111,19 @@ class StoredTaskMixin(BaseModel):
         if dt is None:
             return None
         return serialize_response_datetime(dt)
+
+    @classmethod
+    async def create_item(cls, data: dict) -> Self:
+        """
+        Create the task under the active trace.
+
+        Every creation path (task routes, auto-structure, dictation, realtime)
+        keeps the request's trace, so the task's later steps join it.
+        """
+        stamped = stamp_meta(data.get("meta_data"))
+        if stamped:
+            data = {**data, "meta_data": stamped}
+        return await super().create_item(data)  # type: ignore[misc]
 
     @classmethod
     def signals(cls) -> object:
