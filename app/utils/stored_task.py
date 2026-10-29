@@ -191,6 +191,19 @@ class StoredTaskMixin(BaseModel):
         """Add the task to Redis queue for background processing."""
         await TaskMixin.push_to_queue(_as_task(self), redis_client, **kwargs)
 
+    async def mark_processing(self) -> None:
+        """
+        Persist ``processing`` before the work starts (no webhook).
+
+        Until this, these task types kept ``processing`` only in memory, so a
+        restart mid-job left the row ``draft``: startup resume (which looks
+        for ``processing``) skipped it and the bot waited forever
+        (OCR, 2026-10-29). It also records the start step and timing.
+        """
+        self.task_status = TaskStatusEnum.processing
+        task_metrics.on_transition(self)
+        await self.save()  # type: ignore[attr-defined]  # Beanie document method
+
     async def save_and_emit(self, **kwargs: object) -> None:
         """Save task and emit signals."""
         task_metrics.on_transition(self)

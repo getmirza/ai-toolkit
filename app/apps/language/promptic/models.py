@@ -3,7 +3,6 @@
 from typing import ClassVar
 
 from fastapi_mongo_base.models import TenantUserEntity
-from fastapi_mongo_base.tasks import TaskStatusEnum
 from pymongo import ASCENDING, IndexModel
 
 from .schemas import PrompticSchema
@@ -31,7 +30,7 @@ class PrompticTask(TenantUserEntity, PrompticSchema):
         """Start background processing of the prompt template."""
         from . import services
 
-        self.task_status = TaskStatusEnum.processing
+        await self.mark_processing()
         await services.process_promptic(
             self,
             force_restart=bool(_kwargs.get("force_restart")),
