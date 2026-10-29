@@ -125,15 +125,17 @@ class TranscribeRouter(AbstractTaskUSSORouter):
         data: TranscribeTaskSchemaCreate,
         background_tasks: BackgroundTasks,
         blocking: bool = False,
+        refresh: bool = False,
     ) -> TranscribeTask:
         """Create a new transcription task from a file URL."""
         item = await create_and_start_task(
-            self, request, data, background_tasks, blocking=blocking
+            self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         task = cast(TranscribeTask, item)
         # Same object the background start saves later, so the estimate is stored
         # and also returned in this response.
-        await eta.attach(task)
+        if not task.cache_source_uid:
+            await eta.attach(task)
         return task
 
     async def get_result(self, request: Request, uid: str) -> Response:

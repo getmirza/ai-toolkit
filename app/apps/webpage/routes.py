@@ -48,10 +48,11 @@ class WebpageRouter(AbstractTaskUSSORouter):
         data: WebpageTaskSchemaCreate,
         background_tasks: BackgroundTasks,
         blocking: bool = False,
+        refresh: bool = False,
     ) -> WebpageTask:
         """Create and begin processing a webpage extraction task."""
         item = await create_and_start_task(
-            self, request, data, background_tasks, blocking=blocking
+            self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         return cast(WebpageTask, item)
 

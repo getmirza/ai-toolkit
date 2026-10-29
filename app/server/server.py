@@ -30,8 +30,8 @@ from apps.texttospeech.routes import router as texttospeech_router
 from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
-from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
+from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
 from apps.transcribe.subtitle_routes import router as subtitle_exports_router
@@ -40,6 +40,7 @@ from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
+from utils import content_cache
 from utils.free_fallback.worker import run_free_fallback_worker
 from utils.interrupted import fail_interrupted_tasks
 from utils.lifecycle import track_lifespan
@@ -61,6 +62,7 @@ async def run_background_workers() -> None:
         run_free_fallback_worker(),
         run_transcribe_queue_worker(),
         run_transcribe_reconciler(),
+        content_cache.run_reconciler(),
     )
 
 
@@ -68,7 +70,11 @@ app = app_factory.create_app(
     settings=_settings,
     origins=[],
     worker=run_background_workers,
-    init_functions=[resume_stuck_ocr_tasks, fail_interrupted_tasks],
+    init_functions=[
+        content_cache.init_indexes,
+        resume_stuck_ocr_tasks,
+        fail_interrupted_tasks,
+    ],
 )
 install_tracing(app)
 # Typed /convert 503s keep the library's JSON body and add Retry-After.
