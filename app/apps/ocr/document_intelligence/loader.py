@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -161,15 +162,22 @@ def _detect_mime(data: bytes, filename: str = "") -> str:
     return ext_map.get(ext, "application/octet-stream")
 
 
+# PDFium is not thread-safe, even across separate documents; pages render
+# in worker threads (asyncio.to_thread), so one render at a time. Without
+# this a 117-page PDF crashed ai-toolkit natively three times (2026-10-29).
+_PDFIUM_LOCK = threading.Lock()
+
+
 def _render_pdf_page(pdf_bytes: bytes, index: int, scale: float) -> Image.Image:
-    """Render one PDF page to an RGB image."""
+    """Render one PDF page to an RGB image (serialized: PDFium is not thread-safe)."""
     import pypdfium2 as pdfium
 
-    doc = pdfium.PdfDocument(pdf_bytes)
-    try:
-        pil = doc[index].render(scale=scale).to_pil()
-    finally:
-        doc.close()
+    with _PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            pil = doc[index].render(scale=scale).to_pil()
+        finally:
+            doc.close()
     return pil if pil.mode == "RGB" else pil.convert("RGB")
 
 
