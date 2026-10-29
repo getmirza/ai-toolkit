@@ -110,7 +110,7 @@ class TestSttEngine:
         httpx_mock.add_response(
             url="http://stt/audio/transcriptions", json={"text": "سلام دنیا"}
         )
-        engine = stt_engine.NemotronAsrEngine("http://stt", model="nemo")
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="nemo")
 
         assert await engine.transcribe(b"RIFF") == "سلام دنیا"
         request = httpx_mock.get_request()

@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from .subtitles import StoredCue
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,6 +81,8 @@ class ChunkTranscriptionResult(BaseModel):
     text: str = Field(default="")
     audio_duration_ms: int = Field(default=0)
     transcription_cost: float = Field(default=0)
+    # Subtitle cues already shifted to the chunk's place in the whole file.
+    cues: list[StoredCue] = Field(default_factory=list)
 
 
 async def create_chunk_plan(

@@ -44,7 +44,12 @@ async def create_artifact_from_bytes(
     parent_artifact_id: str | None = None,
     meta_data: dict | None = None,
 ) -> Artifact:
-    """Upload bytes to Media and persist Artifact metadata with durable URI."""
+    """
+    Upload bytes to Media and persist Artifact metadata with durable URI.
+
+    The upload always blocks until Media has stored the object: an Artifact is
+    read back right away (convert source, derived DOCX fetched by the bot).
+    """
     buf = BytesIO(data)
     buf.seek(0)
     uploaded = await upload_file_durable(
@@ -53,6 +58,7 @@ async def create_artifact_from_bytes(
         workspace_id=workspace_id,
         filename=filename,
         content_type=content_type,
+        blocking=True,
     )
     return await Artifact.create_item({
         "type": artifact_type,

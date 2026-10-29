@@ -12,6 +12,16 @@ from fastapi_mongo_base.core import config
 dotenv.load_dotenv()
 
 
+def parse_model_pairs(raw: str) -> dict[str, str]:
+    """Parse ``"name=model,..."`` into a dict, skipping malformed entries."""
+    pairs: dict[str, str] = {}
+    for item in raw.split(","):
+        name, _, model = item.partition("=")
+        if name.strip() and model.strip():
+            pairs[name.strip()] = model.strip()
+    return pairs
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     """Server config settings."""
@@ -31,6 +41,10 @@ class Settings(config.Settings):
 
     coverage_dir: Path = base_dir / "htmlcov"
     currency: str = "IRR"
+    # Sentry is initialised by utils.sentry_setup.init_sentry (server process
+    # only, release from the code, scrubbing). No DSN here keeps the
+    # fastapi-mongo-base setup_sentry, which create_app calls, switched off.
+    sentry_dsn: str | None = None
 
     finance_api_key: str | None = os.getenv("FINANCE_API_KEY")
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
@@ -45,6 +59,13 @@ class Settings(config.Settings):
     # Leave unset to keep the Insights API closed rather than accepting events
     # anonymously in a partially configured deployment.
     mirza_events_api_key: str | None = os.getenv("MIRZA_EVENTS_API_KEY")
+    # Back-office judges for the gist comparison tool (comma-separated USSO user
+    # ids). Admins on the AI service (admin:ai/*) are always allowed.
+    gist_judge_user_ids: ClassVar[list[str]] = [
+        uid.strip()
+        for uid in os.getenv("GIST_JUDGE_USER_IDS", "").split(",")
+        if uid.strip()
+    ]
 
     youtube_transcript_api_key: str | None = os.getenv("YOUTUBE_TRANSCRIPT_API_KEY")
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
@@ -64,6 +85,16 @@ class Settings(config.Settings):
     speechmatics_base_url: str = os.getenv(
         "SPEECHMATICS_BASE_URL", "https://asr.api.speechmatics.com/v2"
     )
+    # Direct providers for prompt chains (direct:<provider>/<model>), used
+    # when Omniroute is down (utils/integrations/direct_providers.py).
+    cerebras_api_key: str | None = os.getenv("CEREBRAS_API_KEY")
+    mistral_api_key: str | None = os.getenv("MISTRAL_API_KEY")
+    deepseek_api_key: str | None = os.getenv("DEEPSEEK_API_KEY")
+    # After Omniroute stopped answering, new prompt chains start at their
+    # direct entries for this many seconds; then Omniroute is probed again.
+    router_breaker_cooldown_s: float = float(
+        os.getenv("ROUTER_BREAKER_COOLDOWN_S", "60")
+    )
     xai_api_key: str | None = os.getenv("XAI_API_KEY")
     xai_base_url: str = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
     default_model: str = os.getenv("DEFAULT_MODEL", "codex/gpt-6.1-sol")
@@ -79,6 +110,18 @@ class Settings(config.Settings):
     )
     soniox_rt_max_buffer_bytes: int = int(
         os.getenv("SONIOX_RT_MAX_BUFFER_BYTES", str(50 * 1024 * 1024))
+    )
+    # Realtime STT breaker, latency rule. Mode off | shadow | enforce: shadow
+    # only logs and counts sessions whose real stream backlog would trip it.
+    stt_breaker_latency_mode: str = os.getenv("STT_BREAKER_LATENCY_MODE", "shadow")
+    stt_breaker_lag_threshold_ms: float = float(
+        os.getenv("STT_BREAKER_LAG_THRESHOLD_MS", "2500")
+    )
+    stt_breaker_lag_sustain_seconds: float = float(
+        os.getenv("STT_BREAKER_LAG_SUSTAIN_SECONDS", "5")
+    )
+    stt_breaker_lag_min_sessions: int = int(
+        os.getenv("STT_BREAKER_LAG_MIN_SESSIONS", "2")
     )
     openai_compat_models: str = os.getenv("OPENAI_COMPAT_MODELS", "")
     openai_compat_replicate_image_models: str = os.getenv(
@@ -117,7 +160,6 @@ class Settings(config.Settings):
     # Unset disables routing entirely (legacy behavior; rollback = unset env).
     ocr_fast_lang_engine: str | None = os.getenv("OCR_FAST_LANG_ENGINE")
     ocr_refine: bool = os.getenv("OCR_REFINE", "false").lower() == "true"
-    ocr_refine_model: str = os.getenv("OCR_REFINE_MODEL", "codex/gpt-6.1-sol")
     ocr_refine_briefing_max_chars: int = int(
         os.getenv("OCR_REFINE_BRIEFING_MAX_CHARS", "24000")
     )
@@ -169,7 +211,18 @@ class Settings(config.Settings):
     free_fallback_job_timeout_seconds: float = float(
         os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
     )
-    free_chat_model: str = os.getenv("FREE_CHAT_MODEL", "google/gemma-4-31b-it:free")
+    # A short voice Soniox has not finished after this long is also sent to
+    # the Shenava sidecar; the first transcript wins (owner, 2026-10-29: a
+    # 23 s voice waited 4 min 13 s on Soniox). 0 turns the hedge off.
+    transcribe_hedge_after_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_AFTER_SECONDS", "60")
+    )
+    transcribe_hedge_max_audio_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS", "120")
+    )
+    free_chat_model: str = os.getenv(
+        "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"
+    )
     free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
     # Platform credits empty (upstream HTTP 402): serve LLM calls with
     # free models and log platform_credits.exhausted at CRITICAL.
@@ -183,18 +236,39 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "PLATFORM_CREDITS_FALLBACK_MODELS",
-            "google/gemma-4-26b-a4b-it:free,openrouter/free",
+            "openrouter/free",
         ).split(",")
         if model.strip()
     ]
+    # Overall deadline (seconds) of one call through a prompt's model chain,
+    # all attempts included (docs/per-prompt-model-chains.md). Calls a user
+    # waits on (dictation, streams, titles, single promptic runs) get the
+    # first; background work (chunk parts, translate tasks, OCR refine) the
+    # second.
+    llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
+    llm_chain_background_deadline_s: float = float(
+        os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
+    )
+    # Once a chain switched to its direct entries (Omniroute down), they get
+    # at least this many seconds, even if the hung Omniroute attempts spent
+    # the budget above.
+    llm_chain_direct_reserve_s: float = float(
+        os.getenv("LLM_CHAIN_DIRECT_RESERVE_S", "90")
+    )
+    # Router combos used as fallbacks, with the model each one tries first
+    # ("combo=model,..."). A combo is not used as the fallback of a call whose
+    # failed model is its first step, since the router would call it again.
+    llm_combo_first_steps: ClassVar[dict[str, str]] = parse_model_pairs(
+        os.getenv("LLM_COMBO_FIRST_STEPS", "mirza-chat=codex/gpt-6.1-sol")
+    )
     # Sidecar engines expose OpenAI-compatible audio endpoints so the
-    # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
+    # implementation behind them (Piper/Gooya, Shenava) stays swappable.
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
     free_stt_model: str = os.getenv(
-        "FREE_STT_MODEL", "mehdi-hf/nemotron-asr-streaming-farsi"
+        "FREE_STT_MODEL", "shenava-koochik-v1.0"
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))

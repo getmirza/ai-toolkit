@@ -1,0 +1,336 @@
+"""
+Import, blinding and scoring for the gist judging back-office.
+
+``score`` is a port of ``lab/summarization/src/lab/score_pairs.py`` and must
+give the same numbers; ``clean`` mirrors ``blind_pairs.clean``.
+"""
+
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
+from datetime import datetime
+from typing import Any, NoReturn
+
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from fastapi_mongo_base.utils import timezone
+
+from server.config import Settings
+from utils.auth import can_act_on_behalf, require_user_id
+
+from .models import GistBatch, GistJudgment, GistPair, GistSource
+from .schemas import BatchBundle, JudgmentIn, PairScores
+
+_LABELS = (
+    r"(?:The )?[Gg]ist|Bottom line|Reasoning(?: and key links)?|Key (?:points|links)"
+    r"|Limits|Conclusion|لب مطلب|خلاصه(?: \(لب مطلب\))?|مراحل استدلال|محدودیت‌ها|نتیجه"  # ruff: ignore[ambiguous-unicode-character-string]
+)
+_LABEL_RE = re.compile(rf"^\s*(?:{_LABELS})\s*:\s*", re.M)
+
+
+def clean(text: str) -> str:
+    """Strip bold markers and leading section labels that could reveal a system."""
+    return _LABEL_RE.sub("", text.replace("**", "")).strip()
+
+
+def word_count(text: str) -> int:
+    """Whitespace word count, as the lab manifest counts it."""
+    return len(text.split())
+
+
+def is_judge(user: object) -> bool:
+    """
+    Return True when the caller may use the judging back-office.
+
+    Allowed: admin on the AI service (``admin:ai/*``) or a user id listed in
+    ``GIST_JUDGE_USER_IDS``.
+    """
+    if can_act_on_behalf(user):
+        return True
+    uid = getattr(user, "uid", None) or getattr(user, "user_id", None)
+    return isinstance(uid, str) and uid in Settings.gist_judge_user_ids
+
+
+def require_judge(user: object) -> str:
+    """Return the judge's user id or raise 403."""
+    uid = require_user_id(user)
+    if not is_judge(user):
+        raise BaseHTTPException(
+            status_code=403,
+            error_code="gist_judge_forbidden",
+            detail=f"User {uid} is not allowed to judge gist batches",
+            message={
+                "en": "You are not allowed to use the judging back-office.",
+                "fa": "شما به بک‌آفیس داوری دسترسی ندارید.",
+            },
+        )
+    return uid
+
+
+def raise_not_found(what: str) -> NoReturn:
+    """Raise 404 for a missing batch, text or pair."""
+    raise BaseHTTPException(
+        status_code=404,
+        error_code="gist_not_found",
+        detail=f"{what} not found",
+        message={"en": f"{what} not found", "fa": "موردی پیدا نشد."},
+    )
+
+
+def raise_still_blind() -> NoReturn:
+    """Raise 409 when results are requested before unblinding."""
+    raise BaseHTTPException(
+        status_code=409,
+        error_code="gist_still_blind",
+        detail="Batch is not unblinded yet",
+        message={
+            "en": "Finish judging and reveal the batch first.",
+            "fa": "اول داوری را تمام کن و «پایان داوری و نمایش نتایج» را بزن.",
+        },
+    )
+
+
+# ----------------------------------------------------------------------------
+# import
+
+
+def validate_bundle(bundle: BatchBundle) -> None:
+    """Reject a bundle whose key points at systems or texts it does not carry."""
+    sids = {s.id for s in bundle.sources}
+    for p in bundle.pairs:
+        if p.sid not in sids:
+            _fail_bundle(f"pair {p.pair}: unknown source {p.sid}")
+        for side in (p.A, p.B):
+            if side not in bundle.systems:
+                _fail_bundle(f"pair {p.pair}: unknown system {side}")
+            if p.sid not in bundle.candidates.get(side, {}):
+                _fail_bundle(f"pair {p.pair}: no {side} candidate for {p.sid}")
+    pair_ids = [p.pair for p in bundle.pairs]
+    if len(set(pair_ids)) != len(pair_ids):
+        _fail_bundle("duplicate pair ids")
+    if len(sids) != len(bundle.sources):
+        _fail_bundle("duplicate source ids")
+
+
+def _fail_bundle(why: str) -> NoReturn:
+    raise BaseHTTPException(
+        status_code=422,
+        error_code="gist_bad_bundle",
+        detail=why,
+        message={"en": f"Invalid bundle: {why}", "fa": f"فایل دسته معتبر نیست: {why}"},
+    )
+
+
+async def import_bundle(
+    bundle: BatchBundle, *, user_id: str, replace: bool
+) -> tuple[GistBatch, bool]:
+    """
+    Store a batch's sources and pairs; return the batch and whether it replaced one.
+
+    Judgments are kept on replace: they carry their own A/B systems.
+    """
+    validate_bundle(bundle)
+    existing = await GistBatch.find_one(GistBatch.batch == bundle.batch)
+    if existing and not replace:
+        raise BaseHTTPException(
+            status_code=409,
+            error_code="gist_batch_exists",
+            detail=f"Batch {bundle.batch} already exists",
+            message={
+                "en": "This batch already exists; import again with replace.",
+                "fa": "این دسته قبلاً وارد شده است.",
+            },
+        )
+    if existing:
+        await GistSource.find(GistSource.batch == bundle.batch).delete()
+        await GistPair.find(GistPair.batch == bundle.batch).delete()
+        existing.created = bundle.created
+        existing.systems = dict(bundle.systems)
+        existing.imported_by = user_id
+        batch = await existing.save()
+    else:
+        batch = await GistBatch(
+            batch=bundle.batch,
+            created=bundle.created,
+            systems=dict(bundle.systems),
+            imported_by=user_id,
+        ).insert()
+    for s in bundle.sources:
+        await GistSource(
+            batch=bundle.batch,
+            sid=s.id,
+            family=s.family,
+            lang=s.lang,
+            words=s.words if s.words is not None else word_count(s.text),
+            text=s.text,
+            reference_summaries=list(s.reference_summaries),
+        ).insert()
+    for p in bundle.pairs:
+        await GistPair(
+            batch=bundle.batch,
+            pair=p.pair,
+            sid=p.sid,
+            a_system=p.A,
+            b_system=p.B,
+            a_text=clean(bundle.candidates[p.A][p.sid]),
+            b_text=clean(bundle.candidates[p.B][p.sid]),
+        ).insert()
+    return batch, existing is not None
+
+
+# ----------------------------------------------------------------------------
+# judgments
+
+
+async def judgments_for(batch: str, judge_user_id: str) -> dict[str, GistJudgment]:
+    """Return this judge's judgments of a batch, keyed by pair id."""
+    rows = await GistJudgment.find(
+        GistJudgment.batch == batch, GistJudgment.judge_user_id == judge_user_id
+    ).to_list()
+    return {j.pair: j for j in rows}
+
+
+async def save_judgment(
+    pair: GistPair, data: JudgmentIn, *, judge_user_id: str
+) -> GistJudgment:
+    """Create or overwrite this judge's judgment of a pair."""
+    current = await GistJudgment.find_one(
+        GistJudgment.batch == pair.batch,
+        GistJudgment.pair == pair.pair,
+        GistJudgment.judge_user_id == judge_user_id,
+    )
+    scores = data.scores or PairScores()
+    if current is None:
+        return await GistJudgment(
+            batch=pair.batch,
+            pair=pair.pair,
+            sid=pair.sid,
+            judge_user_id=judge_user_id,
+            a_system=pair.a_system,
+            b_system=pair.b_system,
+            verdict=data.verdict,
+            dimension=data.dimension,
+            reason=data.reason,
+            scores=scores,
+        ).insert()
+    current.a_system = pair.a_system
+    current.b_system = pair.b_system
+    current.verdict = data.verdict
+    current.dimension = data.dimension
+    current.reason = data.reason
+    current.scores = scores
+    current.updated_at = datetime.now(timezone.tz)
+    return await current.save()
+
+
+def is_revealed(batch: GistBatch) -> bool:
+    """Return True once a judge has revealed the batch."""
+    return batch.revealed_at is not None
+
+
+# ----------------------------------------------------------------------------
+# scoring (port of score_pairs.py)
+
+
+def score(
+    pairs: Iterable[Mapping[str, Any]],
+    judgments: Mapping[str, Mapping[str, Any]],
+    systems: list[str],
+    family_of: Mapping[str, str],
+) -> dict[str, Any]:
+    """
+    Per-system record, head-to-head, per-family record and win dimensions.
+
+    ``pairs`` are key rows ``{pair, sid, A, B}``; ``judgments`` map a pair id to
+    ``{verdict, dimension, reason, ...}``. Pairs without a verdict are listed as
+    unscored, exactly as ``score_pairs.py`` does.
+    """
+    rec: dict[str, Counter[str]] = defaultdict(Counter)
+    fam: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    h2h: dict[str, Counter[str]] = defaultdict(Counter)
+    dims: dict[str, Counter[str]] = defaultdict(Counter)
+    rows: list[dict[str, Any]] = []
+    unscored: list[str] = []
+    for p in pairs:
+        h = judgments.get(p["pair"])
+        if not h or not h.get("verdict"):
+            unscored.append(p["pair"])
+            continue
+        v = str(h["verdict"])
+        a, b, f = p["A"], p["B"], family_of.get(p["sid"], "?")
+        if v in ("A", "B"):
+            w, lo = (a, b) if v == "A" else (b, a)
+            rec[w]["win"] += 1
+            rec[lo]["loss"] += 1
+            fam[w, f]["win"] += 1
+            fam[lo, f]["loss"] += 1
+            h2h[w][lo] += 1
+            if h.get("dimension"):
+                dims[w][str(h["dimension"])] += 1
+        else:
+            for s in (a, b):
+                rec[s][v] += 1
+                fam[s, f][v] += 1
+        rows.append({
+            "pair": p["pair"],
+            "sid": p["sid"],
+            "family": f,
+            "A": a,
+            "B": b,
+            "verdict": v,
+            "dimension": h.get("dimension") or "",
+            "reason": h.get("reason") or "",
+            "scores": h.get("scores"),
+            "winner": a if v == "A" else b if v == "B" else None,
+        })
+    families = sorted({f for (_, f) in fam})
+    record = {}
+    for s in systems:
+        c = rec[s]
+        wl = c["win"] + c["loss"]
+        record[s] = {
+            "win": c["win"],
+            "loss": c["loss"],
+            "tie": c["tie"],
+            "both_bad": c["both_bad"],
+            "insufficient": c["insufficient"],
+            "win_rate": round(c["win"] / wl, 2) if wl else None,
+        }
+    return {
+        "systems": systems,
+        "record": record,
+        "h2h": {s: {t: h2h[s][t] for t in systems if t != s} for s in systems},
+        "families": families,
+        "by_family": {
+            s: {
+                f: {"win": fam[s, f]["win"], "loss": fam[s, f]["loss"]}
+                for f in families
+            }
+            for s in systems
+        },
+        "dimensions": {s: dict(dims[s].most_common()) for s in systems},
+        "rows": rows,
+        "unscored": unscored,
+        "n_scored": len(rows),
+        "n_pairs": len(rows) + len(unscored),
+    }
+
+
+def key_rows(pairs: Iterable[GistPair]) -> list[dict[str, str]]:
+    """Pairs as key rows, in pair-id order like the lab key."""
+    return [
+        {"pair": p.pair, "sid": p.sid, "A": p.a_system, "B": p.b_system}
+        for p in sorted(pairs, key=lambda x: x.pair)
+    ]
+
+
+def judgment_rows(judgments: Mapping[str, GistJudgment]) -> dict[str, dict[str, Any]]:
+    """Judgments in the shape ``score`` consumes."""
+    return {
+        pid: {
+            "verdict": j.verdict,
+            "dimension": j.dimension or "",
+            "reason": j.reason,
+            "scores": j.scores.model_dump() if j.scores else None,
+        }
+        for pid, j in judgments.items()
+    }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -292,9 +293,13 @@ class TestPersistAndMeter:
         assert create.await_args.args[0]["meta_data"]["audio_saved"] is True
 
     @pytest.mark.asyncio
-    async def test_persist_upload_failure(self) -> None:
-        """Upload failure should return an error without creating a task."""
+    async def test_persist_upload_failure_still_saves_the_transcript(self) -> None:
+        """
+        An upload failure used to return before create_item, so the session
+        left no task and its transcript was lost with the recording.
+        """
         user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        task = SimpleNamespace(uid="task-3")
 
         with (
             patch(
@@ -305,7 +310,43 @@ class TestPersistAndMeter:
             patch(
                 "apps.transcribe.realtime.TranscribeTask.create_item",
                 new_callable=AsyncMock,
+                return_value=task,
             ) as create,
+        ):
+            result, url, err = await persist_realtime_session(
+                user=user,
+                audio=b"x",
+                audio_format="auto",
+                model=None,
+                transcript="salam",
+                final_audio_proc_ms=None,
+                total_audio_proc_ms=None,
+            )
+
+        assert result is task
+        assert url is None
+        assert err == "Failed to upload recorded audio"
+        item = create.await_args.args[0]
+        assert item["file_url"] == "realtime://missing-audio"
+        assert item["result"] == "salam"
+        assert item["task_status"] == realtime.TaskStatusEnum.error
+        assert item["meta_data"]["audio_saved"] is False
+        assert item["meta_data"]["audio_upload_failed"] is True
+
+    @pytest.mark.asyncio
+    async def test_persist_upload_and_create_failure_reports_the_upload(self) -> None:
+        user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+        with (
+            patch(
+                "apps.transcribe.realtime.media.upload_file",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+            patch(
+                "apps.transcribe.realtime.TranscribeTask.create_item",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("db"),
+            ),
         ):
             result, url, err = await persist_realtime_session(
                 user=user,
@@ -317,10 +358,7 @@ class TestPersistAndMeter:
                 total_audio_proc_ms=None,
             )
 
-        assert result is None
-        assert url is None
-        assert err is not None
-        create.assert_not_awaited()
+        assert (result, url, err) == (None, None, "Failed to upload recorded audio")
 
     @pytest.mark.asyncio
     async def test_meter_realtime_session(self) -> None:
@@ -441,7 +479,10 @@ class TestHandleRealtimeSession:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"webm","model":"stt-rt-v5"}'},
+            {
+                "type": "websocket.receive",
+                "text": '{"audio_format":"webm","model":"stt-rt-v5"}',
+            },
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
@@ -557,7 +598,9 @@ class TestSaveAudioFlagEndToEnd:
 
     @pytest.mark.asyncio
     async def test_false_flag_skips_audio_and_hides_key_upstream(self) -> None:
-        persist, fake = await self._run('{"audio_format":"pcm_s16le","save_audio":false}')
+        persist, fake = await self._run(
+            '{"audio_format":"pcm_s16le","save_audio":false}'
+        )
         assert persist.await_args.kwargs["save_audio"] is False
         assert persist.await_args.kwargs["audio"] == b""
         sent_text = [m for m in fake.sent if isinstance(m, str)]
@@ -570,6 +613,20 @@ class TestSaveAudioFlagEndToEnd:
 class TestSpeechmaticsFallback:
     """The Speechmatics branch runs when the circuit breaker trips Soniox."""
 
+    def test_fallback_start_config_declares_recorded_file_audio(self) -> None:
+        from apps.transcribe.speechmatics_rt import (
+            UnsupportedSpeechmaticsAudioFormatError,
+            build_speechmatics_start_config,
+        )
+
+        config = build_speechmatics_start_config(language="fa", audio_format="ogg")
+
+        assert config["audio_format"] == {"type": "file"}
+        # Browsers send "auto" for MediaRecorder WebM, which Speechmatics RT
+        # does not list as a file format: never route it there.
+        with pytest.raises(UnsupportedSpeechmaticsAudioFormatError):
+            build_speechmatics_start_config(language="fa")
+
     @pytest.mark.asyncio
     async def test_fallback_buffers_audio_and_finishes(self) -> None:
         """Audio must reach Speechmatics and the buffer; the session must finish."""
@@ -578,8 +635,12 @@ class TestSpeechmaticsFallback:
         websocket.close = AsyncMock()
         websocket.send_text = AsyncMock()
         websocket.receive = _queued_receive(
-            {"type": "websocket.receive", "text": '{"audio_format":"pcm_s16le"}'},
+            {
+                "type": "websocket.receive",
+                "text": '{"audio_format":"pcm_s16le","sample_rate":16000}',
+            },
             {"type": "websocket.receive", "bytes": b"\x01\x02"},
+            {"type": "websocket.receive", "bytes": b"\x03\x04"},
             {"type": "websocket.receive", "text": '{"type":"end"}'},
         )
         fake_sm = _FakeSonioxWs([
@@ -601,12 +662,22 @@ class TestSpeechmaticsFallback:
             ),
             patch("apps.transcribe.realtime.websockets.connect", return_value=fake_sm),
             patch("apps.transcribe.realtime.persist_realtime_session", persist),
-            patch("apps.transcribe.realtime.meter_realtime_session", new_callable=AsyncMock),
+            patch(
+                "apps.transcribe.realtime.meter_realtime_session",
+                new_callable=AsyncMock,
+            ),
         ):
             await realtime.handle_realtime_session(websocket)
 
         assert b"\x01\x02" in fake_sm.sent
-        assert persist.await_args.kwargs["audio"] == b"\x01\x02"
+        assert b"\x03\x04" in fake_sm.sent
+        eos = next(
+            json.loads(message)
+            for message in fake_sm.sent
+            if isinstance(message, str) and '"EndOfStream"' in message
+        )
+        assert eos["last_seq_no"] == 2
+        assert persist.await_args.kwargs["audio"] == b"\x01\x02\x03\x04"
         payloads = [call.args[0] for call in websocket.send_text.await_args_list]
         assert not any("Realtime session failed" in p for p in payloads)
         assert any("task-7" in p for p in payloads)

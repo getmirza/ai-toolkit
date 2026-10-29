@@ -187,9 +187,11 @@ def platform_fallback():
     """Platform fallback on, free model and direct OpenRouter key configured."""
     with (
         patch.object(or_client.Settings, "platform_credits_fallback_enabled", True),
-        patch.object(or_client.Settings, "free_chat_model", "google/free:free"),
         patch.object(
-            or_client.Settings, "platform_credits_fallback_models", ["google/second:free"]
+            or_client.Settings, "free_chat_model", "opencode-go/deepseek-v4.1-flash"
+        ),
+        patch.object(
+            or_client.Settings, "platform_credits_fallback_models", ["openrouter/free"]
         ),
         patch.object(or_client.Settings, "default_model", "omni/model"),
         patch.object(or_client.Settings, "openai_api_key", "gateway-key"),
@@ -204,6 +206,51 @@ def platform_fallback():
 @pytest.mark.usefixtures("platform_fallback")
 class TestPlatformCreditsFallback:
     """Upstream HTTP 402 (platform credits empty) is served by the free model."""
+
+    async def test_identity_verification_400_recovers_with_default_model(self) -> None:
+        ok = MagicMock()
+        ok.json.return_value = {"model": "omni/model", "choices": [{"message": {"content": "summary"}}]}
+        ok.raise_for_status = MagicMock()
+        post = AsyncMock(side_effect=[_status_error(400, "Identity verification is required"), ok])
+
+        with (
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+            patch.object(or_client, "logger"),
+        ):
+            _mock_client(client_cls, post)
+            result = await or_client.complete_chat_json({
+                "model": "claude/claude-sonnet-5-5",
+                "messages": [{"role": "user", "content": "long transcript"}],
+            })
+
+        assert result["choices"][0]["message"]["content"] == "summary"
+        assert post.await_count == 2
+        assert post.await_args_list[1].kwargs["json"]["model"] == "omni/model"
+
+    async def test_identity_verification_400_does_not_fallback_for_explicit_key(self) -> None:
+        post = AsyncMock(side_effect=_status_error(400, "Identity verification is required"))
+        with (
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+            patch.object(or_client, "logger"),
+            pytest.raises(or_client.OpenRouterRetryableError),
+        ):
+            _mock_client(client_cls, post)
+            await or_client.complete_chat_json(
+                {"model": "claude/claude-sonnet-5-5", "messages": []},
+                api_key="explicit-user-key",
+            )
+        assert post.await_count == 1
+
+    async def test_unrelated_400_does_not_fall_back(self) -> None:
+        post = AsyncMock(side_effect=_status_error(400, "Invalid request body"))
+        with (
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+            patch.object(or_client, "logger"),
+            pytest.raises(or_client.OpenRouterRequestError),
+        ):
+            _mock_client(client_cls, post)
+            await or_client.complete_chat_json({"model": "paid/model"})
+        assert post.await_count == 1
 
     async def test_complete_chat_json_402_recovers_with_free_model(self) -> None:
         ok = MagicMock()
@@ -233,7 +280,10 @@ class TestPlatformCreditsFallback:
         logger.critical.assert_called_once()
         message, *args = logger.critical.call_args.args
         assert message.startswith("platform_credits.exhausted")
-        assert args == ["paid/model", "omni/model,google/free:free,google/second:free"]
+        assert args == [
+            "paid/model",
+            "omni/model,opencode-go/deepseek-v4.1-flash,openrouter/free",
+        ]
         assert "exc_info" not in logger.critical.call_args.kwargs
 
     async def test_gateway_used_when_no_direct_openrouter_key(self) -> None:
@@ -291,7 +341,7 @@ class TestPlatformCreditsFallback:
 
         assert data["model"] == "some/model:free"
         tried = [c.kwargs["json"]["model"] for c in post.await_args_list]
-        assert tried == ["paid/model", "omni/model", "google/free:free"]
+        assert tried == ["paid/model", "omni/model", "opencode-go/deepseek-v4.1-flash"]
         logger.warning.assert_called_once()
         assert "fallback_model_failed" in logger.warning.call_args.args[0]
 
@@ -302,9 +352,9 @@ class TestPlatformCreditsFallback:
         post = AsyncMock(side_effect=[_status_error(402), _status_error(429), ok])
         with patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls:
             _mock_client(client_cls, post)
-            await or_client.complete_chat_json({"model": "google/free:free"})
+            await or_client.complete_chat_json({"model": "opencode-go/deepseek-v4.1-flash"})
         tried = [c.kwargs["json"]["model"] for c in post.await_args_list]
-        assert tried == ["google/free:free", "omni/model", "google/second:free"]
+        assert tried == ["opencode-go/deepseek-v4.1-flash", "omni/model", "openrouter/free"]
 
     async def test_all_free_models_fail_raises_credits_exhausted(self) -> None:
         post = AsyncMock(
@@ -355,8 +405,8 @@ class TestPlatformCreditsFallback:
             )
         assert post.await_count == 1
 
-    async def test_other_errors_do_not_fall_back(self) -> None:
-        post = AsyncMock(side_effect=_status_error(418))
+    async def test_other_4xx_does_not_fall_back_on_platform_creds(self) -> None:
+        post = AsyncMock(side_effect=_status_error(418, "unprocessable"))
         with (
             patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
             pytest.raises(or_client.OpenRouterRequestError),
@@ -365,14 +415,28 @@ class TestPlatformCreditsFallback:
             await or_client.complete_chat_json({"model": "paid/model"})
         assert post.await_count == 1
 
+    async def test_connect_error_falls_back_on_platform_creds(self) -> None:
+        ok = MagicMock()
+        ok.json.return_value = {"model": "google/free:free", "choices": [{"message": {"content": "ok"}}]}
+        ok.raise_for_status = MagicMock()
+        post = AsyncMock(side_effect=[httpx.ConnectError("Connection refused"), ok])
+        with (
+            patch("utils.integrations.openrouter.httpx.AsyncClient") as client_cls,
+            patch.object(or_client, "logger"),
+        ):
+            _mock_client(client_cls, post)
+            res = await or_client.complete_chat_json({"model": "paid/model"})
+        assert res["choices"][0]["message"]["content"] == "ok"
+        assert post.await_count == 2
+
     async def test_stream_402_recovers_with_free_model(self) -> None:
         calls: list[tuple[str, str]] = []
 
-        async def fake_iter(body, *, url, headers, http_timeout):
+        async def fake_iter(body, *, url, headers, http_timeout, call=None):
             calls.append((body["model"], url))
             if body["model"] == "paid/model":
                 raise _status_error(402)
-            if body["model"] in {"omni/model", "google/free:free"}:
+            if body["model"] == "omni/model":
                 raise _status_error(429)
             yield {"choices": [{"delta": {"content": "hello"}}]}
             yield {"choices": [{"delta": {}}], "usage": {"total_tokens": 5}}
@@ -390,17 +454,16 @@ class TestPlatformCreditsFallback:
         # Terminal usage names the serving model, so callers bill it at 0.
         assert pairs == [
             ("hello", None),
-            ("", {"total_tokens": 5, "model": "google/second:free"}),
+            ("", {"total_tokens": 5, "model": "opencode-go/deepseek-v4.1-flash"}),
         ]
         assert calls == [
             ("paid/model", "https://gw/v1/chat/completions"),
             ("omni/model", "https://gw/v1/chat/completions"),
-            ("google/free:free", "https://or/v1/chat/completions"),
-            ("google/second:free", "https://or/v1/chat/completions"),
+            ("opencode-go/deepseek-v4.1-flash", "https://gw/v1/chat/completions"),
         ]
 
     async def test_stream_error_after_first_chunk_is_not_retried(self) -> None:
-        async def fake_iter(body, *, url, headers, http_timeout):
+        async def fake_iter(body, *, url, headers, http_timeout, call=None):
             yield {"choices": [{"delta": {"content": "par"}}]}
             raise _status_error(402)
 
@@ -426,10 +489,13 @@ class TestPlatformCreditsFallback:
             _mock_client(client_cls, post)
             resp = await or_client.post_chat_completion_unchecked({"model": "paid"})
         assert resp is free
-        assert post.await_args_list[2].kwargs["json"]["model"] == "google/free:free"
+        assert (
+            post.await_args_list[2].kwargs["json"]["model"]
+            == "opencode-go/deepseek-v4.1-flash"
+        )
 
     async def test_proxy_byte_stream_402_recovers_with_free_model(self) -> None:
-        async def fake_bytes(body, *, url, headers, http_timeout):
+        async def fake_bytes(body, *, url, headers, http_timeout, call=None):
             if body["model"] == "paid":
                 raise or_client.OpenRouterError(402, "no credits")
                 yield  # pragma: no cover - makes this an async generator

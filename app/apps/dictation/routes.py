@@ -11,7 +11,7 @@ from usso import UserData
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import services
+from . import release, services
 from .schemas import (
     CleanupRequest,
     CleanupResponse,
@@ -231,10 +231,7 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
 async def get_app_config() -> dict[str, Any]:
     """Provide dynamic app configuration, latest version and monitoring endpoints."""
     return {
-        "latest_version": "0.9.0",
-        "min_version": "0.6.0",
-        "update_url": "https://getmirza.ir/app/mirza-qalam.apk",
-        "changelog": "پشتیبانی از ضبط جلسات طولانی در پس‌زمینه و حالت آفلاین",
+        **await release.latest_release(),
         "cleanup_model": "deepseek/deepseek-chat",
         "offline_model_url": "https://getmirza.ir/api/ai/v1/dictation/models/allahyari-int4.bin",
         "offline_model_size_bytes": 167772160,
@@ -323,6 +320,7 @@ async def process_meeting(
         "meta_data": {
             "source": "meeting_app",
             "template": data.template,
+            "client": "qalam",
         },
     })
     completed = await process_promptic(task)

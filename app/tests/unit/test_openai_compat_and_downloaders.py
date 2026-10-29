@@ -608,6 +608,11 @@ class TestYoutubeServices:
         assert task.update_and_emit.await_args.kwargs["provider_meta"]["usage"][
             "audio_duration_seconds"
         ] == pytest.approx(3.5)
+        cues = task.update_and_emit.await_args.kwargs["subtitle_cues"]
+        assert [(c.start_ms, c.end_ms, c.text) for c in cues] == [
+            (0, 1500, "hello"),
+            (1500, 3500, "world"),
+        ]
 
     async def test_process_youtube_insufficient_quota_skips_the_request(self) -> None:
         """Regression check: no pre-flight quota check used to exist at all."""

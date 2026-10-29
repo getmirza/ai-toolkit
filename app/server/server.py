@@ -8,9 +8,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.artifacts.routes import router as artifacts_router
+from apps.converter.errors import (
+    RetryableConversionError,
+    retryable_conversion_error_handler,
+)
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
 from apps.dictation.routes import router as dictation_router
+from apps.gistjudge.routes import router as gistjudge_router
 from apps.imagination.routes import router as imagination_router
 from apps.insights.routes import router as insights_router
 from apps.language.chat.routes import router as chat_router
@@ -22,12 +27,14 @@ from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
+from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
+from apps.transcribe.subtitle_routes import router as subtitle_exports_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router
@@ -35,13 +42,18 @@ from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils import content_cache
 from utils.free_fallback.worker import run_free_fallback_worker
+from utils.interrupted import fail_interrupted_tasks
+from utils.lifecycle import track_lifespan
 from utils.prom import CONTENT_TYPE, REGISTRY
-from utils.sentry_filters import install_http_402_filter
+from utils.secret_scrub import install_log_scrubbing
+from utils.sentry_setup import init_sentry
 from utils.tracing import install_tracing
 
 from . import config
 
 _settings = config.get_settings()
+# Before create_app: the integrations must patch Starlette before the app is built.
+init_sentry(_settings)
 
 
 async def run_background_workers() -> None:
@@ -58,9 +70,14 @@ app = app_factory.create_app(
     settings=_settings,
     origins=[],
     worker=run_background_workers,
-    init_functions=[content_cache.init_indexes, resume_stuck_ocr_tasks],
+    init_functions=[content_cache.init_indexes, resume_stuck_ocr_tasks, fail_interrupted_tasks],
 )
 install_tracing(app)
+# Typed /convert 503s keep the library's JSON body and add Retry-After.
+app.add_exception_handler(RetryableConversionError, retryable_conversion_error_handler)
+# Credentials (presigned URLs, bot tokens, Authorization) out of every log line;
+# Sentry events/breadcrumbs/spans are scrubbed by init_sentry's hooks.
+install_log_scrubbing()  # after create_app configured logging
 
 _cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = _settings.cors_origins or ["http://localhost:8000"]
@@ -88,8 +105,10 @@ for router in [
     artifact_convert_router,
     conversions_router,
     audio_exports_router,
+    subtitle_exports_router,
     dictation_router,
     estimates_router,
+    gistjudge_router,
     prompts_router,
     promptic_router,
     chat_router,
@@ -102,6 +121,7 @@ for router in [
     # Before transcribe_router: /transcribes/realtime must win over /transcribes/{uid}.
     realtime_sessions_router,
     transcribe_router,
+    trace_router,
     translate_router,
     videogen_router,
     voicemorph_router,
@@ -164,4 +184,5 @@ if _conversion_webhook is not None:
     _conversion_webhook["security"] = []
 app.openapi_schema = _openapi_schema
 
-install_http_402_filter()
+# Last: FastAPI merges router lifespans into lifespan_context on include_router.
+track_lifespan(app)

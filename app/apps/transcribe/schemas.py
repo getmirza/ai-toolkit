@@ -17,6 +17,8 @@ from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
+from .subtitles import StoredCue
+
 
 class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     """Schema for creating a new transcription task."""
@@ -154,12 +156,28 @@ class TranscribeTaskSchema(
     usage_id: str | None = None
     provider_meta: dict | None = None
     transcription_job_id: str | None = None
+    # Who may write the result ("soniox" or "shenava" when a slow Soniox job
+    # is hedged); the first to claim it wins and the other is dropped.
+    completion_claim: str | None = None
+    # Current persisted work phase exposed to the bot poller and callbacks.
+    processing_phase: str | None = None
+    # Provider failure state is persisted for support/analytics, not only
+    # collapsed into the generic task_report string.
+    failure_stage: str | None = None
+    failure_code: str | None = None
+    failure_detail: str | None = None
+    attempt_count: int = 0
     chunks: list[ChunkMetadata] | None = None
     # Shown to the user when the task is accepted (see eta.py for the model).
     estimated_seconds: int | None = None
     estimated_range_seconds: list[int] | None = None
     estimated_completion_at: datetime | None = None
     estimate_basis: str | None = None
+    # Timed lines for subtitle export; kept out of webhooks (see models.py).
+    subtitle_cues: list[StoredCue] | None = None
+    # Finished subtitle files by language ("orig" or a code), so a repeat tap
+    # is answered from here and never billed twice.
+    subtitle_exports: dict[str, str] | None = None
 
     async def file_content(self) -> BytesIO:
         """Fetch and return audio file content from URL."""

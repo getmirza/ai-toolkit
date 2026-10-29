@@ -1,6 +1,11 @@
 services:
   app:
-    build: app
+    build:
+      context: app
+      args:
+        # Commit for the startup log and the Sentry release:
+        # GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose build
+        GIT_SHA: ${GIT_SHA:-}
     restart: unless-stopped
     hostname: ${PROJECT_NAME}
     env_file:

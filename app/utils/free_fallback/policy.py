@@ -16,7 +16,8 @@ from server.config import Settings
 FREE_FALLBACK_TIER = "grace"
 FREE_FALLBACK_NOTICE = (
     "اعتبار شما به پایان رسیده است؛ درخواست شما در صف پردازش رایگان قرار گرفت"
-    " و ممکن است با تأخیر پاسخ داده شود."
+    " و ممکن است با تأخیر و کیفیت پایه پاسخ داده شود."
+    " برای استفاده از مدل اصلی، حسابتان را شارژ کنید."
 )
 
 FallbackState = Literal["queued", "processing", "completed", "failed"]

@@ -77,6 +77,31 @@ def is_service_request(request: object) -> bool:
     return bool(request.headers.get("x-api-key"))
 
 
+CLIENT_HEADER = "x-mirza-client"
+KNOWN_CLIENTS = frozenset({"bot", "qalam", "extension", "web", "dashboard"})
+
+
+def request_client(request: object, user: object | None = None) -> str:
+    """
+    Name where a request came from, for its event log.
+
+    A Mirza client names itself with ``X-Mirza-Client`` (bot, qalam,
+    extension, web, dashboard). Otherwise the label only says how it
+    authenticated: ``service`` (key that acts for users), ``api_key`` or
+    ``user`` (a signed-in session) -- never a guess at the app.
+    """
+    headers = getattr(request, "headers", None) or {}
+    named = str(headers.get(CLIENT_HEADER) or "").strip().lower()
+    if named in KNOWN_CLIENTS:
+        return named
+    keyed = bool(headers.get("x-api-key")) or (
+        user is not None and _is_service_principal(user)
+    )
+    if keyed:
+        return "service" if user is not None and can_act_on_behalf(user) else "api_key"
+    return "user"
+
+
 def is_free_fallback_denied(
     *, request: object | None = None, user: object | None = None
 ) -> bool:

@@ -148,7 +148,7 @@ async def test_openrouter_error_returns_original_markdown() -> None:
 
 @pytest.mark.unit
 async def test_success_stitches_chunks_and_meters_separately() -> None:
-    from apps.ocr.refine import Settings, refine_ocr_markdown
+    from apps.ocr.refine import Settings, refine_model_chain, refine_ocr_markdown
 
     task = SimpleNamespace(usage_amount=1.0)
     openrouter = AsyncMock(
@@ -176,7 +176,7 @@ async def test_success_stitches_chunks_and_meters_separately() -> None:
 
     assert text == "first-refined\n\nsecond-refined"
     assert meta["enabled"] is True
-    assert meta["model"] == Settings.ocr_refine_model
+    assert meta["model"] == refine_model_chain().models[0]
     assert meta["chunk_count"] == 2
     assert meta["briefing"] == "A short topic."
     assert isinstance(meta["duration_ms"], int)

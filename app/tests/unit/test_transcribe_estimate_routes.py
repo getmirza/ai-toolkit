@@ -34,11 +34,15 @@ class TestTranscribeEstimateRoute:
         assert body["estimated_range_seconds"] == [expected.low, expected.high]
         assert body["basis"] == "duration"
 
-    def test_missing_duration_uses_typical_estimate(self) -> None:
+    def test_missing_duration_has_no_public_estimate(self) -> None:
         with patch.object(eta, "_queue_wait_seconds", AsyncMock(return_value=0.0)):
             response = _client().get("/estimates/transcribe")
 
-        assert response.json()["basis"] == "typical_duration"
+        assert response.json() == {
+            "estimated_seconds": None,
+            "estimated_range_seconds": None,
+            "basis": "unknown_duration",
+        }
 
     def test_social_link_adds_download_time(self) -> None:
         with patch.object(eta, "_queue_wait_seconds", AsyncMock(return_value=0.0)):

@@ -12,7 +12,6 @@ a late webhook and a reconcile pass cannot flip or re-bill a result.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -21,6 +20,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 
 from server.config import Settings
+from utils.lifecycle import wait_for_shutdown
 
 from . import services
 from .models import TranscribeTask
@@ -92,8 +92,7 @@ async def run_transcribe_reconciler() -> None:
     if not Settings.transcribe_reconcile_enabled:
         return
     interval = max(10.0, Settings.transcribe_reconcile_interval_seconds)
-    while True:
-        await asyncio.sleep(interval)
+    while not await wait_for_shutdown(interval):
         try:
             await reconcile_once()
         except Exception:

@@ -1,0 +1,42 @@
+name: translate_subtitles
+# Subtitle lines, translated line by line for an SRT file. Called by
+# apps/transcribe/subtitle_export.py in batches of numbered lines; the timing
+# stays in code, the model only sees text.
+# models: tried in this order, and only these (no global fallback chain).
+# The same chain and order as translate.yaml (cheap tier, blind Persian test
+# of 2026-10-24); see that file for the reasons and the rules
+# tests/unit/test_prompt_model_chains.py enforces.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
+  - direct:openai/gpt-6-luna
+  - direct:groq/openai/gpt-oss-120b
+  - auto/best-free
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
+temperature: 0.2
+max_tokens: 8000
+
+task:
+  system:
+    personas: |
+      You are a professional subtitle translator.
+
+      Rules:
+      - Translate each numbered line into {{ language }}, keeping its number.
+      - One output line per input line, in the form "<number>|<translation>".
+      - Never merge, split, skip, or reorder lines, even when a sentence runs
+        across several lines; translate each part so it reads naturally in place.
+      - Keep it short enough to read on screen; preserve meaning and tone.
+      - Keep proper nouns, brand names, and technical identifiers as they are
+        unless a common rendering exists in {{ language }}.
+      - Output only the numbered lines, with no notes or extra text.
+  user: |
+    Translate these {{ count }} subtitle lines into {{ language }}.
+
+    {{ content }}

@@ -425,6 +425,8 @@ async def process_ocr(task: OcrTask) -> OcrTask:
 
 
 _background_tasks: set[asyncio.Task] = set()
+# Restarts an OCR task may survive by resuming; one more and it is ended.
+MAX_OCR_RESUMES = 2
 
 
 async def _process_under_task_trace(task: OcrTask) -> None:
@@ -455,6 +457,22 @@ async def resume_stuck_ocr_tasks() -> None:
         "is_free_fallback": {"$ne": True},
     }).to_list()
     for task in stuck_tasks:
+        meta = dict(task.meta_data or {})
+        resumes = int(meta.get("ocr_resumes") or 0)
+        if resumes >= MAX_OCR_RESUMES:
+            # A task that was mid-flight at every crash may be the crash:
+            # resuming it again would restart-loop the whole service
+            # (2026-10-29: a 117-page PDF, three restarts in a minute).
+            logger.error(
+                "OCR task %s was running at %d restarts; not resuming it",
+                task.uid,
+                resumes,
+            )
+            await save_error(task, "interrupted_repeatedly")
+            continue
+        meta["ocr_resumes"] = resumes + 1
+        task.meta_data = meta
+        await task.save()
         logger.warning(
             "Resuming OCR task %s stuck in 'processing' after restart", task.uid
         )
@@ -550,21 +568,31 @@ async def _upload_pipeline_assets(
     user_id: str,
     workspace_id: str | None,
 ) -> str:
-    """Upload figure assets and rewrite markdown placeholders (no DOCX)."""
+    """
+    Upload figure assets and rewrite markdown placeholders (no DOCX).
+
+    Uploads block until Media has stored each figure (the Markdown and the DOCX
+    converter fetch them right away), so run them with bounded concurrency.
+    """
     from utils.integrations.media import upload_file
 
-    try:
-        assets = pipeline.get_assets()
-        uploaded_assets: dict[str, str] = {}
-        for asset in assets:
+    upload_semaphore = asyncio.Semaphore(_ASSET_UPLOAD_MAX_CONCURRENT)
+
+    async def _upload_one(asset: dict) -> tuple[str, str] | None:
+        async with upload_semaphore:
             try:
                 buf = BytesIO(asset["image_bytes"])
                 buf.seek(0)
                 url = await upload_file(buf, user_id=user_id, workspace_id=workspace_id)
-                if url:
-                    uploaded_assets[asset["id"]] = url
             except Exception:
                 logger.exception("Failed to upload asset %s", asset["id"])
+                return None
+        return (asset["id"], url) if url else None
+
+    try:
+        assets = pipeline.get_assets()
+        uploaded = await asyncio.gather(*(_upload_one(asset) for asset in assets))
+        uploaded_assets = dict(entry for entry in uploaded if entry is not None)
 
         if uploaded_assets:
             for asset_id, url in uploaded_assets.items():

@@ -17,6 +17,12 @@ from datetime import UTC, datetime
 from redis.asyncio import Redis
 
 from server.config import Settings
+from utils.lifecycle import (
+    acquire_slot,
+    draining,
+    shutdown_requested,
+    wait_for_shutdown,
+)
 from utils.redis_client import get_redis
 from utils.tracing import trace_scope
 
@@ -71,6 +77,16 @@ class FreeFallbackWorker:
         )
         try:
             await resolve_handler(job.capability)(job.task_uid)
+        except asyncio.CancelledError:
+            logger.warning(
+                "free_fallback.job_interrupted capability=%s task=%s scope=%s "
+                "run_s=%.1f reason=cancelled",
+                job.capability,
+                job.task_uid,
+                job.scope,
+                time.monotonic() - started,
+            )
+            raise
         except Exception:
             logger.exception(
                 "free_fallback.job_failed capability=%s task=%s scope=%s",
@@ -117,8 +133,11 @@ class FreeFallbackWorker:
             logger.info("free_fallback.promoted scope=%s", scope)
 
     async def poll_once(self, redis: Redis) -> bool:
-        """Start at most one queued job; return False when the queue is empty."""
-        await self._slots.acquire()
+        """Start at most one queued job; False when the queue is empty or stopping."""
+        # From the stop signal on, nothing waits on these jobs: leave them
+        # queued for the next process instead of starting work shutdown cuts.
+        if not await acquire_slot(self._slots, stop=draining):
+            return False
         try:
             raw = await queue.reserve(redis)
         except Exception:
@@ -131,17 +150,23 @@ class FreeFallbackWorker:
         return True
 
     async def run(self, redis: Redis) -> None:
-        """Recover in-flight jobs, then consume the queue until cancelled."""
+        """Recover in-flight jobs, consume the queue until shutdown, then drain."""
         await queue.recover_inflight(redis)
-        while True:
+        while not shutdown_requested():
             try:
                 started = await self.poll_once(redis)
             except Exception:
                 logger.exception("free_fallback.poll_failed")
-                await asyncio.sleep(self._error_backoff)
+                await wait_for_shutdown(self._error_backoff)
                 continue
             if not started:
-                await asyncio.sleep(self._poll_interval)
+                await wait_for_shutdown(self._poll_interval)
+        await self.drain()
+
+    async def drain(self) -> None:
+        """Wait for the jobs already started (the lifespan bounds the wait)."""
+        if self._running:
+            await asyncio.gather(*list(self._running), return_exceptions=True)
 
 
 _worker: FreeFallbackWorker | None = None

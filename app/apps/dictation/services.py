@@ -100,6 +100,7 @@ async def cleanup_dictation(
         "workspace_id": workspace_id,
         "meta_data": {
             "source": "dictation",
+            "client": "qalam",
             "mode": mode,
             "transcribe_task_uid": transcribe_task_uid,
         },
