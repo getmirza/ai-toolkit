@@ -219,7 +219,7 @@ async def test_task_start_done_and_webhook_events() -> None:
     task_metrics.on_transition(task)
     task_metrics.on_transition(task)  # second processing mark: no new event
     task.task_status = "error"
-    task.task_report = "provider failed token=abcdef1234567890 at step 2"
+    task.task_report = "download failed https://s3/f.mp3?token=abcdef1234567890 (403)"
     task_metrics.on_transition(task)
     task_metrics.record_webhook(task, 0.25, 0)
     rows = await _events(trace)
@@ -254,6 +254,7 @@ async def test_new_task_keeps_active_trace() -> None:
     with trace_scope(trace):
         task = await Stored.create_item({
             "prompt_name": "summarize", "user_id": "u1", "tenant_id": "t1",
+            "idempotency_key": new_trace_id(),
             "meta_data": {"source": "dictation", "client": "qalam"},
         })  # fmt: skip
     assert task.meta_data["trace_id"] == trace
@@ -263,6 +264,7 @@ async def test_new_task_keeps_active_trace() -> None:
     with trace_scope(trace):
         task = await Stored.create_item({
             "prompt_name": "summarize", "user_id": "u1", "tenant_id": "t1",
+            "idempotency_key": new_trace_id(),
             "meta_data": {"trace_id": own},
         })  # fmt: skip
     assert task.meta_data["trace_id"] == own
