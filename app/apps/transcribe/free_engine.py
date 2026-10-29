@@ -1,10 +1,10 @@
 """
-Free STT fallback: Nemotron Farsi ASR sidecar on local CPU.
+Free STT fallback: Shenava Koochik ASR sidecar on local CPU.
 
-The sidecar (``mehdi-hf/nemotron-asr-streaming-farsi``; benchmark RTF
-~0.26 on an i5-13500, WER 0.35) exposes an OpenAI-compatible
-``POST /audio/transcriptions`` and owns long-audio chunking. Grace-tier
-output is not metered (zero cost).
+The sidecar (``stt-shenava`` in the root compose; Persian benchmark WER
+0.28, RTF 0.047 with 4 threads on the i5-13500) exposes an OpenAI-compatible
+``POST /audio/transcriptions`` and owns decoding and long-audio chunking.
+Grace-tier output is not metered (zero cost).
 """
 
 import asyncio
@@ -21,11 +21,11 @@ from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
 
-PROVIDER = "nemotron-farsi"
+PROVIDER = "shenava-koochik"
 
 
-class NemotronAsrEngine:
-    """HTTP client for the local Nemotron Farsi ASR sidecar."""
+class SidecarAsrEngine:
+    """HTTP client for the local OpenAI-compatible ASR sidecar."""
 
     def __init__(self, base_url: str, *, model: str) -> None:
         """Bind the engine to a sidecar base URL and model id."""
@@ -46,9 +46,9 @@ class NemotronAsrEngine:
             return str(resp.json().get("text") or "")
 
 
-def get_engine() -> NemotronAsrEngine:
+def get_engine() -> SidecarAsrEngine:
     """Build the engine from settings (policy guarantees the URL is set)."""
-    return NemotronAsrEngine(
+    return SidecarAsrEngine(
         Settings.free_stt_base_url or "", model=Settings.free_stt_model
     )
 
