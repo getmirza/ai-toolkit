@@ -105,6 +105,12 @@ COPY --chown=user:user . .
 # and part of the Sentry release. Declared last so it does not bust the cache.
 ARG GIT_SHA=""
 ENV APP_GIT_SHA=${GIT_SHA}
+# glibc keeps one malloc arena per thread and rarely returns freed memory.
+# OCR runs layout detection (paddle) and model calls in many threads, so a
+# 20-page PDF grew the process to 5.0 GB (Python objects: ~300 MB) and long
+# PDFs crossed the 6 GB limit. With 2 arenas the same run stays at 2.3 GB
+# (measured on uln, 2026-10-29).
+ENV MALLOC_ARENA_MAX=2
 LABEL org.opencontainers.image.revision=${GIT_SHA}
 
 CMD [ "python", "main.py" ]
