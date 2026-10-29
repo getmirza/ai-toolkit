@@ -41,6 +41,7 @@ from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils.free_fallback.worker import run_free_fallback_worker
+from utils.interrupted import fail_interrupted_tasks
 from utils.lifecycle import track_lifespan
 from utils.prom import CONTENT_TYPE, REGISTRY
 from utils.secret_scrub import install_log_scrubbing
@@ -67,7 +68,7 @@ app = app_factory.create_app(
     settings=_settings,
     origins=[],
     worker=run_background_workers,
-    init_functions=[resume_stuck_ocr_tasks],
+    init_functions=[resume_stuck_ocr_tasks, fail_interrupted_tasks],
 )
 install_tracing(app)
 # Typed /convert 503s keep the library's JSON body and add Retry-After.

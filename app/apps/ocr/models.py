@@ -1,7 +1,6 @@
 """OCR task model definition."""
 
 from fastapi_mongo_base.models import TenantUserEntity
-from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from .schemas import OcrTaskSchema
 
@@ -13,5 +12,5 @@ class OcrTask(TenantUserEntity, OcrTaskSchema):
         """Start processing the OCR task asynchronously."""
         from . import services
 
-        self.task_status = TaskStatusEnum.processing
+        await self.mark_processing()
         await services.process_ocr(self)
