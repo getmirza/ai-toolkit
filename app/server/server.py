@@ -70,7 +70,11 @@ app = app_factory.create_app(
     settings=_settings,
     origins=[],
     worker=run_background_workers,
-    init_functions=[content_cache.init_indexes, resume_stuck_ocr_tasks, fail_interrupted_tasks],
+    init_functions=[
+        content_cache.init_indexes,
+        resume_stuck_ocr_tasks,
+        fail_interrupted_tasks,
+    ],
 )
 install_tracing(app)
 # Typed /convert 503s keep the library's JSON body and add Retry-After.
