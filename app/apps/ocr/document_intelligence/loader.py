@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -32,14 +34,44 @@ class UnsupportedFileTypeError(ValueError):
 
 @dataclass
 class Page:
-    """Represent Page."""
+    """
+    One page; a PDF page's image is rendered only while it is processed.
+
+    ``image`` is None for a PDF page until ``ensure_image`` and again after
+    ``release_image``. Rendering every page up front held ~26 MB per A4 page
+    at 300 DPI: a 117-page PDF passed the 6 GB limit and the kernel killed
+    ai-toolkit with every task in it (2026-10-29, twice).
+    """
 
     id: str
     page_number: int
-    image: Image.Image
+    image: Image.Image | None
     width: int
     height: int
     dpi: int = 300
+    render: Callable[[], Image.Image] | None = field(default=None, repr=False)
+
+    def ensure_image(self) -> Image.Image:
+        """Render the page if it is not in memory; return it."""
+        if self.image is None:
+            if self.render is None:
+                raise PageImageUnavailableError(self.page_number)
+            self.image = self.render()
+            self.width, self.height = self.image.width, self.image.height
+        return self.image
+
+    def release_image(self) -> None:
+        """Drop a re-renderable image once the page is done."""
+        if self.render is not None:
+            self.image = None
+
+
+class PageImageUnavailableError(RuntimeError):
+    """A page without an image and without a way to render it."""
+
+    def __init__(self, page_number: int) -> None:
+        """Name the page."""
+        super().__init__(f"page {page_number} has no image")
 
 
 @dataclass
@@ -129,28 +161,37 @@ def _detect_mime(data: bytes, filename: str = "") -> str:
     return ext_map.get(ext, "application/octet-stream")
 
 
+def _render_pdf_page(pdf_bytes: bytes, index: int, scale: float) -> Image.Image:
+    """Render one PDF page to an RGB image."""
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        pil = doc[index].render(scale=scale).to_pil()
+    finally:
+        doc.close()
+    return pil if pil.mode == "RGB" else pil.convert("RGB")
+
+
 def _render_pdf(pdf_bytes: bytes, dpi: int) -> list[Page]:
-    """Render all PDF pages to PIL Images."""
+    """List PDF pages with their size; images are rendered on demand."""
     import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(pdf_bytes)
     scale = float(dpi) / 72.0
     pages: list[Page] = []
     try:
-        total = len(doc)
-        for i in range(total):
-            bitmap = doc[i].render(scale=scale)
-            pil = bitmap.to_pil()
-            if pil.mode != "RGB":
-                pil = pil.convert("RGB")
+        for i in range(len(doc)):
+            width_pt, height_pt = doc[i].get_size()
             pages.append(
                 Page(
                     id=f"p{i + 1:04d}",
                     page_number=i + 1,
-                    image=pil,
-                    width=pil.width,
-                    height=pil.height,
+                    image=None,
+                    width=round(width_pt * scale),
+                    height=round(height_pt * scale),
                     dpi=dpi,
+                    render=functools.partial(_render_pdf_page, pdf_bytes, i, scale),
                 )
             )
     finally:

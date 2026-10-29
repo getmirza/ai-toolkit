@@ -37,6 +37,29 @@ async def test_processing_is_saved_before_work_starts(db: None) -> None:
     assert (await OcrTask.find_one({"uid": task.uid})).task_timeline["started_utc"]
 
 
+def _pdf(pages: int) -> bytes:
+    import pymupdf
+
+    doc = pymupdf.open()
+    for n in range(pages):
+        doc.new_page(width=595, height=842).insert_text((72, 72), f"page {n + 1}")
+    return doc.tobytes()
+
+
+def test_pdf_pages_render_only_on_demand() -> None:
+    from apps.ocr.document_intelligence.loader import _render_pdf
+
+    pages = _render_pdf(_pdf(5), dpi=72)
+    assert len(pages) == 5
+    assert all(p.image is None for p in pages)  # nothing held up front
+    assert (pages[0].width, pages[0].height) == (595, 842)
+    image = pages[2].ensure_image()
+    assert image.mode == "RGB" and pages[2].image is image
+    pages[2].release_image()
+    assert pages[2].image is None
+    assert pages[2].ensure_image().size == (595, 842)  # renders again
+
+
 async def test_interrupted_tasks_end_with_error_webhook(db: None) -> None:
     await PrompticTask.get_pymongo_collection().delete_many({})
     lost = await _promptic(TaskStatusEnum.processing)
