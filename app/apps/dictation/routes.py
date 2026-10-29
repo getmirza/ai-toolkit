@@ -320,6 +320,7 @@ async def process_meeting(
         "meta_data": {
             "source": "meeting_app",
             "template": data.template,
+            "client": "qalam",
         },
     })
     completed = await process_promptic(task)

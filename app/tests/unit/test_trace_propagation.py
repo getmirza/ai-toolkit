@@ -100,7 +100,7 @@ async def test_created_task_stores_the_active_trace_in_meta_data() -> None:
             router, SimpleNamespace(), _Create(meta_data={"chat_id": 7}), SimpleNamespace(add_task=lambda *_: None)
         )
     stored = model.create_item.await_args.args[0]["meta_data"]
-    assert stored == {"chat_id": 7, "trace_id": STORED}
+    assert stored == {"chat_id": 7, "trace_id": STORED, "client": "user"}
 
 
 @pytest.mark.unit

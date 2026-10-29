@@ -27,6 +27,7 @@ from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
+from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.realtime_sessions import router as realtime_sessions_router
@@ -117,6 +118,7 @@ for router in [
     # Before transcribe_router: /transcribes/realtime must win over /transcribes/{uid}.
     realtime_sessions_router,
     transcribe_router,
+    trace_router,
     translate_router,
     videogen_router,
     voicemorph_router,

@@ -118,8 +118,9 @@ async def create_and_start_task(
     tenant_id = require_tenant_id(user)
     owner_id = getattr(data, "user_id", None) or require_user_id(user)
     item_data = data.model_dump(exclude_none=True)
-    if meta_data := stamp_meta(item_data.get("meta_data")):
-        item_data["meta_data"] = meta_data
+    meta_data = stamp_meta(item_data.get("meta_data"))
+    meta_data.setdefault("client", auth.request_client(request, user))
+    item_data["meta_data"] = meta_data
     item = await router.model.create_item({
         **item_data,
         "tenant_id": tenant_id,

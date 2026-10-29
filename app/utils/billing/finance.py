@@ -338,6 +338,20 @@ async def meter_cost(
                     usage.uid,
                     idempotency_key,
                 )
+                _trace_event(
+                    "billing.meter",
+                    status="ok",
+                    cost=float(usage.amount),
+                    refs=[
+                        f"usage:{usage.uid}",
+                        *(
+                            [f"task:{meta_data['task_uid']}"]
+                            if (meta_data or {}).get("task_uid")
+                            else []
+                        ),
+                    ],
+                    detail=f"service={(meta_data or {}).get('service') or '-'}",
+                )
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 retryable_status = not isinstance(exc, httpx.HTTPStatusError) or (
                     exc.response.status_code >= 500
@@ -391,6 +405,17 @@ async def cancel_usage(usage_id: str | None) -> None:
 
     async with get_ufaas_client() as ufaas_client:
         await ufaas_client.post(f"/usages/{usage_id}/cancel")
+    _trace_event("billing.refund", status="ok", refs=[f"usage:{usage_id}"])
+
+
+def _trace_event(step: str, **fields: object) -> None:
+    """Add a billing step to the active request's event log (never raises)."""
+    try:
+        from apps.trace.services import emit
+
+        emit(step, **fields)
+    except Exception:
+        logging.getLogger(__name__).debug("billing trace event failed", exc_info=True)
 
 
 async def check_quota(
@@ -417,6 +442,14 @@ async def check_quota(
         InsufficientFundsError: If quota is insufficient and raise_exception is True.
     """
     quota = await get_quota(user_id, workspace_id=workspace_id)
+    enough = quota is not None and quota >= coin
+    _trace_event(
+        "quota.check",
+        status="ok" if enough else "fail",
+        refs=[f"user:{user_id}"],
+        detail=f"need={coin:g} have={quota}"
+        + (f" workspace={workspace_id}" if workspace_id else ""),
+    )
     if raise_exception and (quota is None or quota < coin):
         error = _insufficient_funds_error(
             f"You have only {quota} coins, while you need {coin} coins."

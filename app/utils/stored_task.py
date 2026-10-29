@@ -19,9 +19,16 @@ from fastapi_mongo_base.tasks import (
     TaskReferenceList,
     TaskStatusEnum,
 )
-from pydantic import BaseModel, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from utils import task_metrics
+from utils.tracing import stamp_meta
 
 
 def _as_task(task: object) -> TaskMixin:
@@ -110,6 +117,24 @@ class StoredTaskMixin(BaseModel):
         if dt is None:
             return None
         return serialize_response_datetime(dt)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _keep_request_trace(cls, data: object) -> object:
+        """
+        Build a new task under the active trace.
+
+        Covers every creation path (task routes, auto-structure, dictation,
+        realtime) whatever the class's base order. A row loaded from Mongo
+        (``_id``/``id``) or a dump of an existing task (``uid``) is left
+        exactly as stored.
+        """
+        if not isinstance(data, dict) or any(data.get(k) for k in ("_id", "id", "uid")):
+            return data
+        stamped = stamp_meta(data.get("meta_data"))
+        if not stamped:
+            return data
+        return {**data, "meta_data": stamped}
 
     @classmethod
     def signals(cls) -> object:
