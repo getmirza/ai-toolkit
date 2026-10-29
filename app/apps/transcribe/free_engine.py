@@ -34,6 +34,13 @@ class SidecarAsrEngine:
 
     async def transcribe(self, audio: bytes, *, filename: str = "audio") -> str:
         """Return the transcript text for ``audio``."""
+        text, _ = await self.transcribe_with_duration(audio, filename=filename)
+        return text
+
+    async def transcribe_with_duration(
+        self, audio: bytes, *, filename: str = "audio"
+    ) -> tuple[str, float]:
+        """Return the transcript text and the decoded audio length in seconds."""
         async with httpx.AsyncClient(
             timeout=Settings.free_fallback_job_timeout_seconds
         ) as client:
@@ -43,7 +50,12 @@ class SidecarAsrEngine:
                 files={"file": (filename, audio)},
             )
             resp.raise_for_status()
-            return str(resp.json().get("text") or "")
+            body = resp.json()
+        try:
+            duration = float(body.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        return str(body.get("text") or ""), max(0.0, duration)
 
 
 def get_engine() -> SidecarAsrEngine:
