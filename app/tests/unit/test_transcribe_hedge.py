@@ -12,7 +12,7 @@ from apps.transcribe.models import TranscribeTask
 
 @pytest.fixture
 def hedge_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(hedge.Settings, "transcribe_hedge_after_seconds", 0.0)
+    monkeypatch.setattr(hedge.Settings, "transcribe_hedge_after_seconds", 0.01)
     monkeypatch.setattr(hedge.Settings, "transcribe_hedge_max_audio_seconds", 120.0)
     monkeypatch.setattr(hedge.Settings, "free_stt_base_url", "http://stt")
 
