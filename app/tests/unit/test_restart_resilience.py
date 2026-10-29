@@ -41,7 +41,11 @@ async def test_interrupted_tasks_end_with_error_webhook(db: None) -> None:
     await PrompticTask.get_pymongo_collection().delete_many({})
     lost = await _promptic(TaskStatusEnum.processing)
     done = await _promptic(TaskStatusEnum.completed)
-    grace = await _promptic(TaskStatusEnum.processing, is_free_fallback=True)
+    grace = await _promptic(TaskStatusEnum.processing)
+    # Grace-tier rows (types that have the flag) belong to the free queue.
+    await PrompticTask.get_pymongo_collection().update_one(
+        {"uid": grace.uid}, {"$set": {"is_free_fallback": True}}
+    )
     emitted = AsyncMock()
     with patch.object(PrompticTask, "emit_signals", emitted):
         assert await interrupted.fail_interrupted_tasks() == 1
