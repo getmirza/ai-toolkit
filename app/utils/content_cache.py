@@ -203,7 +203,7 @@ def _lifetime(task: ExtractionTask) -> timedelta:
 
 
 def _hedged(source: ExtractionTask) -> bool:
-    """True when the hedge's backup engine produced this result."""
+    """Tell whether the hedge's backup engine produced this result."""
     return bool((getattr(source, "meta_data", None) or {}).get("hedged"))
 
 
