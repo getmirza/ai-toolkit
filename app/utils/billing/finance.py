@@ -92,6 +92,8 @@ DEFAULT_PRICING: PricingConfig = {
         "markup": DEFAULT_MARKUP,
         "providers": {
             "soniox": {"per_minute": 1.0},
+            # Economy tier: local Shenava CPU model at one tenth of Soniox.
+            "shenava": {"per_minute": 0.1},
         },
     },
     "youtube": {
@@ -200,7 +202,11 @@ def estimate_transcribe_cost(
 ) -> float:
     """Estimate transcription cost by duration and provider."""
     pricing = pricing_config()["transcribe"]
-    provider_pricing = _pricing_section(pricing.get("providers")).get(provider, {})
+    providers = _pricing_section(pricing.get("providers"))
+    # A configured price table without this provider (production sets
+    # AI_TOOLKIT_PRICING) must not bill it at the 1.0 fallback.
+    default_providers = _pricing_section(DEFAULT_PRICING["transcribe"]["providers"])
+    provider_pricing = providers.get(provider) or default_providers.get(provider, {})
     provider_pricing = _pricing_section(provider_pricing)
     model_pricing = _pricing_section(provider_pricing.get("models")).get(
         model or "", {}

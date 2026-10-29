@@ -107,6 +107,12 @@ def get_soniox_client() -> LazySonioxClient:
     return soniox
 
 
+# Paid economy tier: the local Shenava sidecar at one tenth of the Soniox
+# price, run right away (no free-queue wait). Unfunded economy tasks still
+# fall back to the grace queue like any other.
+ECONOMY_PROVIDER = "shenava"
+
+
 def _task_provider(task: TranscribeTask) -> str:
     """Return a valid provider value from persisted tasks or loose test doubles."""
     provider = getattr(task, "provider", "soniox")
@@ -437,7 +443,7 @@ async def process_transcribe(
     task.failure_code = None
     task.failure_detail = None
     provider = _task_provider(task)
-    if provider != "soniox":
+    if provider not in {"soniox", ECONOMY_PROVIDER}:
         return await save_error(
             task,
             f"Unsupported transcribe provider: {provider}",
@@ -464,6 +470,11 @@ async def process_transcribe(
                 "Failed to prepare video audio for %s, keeping original URL",
                 task.uid,
             )
+
+    if provider == ECONOMY_PROVIDER:
+        from .economy import process_economy
+
+        return await process_economy(task)
 
     task.processing_phase = "soniox_transcription"
     await task.update_and_emit(processing_phase=task.processing_phase)
