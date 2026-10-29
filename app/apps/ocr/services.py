@@ -425,6 +425,8 @@ async def process_ocr(task: OcrTask) -> OcrTask:
 
 
 _background_tasks: set[asyncio.Task] = set()
+# Restarts an OCR task may survive by resuming; one more and it is ended.
+MAX_OCR_RESUMES = 2
 
 
 async def _process_under_task_trace(task: OcrTask) -> None:
@@ -455,6 +457,22 @@ async def resume_stuck_ocr_tasks() -> None:
         "is_free_fallback": {"$ne": True},
     }).to_list()
     for task in stuck_tasks:
+        meta = dict(task.meta_data or {})
+        resumes = int(meta.get("ocr_resumes") or 0)
+        if resumes >= MAX_OCR_RESUMES:
+            # A task that was mid-flight at every crash may be the crash:
+            # resuming it again would restart-loop the whole service
+            # (2026-10-29: a 117-page PDF, three restarts in a minute).
+            logger.error(
+                "OCR task %s was running at %d restarts; not resuming it",
+                task.uid,
+                resumes,
+            )
+            await save_error(task, "interrupted_repeatedly")
+            continue
+        meta["ocr_resumes"] = resumes + 1
+        task.meta_data = meta
+        await task.save()
         logger.warning(
             "Resuming OCR task %s stuck in 'processing' after restart", task.uid
         )
