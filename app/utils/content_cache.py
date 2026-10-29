@@ -202,6 +202,11 @@ def _lifetime(task: ExtractionTask) -> timedelta:
     )
 
 
+def _hedged(source: ExtractionTask) -> bool:
+    """Tell whether the hedge's backup engine produced this result."""
+    return bool((getattr(source, "meta_data", None) or {}).get("hedged"))
+
+
 def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.is_deleted:
         return False
@@ -210,6 +215,10 @@ def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.task_status == TaskStatusEnum.completed and getattr(
         source, "is_free_fallback", False
     ):
+        return False
+    # Same for a standard request that the Soniox hedge served from Shenava
+    # (apps/transcribe/hedge.py): later requests get a fresh Soniox run.
+    if source.task_status == TaskStatusEnum.completed and _hedged(source):
         return False
     age = now - _utc(source.created_at)
     if source.task_status == TaskStatusEnum.completed:
@@ -392,6 +401,14 @@ async def resolve_follower(
             for name in FREE_FALLBACK_FIELDS
             if hasattr(source, name)
         })
+        if _hedged(source):
+            # A waiter that shared a hedged run gets the backup-engine note too
+            # (the bot shows it when meta_data says hedged/served_by).
+            fields["meta_data"] = {
+                **(task.meta_data or {}),
+                "hedged": True,
+                "served_by": (source.meta_data or {}).get("served_by"),
+            }
     doc = (
         await type(task)
         .get_pymongo_collection()

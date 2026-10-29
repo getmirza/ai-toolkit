@@ -247,3 +247,28 @@ async def test_two_reconcilers_deliver_only_once(db, owner, signals):
     results = await asyncio.gather(*(content_cache.resolve_follower(t) for t in copies))
     assert results.count(True) == 1
     signals.assert_awaited_once()
+
+
+async def test_hedged_result_is_not_reused_later(db, owner):
+    source = await make_task(owner)
+    await content_cache.reuse_or_register(source)
+    source.task_status, source.result = "completed", "backup engine text"
+    source.meta_data = {**(source.meta_data or {}), "hedged": True, "served_by": "shenava"}
+    await source.save()
+    target = await make_task(owner)
+    assert not await content_cache.reuse_or_register(target)
+
+
+async def test_waiter_of_a_hedged_run_gets_the_backup_note(db, owner):
+    source, target = await make_task(owner), await make_task(owner, meta_data={"chat_id": 7})
+    await content_cache.reuse_or_register(source)
+    assert await content_cache.reuse_or_register(target)
+    source.task_status, source.result = "completed", "backup engine text"
+    source.meta_data = {**(source.meta_data or {}), "hedged": True, "served_by": "shenava"}
+    await source.save()
+    assert await content_cache.resolve_follower(target)
+    saved = await TranscribeTask.get(target.id)
+    assert saved.result == "backup engine text"
+    assert saved.meta_data["hedged"] is True
+    assert saved.meta_data["served_by"] == "shenava"
+    assert saved.meta_data["chat_id"] == 7  # its own routing is kept
