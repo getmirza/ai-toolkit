@@ -37,6 +37,32 @@ async def test_processing_is_saved_before_work_starts(db: None) -> None:
     assert (await OcrTask.find_one({"uid": task.uid})).task_timeline["started_utc"]
 
 
+async def test_ocr_resumes_at_most_twice_then_errors(db: None) -> None:
+    from apps.ocr import services
+
+    task = await OcrTask.create_item({
+        "user_id": "u1", "tenant_id": "t1", "file_url": "https://media/f.pdf",
+    })  # fmt: skip
+    task.task_status = TaskStatusEnum.processing
+    await task.save()
+    ran: list[str] = []
+
+    async def fake_process(t: OcrTask) -> OcrTask:
+        ran.append(t.uid)
+        return t
+
+    with patch.object(services, "process_ocr", fake_process):
+        for _ in range(services.MAX_OCR_RESUMES):
+            await services.resume_stuck_ocr_tasks()
+            for bg in list(services._background_tasks):
+                await bg
+        await services.resume_stuck_ocr_tasks()  # one restart too many
+    stored = await OcrTask.find_one({"uid": task.uid})
+    assert ran.count(task.uid) == services.MAX_OCR_RESUMES
+    assert stored.task_status == TaskStatusEnum.error
+    assert stored.task_report == "interrupted_repeatedly"
+
+
 def _pdf(pages: int) -> bytes:
     import pymupdf
 

@@ -30,7 +30,7 @@ from .assets import Asset, AssetManager
 from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
 from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
-from .loader import Document, Page, load_document
+from .loader import Document, Page, load_document, release_freed_memory
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
 from .renderers.docx_absolute import render_docx_absolute
@@ -366,6 +366,7 @@ class DocumentIntelligencePipeline:
                         )
                     finally:
                         page.release_image()
+                        release_freed_memory()
                 if task_uid:
                     await checkpoint_store.save_page(
                         task_uid,

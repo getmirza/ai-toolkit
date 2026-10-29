@@ -168,6 +168,30 @@ def _detect_mime(data: bytes, filename: str = "") -> str:
 _PDFIUM_LOCK = threading.Lock()
 
 
+def release_freed_memory() -> None:
+    """
+    Hand memory freed by a finished page back to the OS (glibc only).
+
+    Even with MALLOC_ARENA_MAX=2 a 117-page OCR still grew ~35 MB a page
+    (peak 4.8 GB of a 6.1 GB limit); malloc_trim returns the freed pages.
+    A no-op where glibc is not present.
+    """
+    trim = _malloc_trim()
+    if trim is not None:
+        trim(0)
+
+
+@functools.cache
+def _malloc_trim() -> Callable[[int], int] | None:
+    import ctypes
+    import ctypes.util
+
+    try:
+        return ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return None
+
+
 def _render_pdf_page(pdf_bytes: bytes, index: int, scale: float) -> Image.Image:
     """Render one PDF page to an RGB image (serialized: PDFium is not thread-safe)."""
     import pypdfium2 as pdfium
