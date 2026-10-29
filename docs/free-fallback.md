@@ -149,7 +149,7 @@ The thresholds only log. They never reject a task.
 | Interception (`route_task`, `begin_processing`) | `app/utils/free_fallback/routing.py` |
 | Worker pool + handler registry | `app/utils/free_fallback/worker.py` |
 | TTS — Gooya/Piper sidecar | `app/apps/texttospeech/free_engine.py` |
-| STT — Nemotron Farsi sidecar | `app/apps/transcribe/free_engine.py` |
+| STT — Shenava Koochik sidecar (`stt-shenava/`) | `app/apps/transcribe/free_engine.py` |
 | OCR — PaddleOCR local | `app/apps/ocr/free_engine.py` |
 | Chat — `FREE_CHAT_MODEL` (default `opencode-go/deepseek-v4.1-flash`) | `app/apps/language/chat/free_engine.py` |
 | Per-prompt model lists (promptic, translate, titles, OCR refine) | `docs/per-prompt-model-chains.md` |

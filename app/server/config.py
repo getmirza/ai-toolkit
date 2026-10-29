@@ -253,13 +253,13 @@ class Settings(config.Settings):
         os.getenv("LLM_COMBO_FIRST_STEPS", "mirza-chat=codex/gpt-6.1-sol")
     )
     # Sidecar engines expose OpenAI-compatible audio endpoints so the
-    # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
+    # implementation behind them (Piper/Gooya, Shenava) stays swappable.
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
     free_stt_model: str = os.getenv(
-        "FREE_STT_MODEL", "mehdi-hf/nemotron-asr-streaming-farsi"
+        "FREE_STT_MODEL", "shenava-koochik-v1.0"
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
