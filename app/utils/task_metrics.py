@@ -209,7 +209,7 @@ def on_transition(task: Any) -> None:
         logger.warning("task metrics failed", exc_info=True)
 
 
-def _event(task: Any, step: str, **fields: Any) -> None:
+def _event(task: object, step: str, **fields: object) -> None:
     """Add one step of this task to its request's event log (never raises)."""
     try:
         from apps.trace.services import emit
@@ -230,7 +230,7 @@ def _event(task: Any, step: str, **fields: Any) -> None:
         logger.warning("task event failed", exc_info=True)
 
 
-def _failure_note(task: Any) -> str | None:
+def _failure_note(task: object) -> str | None:
     """Short, scrubbed reason for a failed task (no user text is stored there)."""
     report = getattr(task, "task_report", None)
     if not report:

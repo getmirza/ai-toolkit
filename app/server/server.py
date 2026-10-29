@@ -27,6 +27,7 @@ from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
+from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.realtime_sessions import router as realtime_sessions_router
@@ -34,7 +35,6 @@ from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
 from apps.transcribe.subtitle_routes import router as subtitle_exports_router
-from apps.trace.routes import router as trace_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router

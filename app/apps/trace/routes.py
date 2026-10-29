@@ -39,13 +39,13 @@ async def resolve(
 @router.get("/{trace_id}", response_model=None)
 async def read_trace(
     trace_id: str,
-    format: Literal["text", "json"] = "text",  # noqa: A002
+    output: Annotated[Literal["text", "json"], Query(alias="format")] = "text",
 ) -> PlainTextResponse | dict:
     """Events of a trace and its child traces, oldest first."""
     clean = sanitize_trace_id(trace_id)
     if clean is None:
         raise HTTPException(status_code=422, detail="trace_id must be a UUID")
     events = await services.events_for(clean)
-    if format == "json":
+    if output == "json":
         return {"trace_id": clean, "events": events}
     return PlainTextResponse(services.render(events))

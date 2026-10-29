@@ -26,6 +26,13 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class InvalidTraceIdError(ValueError):
+    """A trace id that is not a UUID."""
+
+    def __init__(self) -> None:
+        super().__init__("trace_id must be a UUID")
+
+
 class RequestEventCreate(BaseModel):
     """
     One step of one request, written by a trusted Mirza service.
@@ -55,7 +62,7 @@ class RequestEventCreate(BaseModel):
     def _trace(cls, value: str) -> str:
         clean = sanitize_trace_id(value)
         if clean is None:
-            raise ValueError("trace_id must be a UUID")
+            raise InvalidTraceIdError
         return clean
 
     @field_validator("parent_trace_id")

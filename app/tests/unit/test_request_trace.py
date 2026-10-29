@@ -74,7 +74,7 @@ async def test_invalid_event_never_raises() -> None:
 
 async def test_store_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     async def broken(_events: object) -> int:
-        raise RuntimeError("mongo down")
+        raise RuntimeError
 
     monkeypatch.setattr(services, "record", broken)
     services.emit("quota.check", trace_id=new_trace_id())

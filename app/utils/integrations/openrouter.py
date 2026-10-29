@@ -913,7 +913,8 @@ class _LlmCall:
         """Record token counts and cost when the body reports them."""
         if not isinstance(usage, dict):
             return
-        for attr, key in (("tokens_in", "prompt_tokens"), ("tokens_out", "completion_tokens")):
+        pairs = (("tokens_in", "prompt_tokens"), ("tokens_out", "completion_tokens"))
+        for attr, key in pairs:
             value = usage.get(key)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 setattr(self, attr, value)

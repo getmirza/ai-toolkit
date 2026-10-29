@@ -54,7 +54,7 @@ async def _write(event: RequestEventCreate) -> None:
         logger.warning("trace event dropped step=%s", event.step, exc_info=True)
 
 
-def emit(step: str, *, trace_id: str | None = None, **fields: Any) -> None:
+def emit(step: str, *, trace_id: str | None = None, **fields: object) -> None:
     """
     Record one ai-toolkit step in the background; never raises, never waits.
 
@@ -136,7 +136,7 @@ async def events_for(trace_id: str) -> list[dict[str, Any]]:
     return found[:MAX_EVENTS]
 
 
-def _field(value: Any) -> str:
+def _field(value: object) -> str:
     return "-" if value is None or value == "" else str(value)
 
 
