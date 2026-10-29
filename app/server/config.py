@@ -211,6 +211,15 @@ class Settings(config.Settings):
     free_fallback_job_timeout_seconds: float = float(
         os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
     )
+    # A short voice Soniox has not finished after this long is also sent to
+    # the Shenava sidecar; the first transcript wins (owner, 2026-10-29: a
+    # 23 s voice waited 4 min 13 s on Soniox). 0 turns the hedge off.
+    transcribe_hedge_after_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_AFTER_SECONDS", "60")
+    )
+    transcribe_hedge_max_audio_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS", "120")
+    )
     free_chat_model: str = os.getenv(
         "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"
     )
