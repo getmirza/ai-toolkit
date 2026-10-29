@@ -121,7 +121,9 @@ async def test_trace_includes_child_traces_in_time_order() -> None:
     ])  # fmt: skip
     rows = await services.events_for(parent)
     assert [r["step"] for r in rows] == [
-        "message.received", "transcribe.done", "button.summarize"
+        "message.received",
+        "transcribe.done",
+        "button.summarize",
     ]
     text = services.render(rows)
     lines = text.splitlines()
@@ -243,7 +245,9 @@ async def test_task_webhook_ok_event() -> None:
     task_metrics.record_webhook(task, 0.25, 0)
     rows = await _events(trace)
     assert [(r["step"], r["status"], r.get("duration_ms")) for r in rows][-1] == (
-        "promptic.webhook", "ok", 250
+        "promptic.webhook",
+        "ok",
+        250,
     )
 
 

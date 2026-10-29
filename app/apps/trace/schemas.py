@@ -17,9 +17,7 @@ Ref = Annotated[
     str,
     StringConstraints(pattern=r"^[a-z_]{1,16}:\S{1,200}$", max_length=217),
 ]
-Name = Annotated[
-    str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
-]
+Name = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,63}$")]
 
 
 def _now() -> datetime:

@@ -71,9 +71,7 @@ def emit(step: str, *, trace_id: str | None = None, **fields: object) -> None:
         for key, limit in (("detail", 300), ("model", 128)):
             if key in clean:
                 clean[key] = str(clean[key])[:limit]
-        event = RequestEventCreate(
-            trace_id=trace, service=SERVICE, step=step, **clean
-        )
+        event = RequestEventCreate(trace_id=trace, service=SERVICE, step=step, **clean)
         task = asyncio.get_running_loop().create_task(_write(event))
     except (ValidationError, RuntimeError, ValueError):
         EVENTS_TOTAL.inc(outcome="dropped")
@@ -106,9 +104,13 @@ async def resolve(handle: str) -> list[str]:
         query = {"refs": handle}
     else:
         query = {"refs": {"$in": [f"{kind}:{handle}" for kind in _BARE_KINDS]}}
-    rows = await RequestEvent.get_pymongo_collection().find(
-        query, {"trace_id": 1, "ts": 1}
-    ).sort("ts", 1).to_list(length=500)
+    rows = (
+        await RequestEvent
+        .get_pymongo_collection()
+        .find(query, {"trace_id": 1, "ts": 1})
+        .sort("ts", 1)
+        .to_list(length=500)
+    )
     seen: dict[str, None] = {}
     for row in rows:
         seen.setdefault(row["trace_id"], None)
@@ -123,9 +125,9 @@ async def events_for(trace_id: str) -> list[dict[str, Any]]:
     for _ in range(MAX_CHILD_DEPTH + 1):
         if not level or len(found) >= MAX_EVENTS:
             break
-        rows = await collection.find(
-            {"trace_id": {"$in": level}}, {"_id": 0}
-        ).to_list(length=MAX_EVENTS)
+        rows = await collection.find({"trace_id": {"$in": level}}, {"_id": 0}).to_list(
+            length=MAX_EVENTS
+        )
         found.extend(rows)
         children = await collection.distinct(
             "trace_id", {"parent_trace_id": {"$in": level}}
@@ -159,18 +161,20 @@ def render(events: list[dict[str, Any]]) -> str:
             else "-"
         )
         cost = e.get("cost")
-        lines.append(" ".join([
-            e["ts"].strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-            e["trace_id"].replace("-", "")[-8:],
-            f"+{(e['ts'] - start).total_seconds():.3f}s",
-            e["service"],
-            e["step"],
-            e["status"],
-            _field(e.get("duration_ms")),
-            _field(e.get("model")),
-            tokens,
-            "-" if cost is None else f"{cost:g}",
-            ",".join(e.get("refs") or []) or "-",
-            _field(e.get("detail")),
-        ]))
+        lines.append(
+            " ".join([
+                e["ts"].strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                e["trace_id"].replace("-", "")[-8:],
+                f"+{(e['ts'] - start).total_seconds():.3f}s",
+                e["service"],
+                e["step"],
+                e["status"],
+                _field(e.get("duration_ms")),
+                _field(e.get("model")),
+                tokens,
+                "-" if cost is None else f"{cost:g}",
+                ",".join(e.get("refs") or []) or "-",
+                _field(e.get("detail")),
+            ])
+        )
     return "\n".join(lines) + "\n"
