@@ -30,7 +30,7 @@ from .assets import Asset, AssetManager
 from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
 from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
-from .loader import Document, Page, load_document
+from .loader import Document, Page, load_document, release_freed_memory
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
 from .renderers.docx_absolute import render_docx_absolute
@@ -339,6 +339,9 @@ class DocumentIntelligencePipeline:
             else:
                 async with page_semaphore:
                     try:
+                        # Render inside the semaphore and drop right after,
+                        # so only max_concurrent_pages images are in memory.
+                        await asyncio.to_thread(page.ensure_image)
                         page_ast, page_stat = await self._process_page(page)
                     except Exception:
                         # Each element call already retries transient failures
@@ -361,6 +364,9 @@ class DocumentIntelligencePipeline:
                             failed=True,
                             error="processing failed after retries",
                         )
+                    finally:
+                        page.release_image()
+                        release_freed_memory()
                 if task_uid:
                     await checkpoint_store.save_page(
                         task_uid,

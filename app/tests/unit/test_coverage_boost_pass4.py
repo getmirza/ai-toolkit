@@ -373,14 +373,16 @@ class TestPipelineReadingOrderAndLoader:
         fake_pil = Image.new("RGBA", (10, 10), (1, 2, 3, 4))
         fake_bitmap.to_pil.return_value = fake_pil
         fake_page.render.return_value = fake_bitmap
+        fake_page.get_size.return_value = (10.0, 10.0)
         fake_doc = MagicMock()
         fake_doc.__len__ = MagicMock(return_value=1)
         fake_doc.__getitem__ = MagicMock(return_value=fake_page)
         fake_doc.close = MagicMock()
         with patch("pypdfium2.PdfDocument", return_value=fake_doc):
             pages = ld._render_pdf(b"%PDF", 72)
-        assert len(pages) == 1
-        assert pages[0].image.mode == "RGB"
+            assert len(pages) == 1
+            assert pages[0].image is None  # rendered on demand
+            assert pages[0].ensure_image().mode == "RGB"
 
         pdf_path = tmp_path / "x.pdf"
         pdf_path.write_bytes(b"%PDF-1.4")

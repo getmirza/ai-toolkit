@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
+from apps.transcribe.subtitles import cues_from_youtube_tracks, to_stored
 from server.config import Settings
 from utils.billing import finance
 
@@ -216,6 +217,7 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     await task.update_and_emit(
         task_status=TaskStatusEnum.completed,
         result=" ".join(text_parts),
+        subtitle_cues=to_stored(cues_from_youtube_tracks(tracks)) or None,
         provider_meta=provider_meta,
         usage_amount=float(usage.amount) if usage else amount,
         usage_id=usage.uid if usage else None,

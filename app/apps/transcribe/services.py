@@ -37,6 +37,7 @@ from . import eta
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
+from .subtitles import SubtitleCue, cues_from_tokens, from_stored, to_stored
 from .x_media import XMediaDownloadError, download_x_audio
 from .x_post import XPost, XPostUnavailableError, fetch_x_post
 from .x_url import is_social_video_url, is_x_video_url
@@ -104,6 +105,12 @@ soniox = LazySonioxClient()
 def get_soniox_client() -> LazySonioxClient:
     """Create a Soniox client only when transcription processing is requested."""
     return soniox
+
+
+# Paid economy tier: the local Shenava sidecar at one tenth of the Soniox
+# price, run right away (no free-queue wait). Unfunded economy tasks still
+# fall back to the grace queue like any other.
+ECONOMY_PROVIDER = "shenava"
 
 
 def _task_provider(task: TranscribeTask) -> str:
@@ -436,7 +443,7 @@ async def process_transcribe(
     task.failure_code = None
     task.failure_detail = None
     provider = _task_provider(task)
-    if provider != "soniox":
+    if provider not in {"soniox", ECONOMY_PROVIDER}:
         return await save_error(
             task,
             f"Unsupported transcribe provider: {provider}",
@@ -463,6 +470,11 @@ async def process_transcribe(
                 "Failed to prepare video audio for %s, keeping original URL",
                 task.uid,
             )
+
+    if provider == ECONOMY_PROVIDER:
+        from .economy import process_economy
+
+        return await process_economy(task)
 
     task.processing_phase = "soniox_transcription"
     await task.update_and_emit(processing_phase=task.processing_phase)
@@ -532,6 +544,9 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
     task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
     if not sync:
+        from . import hedge
+
+        hedge.schedule(task)
         return task
 
     await conditions.get_conditions().wait_condition(task.uid)
@@ -648,7 +663,17 @@ async def _process_chunked_transcribe(
         combined_text,
         float(usage.amount) if usage else total_cost,
         usage.uid if usage else None,
+        cues=[cue for result in ordered_results for cue in from_stored(result.cues)],
     )
+
+
+def _safe_cues(transcript: object, offset_ms: int = 0) -> list[SubtitleCue]:
+    """Subtitle cues from a Soniox result; a failure here never fails the task."""
+    try:
+        return cues_from_tokens(getattr(transcript, "tokens", None) or [], offset_ms)
+    except Exception:
+        logging.exception("transcribe.subtitle_cues_failed")
+        return []
 
 
 async def _transcribe_chunks(
@@ -690,6 +715,7 @@ async def _transcribe_chunks(
                     job_result.audio_duration_ms or audio_chunk.duration_ms
                 ),
                 transcription_cost=transcription_cost,
+                cues=to_stored(_safe_cues(transcript, audio_chunk.start_ms)),
             )
 
     tasks = [asyncio.create_task(run_chunk(chunk)) for chunk in chunk_plan.chunks]
@@ -815,12 +841,16 @@ async def save_result(
     result: str,
     usage_amount: float | None = None,
     usage_id: str | None = None,
+    *,
+    cues: Sequence[SubtitleCue] | None = None,
 ) -> TranscribeTask:
     """Save successful result for a transcription task."""
     transcript = texttools.normalize_text(result)
     task.result = transcript
     task.usage_amount = usage_amount
     task.usage_id = usage_id
+    if cues:
+        task.subtitle_cues = to_stored(cues)
     provider_meta: dict[str, object] = {
         "provider": task.provider,
         "model": task.model,
@@ -860,6 +890,13 @@ async def process_transcription_webhook(
         return await process_error_webhook(task, "Transcription job status is error")
     if data.status == TranscriptionJobStatus.ERROR:
         return await process_error_webhook(task, "Transcription job status is error")
+
+    from . import hedge
+
+    if not await hedge.claim(task.uid, hedge.SONIOX):
+        # The Shenava hedge already delivered (or is saving) this task.
+        logging.info("Soniox result dropped: hedge won task %s", task.uid)
+        return task
 
     soniox = get_soniox_client()
     job_result = await soniox.get_transcription_job_async(task.transcription_job_id)
@@ -911,6 +948,7 @@ async def process_transcription_webhook(
         result.text,
         float(usage.amount) if usage else transcription_cost,
         usage.uid if usage else None,
+        cues=_safe_cues(result),
     )
 
 
@@ -918,6 +956,21 @@ async def process_error_webhook(
     task: TranscribeTask, message: str = ""
 ) -> TranscribeTask:
     """Process error webhook for a failed transcription task."""
+    from . import hedge
+
+    if task.uid in hedge.running:
+        # Shenava is working on it: its result wins; if it fails, it applies
+        # this error itself.
+        task.meta_data = {
+            **(task.meta_data or {}),
+            "held_soniox_error": message or "transcription_provider_failed",
+        }
+        await task.save()
+        logging.info("Soniox error held while hedge runs task %s", task.uid)
+        return task
+    if task.completion_claim == hedge.SHENAVA:
+        logging.info("Soniox error ignored: hedge delivered task %s", task.uid)
+        return task
     if not task.transcription_job_id:
         return await save_error(
             task,

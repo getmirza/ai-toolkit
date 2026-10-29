@@ -211,6 +211,15 @@ class Settings(config.Settings):
     free_fallback_job_timeout_seconds: float = float(
         os.getenv("FREE_FALLBACK_JOB_TIMEOUT_SECONDS", "900")
     )
+    # A short voice Soniox has not finished after this long is also sent to
+    # the Shenava sidecar; the first transcript wins (owner, 2026-10-29: a
+    # 23 s voice waited 4 min 13 s on Soniox). 0 turns the hedge off.
+    transcribe_hedge_after_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_AFTER_SECONDS", "60")
+    )
+    transcribe_hedge_max_audio_seconds: float = float(
+        os.getenv("TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS", "120")
+    )
     free_chat_model: str = os.getenv(
         "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"
     )
@@ -253,13 +262,13 @@ class Settings(config.Settings):
         os.getenv("LLM_COMBO_FIRST_STEPS", "mirza-chat=codex/gpt-6.1-sol")
     )
     # Sidecar engines expose OpenAI-compatible audio endpoints so the
-    # implementation behind them (Piper/Gooya, Nemotron) stays swappable.
+    # implementation behind them (Piper/Gooya, Shenava) stays swappable.
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
     free_stt_model: str = os.getenv(
-        "FREE_STT_MODEL", "mehdi-hf/nemotron-asr-streaming-farsi"
+        "FREE_STT_MODEL", "shenava-koochik-v1.0"
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))

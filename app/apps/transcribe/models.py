@@ -17,6 +17,11 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
     # create_and_start_task passes ``blocking=True`` only to models that opt in.
     accepts_blocking_hint: ClassVar[bool] = True
 
+    @property
+    def webhook_exclude_fields(self) -> set[str]:
+        """Keep subtitle data out of the webhook payload."""
+        return {"subtitle_cues", "subtitle_exports"}
+
     async def start_processing(self, **kwargs: object) -> None:
         """Queue the task for submission, or start it now when the queue is off."""
         if kwargs.get("sync") or not Settings.transcribe_queue_enabled:

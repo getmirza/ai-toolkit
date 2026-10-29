@@ -858,6 +858,17 @@ class _ChainReport:
             f" bypass={self.bypass}" if self.bypass else "",
             f" stopped={self.stopped}" if self.stopped else "",
         )
+        _trace_event(
+            "llm.chain",
+            status="ok" if served_by else "fail",
+            model=served_by,
+            detail=(
+                f"prompt={_log_text(self.chain.name)} "
+                f"skipped={','.join(self.skipped) or '-'}"
+                + (f" bypass={self.bypass}" if self.bypass else "")
+                + (f" stopped={self.stopped}" if self.stopped else "")
+            ),
+        )
 
     def out_of_time(self, remaining: float) -> bool:
         """Return True (and record it) when the chain's deadline has passed."""
@@ -894,6 +905,22 @@ class _LlmCall:
     response_id: str | None = None
     router_request_id: str | None = None
     done: bool = False
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    cost: float | None = None
+
+    def observe_usage(self, usage: object) -> None:
+        """Record token counts and cost when the body reports them."""
+        if not isinstance(usage, dict):
+            return
+        pairs = (("tokens_in", "prompt_tokens"), ("tokens_out", "completion_tokens"))
+        for attr, key in pairs:
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                setattr(self, attr, value)
+        cost = usage.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            self.cost = float(cost)
 
     def observe_response(self, response: object) -> None:
         """Record the status and router correlation id of a response."""
@@ -912,6 +939,7 @@ class _LlmCall:
         if not isinstance(data, dict) or _is_keepalive_chunk(data):
             # A router keepalive names no real model or response.
             return
+        self.observe_usage(data.get("usage"))
         model, response_id = data.get("model"), data.get("id")
         if self.served_model is None and isinstance(model, str) and model:
             self.served_model = _log_text(model)
@@ -970,6 +998,30 @@ class _LlmCall:
             outcome,
             summary,
         )
+        _trace_event(
+            "llm.call",
+            status="fail" if failed else ("ok" if outcome == "ok" else "skip"),
+            duration_ms=round((time.monotonic() - self.started_at) * 1000),
+            model=self.served_model or _log_text(self.requested_model),
+            tokens_in=self.tokens_in,
+            tokens_out=self.tokens_out,
+            cost=self.cost,
+            detail=(
+                f"status={self.status if self.status is not None else '-'} "
+                f"attempt={self.step} outcome={outcome}"
+                + ("" if summary == "-" else f" error={summary}")
+            ),
+        )
+
+
+def _trace_event(step: str, **fields: object) -> None:
+    """Add a model step to the active request's event log (never raises)."""
+    try:
+        from apps.trace.services import emit
+
+        emit(step, **fields)
+    except Exception:
+        logger.debug("llm trace event failed", exc_info=True)
 
 
 def extract_provider_meta(data: dict, *, provider: str) -> dict[str, object]:

@@ -565,6 +565,9 @@ class TestResumeStuckOcrTasks:
         from apps.ocr.services import resume_stuck_ocr_tasks
 
         stuck_a, stuck_b = MagicMock(uid="a"), MagicMock(uid="b")
+        for stuck in (stuck_a, stuck_b):
+            stuck.meta_data = {}
+            stuck.save = AsyncMock()
         find_result = MagicMock()
         find_result.to_list = AsyncMock(return_value=[stuck_a, stuck_b])
 
@@ -590,6 +593,8 @@ class TestResumeStuckOcrTasks:
             ((stuck_a,),),
             ((stuck_b,),),
         ]
+        # Each resume is counted, so a task that keeps crashing is ended.
+        assert stuck_a.meta_data == {"ocr_resumes": 1}
 
     async def test_no_stuck_tasks_schedules_nothing(self) -> None:
         from apps.ocr.services import resume_stuck_ocr_tasks

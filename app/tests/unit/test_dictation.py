@@ -179,6 +179,7 @@ class TestCleanupService:
         assert payload["workspace_id"] == "ws"
         assert payload["meta_data"] == {
             "source": "dictation",
+            "client": "qalam",
             "transcribe_task_uid": "tr1",
             "mode": "speed",
         }

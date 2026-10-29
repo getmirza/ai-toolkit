@@ -19,9 +19,16 @@ from fastapi_mongo_base.tasks import (
     TaskReferenceList,
     TaskStatusEnum,
 )
-from pydantic import BaseModel, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from utils import task_metrics
+from utils.tracing import stamp_meta
 
 
 def _as_task(task: object) -> TaskMixin:
@@ -111,6 +118,24 @@ class StoredTaskMixin(BaseModel):
             return None
         return serialize_response_datetime(dt)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _keep_request_trace(cls, data: object) -> object:
+        """
+        Build a new task under the active trace.
+
+        Covers every creation path (task routes, auto-structure, dictation,
+        realtime) whatever the class's base order. A row loaded from Mongo
+        (``_id``/``id``) or a dump of an existing task (``uid``) is left
+        exactly as stored.
+        """
+        if not isinstance(data, dict) or any(data.get(k) for k in ("_id", "id", "uid")):
+            return data
+        stamped = stamp_meta(data.get("meta_data"))
+        if not stamped:
+            return data
+        return {**data, "meta_data": stamped}
+
     @classmethod
     def signals(cls) -> object:
         """Get list of signal handlers for this task class."""
@@ -165,6 +190,19 @@ class StoredTaskMixin(BaseModel):
     async def push_to_queue(self, redis_client: object, **kwargs: object) -> None:
         """Add the task to Redis queue for background processing."""
         await TaskMixin.push_to_queue(_as_task(self), redis_client, **kwargs)
+
+    async def mark_processing(self) -> None:
+        """
+        Persist ``processing`` before the work starts (no webhook).
+
+        Until this, these task types kept ``processing`` only in memory, so a
+        restart mid-job left the row ``draft``: startup resume (which looks
+        for ``processing``) skipped it and the bot waited forever
+        (OCR, 2026-10-29). It also records the start step and timing.
+        """
+        self.task_status = TaskStatusEnum.processing
+        task_metrics.on_transition(self)
+        await self.save()  # type: ignore[attr-defined]  # Beanie document method
 
     async def save_and_emit(self, **kwargs: object) -> None:
         """Save task and emit signals."""

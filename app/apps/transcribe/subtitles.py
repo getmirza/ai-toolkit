@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel
 
 _TIMESTAMP = re.compile(r"\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]")
+
+# A cue ends at a sentence end, a long pause, or when it gets too long to read.
+_SENTENCE_END = re.compile(r"[.!?؟。…]$")
+_MAX_CUE_MS = 6000
+_MAX_CUE_CHARS = 84
+_MIN_SENTENCE_CHARS = 12
+_PAUSE_MS = 1200
+_DEFAULT_CUE_MS = 2500
 
 
 @dataclass(frozen=True)
@@ -15,6 +27,125 @@ class SubtitleCue:
     start_ms: int
     end_ms: int
     text: str
+
+
+class StoredCue(BaseModel):
+    """A subtitle cue as stored on a task (milliseconds from the media start)."""
+
+    start_ms: int
+    end_ms: int
+    text: str
+
+
+def to_stored(cues: Iterable[SubtitleCue]) -> list[StoredCue]:
+    """Convert cues to their stored form."""
+    return [StoredCue(start_ms=c.start_ms, end_ms=c.end_ms, text=c.text) for c in cues]
+
+
+def from_stored(cues: Iterable[StoredCue | dict[str, Any]]) -> list[SubtitleCue]:
+    """Read stored cues (models or raw Mongo dicts) back into cues."""
+    out: list[SubtitleCue] = []
+    for cue in cues:
+        item = cue if isinstance(cue, StoredCue) else StoredCue.model_validate(cue)
+        out.append(SubtitleCue(item.start_ms, item.end_ms, item.text))
+    return out
+
+
+def cues_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[SubtitleCue]:
+    """
+    Group Soniox word tokens into readable cues.
+
+    Tokens are sub-word pieces whose text carries its own leading space. Special
+    tokens such as ``<end>`` and translation tokens are skipped. ``offset_ms``
+    shifts a chunk's tokens to their place in the whole file.
+    """
+    cues: list[SubtitleCue] = []
+    parts: list[str] = []
+    start = end = 0
+
+    def flush() -> None:
+        content = " ".join("".join(parts).split())
+        if content:
+            cues.append(
+                SubtitleCue(start + offset_ms, max(end, start + 1) + offset_ms, content)
+            )
+        parts.clear()
+
+    for token in tokens:
+        piece = str(getattr(token, "text", "") or "")
+        bare = piece.strip()
+        if not bare or (bare.startswith("<") and bare.endswith(">")):
+            continue
+        if getattr(token, "translation_status", None) == "translation":
+            continue
+        t_start = int(getattr(token, "start_ms", 0) or 0)
+        t_end = max(int(getattr(token, "end_ms", 0) or 0), t_start)
+        if parts:
+            length = len("".join(parts)) + len(piece)
+            too_long = t_end - start > _MAX_CUE_MS or length > _MAX_CUE_CHARS
+            if t_start - end > _PAUSE_MS or (piece[:1].isspace() and too_long):
+                flush()
+        if not parts:
+            start = end = t_start
+        parts.append(piece)
+        end = max(end, t_end)
+        joined = "".join(parts).strip()
+        if _SENTENCE_END.search(joined) and len(joined) >= _MIN_SENTENCE_CHARS:
+            flush()
+    flush()
+    return cues
+
+
+def _seconds(value: object) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def cues_from_youtube_tracks(tracks: Sequence[Any]) -> list[SubtitleCue]:
+    """
+    Read cues from the first youtube-transcript.io track that has any.
+
+    Each item has ``start`` and ``dur`` (or ``duration``) in seconds. Only one
+    track is used: other tracks are the same speech in other languages.
+    """
+    for track in tracks:
+        items = track.get("transcript") if isinstance(track, dict) else None
+        if not isinstance(items, list):
+            continue
+        cues: list[SubtitleCue] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            content = " ".join(str(item.get("text") or "").split())
+            if not content:
+                continue
+            start = round(_seconds(item.get("start")) * 1000)
+            dur = _seconds(item.get("dur")) or _seconds(item.get("duration"))
+            end = start + (round(dur * 1000) if dur > 0 else _DEFAULT_CUE_MS)
+            cues.append(SubtitleCue(start, end, content))
+        if cues:
+            cues.sort(key=lambda c: c.start_ms)
+            return _trim_overlaps(cues)
+    return []
+
+
+def _trim_overlaps(cues: list[SubtitleCue]) -> list[SubtitleCue]:
+    """End each cue no later than the next one starts (auto captions overlap)."""
+    out: list[SubtitleCue] = []
+    for index, cue in enumerate(cues):
+        end = cue.end_ms
+        if index + 1 < len(cues):
+            end = min(end, cues[index + 1].start_ms)
+        out.append(SubtitleCue(cue.start_ms, max(end, cue.start_ms + 1), cue.text))
+    return out
 
 
 def parse_timestamp(value: str) -> int:

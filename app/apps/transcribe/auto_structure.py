@@ -140,6 +140,9 @@ async def _run_structure_prompt(
         "meta_data": {
             "source": "transcribe_auto_structure",
             "transcribe_uid": str(task.uid),
+            # Same request as the transcript it structures.
+            "trace_id": (task.meta_data or {}).get("trace_id"),
+            "client": (task.meta_data or {}).get("client"),
         },
     }
     workspace_id = getattr(task, "workspace_id", None)

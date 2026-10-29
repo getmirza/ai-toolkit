@@ -4,6 +4,7 @@ from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import Field, field_validator
 
+from apps.transcribe.subtitles import StoredCue
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -42,3 +43,7 @@ class YoutubeTranscriptTaskSchema(
     usage_amount: float | None = None
     usage_id: str | None = None
     provider_meta: dict | None = None
+    # Timed caption lines for subtitle export; kept out of webhooks.
+    subtitle_cues: list[StoredCue] | None = None
+    # Finished subtitle files by language ("orig" or a code).
+    subtitle_exports: dict[str, str] | None = None
