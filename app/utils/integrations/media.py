@@ -149,7 +149,8 @@ def public_media_url(url: str | None) -> str | None:
 
 
 def provider_safe_url(url: str) -> str:
-    """Percent-encode characters a provider rejects in a URL (spaces, non-ASCII).
+    """
+    Percent-encode characters a provider rejects in a URL (spaces, non-ASCII).
 
     Source: 2026-10-30 logs, Soniox 400 ``string_pattern_mismatch`` on
     ``body.payload.audio_url`` for Media links built from a file name with
