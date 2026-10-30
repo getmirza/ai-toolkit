@@ -19,6 +19,7 @@ from apps.ocr.docx_types import (
     DocxRun,
     DocxSection,
     DocxStyle,
+    DocxTable,
     DocxTableRow,
     HeaderFooterPart,
     OxmlNode,
@@ -927,6 +928,8 @@ def _add_table(doc: Document, node: ASTNode) -> None:
     cols = max(len(r) for r in rows)
     table = doc.add_table(rows=len(rows), cols=cols)
     table.style = "Table Grid"
+    if _is_rtl_paragraph(" ".join(str(c) for r in rows for c in r)):
+        _set_table_rtl(table)
     for ri, row_data in enumerate(rows):
         for ci, cell_text in enumerate(row_data):
             if ci >= cols:
@@ -954,6 +957,23 @@ def _add_table(doc: Document, node: ASTNode) -> None:
 
     if getattr(node, "repeat_header_row", False) and rows:
         _mark_row_as_repeating_header(table.rows[0])
+
+
+def _set_table_rtl(table: DocxTable) -> None:
+    """
+    Lay a Persian table out right to left (w:bidiVisual).
+
+    Rows hold cells in reading order, rightmost column first; without this
+    Word draws that first column on the left and the table reads reversed.
+    """
+    tbl_pr = table._tbl.tblPr
+    if tbl_pr.find(qn("w:bidiVisual")) is not None:
+        return
+    bidi = OxmlElement("w:bidiVisual")
+    # Schema order: tblStyle, tblpPr, tblOverlap, bidiVisual, ...
+    before = {qn("w:tblStyle"), qn("w:tblpPr"), qn("w:tblOverlap")}
+    index = sum(1 for child in tbl_pr if child.tag in before)
+    tbl_pr.insert(index, bidi)
 
 
 def _mark_row_as_repeating_header(row: DocxTableRow) -> None:

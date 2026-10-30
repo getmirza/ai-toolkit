@@ -217,3 +217,25 @@ def test_clean_latex_strips_fences() -> None:
 
     assert clean_latex("```latex\nx^{2}\n```") == "x^{2}"
     assert clean_latex("$$\\frac{1}{3}$$") == "\\frac{1}{3}"
+
+
+@pytest.mark.unit
+def test_persian_table_is_laid_out_right_to_left() -> None:
+    from io import BytesIO
+
+    from docx import Document as WordDocument
+    from docx.oxml.ns import qn
+
+    from apps.ocr.document_intelligence.ast import ASTNode, DocumentAST, PageAST
+    from apps.ocr.document_intelligence.renderers.docx import render_docx
+
+    rows = [["شاخص", "بهار"], ["سفارش", "۴۸٬۲۱۰"]]
+    nodes = [
+        ASTNode(type=LayoutType.table, rows=rows),
+        ASTNode(type=LayoutType.table, rows=[["Item", "2025"], ["Sales", "1"]]),
+    ]
+    ast = DocumentAST(title="t", pages=[PageAST(page_number=1, nodes=nodes)])
+    tables = WordDocument(BytesIO(render_docx(ast).getvalue())).tables
+    assert tables[0]._tbl.tblPr.find(qn("w:bidiVisual")) is not None
+    assert tables[1]._tbl.tblPr.find(qn("w:bidiVisual")) is None
+    assert tables[0].cell(0, 0).text == "شاخص"  # first in reading order
