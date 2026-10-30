@@ -29,7 +29,12 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
-from utils.integrations.media import internal_media_url, public_media_url, upload_file
+from utils.integrations.media import (
+    internal_media_url,
+    provider_safe_url,
+    public_media_url,
+    upload_file,
+)
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
@@ -537,7 +542,7 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
                     failure_stage="media",
                     error_message=str(exc),
                 )
-        job = await soniox.transcribe_url_async(file_url, config)
+        job = await soniox.transcribe_url_async(provider_safe_url(file_url), config)
 
     task.transcription_job_id = job.id
     task.task_status = TaskStatusEnum.processing
