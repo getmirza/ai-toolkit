@@ -590,7 +590,7 @@ def _render_page(
             footer_promoted,
             page_number_promoted,
         )
-        if node.font or node.font_size or node.bold:
+        if node.font or node.font_size or node.bold or node.color:
             added = [element for element in body if element not in before]
             _apply_source_style(added, node)
 
@@ -615,6 +615,8 @@ def _apply_source_style(elements: list[OxmlNode], node: ASTNode) -> None:
                     _replace_child(rpr, tag, str(round(node.font_size * 2)))
             for tag in ("w:b", "w:bCs"):
                 _replace_child(rpr, tag, None if node.bold else "0")
+            if node.color:
+                _replace_child(rpr, "w:color", node.color)
 
 
 def _set_run_font(rpr: OxmlNode, font: str) -> None:

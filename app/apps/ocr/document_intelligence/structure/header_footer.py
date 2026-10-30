@@ -157,13 +157,32 @@ def _marked_plan(occurrences: list[_Occurrence]) -> HeaderFooterPlan | None:
     Plan for lines the page reader marked as running header/footer.
 
     The reader saw the page, so no repetition across pages is needed (a
-    one-page letter has a header too). The line it wrote most often wins.
-    None when the lines were not marked; the detection below then decides.
+    one-page letter has a header too). Every marked line of the first page
+    that has any is kept, in reading order; lines at the same height (boxes
+    side by side) become one line. None when nothing was marked; the
+    detection below then decides.
     """
-    marked = [o.text for o in occurrences if o.marked]
+    marked = [o for o in occurrences if o.marked]
     if not marked:
         return None
-    text = Counter(marked).most_common(1)[0][0]
+    first_page = min(o.page_number for o in marked)
+    lines: list[tuple[float, list[str]]] = []
+    for occ in (o for o in marked if o.page_number == first_page):
+        if lines and abs(lines[-1][0] - occ.rel_y) < _SAME_LINE:
+            if occ.text not in lines[-1][1]:
+                lines[-1][1].append(occ.text)
+        else:
+            lines.append((occ.rel_y, [occ.text]))
+    regions = tuple(_region_from_text("  |  ".join(parts)) for _, parts in lines)
+    return HeaderFooterPlan(regions=regions)
+
+
+# Marked lines whose tops are this close (share of page height) sit side by side.
+_SAME_LINE = 0.012
+
+
+def _region_from_text(text: str) -> PromotedRegion:
+    """One header/footer paragraph; {PAGE} and {PAGES} become real fields."""
     segments: list[RegionSegment] = []
     for part in _PAGE_TOKEN_RE.split(text):
         if part == "{PAGE}":
@@ -172,7 +191,7 @@ def _marked_plan(occurrences: list[_Occurrence]) -> HeaderFooterPlan | None:
             segments.append(RegionSegment("numpages", "1"))
         elif part:
             segments.append(RegionSegment("text", part))
-    return HeaderFooterPlan(regions=(PromotedRegion(tuple(segments)),))
+    return PromotedRegion(tuple(segments))
 
 
 def _slot_key(rel_y: float) -> int:

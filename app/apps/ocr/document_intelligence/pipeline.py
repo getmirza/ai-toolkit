@@ -73,6 +73,7 @@ def _node_to_dict(node: ASTNode) -> dict:
         "font": node.font,
         "font_size": node.font_size,
         "bold": node.bold,
+        "color": node.color,
     }
 
 
@@ -99,6 +100,7 @@ def _node_from_dict(data: dict) -> ASTNode:
         font=data.get("font", ""),
         font_size=data.get("font_size", 0.0),
         bold=data.get("bold", False),
+        color=data.get("color", ""),
     )
 
 
@@ -618,6 +620,8 @@ class DocumentIntelligencePipeline:
         for node in nodes:
             if node.type == LayoutType.formula:
                 await self._read_formula(node)
+            elif node.description and node.asset_path:
+                await self._read_text_picture(node)
         vlm_time = time.time() - t1
         duration = layout_time + vlm_time
         return (
@@ -661,6 +665,31 @@ class DocumentIntelligencePipeline:
         node.description = ""
         if not node.latex:
             node.type = LayoutType.figure
+
+    async def _read_text_picture(self, node: ASTNode) -> None:
+        """
+        Read a line the PDF cannot give (Nastaliq) from its picture.
+
+        Kept as its picture when the model is missing or fails: the line is
+        never dropped and never left as scrambled letters.
+        """
+        text = ""
+        if self.page_reader is not None:
+            try:
+                with Image.open(node.asset_path) as picture:
+                    reading = await self.page_reader.ask(
+                        picture.convert("RGB"), node.description, max_tokens=512
+                    )
+                text = reading.markdown.strip()
+            except Exception:
+                logger.warning("Text picture not read; keeping it", exc_info=True)
+        node.description = ""
+        if text:
+            node.text = text
+            node.asset_path = ""
+        else:
+            node.type = LayoutType.figure
+            node.text = ""
 
     def _place_pictures(
         self,

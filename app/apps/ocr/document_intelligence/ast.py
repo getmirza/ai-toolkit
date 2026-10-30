@@ -43,6 +43,7 @@ class ASTNode:
     font: str = ""
     font_size: float = 0.0
     bold: bool = False
+    color: str = ""  # source text colour, RRGGBB; empty: default
 
 
 @dataclass

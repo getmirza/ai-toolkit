@@ -45,7 +45,7 @@ def test_space_from_gap_and_oversized_stored_space_dropped() -> None:
     chars = [
         _char("ب", 50.0, 53.0),
         _char("ه", 46.0, 50.0),
-        _char(" ", 20.0, 45.0),  # wider than half a font size: a misplaced space
+        _char(" ", 20.0, 45.0),  # wider than the font size: a misplaced space
         _char("م", 38.0, 42.0),  # 4 pt gap before it: a real word break
         _char("ن", 34.0, 38.0),
     ]
@@ -59,11 +59,12 @@ def test_space_from_gap_and_oversized_stored_space_dropped() -> None:
         ("+٪۱٫۴۱", "+۱۴٫۱٪"),
         ("+۵٫۲", "+۲٫۵"),
         ("۷۰/۸۰/۴۰۴۱", "۱۴۰۴/۰۸/۰۷"),
-        # Persian digits: the hyphen does not join them; two numbers, right one first
+        # a hyphen does not join digits: separate numbers, right one first
+        ("۹-۱-۲", "۹-۱-۲"),
+        ("9-1-2", "9-1-2"),
         ("۸۹-۰۱۲۲", "۹۸-۲۲۱۰"),
         ("PTTH locotorP", "Protocol HTTP"),
         ("مبلغ ۰۰۰٬۲۱۴ ریال", "مبلغ ۴۱۲٬۰۰۰ ریال"),
-        ("0122-89", "98-2210"),  # Latin digits: one number
     ],
 )
 def test_number_and_latin_runs_turn_back_inside_persian_line(

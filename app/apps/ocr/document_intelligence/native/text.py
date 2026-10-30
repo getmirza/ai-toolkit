@@ -1,4 +1,4 @@
-# ruff: file-ignore[ambiguous-unicode-character-string, ambiguous-unicode-character-docstring] -- Persian letters and digits are the subject here
+# ruff: file-ignore[ambiguous-unicode-character-string, ambiguous-unicode-character-docstring, ambiguous-unicode-character-comment] -- Persian letters and digits are the subject here
 """
 Text of one PDF line, rebuilt from its characters; real font names.
 
@@ -108,7 +108,9 @@ def _drop_overlapping_spaces(chars: list[dict]) -> list[dict]:
     Word/LibreOffice store a space on the same box as a thousands separator
     ("۴۱۲٬۰۰۰"); kept, it would split the number in two.
     """
-    drawn = [c for c in chars if c["c"].strip()]
+    # Only a separator inside a number: in Nastaliq and B Zar, letters and
+    # digits overlap the real spaces next to them.
+    drawn = [c for c in chars if c["c"] in "٬٫,."]
 
     def covered(space: dict) -> bool:
         sx0, _, sx1, _ = space["bbox"]
@@ -165,10 +167,9 @@ def _with_spaces(ordered: list[dict], size: float, rtl: bool) -> str:
 # it, so it is not part of the run; between two digits it is ("۲۲۱۰-۹۸").
 _SIGNS = "%٪"
 _SEPARATORS = ",.٫٬/:"
-# Plus and minus join two Latin digits into one run ("2210-98"), but not two
-# Persian digits: Word and LibreOffice draw "۹۸-۲۲۱۰" as two numbers, right
-# one first (seen in the rebuild benchmark, 2026-10-30).
-_LATIN_ONLY_SEPARATORS = "-+−"
+# A hyphen between two digits does not join them on a Persian line: Word
+# and LibreOffice both draw "۹-۱-۲" and "۹۸-۲۲۱۰" as separate numbers, the
+# first on the right (the owner's manual and the synthetic letter, 2026-10-30).
 
 
 def _ltr_runs_back(text: str) -> str:
@@ -210,10 +211,12 @@ def _in_run(text: str, i: int, start: int) -> bool:
         return (inside and ltr(i - 1)) or ltr(i + 1)
     if ch in _SEPARATORS:  # between two digits: 412,000 / 1404/08/07
         return inside and ltr(i - 1) and ltr(i + 1)
+    if ch == "-" and _digit(text, i - 1) and _digit(text, i + 1):
+        return False  # "۹-۱-۲": separate numbers
     if ch.isascii() and not ch.isspace():
-        # Latin punctuation and math signs next to Latin letters or digits:
-        # "a=2", "b=-3", "(MB)" are one left-to-right run.
-        return _ascii_digit_or_latin(text, i - 1) or _ascii_digit_or_latin(text, i + 1)
+        # Latin punctuation between Latin letters or digits ("a=2", "b=-3")
+        # belongs to the run; at its edge ("2)" before Persian text) it does not.
+        return inside and _bounded_by_latin(text, i)
     if ch == " ":  # between two Latin words
         return inside and latin(i - 1) and latin(i + 1)
     return False
@@ -221,6 +224,23 @@ def _in_run(text: str, i: int, start: int) -> bool:
 
 def _ascii_digit_or_latin(text: str, k: int) -> bool:
     return 0 <= k < len(text) and (text[k].isascii() and text[k].isalnum())
+
+
+def _digit(text: str, k: int) -> bool:
+    return 0 <= k < len(text) and text[k].isdigit()
+
+
+def _bounded_by_latin(text: str, i: int) -> bool:
+    """Tell whether Latin punctuation at ``i`` leads on to a Latin letter or digit."""
+    j = i
+    while (
+        j < len(text)
+        and text[j].isascii()
+        and not text[j].isalnum()
+        and not text[j].isspace()
+    ):
+        j += 1
+    return _ascii_digit_or_latin(text, j)
 
 
 def _run_end(text: str, start: int) -> int:
@@ -233,13 +253,20 @@ def _run_end(text: str, start: int) -> int:
 
 
 def _kept(char: dict, size: float) -> bool:
-    """Keep letters, and stored spaces whose box is at most half a font size wide."""
+    """Keep letters, and stored spaces whose box is at most 3/4 of a font size wide."""
     if _PRIVATE_USE.match(char["c"]):
         return False
     if char["c"].strip():
         return True
     x0, _, x1, _ = char["bbox"]
-    return char["c"] == " " and 0 < x1 - x0 <= 0.5 * size
+    # Real spaces measured up to 0.62 of the font size (B Zar 9 pt: 5.6 pt);
+    # the misplaced ones are wider than the font size itself.
+    return char["c"] == " " and 0 < x1 - x0 <= 0.75 * size
+
+
+def _is_mark(piece: str) -> bool:
+    """Tell whether ``piece`` is a single vowel mark."""
+    return len(piece) == 1 and unicodedata.category(piece) == "Mn"
 
 
 def line_text(chars: list[dict], size: float, default_rtl: bool = False) -> str:
@@ -256,9 +283,14 @@ def line_text(chars: list[dict], size: float, default_rtl: bool = False) -> str:
     has_letters = any(
         unicodedata.bidirectional(ch) in ("L", "R", "AL") for ch in joined
     )
-    rtl = is_rtl_line(joined) if has_letters else default_rtl
-    marks = [c for c in letters if unicodedata.category(c["c"]) == "Mn"]
-    bases = [c for c in letters if unicodedata.category(c["c"]) != "Mn"]
+    if not has_letters:
+        rtl = default_rtl
+    elif default_rtl and any(is_rtl_char(ch) for ch in joined):
+        rtl = True  # "حذف فیلد LocalDateTime" on a Persian page
+    else:
+        rtl = is_rtl_line(joined)
+    marks = [c for c in letters if _is_mark(c["c"])]
+    bases = [c for c in letters if not _is_mark(c["c"])]
     ordered = _attach_marks(sorted(bases, key=_x_center, reverse=rtl), marks)
     if rtl:
         ordered = _fix_ligatures(ordered)
