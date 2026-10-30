@@ -756,6 +756,52 @@ async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask
     return await save_error(task, f"OCR failed for {failed} of {total} pages")
 
 
+def _use_native(file_content: BytesIO, file_type: str) -> bool:
+    """
+    Tell whether to rebuild this file from its own contents (native mode).
+
+    Only a PDF whose every page holds real text: a scan or a photo, or a PDF
+    with any scanned page, goes the usual element way, unchanged.
+    """
+    if not Settings.ocr_native or file_type != "application/pdf":
+        return False
+    from .document_intelligence.native.page import is_word_made_pdf
+
+    position = file_content.tell()
+    try:
+        return is_word_made_pdf(file_content.getvalue())
+    finally:
+        file_content.seek(position)
+
+
+async def _upload_native_docx(task: OcrTask, docx_bytes: bytes | None) -> str | None:
+    """
+    Upload native mode's own Word file and return its link.
+
+    That file keeps what the Markdown cannot carry: the source fonts and
+    sizes, the real header and footer with page numbers, right-to-left
+    tables. None on failure, so the usual converted file is used instead.
+    """
+    if not docx_bytes:
+        return None
+    try:
+        from utils.integrations.media import upload_file
+
+        return await upload_file(
+            BytesIO(docx_bytes),
+            user_id=task.user_id,
+            workspace_id=task.workspace_id,
+            filename="document.docx",
+            content_type=(
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ),
+        )
+    except Exception:
+        logger.exception("Native DOCX upload failed for task %s", task.uid)
+        return None
+
+
 async def _process_with_document_intelligence(
     task: OcrTask,
     file_content: BytesIO,
@@ -789,7 +835,15 @@ async def _process_with_document_intelligence(
         return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
-    di_pipeline = DocumentIntelligencePipeline()
+    native = _use_native(file_content, file_type)
+    di_pipeline = (
+        # Formulas are the only part read by a model: the model OCR uses today.
+        DocumentIntelligencePipeline(
+            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
+        )
+        if native
+        else DocumentIntelligencePipeline()
+    )
     try:
         result = await di_pipeline.process(
             file_content,
@@ -859,7 +913,9 @@ async def _process_with_document_intelligence(
         if refined_with_urls != raw_with_urls
         else raw_artifact_id
     )
-    docx_url = await _docx_url_via_converter(
+    docx_url = (
+        await _upload_native_docx(task, result.docx_bytes) if native else None
+    ) or await _docx_url_via_converter(
         artifact_id=raw_artifact_id,
         user_id=task.user_id,
         tenant_id=task.tenant_id,

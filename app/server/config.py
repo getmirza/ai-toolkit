@@ -203,6 +203,11 @@ class Settings(config.Settings):
         if model.strip()
     ]
     ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
+    # A PDF whose every page holds real text (made by Word or LibreOffice) is
+    # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
+    # and the real fonts (document_intelligence/native). Owner, 2026-10-30.
+    # Rollback: OCR_NATIVE=false (every PDF goes the element way again).
+    ocr_native: bool = os.getenv("OCR_NATIVE", "true").lower() == "true"
 
     # Free / grace tier fallback (docs/free-fallback.md, SPEC_FREE_FALLBACK).
     # Off by default; rollback = unset FREE_FALLBACK_ENABLED. A capability
@@ -282,9 +287,7 @@ class Settings(config.Settings):
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
-    free_stt_model: str = os.getenv(
-        "FREE_STT_MODEL", "shenava-koochik-v1.0"
-    )
+    free_stt_model: str = os.getenv("FREE_STT_MODEL", "shenava-koochik-v1.0")
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
     pricing: ClassVar[dict] = json.loads(os.getenv("AI_TOOLKIT_PRICING", "{}"))

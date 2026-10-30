@@ -477,6 +477,15 @@ def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
     return out
 
 
+def is_word_made_pdf(pdf_bytes: bytes) -> bool:
+    """Tell whether every page of a PDF holds real text (none is a scan)."""
+    try:
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            return doc.page_count > 0 and all(is_native_page(page) for page in doc)
+    except Exception:
+        return False
+
+
 def is_native_page(page: pymupdf.Page) -> bool:
     """
     Tell whether the page's text is real text, not a scan.
