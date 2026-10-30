@@ -33,6 +33,7 @@ from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
 from .markdown_parser import parse_markdown
+from .native.formulas import clean_latex
 from .native.page import is_native_page, read_native_page
 from .page_markers import PageMarkers, placeholder, split_markers
 from .page_reader import PageReader
@@ -465,7 +466,7 @@ class DocumentIntelligencePipeline:
             # only max_concurrent_pages images are in memory.
             native = self._native_page(page)
             if native is not None:
-                return self._read_native(page, native)
+                return await self._read_native(page, native)
             await asyncio.to_thread(page.ensure_image)
             return await self._process_page(page)
         except Exception as exc:
@@ -603,7 +604,7 @@ class DocumentIntelligencePipeline:
         pdf_page = self._native_pdf[page.page_number - 1]
         return pdf_page if is_native_page(pdf_page) else None
 
-    def _read_native(
+    async def _read_native(
         self, page: Page, pdf_page: pymupdf.Page
     ) -> tuple[PageAST, PageStats]:
         """Native mode: rebuild a Word-made page from its own text, fonts and lines."""
@@ -612,7 +613,13 @@ class DocumentIntelligencePipeline:
             pdf_page, page.page_number, self.dpi, self.asset_manager, page.id
         )
         scale = self.dpi / 72
-        duration = time.time() - t0
+        layout_time = time.time() - t0
+        t1 = time.time()
+        for node in nodes:
+            if node.type == LayoutType.formula:
+                await self._read_formula(node)
+        vlm_time = time.time() - t1
+        duration = layout_time + vlm_time
         return (
             PageAST(
                 page_number=page.page_number,
@@ -623,8 +630,8 @@ class DocumentIntelligencePipeline:
             ),
             PageStats(
                 page_number=page.page_number,
-                layout_time=duration,
-                vlm_time=0.0,
+                layout_time=layout_time,
+                vlm_time=vlm_time,
                 elements=[
                     {
                         "id": f"{page.id}_native",
@@ -634,6 +641,26 @@ class DocumentIntelligencePipeline:
                 ],
             ),
         )
+
+    async def _read_formula(self, node: ASTNode) -> None:
+        """
+        Ask the page model for a formula's LaTeX; keep it as a picture otherwise.
+
+        A formula the model cannot read stays on the page as its picture, so a
+        missing model or a failed call never drops it.
+        """
+        if self.page_reader is not None:
+            try:
+                with Image.open(node.asset_path) as picture:
+                    reading = await self.page_reader.ask(
+                        picture.convert("RGB"), node.description, max_tokens=1024
+                    )
+                node.latex = clean_latex(reading.markdown)
+            except Exception:
+                logger.warning("Formula not read; keeping its picture", exc_info=True)
+        node.description = ""
+        if not node.latex:
+            node.type = LayoutType.figure
 
     def _place_pictures(
         self,

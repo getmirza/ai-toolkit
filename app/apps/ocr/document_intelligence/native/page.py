@@ -33,6 +33,7 @@ from PIL import Image
 from ..assets import AssetManager
 from ..ast import ASTNode
 from ..layout import LayoutType
+from .formulas import FormulaRegion, find_formulas, formula_prompt
 from .text import font_name, is_bold, is_rtl_char, is_rtl_line, line_text
 
 # Share of the page height that counts as top/bottom margin (header/footer).
@@ -241,7 +242,11 @@ def _classify(
     if block.bbox[1] > page_height * (1 - MARGIN):
         text = _page_number_token(text, page_number)
         return ASTNode(type=LayoutType.footer, text=text, marked=True, **style)
-    if first.bullet or _NUMBERED.match(first.text):
+    looks_like_heading = first.size >= HEADING_RATIO * body or (
+        first.bold and len(block.lines) == 1 and len(text) <= BOLD_HEADING_MAX_CHARS
+    )
+    numbered_heading = _NUMBERED.match(first.text) and looks_like_heading
+    if first.bullet or (_NUMBERED.match(first.text) and not numbered_heading):
         item = ASTNode(
             type=LayoutType.paragraph,
             text=_NUMBERED.sub("", text),
@@ -346,6 +351,24 @@ def _picture_node(
     return ASTNode(type=LayoutType.figure, asset_path=asset.path)
 
 
+def _formula_node(
+    page: pymupdf.Page,
+    region: FormulaRegion,
+    dpi: int,
+    assets: AssetManager,
+    element_id: str,
+) -> ASTNode:
+    """Make a formula node holding its picture; the pipeline asks for its LaTeX."""
+    x0, y0, x1, y1 = region.bbox
+    pad = 2.0
+    node = _picture_node(
+        page, (x0 - pad, y0 - pad, x1 + pad, y1 + pad), dpi, assets, element_id
+    )
+    node.type = LayoutType.formula
+    node.description = formula_prompt(region)  # read by the pipeline, then cleared
+    return node
+
+
 # ── 5. order ─────────────────────────────────────────────────────────────
 
 
@@ -368,7 +391,12 @@ def _reading_order(blocks: list[Block], page_width: float, rtl: bool) -> list[Bl
             else [b for b in band if (b.bbox[0] + b.bbox[2]) / 2 < middle]
         )
         second_side = [b for b in band if b not in first_side]
-        two_columns = (
+        side_by_side = any(
+            min(a.bbox[3], b.bbox[3]) > max(a.bbox[1], b.bbox[1])
+            for a in first_side
+            for b in second_side
+        )
+        two_columns = side_by_side and (
             first_side
             and second_side
             and all(b.bbox[2] - b.bbox[0] < 0.55 * page_width for b in band)
@@ -404,6 +432,7 @@ def read_native_page(
     body_spans = [
         s for s in spans if not any(_inside(s["bbox"], box) for box in table_boxes)
     ]
+    formulas, body_spans = find_formulas(body_spans)
 
     rtl = is_rtl_line("".join(c["c"] for s in spans for c in s["chars"]))
     text_blocks = _paragraphs(_lines(body_spans, rtl))
@@ -415,6 +444,14 @@ def read_native_page(
     blocks.extend(
         Block(kind="table", bbox=tuple(t.bbox), node=_table_node(t, spans, rtl))
         for t in tables
+    )
+    blocks.extend(
+        Block(
+            kind="formula",
+            bbox=region.bbox,
+            node=_formula_node(page, region, dpi, assets, f"{page_id}_formula{i}"),
+        )
+        for i, region in enumerate(formulas)
     )
     for index, box in enumerate(_pictures(page)):
         node = _picture_node(page, box, dpi, assets, f"{page_id}_native{index}")

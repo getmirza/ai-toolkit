@@ -96,6 +96,30 @@ def _fix_ligatures(ordered: list[dict]) -> list[dict]:
     return out
 
 
+def _numeric(ch: str) -> bool:
+    """Digits and the separators written inside a number (۴۱۲٬۰۰۰, 3.5)."""
+    return ch.isdigit() or ch in "٬٫,."
+
+
+def _drop_overlapping_spaces(chars: list[dict]) -> list[dict]:
+    """
+    Drop a stored space drawn on top of another character.
+
+    Word/LibreOffice store a space on the same box as a thousands separator
+    ("۴۱۲٬۰۰۰"); kept, it would split the number in two.
+    """
+    drawn = [c for c in chars if c["c"].strip()]
+
+    def covered(space: dict) -> bool:
+        sx0, _, sx1, _ = space["bbox"]
+        width = max(sx1 - sx0, 1e-6)
+        return any(
+            min(sx1, c["bbox"][2]) - max(sx0, c["bbox"][0]) > 0.5 * width for c in drawn
+        )
+
+    return [c for c in chars if c["c"].strip() or not covered(c)]
+
+
 def _zero_width(char: dict) -> bool:
     x0, _, x1, _ = char["bbox"]
     return x1 - x0 < 0.3
@@ -127,7 +151,8 @@ def _with_spaces(ordered: list[dict], size: float, rtl: bool) -> str:
             x0, _, x1, _ = char["bbox"]
             gap = (px0 - x1) if rtl else (x0 - px1)
             wide = gap > SPACE_GAP * size and not _zero_width(char)
-            if wide and " " not in (text[-1:], char["c"]):
+            in_number = _numeric(previous["c"]) and _numeric(char["c"])
+            if wide and not in_number and " " not in (text[-1:], char["c"]):
                 text += " "
         text += char["c"]
         if not _zero_width(char):  # gaps are measured from drawn letters only
@@ -139,7 +164,11 @@ def _with_spaces(ordered: list[dict], size: float, rtl: bool) -> str:
 # front of a number on a Persian line is drawn to its right and read before
 # it, so it is not part of the run; between two digits it is ("۲۲۱۰-۹۸").
 _SIGNS = "%٪"
-_SEPARATORS = ",.٫٬/:-+−"
+_SEPARATORS = ",.٫٬/:"
+# Plus and minus join two Latin digits into one run ("2210-98"), but not two
+# Persian digits: Word and LibreOffice draw "۹۸-۲۲۱۰" as two numbers, right
+# one first (seen in the rebuild benchmark, 2026-10-30).
+_LATIN_ONLY_SEPARATORS = "-+−"
 
 
 def _ltr_runs_back(text: str) -> str:
@@ -181,9 +210,17 @@ def _in_run(text: str, i: int, start: int) -> bool:
         return (inside and ltr(i - 1)) or ltr(i + 1)
     if ch in _SEPARATORS:  # between two digits: 412,000 / 1404/08/07
         return inside and ltr(i - 1) and ltr(i + 1)
+    if ch.isascii() and not ch.isspace():
+        # Latin punctuation and math signs next to Latin letters or digits:
+        # "a=2", "b=-3", "(MB)" are one left-to-right run.
+        return _ascii_digit_or_latin(text, i - 1) or _ascii_digit_or_latin(text, i + 1)
     if ch == " ":  # between two Latin words
         return inside and latin(i - 1) and latin(i + 1)
     return False
+
+
+def _ascii_digit_or_latin(text: str, k: int) -> bool:
+    return 0 <= k < len(text) and (text[k].isascii() and text[k].isalnum())
 
 
 def _run_end(text: str, start: int) -> int:
@@ -212,7 +249,7 @@ def line_text(chars: list[dict], size: float, default_rtl: bool = False) -> str:
     A line without letters (a number, "+۱۴٫۱٪") reads in ``default_rtl``,
     the direction of the page it is on.
     """
-    letters = [c for c in chars if _kept(c, size)]
+    letters = _drop_overlapping_spaces([c for c in chars if _kept(c, size)])
     if not any(c["c"].strip() for c in letters):
         return ""
     joined = "".join(c["c"] for c in letters)
@@ -228,6 +265,7 @@ def line_text(chars: list[dict], size: float, default_rtl: bool = False) -> str:
     ordered = _drop_space_before_zero_width(ordered)
     text = _with_spaces(ordered, size, rtl)
     text = _ltr_runs_back(text) if rtl else text
+    text = re.sub(r" +([،؛؟:.!)])", r"\1", text) if rtl else text
     return re.sub(r" {2,}", " ", text).strip()
 
 

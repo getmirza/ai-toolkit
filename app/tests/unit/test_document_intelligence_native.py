@@ -59,9 +59,11 @@ def test_space_from_gap_and_oversized_stored_space_dropped() -> None:
         ("+٪۱٫۴۱", "+۱۴٫۱٪"),
         ("+۵٫۲", "+۲٫۵"),
         ("۷۰/۸۰/۴۰۴۱", "۱۴۰۴/۰۸/۰۷"),
-        ("۸۹-۰۱۲۲", "۲۲۱۰-۹۸"),
+        # Persian digits: the hyphen does not join them; two numbers, right one first
+        ("۸۹-۰۱۲۲", "۹۸-۲۲۱۰"),
         ("PTTH locotorP", "Protocol HTTP"),
         ("مبلغ ۰۰۰٬۲۱۴ ریال", "مبلغ ۴۱۲٬۰۰۰ ریال"),
+        ("0122-89", "98-2210"),  # Latin digits: one number
     ],
 )
 def test_number_and_latin_runs_turn_back_inside_persian_line(
@@ -146,3 +148,72 @@ def test_scan_page_is_not_native() -> None:
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 50, 50), False)
     page.insert_image(page.rect, pixmap=pix)
     assert not is_native_page(page)
+
+
+@pytest.mark.unit
+def test_number_with_separator_stays_one_number() -> None:
+    # "ه ۱۸۵٬۰۰۰" as drawn: the number left to right (۱ leftmost), a wide gap
+    # after the separator, and a stored space on top of the separator.
+    chars = [
+        _char("۱", 10.0, 14.0),
+        _char("۸", 14.0, 18.0),
+        _char("۵", 18.0, 22.0),
+        _char("٬", 22.0, 23.0),
+        _char(" ", 22.0, 23.0),
+        _char("۰", 27.0, 31.0),
+        _char("۰", 31.0, 35.0),
+        _char("۰", 35.0, 39.0),
+        _char("ه", 50.0, 54.0),
+    ]
+    assert line_text(chars, 11) == "ه ۱۸۵٬۰۰۰"
+
+
+def _span(text: str, bbox: tuple, font: str = "Cambria", italic: bool = False) -> dict:
+    x0, y0, x1, y1 = bbox
+    step = (x1 - x0) / max(1, len(text))
+    chars = [
+        {"c": ch, "bbox": (x0 + i * step, y0, x0 + (i + 1) * step, y1)}
+        for i, ch in enumerate(text)
+    ]
+    return {"chars": chars, "bbox": bbox, "font": font, "size": 12.0, "flags": 2 if italic else 0}
+
+
+@pytest.mark.unit
+def test_stacked_formulas_stay_apart_and_take_their_digits() -> None:
+    from apps.ocr.document_intelligence.native.formulas import find_formulas
+
+    spans = [
+        # x = (-b ± ...) / 2a : numerator and denominator touch
+        _span("x", (100, 30, 107, 45), italic=True),
+        _span("=", (108, 30, 115, 45), font="BDavat"),
+        _span("b±", (120, 22, 135, 37), italic=True),
+        _span("2", (120, 36, 125, 50), font="BDavat"),
+        _span("a", (126, 36, 133, 50), italic=True),
+        # the next formula, 2 pt below
+        _span("∫", (100, 52, 107, 67)),
+        _span("x", (110, 52, 117, 67), italic=True),
+        # a sentence
+        _span("ریشه‌ها برابرند", (100, 90, 300, 105), font="BNazanin"),
+    ]
+    regions, text = find_formulas(spans)
+    assert len(regions) == 2
+    first = max(regions, key=lambda r: len(r.spans))
+    assert {"".join(c["c"] for c in s["chars"]) for s in first.spans} >= {"=", "2"}
+    assert [("".join(c["c"] for c in s["chars"])) for s in text] == ["ریشه‌ها برابرند"]
+
+
+@pytest.mark.unit
+def test_lone_italic_letter_in_a_sentence_is_text() -> None:
+    from apps.ocr.document_intelligence.native.formulas import find_formulas
+
+    regions, text = find_formulas([_span("x", (100, 30, 107, 45), italic=True)])
+    assert regions == []
+    assert len(text) == 1
+
+
+@pytest.mark.unit
+def test_clean_latex_strips_fences() -> None:
+    from apps.ocr.document_intelligence.native.formulas import clean_latex
+
+    assert clean_latex("```latex\nx^{2}\n```") == "x^{2}"
+    assert clean_latex("$$\\frac{1}{3}$$") == "\\frac{1}{3}"

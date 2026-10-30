@@ -115,13 +115,30 @@ class PageReader:
 
     async def read(self, image: Image.Image) -> PageReading:
         """Return the page as Markdown; raise after retries are exhausted."""
+        reading = await self.ask(image, _prompt(), self.max_tokens)
+        text = reading.markdown
+        collapsed = collapse_repetition(text)
+        cleaned = normalize_bullets(collapsed)
+        if len(collapsed) < len(text):
+            logger.warning(
+                "ocr.page_reader collapsed a repetition loop chars=%d->%d",
+                len(text),
+                len(cleaned),
+            )
+        reading.markdown = cleaned
+        return reading
+
+    async def ask(
+        self, image: Image.Image, prompt: str, max_tokens: int
+    ) -> PageReading:
+        """Send one image with ``prompt`` through the chain; return the raw answer."""
         body = {
             "model": self.models[0],
             "messages": [
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": _prompt()},
+                        {"type": "text", "text": prompt},
                         {
                             "type": "image_url",
                             "image_url": {
@@ -132,7 +149,7 @@ class PageReader:
                     ],
                 }
             ],
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens,
             "temperature": 0.0,
             # Transcription needs no thinking: gpt-6-luna took 5.6 s and
             # $0.00056 a page without it, 15 s and $0.00098 at "low".
@@ -152,16 +169,8 @@ class PageReader:
         t0 = time.time()
         data = await ElementProcessor._call_with_retry(_checked, body)
         text = data["choices"][0]["message"]["content"].strip()
-        collapsed = collapse_repetition(text)
-        cleaned = normalize_bullets(collapsed)
-        if len(collapsed) < len(text):
-            logger.warning(
-                "ocr.page_reader collapsed a repetition loop chars=%d->%d",
-                len(text),
-                len(cleaned),
-            )
         return PageReading(
-            markdown=cleaned,
+            markdown=text,
             model=str(data.get("model") or self.models[0]),
             duration=time.time() - t0,
             tokens=int((data.get("usage") or {}).get("total_tokens") or 0),
