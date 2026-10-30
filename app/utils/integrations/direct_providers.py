@@ -165,6 +165,9 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
       ``response_format``).
     """
     request = {**body, "model": model}
+    if provider != "openai":
+        # OpenAI's values ("none") are not portable: Gemini 3.5 answers 400.
+        request.pop("reasoning_effort", None)
     if provider == "openai":
         max_tokens = request.pop("max_tokens", None)
         if _OPENAI_REASONING.match(model):

@@ -31,6 +31,8 @@ from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
 from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
+from .markdown_parser import parse_markdown
+from .page_reader import PageReader
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
 from .renderers.docx_absolute import render_docx_absolute
@@ -222,10 +224,22 @@ class DocumentIntelligencePipeline:
         vlm_model: str | None = None,
         openrouter_client: ChatJsonClient | None = None,
         output_dir: str | Path | None = None,
+        mode: str | None = None,
+        page_models: list[str] | None = None,
     ) -> None:
         """Initialize the instance."""
         from server.config import Settings
 
+        self.mode = (mode or Settings.ocr_di_mode or "element").lower()
+        self.page_reader = (
+            PageReader(
+                page_models or Settings.ocr_page_models,
+                client=openrouter_client,
+                max_side=Settings.ocr_page_max_side,
+            )
+            if self.mode == "page"
+            else None
+        )
         self.dpi = dpi or Settings.ocr_pipeline_dpi
         self.output_dir = (
             Path(output_dir)
@@ -495,7 +509,48 @@ class DocumentIntelligencePipeline:
                 self.layout_detector.detect, page.image, page
             )
 
+    @property
+    def model_label(self) -> str:
+        """The model (or page-mode chain) this pipeline reads pages with."""
+        if self.page_reader is not None:
+            return ",".join(self.page_reader.models)
+        return self.element_processor.vlm_model
+
+    async def _read_whole_page(self, page: Page) -> tuple[PageAST, PageStats]:
+        """Page mode: one VLM call for the whole page, parsed into AST nodes."""
+        assert self.page_reader is not None  # ruff: ignore[assert] -- page mode only
+        reading = await self.page_reader.read(page.ensure_image())
+        nodes = parse_markdown(reading.markdown).pages[0].nodes
+        for node in nodes:
+            node.page_number = page.page_number
+        return (
+            PageAST(
+                page_number=page.page_number,
+                nodes=nodes,
+                page_width=page.width,
+                page_height=page.height,
+                page_dpi=page.dpi,
+            ),
+            PageStats(
+                page_number=page.page_number,
+                layout_time=0.0,
+                vlm_time=reading.duration,
+                elements=[
+                    {
+                        "id": f"{page.id}_page",
+                        "type": "page",
+                        "confidence": 1.0,
+                        "duration": round(reading.duration, 3),
+                        "tokens": reading.tokens,
+                        "model": reading.model,
+                    }
+                ],
+            ),
+        )
+
     async def _process_page(self, page: Page) -> tuple[PageAST, PageStats]:
+        if self.page_reader is not None:
+            return await self._read_whole_page(page)
         t0 = time.time()
         layout_elements = await self._detect_layout(page)
         layout_time = time.time() - t0
