@@ -702,6 +702,11 @@ def is_native_page(page: pymupdf.Page) -> bool:
         return False
     if _type3_share(page) > 0.2:
         return False  # design-tool glyph fonts: their text cannot be read back
+    if page.rect.width > page.rect.height:
+        # A landscape page is a slide or poster: cards, badges and drawn
+        # timelines that a flowing Word page cannot hold (the owner's slide
+        # lost its layout this way, 2026-10-30). It goes the usual way.
+        return False
     area = page.rect.width * page.rect.height
     covered = any(
         (i["bbox"][2] - i["bbox"][0]) * (i["bbox"][3] - i["bbox"][1]) > 0.9 * area
