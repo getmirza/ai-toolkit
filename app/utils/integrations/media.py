@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import BytesIO
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -146,6 +146,18 @@ def public_media_url(url: str | None) -> str | None:
         return url
     public = Settings.media_public_base_url.rstrip("/")
     return public + url[len(internal) :]
+
+
+def provider_safe_url(url: str) -> str:
+    """Percent-encode characters a provider rejects in a URL (spaces, non-ASCII).
+
+    Source: 2026-10-30 logs, Soniox 400 ``string_pattern_mismatch`` on
+    ``body.payload.audio_url`` for Media links built from a file name with
+    spaces (``.../f/<uid>/ضبط 2026-10-30 13.12.ogg``). Characters that are
+    already URL syntax, and existing ``%XX`` escapes, are kept as they are, so
+    an already-encoded URL comes back unchanged.
+    """
+    return quote(url.strip(), safe=":/?#[]@!$&'()*+,;=%~")
 
 
 def is_media_file_url(url: str | None) -> bool:
