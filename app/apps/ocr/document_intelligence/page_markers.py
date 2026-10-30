@@ -34,7 +34,7 @@ _MIN_SIDE = 0.01
 
 
 def placeholder(index: int) -> str:
-    """The paragraph text that stands in for picture ``index``."""
+    """Return the paragraph text that stands in for picture ``index``."""
     return f"MIRZAPICTURE{index}"
 
 
@@ -60,7 +60,9 @@ class PageMarkers:
 
 def _box(ymin: str, xmin: str, ymax: str, xmax: str) -> PictureBox | None:
     """Turn a 0-1000 box into page fractions; None when it is not a real box."""
-    top, left, bottom, right = (min(1.0, max(0.0, float(v) / 1000)) for v in (ymin, xmin, ymax, xmax))
+    top, left, bottom, right = (
+        min(1.0, max(0.0, float(v) / 1000)) for v in (ymin, xmin, ymax, xmax)
+    )
     if bottom - top < _MIN_SIDE or right - left < _MIN_SIDE:
         return None
     return PictureBox(left=left, top=top, right=right, bottom=bottom)

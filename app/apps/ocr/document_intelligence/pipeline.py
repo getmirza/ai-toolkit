@@ -180,7 +180,7 @@ class PipelineResult:
 
 
 def _placeholder_index(node: ASTNode, count: int) -> int | None:
-    """The picture index a placeholder paragraph stands for, else None."""
+    """Return the picture index a placeholder paragraph stands for, else None."""
     if node.type != LayoutType.paragraph:
         return None
     for index in range(count):
@@ -608,7 +608,9 @@ class DocumentIntelligencePipeline:
             asset = self.asset_manager.save_image(
                 crop, f"{page_id}_picture{index}", asset_type="figure"
             )
-            out.append(ASTNode(type=LayoutType.figure, asset_path=asset.path, bbox=bbox))
+            out.append(
+                ASTNode(type=LayoutType.figure, asset_path=asset.path, bbox=bbox)
+            )
         return out
 
     async def _process_page(self, page: Page) -> tuple[PageAST, PageStats]:
