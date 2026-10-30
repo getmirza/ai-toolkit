@@ -711,6 +711,51 @@ async def _refine_document_intelligence_markdown(
     return refined, meta, True
 
 
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_FAILED_PAGES_FA = "> ⚠️ این صفحه‌ها خوانده نشدند و هزینه‌ای برایشان کم نشد: {pages}\n\n"  # ruff: ignore[ambiguous-unicode-character-string]
+_FAILED_PAGES_EN = "> ⚠️ These pages could not be read and were not charged: {pages}\n\n"
+
+
+def _failed_pages(result: object) -> list[int]:
+    """Return the numbers of the pages the pipeline could not read."""
+    pages = getattr(getattr(result, "stats", None), "pages", None) or []
+    return [p.page_number for p in pages if p.failed]
+
+
+def _failed_pages_notice(pages: list[int], task: OcrTask, total: int) -> str:
+    """Build the visible first line naming unread pages ("" when none)."""
+    if not pages:
+        return ""
+    logger.warning(
+        "ocr.pages_failed task_uid=%s failed=%s of %d pages; charged for %d",
+        task.uid,
+        pages,
+        total,
+        total - len(pages),
+    )
+    listed = ", ".join(str(p) for p in pages)
+    locale = str((task.meta_data or {}).get("locale") or "fa").lower()
+    if locale.startswith("fa"):
+        return _FAILED_PAGES_FA.format(pages=listed.translate(_FA_DIGITS))
+    return _FAILED_PAGES_EN.format(pages=listed)
+
+
+async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask:
+    """
+    End a task most of whose pages failed: an error, and nothing charged.
+
+    2026-10-29: 104 of 117 pages came back empty and the task was marked
+    completed and charged for all 117. The user can retry an error.
+    """
+    logger.error(
+        "ocr.pages_failed task_uid=%s failed=%d of %d pages; not charged",
+        task.uid,
+        failed,
+        total,
+    )
+    return await save_error(task, f"OCR failed for {failed} of {total} pages")
+
+
 async def _process_with_document_intelligence(
     task: OcrTask,
     file_content: BytesIO,
@@ -759,7 +804,12 @@ async def _process_with_document_intelligence(
         return await save_error(task, f"Document Intelligence pipeline failed: {exc}")
     di_pipeline.cleanup()
 
-    raw = result.markdown
+    failed_pages = _failed_pages(result)
+    delivered_pages = page_count - len(failed_pages)
+    if len(failed_pages) * 2 > page_count:
+        shutil.rmtree(result.output_dir, ignore_errors=True)
+        return await _save_mostly_failed(task, len(failed_pages), page_count)
+    raw = _failed_pages_notice(failed_pages, task, page_count) + result.markdown
     refined, refine_meta, refine_enabled = await _refine_document_intelligence_markdown(
         task, raw
     )
@@ -816,11 +866,18 @@ async def _process_with_document_intelligence(
         workspace_id=task.workspace_id,
     )
 
-    amount = finance.estimate_ocr_cost(pages=page_count, engine=engine.value)
+    # Only pages the user actually received are charged.
+    amount = finance.estimate_ocr_cost(pages=delivered_pages, engine=engine.value)
     usage = await _meter_usage(
         task,
         amount,
-        meta_data={"service": "ocr", "engine": engine.value, "pages": page_count},
+        meta_data={
+            "service": "ocr",
+            "engine": engine.value,
+            "pages": delivered_pages,
+            "pages_total": page_count,
+            "failed_pages": failed_pages,
+        },
     )
 
     provider_meta = {
@@ -828,7 +885,8 @@ async def _process_with_document_intelligence(
         "engine": engine.value,
         "pipeline": "document_intelligence_v1",
         "model": Settings.ocr_vlm_model,
-        "usage": {"pages": page_count},
+        "usage": {"pages": delivered_pages},
+        "failed_pages": failed_pages,
         "stats": summarize_stats(
             result.stats,
             include_elements=Settings.ocr_di_output_debug,

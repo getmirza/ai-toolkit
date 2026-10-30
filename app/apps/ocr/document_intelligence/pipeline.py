@@ -338,41 +338,8 @@ class DocumentIntelligencePipeline:
                 page_ast, page_stat = _page_from_checkpoint(cached)
             else:
                 async with page_semaphore:
-                    try:
-                        # Render inside the semaphore and drop right after,
-                        # so only max_concurrent_pages images are in memory.
-                        await asyncio.to_thread(page.ensure_image)
-                        page_ast, page_stat = await self._process_page(page)
-                    except Exception:
-                        # Each element call already retries transient failures
-                        # (see ElementProcessor._call_with_retry); reaching
-                        # here means retries were exhausted. A single unlucky
-                        # page must not discard every other page's
-                        # already-completed work in a potentially
-                        # hours-long, thousand-call job -- isolate the
-                        # failure to this page and keep going.
-                        logger.warning(
-                            "Page %d failed after retries; skipping it, continuing",
-                            page.page_number,
-                            exc_info=True,
-                        )
-                        page_ast = PageAST(page_number=page.page_number, nodes=[])
-                        page_stat = PageStats(
-                            page_number=page.page_number,
-                            layout_time=0.0,
-                            vlm_time=0.0,
-                            failed=True,
-                            error="processing failed after retries",
-                        )
-                    finally:
-                        page.release_image()
-                        release_freed_memory()
-                if task_uid:
-                    await checkpoint_store.save_page(
-                        task_uid,
-                        page.page_number,
-                        _page_to_checkpoint(page_ast, page_stat),
-                    )
+                    page_ast, page_stat = await self._attempt_page(page)
+                await self._checkpoint(task_uid, page, (page_ast, page_stat))
             page_results[index] = (page_ast, page_stat)
 
             async with completed_lock:
@@ -392,6 +359,8 @@ class DocumentIntelligencePipeline:
         await asyncio.gather(
             *(_run_page(i, page) for i, page in enumerate(document.pages))
         )
+
+        await self._retry_failed_pages(document.pages, page_results, task_uid)
 
         page_asts = [result[0] for result in page_results if result is not None]
         page_stats = [result[1] for result in page_results if result is not None]
@@ -433,6 +402,76 @@ class DocumentIntelligencePipeline:
             stats=stats,
             document_ast=document_ast,
         )
+
+    async def _attempt_page(self, page: Page) -> tuple[PageAST, PageStats]:
+        """Render and read one page; a failure is returned, not raised."""
+        try:
+            # Render inside the caller's semaphore and drop right after, so
+            # only max_concurrent_pages images are in memory.
+            await asyncio.to_thread(page.ensure_image)
+            return await self._process_page(page)
+        except Exception as exc:
+            # Each element call already retries transient failures (see
+            # ElementProcessor._call_with_retry); reaching here means retries
+            # were exhausted or the page did not render. One unlucky page must
+            # not discard every other page's work: isolate it, and let
+            # _retry_failed_pages try it again.
+            logger.warning(
+                "Page %d failed after retries; skipping it, continuing",
+                page.page_number,
+                exc_info=True,
+            )
+            return (
+                PageAST(page_number=page.page_number, nodes=[]),
+                PageStats(
+                    page_number=page.page_number,
+                    layout_time=0.0,
+                    vlm_time=0.0,
+                    failed=True,
+                    error=f"{type(exc).__name__}: {exc}"[:300],
+                ),
+            )
+        finally:
+            page.release_image()
+            release_freed_memory()
+
+    @staticmethod
+    async def _checkpoint(
+        task_uid: str | None, page: Page, result: tuple[PageAST, PageStats]
+    ) -> None:
+        """
+        Checkpoint a finished page; a failed page never is.
+
+        A resumed run must try a failed page again, not reload the failure
+        (2026-10-29: 104 of 117 pages came back empty and the task was still
+        marked completed and charged).
+        """
+        if task_uid and not result[1].failed:
+            await checkpoint_store.save_page(
+                task_uid, page.page_number, _page_to_checkpoint(*result)
+            )
+
+    async def _retry_failed_pages(
+        self,
+        pages: list[Page],
+        page_results: list[tuple[PageAST, PageStats] | None],
+        task_uid: str | None,
+    ) -> None:
+        """
+        Try every failed page once more, one at a time, in place.
+
+        The failures seen in production were transient (PDFium "Failed to
+        load page" while other pages rendered, provider errors); one page
+        alone avoids whatever the concurrent first pass ran into.
+        """
+        for index, page in enumerate(pages):
+            result = page_results[index]
+            if result is None or not result[1].failed:
+                continue
+            logger.info("Page %d: second attempt", page.page_number)
+            retried = await self._attempt_page(page)
+            await self._checkpoint(task_uid, page, retried)
+            page_results[index] = retried
 
     async def _detect_layout(self, page: Page) -> list[LayoutElement]:
         """
