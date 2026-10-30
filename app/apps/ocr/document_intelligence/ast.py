@@ -35,6 +35,9 @@ class ASTNode:
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     ordered: bool = False  # for list items: numbered ("1.") vs bulleted
     repeat_header_row: bool = False  # for tables: repeat row 0 on every printed page
+    # header/footer: the page reader marked this line as the running header or
+    # footer itself, so it is trusted even on a one-page document.
+    marked: bool = False
 
 
 @dataclass

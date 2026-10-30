@@ -154,8 +154,11 @@ async def test_page_mode_failed_page_is_isolated() -> None:
     with patch("apps.ocr.document_intelligence.elements._VLM_RETRY_BACKOFF_SECONDS", 0):
         result = await pipe.process(_pdf(3), "doc.pdf")
     pipe.cleanup()
-    assert [p.failed for p in result.stats.pages] == [False, True, False]
-    assert result.markdown.count("گزارش ماهانه") == 2
+    # Page 2 fails its first attempt without stopping pages 1 and 3; the
+    # second pass (_retry_failed_pages) then reads it.
+    assert [p.failed for p in result.stats.pages] == [False, False, False]
+    assert result.markdown.count("گزارش ماهانه") == 3
+    assert client.calls == 6  # 3 pages, 2 retries on page 2, its second pass
 
 
 @pytest.mark.unit

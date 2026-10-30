@@ -54,7 +54,9 @@ def _render_simple_node(node: ASTNode) -> str | None:
     if node.type == LayoutType.heading:
         return f"## {node.text}"
     if node.type in (LayoutType.header, LayoutType.footer):
-        return f"*{node.text}*"
+        # Page mode writes the page number as {PAGE} (page_markers.py).
+        text = node.text.replace("{PAGES}", "").replace("{PAGE}", str(node.page_number))
+        return f"*{text.strip()}*"
     if node.type == LayoutType.paragraph:
         return node.text
     if node.type == LayoutType.reference:

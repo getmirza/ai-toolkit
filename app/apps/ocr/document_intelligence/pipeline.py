@@ -32,6 +32,7 @@ from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
 from .markdown_parser import parse_markdown
+from .page_markers import PageMarkers, placeholder, split_markers
 from .page_reader import PageReader
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
@@ -65,6 +66,7 @@ def _node_to_dict(node: ASTNode) -> dict:
         "bbox": list(node.bbox),
         "ordered": node.ordered,
         "repeat_header_row": node.repeat_header_row,
+        "marked": node.marked,
     }
 
 
@@ -87,6 +89,7 @@ def _node_from_dict(data: dict) -> ASTNode:
         bbox=tuple(data.get("bbox", (0.0, 0.0, 0.0, 0.0))),
         ordered=data.get("ordered", False),
         repeat_header_row=data.get("repeat_header_row", False),
+        marked=data.get("marked", False),
     )
 
 
@@ -174,6 +177,32 @@ class PipelineResult:
     assets: list[Asset]
     stats: PipelineStats
     document_ast: DocumentAST
+
+
+def _placeholder_index(node: ASTNode, count: int) -> int | None:
+    """The picture index a placeholder paragraph stands for, else None."""
+    if node.type != LayoutType.paragraph:
+        return None
+    for index in range(count):
+        if node.text.strip() == placeholder(index):
+            return index
+    return None
+
+
+def _region_nodes(marked: PageMarkers, image: Image.Image) -> list[ASTNode]:
+    """Header and footer nodes for the lines the page reader marked."""
+    width, height = image.size
+    top = (0.0, 0.0, float(width), height * 0.05)
+    bottom = (0.0, height * 0.95, float(width), float(height))
+    headers = [
+        ASTNode(type=LayoutType.header, text=text, bbox=top, marked=True)
+        for text in marked.headers
+    ]
+    footers = [
+        ASTNode(type=LayoutType.footer, text=text, bbox=bottom, marked=True)
+        for text in marked.footers
+    ]
+    return headers + footers
 
 
 def summarize_stats(stats: PipelineStats, include_elements: bool = False) -> dict:
@@ -519,8 +548,12 @@ class DocumentIntelligencePipeline:
     async def _read_whole_page(self, page: Page) -> tuple[PageAST, PageStats]:
         """Page mode: one VLM call for the whole page, parsed into AST nodes."""
         assert self.page_reader is not None  # ruff: ignore[assert] -- page mode only
-        reading = await self.page_reader.read(page.ensure_image())
-        nodes = parse_markdown(reading.markdown).pages[0].nodes
+        image = page.ensure_image()
+        reading = await self.page_reader.read(image)
+        marked = split_markers(reading.markdown)
+        nodes = parse_markdown(marked.markdown).pages[0].nodes
+        nodes = self._place_pictures(nodes, marked, image, page.id)
+        nodes = _region_nodes(marked, image) + nodes
         for node in nodes:
             node.page_number = page.page_number
         return (
@@ -547,6 +580,36 @@ class DocumentIntelligencePipeline:
                 ],
             ),
         )
+
+    def _place_pictures(
+        self,
+        nodes: list[ASTNode],
+        marked: PageMarkers,
+        image: Image.Image,
+        page_id: str,
+    ) -> list[ASTNode]:
+        """Swap each picture placeholder paragraph for the cropped picture."""
+        width, height = image.size
+        pad = 0.01  # a little margin, so a tightly drawn box does not clip the edge
+        out: list[ASTNode] = []
+        for node in nodes:
+            index = _placeholder_index(node, len(marked.pictures))
+            if index is None:
+                out.append(node)
+                continue
+            box = marked.pictures[index]
+            bbox = (
+                max(0.0, box.left - pad) * width,
+                max(0.0, box.top - pad) * height,
+                min(1.0, box.right + pad) * width,
+                min(1.0, box.bottom + pad) * height,
+            )
+            crop = image.crop(tuple(int(v) for v in bbox))
+            asset = self.asset_manager.save_image(
+                crop, f"{page_id}_picture{index}", asset_type="figure"
+            )
+            out.append(ASTNode(type=LayoutType.figure, asset_path=asset.path, bbox=bbox))
+        return out
 
     async def _process_page(self, page: Page) -> tuple[PageAST, PageStats]:
         if self.page_reader is not None:
