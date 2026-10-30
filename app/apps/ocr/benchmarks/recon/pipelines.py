@@ -98,9 +98,23 @@ async def run_page(
     )
 
 
+async def run_native(
+    pdf: bytes, model: str, client: ChatJsonClient, workdir: Path
+) -> Rebuild:
+    """
+    Word-made PDF pages rebuilt from their own text, fonts and lines (no OCR).
+
+    Scanned pages in the same file fall back to page mode with ``model``.
+    """
+    return await _run_pipeline(
+        pdf, workdir, mode="native", page_models=[model], openrouter_client=client
+    )
+
+
 PipelineFn = Callable[[bytes, str, ChatJsonClient, Path], Awaitable[Rebuild]]
 
 PIPELINES: dict[str, PipelineFn] = {
     "element": run_element,
     "page": run_page,
+    "native": run_native,
 }

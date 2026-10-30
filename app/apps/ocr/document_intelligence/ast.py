@@ -38,6 +38,11 @@ class ASTNode:
     # header/footer: the page reader marked this line as the running header or
     # footer itself, so it is trusted even on a one-page document.
     marked: bool = False
+    # The source's own style, when the source says it (a Word-made PDF):
+    # font name as installed, size in points, bold. Empty: the renderer decides.
+    font: str = ""
+    font_size: float = 0.0
+    bold: bool = False
 
 
 @dataclass

@@ -22,6 +22,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
+import pymupdf
 from PIL import Image
 
 from apps.ocr import checkpoint_store
@@ -32,6 +33,7 @@ from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
 from .markdown_parser import parse_markdown
+from .native.page import is_native_page, read_native_page
 from .page_markers import PageMarkers, placeholder, split_markers
 from .page_reader import PageReader
 from .reading_order import ReadingOrderResolver
@@ -67,6 +69,9 @@ def _node_to_dict(node: ASTNode) -> dict:
         "ordered": node.ordered,
         "repeat_header_row": node.repeat_header_row,
         "marked": node.marked,
+        "font": node.font,
+        "font_size": node.font_size,
+        "bold": node.bold,
     }
 
 
@@ -90,6 +95,9 @@ def _node_from_dict(data: dict) -> ASTNode:
         ordered=data.get("ordered", False),
         repeat_header_row=data.get("repeat_header_row", False),
         marked=data.get("marked", False),
+        font=data.get("font", ""),
+        font_size=data.get("font_size", 0.0),
+        bold=data.get("bold", False),
     )
 
 
@@ -266,7 +274,7 @@ class DocumentIntelligencePipeline:
                 client=openrouter_client,
                 max_side=Settings.ocr_page_max_side,
             )
-            if self.mode == "page"
+            if self.mode in ("page", "native")
             else None
         )
         self.dpi = dpi or Settings.ocr_pipeline_dpi
@@ -276,6 +284,8 @@ class DocumentIntelligencePipeline:
             else Path(tempfile.mkdtemp(prefix="di_output_"))
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        # Native mode: the source PDF, opened once, read page by page.
+        self._native_pdf: pymupdf.Document | None = None
 
         self.layout_detector = LayoutDetector(
             confidence_threshold=(
@@ -365,6 +375,8 @@ class DocumentIntelligencePipeline:
         file_bytes.seek(0)
         file_bytes.name = filename
         document: Document = load_document(file_bytes, dpi=self.dpi)
+        if self.mode == "native" and document.pdf_data:
+            self._native_pdf = pymupdf.open(stream=document.pdf_data, filetype="pdf")
         total_pages = len(document.pages)
         checkpoints = await checkpoint_store.load_pages(task_uid) if task_uid else {}
 
@@ -451,6 +463,9 @@ class DocumentIntelligencePipeline:
         try:
             # Render inside the caller's semaphore and drop right after, so
             # only max_concurrent_pages images are in memory.
+            native = self._native_page(page)
+            if native is not None:
+                return self._read_native(page, native)
             await asyncio.to_thread(page.ensure_image)
             return await self._process_page(page)
         except Exception as exc:
@@ -576,6 +591,45 @@ class DocumentIntelligencePipeline:
                         "duration": round(reading.duration, 3),
                         "tokens": reading.tokens,
                         "model": reading.model,
+                    }
+                ],
+            ),
+        )
+
+    def _native_page(self, page: Page) -> pymupdf.Page | None:
+        """Return the source PDF page when native mode can rebuild it, else None."""
+        if self._native_pdf is None:
+            return None
+        pdf_page = self._native_pdf[page.page_number - 1]
+        return pdf_page if is_native_page(pdf_page) else None
+
+    def _read_native(
+        self, page: Page, pdf_page: pymupdf.Page
+    ) -> tuple[PageAST, PageStats]:
+        """Native mode: rebuild a Word-made page from its own text, fonts and lines."""
+        t0 = time.time()
+        nodes = read_native_page(
+            pdf_page, page.page_number, self.dpi, self.asset_manager, page.id
+        )
+        scale = self.dpi / 72
+        duration = time.time() - t0
+        return (
+            PageAST(
+                page_number=page.page_number,
+                nodes=nodes,
+                page_width=pdf_page.rect.width * scale,
+                page_height=pdf_page.rect.height * scale,
+                page_dpi=self.dpi,
+            ),
+            PageStats(
+                page_number=page.page_number,
+                layout_time=duration,
+                vlm_time=0.0,
+                elements=[
+                    {
+                        "id": f"{page.id}_native",
+                        "type": "native",
+                        "duration": round(duration, 3),
                     }
                 ],
             ),

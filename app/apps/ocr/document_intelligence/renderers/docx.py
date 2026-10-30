@@ -577,7 +577,9 @@ def _render_page(
     footer_promoted: bool = True,
     page_number_promoted: bool = True,
 ) -> None:
+    body = doc.element.body
     for node in page.nodes:
+        before = list(body)
         _render_node(
             doc,
             node,
@@ -587,6 +589,106 @@ def _render_page(
             footer_promoted,
             page_number_promoted,
         )
+        if node.font or node.font_size or node.bold:
+            added = [element for element in body if element not in before]
+            _apply_source_style(added, node)
+
+
+def _apply_source_style(elements: list[OxmlNode], node: ASTNode) -> None:
+    """
+    Give every run the node rendered the source's font, size and bold.
+
+    Set for both scripts (ascii/hAnsi and cs, sz and szCs, b and bCs): Word
+    draws Persian runs with the complex-script properties only.
+    """
+    for element in elements:
+        for run in element.iter(qn("w:r")):
+            rpr = run.find(qn("w:rPr"))
+            if rpr is None:
+                rpr = OxmlElement("w:rPr")
+                run.insert(0, rpr)
+            if node.font:
+                _set_run_font(rpr, node.font)
+            if node.font_size:
+                for tag in ("w:sz", "w:szCs"):
+                    _replace_child(rpr, tag, str(round(node.font_size * 2)))
+            for tag in ("w:b", "w:bCs"):
+                _replace_child(rpr, tag, None if node.bold else "0")
+
+
+def _set_run_font(rpr: OxmlNode, font: str) -> None:
+    """Use ``font`` for every script of a run, dropping theme fonts."""
+    fonts = rpr.find(qn("w:rFonts"))
+    if fonts is None:
+        fonts = OxmlElement("w:rFonts")
+        has_style = rpr.find(qn("w:rStyle")) is not None
+        rpr.insert(1 if has_style else 0, fonts)
+    for key in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        fonts.set(qn(key), font)
+    for key in ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme"):
+        fonts.attrib.pop(qn(key), None)
+
+
+# Run properties in the order the Word schema requires (CT_RPr); Word
+# reports a file as damaged when they are out of order.
+_RPR_ORDER = [
+    "w:rStyle",
+    "w:rFonts",
+    "w:b",
+    "w:bCs",
+    "w:i",
+    "w:iCs",
+    "w:caps",
+    "w:smallCaps",
+    "w:strike",
+    "w:dstrike",
+    "w:outline",
+    "w:shadow",
+    "w:emboss",
+    "w:imprint",
+    "w:noProof",
+    "w:snapToGrid",
+    "w:vanish",
+    "w:webHidden",
+    "w:color",
+    "w:spacing",
+    "w:w",
+    "w:kern",
+    "w:position",
+    "w:sz",
+    "w:szCs",
+    "w:highlight",
+    "w:u",
+    "w:effect",
+    "w:bdr",
+    "w:shd",
+    "w:fitText",
+    "w:vertAlign",
+    "w:rtl",
+    "w:cs",
+    "w:em",
+    "w:lang",
+    "w:eastAsianLayout",
+    "w:specVanish",
+    "w:oMath",
+]
+
+
+def _replace_child(rpr: OxmlNode, tag: str, value: str | None) -> None:
+    """Set one run property (w:val), replacing an existing one, in schema order."""
+    old = rpr.find(qn(tag))
+    if old is not None:
+        rpr.remove(old)
+    child = OxmlElement(tag)
+    if value is not None:
+        child.set(qn("w:val"), value)
+    rank = _RPR_ORDER.index(tag)
+    later = {qn(t) for t in _RPR_ORDER[rank + 1 :]}
+    for index, existing in enumerate(rpr):
+        if existing.tag in later:
+            rpr.insert(index, child)
+            return
+    rpr.append(child)
 
 
 _CAPTION_TYPES = (
