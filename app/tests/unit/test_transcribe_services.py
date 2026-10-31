@@ -1226,6 +1226,7 @@ class TestTranscriptionErrorHandling:
             ),
         ):
             mock_settings.transcribe_max_parallel_requests = 1
+            mock_settings.soniox_async_model = "stt-async-v5"
 
             with pytest.raises(RuntimeError, match="Chunk 0 failed"):
                 await _transcribe_chunks(task, chunk_plan)

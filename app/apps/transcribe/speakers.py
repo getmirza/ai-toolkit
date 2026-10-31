@@ -89,6 +89,11 @@ def _words(tokens: Sequence[Any]) -> Iterator[_Word]:
         yield _Word(text, start, end, str(speaker) if speaker else None)
 
 
+def _is_punctuation(text: str) -> bool:
+    """Return True when the piece has no letters or digits at all."""
+    return not any(char.isalnum() for char in text)
+
+
 def segments_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Segment]:
     """
     Group word tokens into segments.
@@ -117,6 +122,20 @@ def segments_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Segm
         parts.clear()
 
     for word in _words(tokens):
+        # A lone "." or "،" never starts a segment (seen on real Soniox output
+        # after a pause): it belongs to the text before it.
+        if _is_punctuation(word.text):
+            if parts:
+                parts.append(word.text)
+                if _SENTENCE_END.search("".join(parts).strip()):
+                    flush()
+            elif segments:
+                last = segments[-1]
+                segments[-1] = last.model_copy(
+                    update={"text": last.text + word.text.strip()}
+                )
+            continue
+
         word_speaker = speaker
         if word.speaker is not None:
             word_speaker = numbers.setdefault(word.speaker, len(numbers) + 1)

@@ -86,6 +86,20 @@ class TestSegmentsFromTokens:
 
         assert (segment.start, segment.end) == (60.1, 60.4)
 
+    def test_punctuation_after_a_pause_joins_the_text_before_it(self) -> None:
+        # Real Soniox output: "پاراگراف اول", a 1 s pause, then "." alone.
+        tokens = [
+            _tok("پاراگراف", 3810, 4200, "2"),
+            _tok(" اول", 4200, 4530, "2"),
+            _tok(".", 5550, 5610, "2"),
+            _tok(" سلام", 5700, 6000, "1"),
+        ]
+
+        assert [(s.speaker, s.text) for s in segments_from_tokens(tokens)] == [
+            (1, "پاراگراف اول."),
+            (2, "سلام"),
+        ]
+
     def test_no_tokens_gives_no_segments(self) -> None:
         assert segments_from_tokens([]) == []
 

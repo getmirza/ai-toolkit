@@ -46,7 +46,8 @@ A completed Soniox transcription also has who-said-what-when
 
 - Times are seconds from the start of the file. Speakers are numbered 1, 2, …
   in order of first appearance. A segment has one speaker and ends at a
-  speaker change, a sentence end, a pause over 1 s, or 20 s.
+  speaker change, a sentence end, a pause over 1 s, or at the first word
+  break after 20 s. Punctuation never starts a segment.
 - `diarization.status` is `done`, or `skipped` with a `reason`: `short_audio`
   (under 2 minutes) or `chunked` (speaker numbers do not carry across chunks).
   When skipped, every segment is speaker 1 but the times are real.
