@@ -15,7 +15,9 @@ pytestmark = pytest.mark.unit
 
 
 def _tok(text: str, start: int, end: int, speaker: str | None = "1", **extra: object):
-    return SimpleNamespace(text=text, start_ms=start, end_ms=end, speaker=speaker, **extra)
+    return SimpleNamespace(
+        text=text, start_ms=start, end_ms=end, speaker=speaker, **extra
+    )
 
 
 class TestSegmentsFromTokens:
@@ -36,7 +38,11 @@ class TestSegmentsFromTokens:
 
     def test_speakers_are_numbered_by_first_appearance(self) -> None:
         # Soniox may call the first voice "3"; clients always see 1, 2, ...
-        tokens = [_tok("الو", 0, 300, "3"), _tok(" بله", 400, 700, "1"), _tok(" خب", 800, 900, "3")]
+        tokens = [
+            _tok("الو", 0, 300, "3"),
+            _tok(" بله", 400, 700, "1"),
+            _tok(" خب", 800, 900, "3"),
+        ]
 
         assert [s.speaker for s in segments_from_tokens(tokens)] == [1, 2, 1]
 
