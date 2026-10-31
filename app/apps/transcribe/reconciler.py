@@ -22,7 +22,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import services
+from . import diarizer, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -97,3 +97,8 @@ async def run_transcribe_reconciler() -> None:
             await reconcile_once()
         except Exception:
             logger.exception("Transcribe reconcile pass failed")
+        try:
+            if settled := await diarizer.settle_abandoned():
+                logger.warning("transcribe.speakers_settled count=%s", settled)
+        except Exception:
+            logger.exception("Transcribe speaker settle pass failed")

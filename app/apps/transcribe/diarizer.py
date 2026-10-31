@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -32,6 +33,8 @@ from .speakers import SHORT_AUDIO_SECONDS, SpeakerInfo, Turn
 logger = logging.getLogger(__name__)
 
 ENGINE = "mirza-diarizer:nemotron-3"
+# Why speakers are only a first guess when our diarizer gave nothing.
+UNAVAILABLE = "diarizer_unavailable"
 
 # Early runs started by ``start``, by task uid. Process-local on purpose: if it
 # is lost, ``turns_for`` simply runs the diarizer again.
@@ -217,3 +220,30 @@ async def store(uid: str, info: SpeakerInfo) -> None:
             }
         },
     )
+
+
+# Longest a follow-up can run: the wait limit for a 5-hour file (Soniox's
+# maximum) is about 31 minutes. A row still "pending" after this lost its
+# follow-up, because the app restarted in between.
+ABANDONED_AFTER_SECONDS = 3600
+
+
+async def settle_abandoned(now: datetime | None = None) -> int:
+    """
+    Finish "pending" speakers whose follow-up was lost; return how many.
+
+    The first guess becomes final, as if the diarizer had failed: Soniox's
+    labels stay "done" with a note; Shenava's everyone-is-speaker-1 is "failed".
+    """
+    before = (now or datetime.now(UTC)) - timedelta(seconds=ABANDONED_AFTER_SECONDS)
+    abandoned = {"diarization.status": "pending", "updated_at": {"$lt": before}}
+    collection = TranscribeTask.get_pymongo_collection()
+    soniox = await collection.update_many(
+        {**abandoned, "diarization.engine": {"$regex": "^soniox:"}},
+        {"$set": {"diarization.status": "done", "diarization.reason": UNAVAILABLE}},
+    )
+    others = await collection.update_many(
+        abandoned,
+        {"$set": {"diarization.status": "failed", "diarization.reason": UNAVAILABLE}},
+    )
+    return soniox.modified_count + others.modified_count

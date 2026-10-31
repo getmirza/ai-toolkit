@@ -1,6 +1,7 @@
 """Our own diarizer: turns from the sidecar, and words getting their speakers."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
 from typing import ClassVar
@@ -323,7 +324,9 @@ class TestFollowUp:
         monkeypatch.setattr(TranscribeTask, "emit_signals", emit)
         return emit
 
-    async def _saved(self, status: str, **extra: object) -> TranscribeTask:
+    async def _saved(
+        self, status: str, engine: str = "shenava", **extra: object
+    ) -> TranscribeTask:
         task = await TranscribeTask.create_item({
             "tenant_id": "tenant",
             "user_id": str(uuid4()),
@@ -333,7 +336,7 @@ class TestFollowUp:
         pending = speakers.build(
             [speakers.Segment(start=0, end=3, speaker=1, text="الو سلام")],
             audio_seconds=600,
-            engine="shenava",
+            engine=engine,
             pending=status == "pending",
         )
         assert pending is not None
@@ -388,3 +391,21 @@ class TestFollowUp:
 
         diarizer.follow_up(_task(), None)  # nothing to finish: no task
         assert not diarizer._follow_ups
+
+    async def test_pending_left_by_a_restart_is_settled_after_an_hour(
+        self, db: None
+    ) -> None:
+        soniox = await self._saved("pending", engine="soniox:stt-async-v5")
+        shenava = await self._saved("pending")
+        later = datetime.now(UTC) + timedelta(hours=2)
+
+        assert await diarizer.settle_abandoned() == 0  # still fresh
+        assert await diarizer.settle_abandoned(later) >= 2
+
+        by_soniox = await TranscribeTask.get_by_uid(soniox.uid)
+        by_shenava = await TranscribeTask.get_by_uid(shenava.uid)
+        assert by_soniox is not None and by_soniox.diarization is not None
+        assert by_shenava is not None and by_shenava.diarization is not None
+        assert by_soniox.diarization.status == "done"
+        assert by_soniox.diarization.reason == "diarizer_unavailable"
+        assert by_shenava.diarization.status == "failed"
