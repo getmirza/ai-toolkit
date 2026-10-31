@@ -37,8 +37,14 @@ class Asset:
 class AssetManager:
     """Manages extraction and storage of visual assets."""
 
-    def __init__(self, output_dir: str | Path) -> None:
-        """Prepare the assets output directory under *output_dir*."""
+    def __init__(self, output_dir: str | Path, *, photo_jpeg: bool = False) -> None:
+        """
+        Prepare the assets output directory under *output_dir*.
+
+        ``photo_jpeg`` saves pictures as JPEG: comic art as PNG made one
+        manhwa chapter 191 MB, too big to send (2026-10-31).
+        """
+        self.photo_jpeg = photo_jpeg
         self.output_dir = Path(output_dir)
         self.assets_dir = self.output_dir / "assets"
         self.assets_dir.mkdir(parents=True, exist_ok=True)
@@ -49,9 +55,14 @@ class AssetManager:
     ) -> Asset:
         """Save an image asset and return Asset record."""
         asset_id = str(uuid.uuid4())[:8]
-        filename = f"{asset_type}_{asset_id}.png"
-        path = self.assets_dir / filename
-        image.save(path, "PNG")
+        if self.photo_jpeg:
+            filename = f"{asset_type}_{asset_id}.jpg"
+            path = self.assets_dir / filename
+            image.convert("RGB").save(path, "JPEG", quality=80, optimize=True)
+        else:
+            filename = f"{asset_type}_{asset_id}.png"
+            path = self.assets_dir / filename
+            image.save(path, "PNG")
 
         rel = f"assets/{filename}"
         asset = Asset(

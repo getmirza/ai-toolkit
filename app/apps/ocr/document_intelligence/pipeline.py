@@ -49,6 +49,9 @@ ProgressCallback = Callable[[int, int], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
+# Comic mode renders pieces near their source resolution (see __init__).
+COMIC_DPI = 96
+
 
 def _node_to_dict(node: ASTNode) -> dict:
     return {
@@ -276,11 +279,16 @@ class DocumentIntelligencePipeline:
                 page_models or Settings.ocr_page_models,
                 client=openrouter_client,
                 max_side=Settings.ocr_page_max_side,
+                # Comic mode is page mode with the panel-and-bubble prompt.
+                prompt="comic" if self.mode == "comic" else "page",
             )
-            if self.mode in ("page", "native")
+            if self.mode in ("page", "native", "comic")
             else None
         )
-        self.dpi = dpi or Settings.ocr_pipeline_dpi
+        # Comic pieces are pictures at screen resolution (a webtoon strip is
+        # 780 px wide); 300 DPI blew them up 4x into a 183 MB Word file.
+        default_dpi = COMIC_DPI if self.mode == "comic" else Settings.ocr_pipeline_dpi
+        self.dpi = dpi or default_dpi
         self.output_dir = (
             Path(output_dir)
             if output_dir
@@ -311,7 +319,9 @@ class DocumentIntelligencePipeline:
             vlm_model=vlm_model, openrouter_client=openrouter_client
         )
         self.reading_order = ReadingOrderResolver()
-        self.asset_manager = AssetManager(self.output_dir)
+        self.asset_manager = AssetManager(
+            self.output_dir, photo_jpeg=self.mode == "comic"
+        )
         self.max_concurrent_vlm = (
             max_concurrent_vlm
             if max_concurrent_vlm is not None
