@@ -86,6 +86,24 @@ def test_pdf_pages_render_only_on_demand() -> None:
     assert pages[2].ensure_image().size == (595, 842)  # renders again
 
 
+def test_tall_page_renders_under_the_pixel_cap() -> None:
+    import pymupdf
+
+    from apps.ocr.document_intelligence.loader import MAX_PAGE_PIXELS, _render_pdf
+
+    doc = pymupdf.open()
+    doc.new_page(width=595, height=842)  # A4 keeps full quality
+    doc.new_page(width=780, height=15000)  # one manhwa strip (2026-10-31)
+    a4, tall = _render_pdf(doc.tobytes(), dpi=300)
+
+    assert a4.dpi == 300
+    assert tall.dpi < 300
+    assert tall.width * tall.height <= MAX_PAGE_PIXELS
+    image = tall.ensure_image()
+    assert abs(image.height - tall.height) <= 1
+    assert image.width * image.height <= MAX_PAGE_PIXELS * 1.01
+
+
 async def test_interrupted_tasks_end_with_error_webhook(db: None) -> None:
     await PrompticTask.get_pymongo_collection().delete_many({})
     lost = await _promptic(TaskStatusEnum.processing)
