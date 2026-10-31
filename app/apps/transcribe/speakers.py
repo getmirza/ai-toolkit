@@ -55,7 +55,9 @@ class SpeakerSummary(BaseModel):
 class Diarization(BaseModel):
     """How the speaker labels were made, so clients know how far to trust them."""
 
-    status: Literal["done", "skipped", "failed"]
+    # "pending": the text is out and our diarizer is still working; the labels
+    # are a first guess (Soniox's, or everyone speaker 1) until it ends.
+    status: Literal["done", "pending", "skipped", "failed"]
     engine: str  # e.g. "soniox:stt-async-v5"; for debugging only
     num_speakers: int
     # Why it was skipped or failed ("short_audio", "chunked",
@@ -297,6 +299,7 @@ def build(
     skip_reason: str | None = None,
     failed_reason: str | None = None,
     note: str | None = None,
+    pending: bool = False,
 ) -> SpeakerInfo | None:
     """
     Decide what to store for a finished transcription.
@@ -306,6 +309,7 @@ def build(
     | audio under two minutes                | skipped | all 1      | short_audio   |
     | ``skip_reason`` given (e.g. chunked)   | skipped | all 1      | skip_reason   |
     | ``failed_reason``: no speaker source   | failed  | all 1      | failed_reason |
+    | ``pending``: our diarizer still runs   | pending | as labelled| ``note``      |
     | otherwise                              | done    | as labelled| ``note``      |
 
     ``note`` says why a second-best source was used (e.g. Soniox's speakers
@@ -315,13 +319,15 @@ def build(
         return None
     if skip_reason is None and audio_seconds < SHORT_AUDIO_SECONDS:
         skip_reason = "short_audio"
-    status: Literal["done", "skipped", "failed"] = "done"
+    status: Literal["done", "pending", "skipped", "failed"] = "done"
     reason = note
     if skip_reason is not None:
         status, reason = "skipped", skip_reason
     elif failed_reason is not None:
         status, reason = "failed", failed_reason
-    if status != "done":
+    elif pending:
+        status = "pending"
+    if status in ("skipped", "failed"):
         segments = as_one_speaker(segments)
 
     speakers = summarize(segments)

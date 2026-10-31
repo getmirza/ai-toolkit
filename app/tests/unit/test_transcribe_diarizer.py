@@ -5,11 +5,13 @@ from io import BytesIO
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from pytest_httpx import HTTPXMock
 
 from apps.transcribe import diarizer, free_engine, services, speakers
+from apps.transcribe.models import TranscribeTask
 from apps.transcribe.speakers import Turn
 
 pytestmark = pytest.mark.unit
@@ -173,24 +175,48 @@ class TestSonioxSpeakers:
         tokens=[_tok("الو.", 0, 1500, "1"), _tok(" سلام.", 2500, 3500, "1")]
     )
 
-    async def test_our_turns_win(self, diarizer_on: None) -> None:
-        with patch.object(diarizer, "turns_for", AsyncMock(return_value=TWO_SPEAKERS)):
-            info = await services._soniox_speaker_info(_task(), self.TOKENS)
+    async def test_a_finished_diarizer_goes_out_with_the_text(
+        self, diarizer_on: None
+    ) -> None:
+        task = _task()
+        with patch.object(diarizer, "diarize", AsyncMock(return_value=TWO_SPEAKERS)):
+            diarizer.start(task)
+            await asyncio.sleep(0)  # let the early run finish
+            info, later = services._soniox_speaker_info(task, self.TOKENS)
 
+        assert later is None
         assert info is not None
         assert info.diarization.engine == diarizer.ENGINE
         assert info.diarization.num_speakers == 2
 
-    async def test_soniox_labels_when_the_diarizer_is_down(
-        self, diarizer_on: None
-    ) -> None:
-        with patch.object(diarizer, "turns_for", AsyncMock(return_value=None)):
-            info = await services._soniox_speaker_info(_task(), self.TOKENS)
+    def test_a_running_diarizer_does_not_hold_the_text(self, diarizer_on: None) -> None:
+        info, later = services._soniox_speaker_info(_task(), self.TOKENS)
 
         assert info is not None
+        assert info.diarization.status == "pending"
         assert info.diarization.engine.startswith("soniox:")
-        assert info.diarization.reason == "diarizer_unavailable"
-        assert info.diarization.status == "done"
+        assert later is not None
+        final = later(TWO_SPEAKERS)
+        assert final is not None
+        assert final.diarization.status == "done"
+        assert final.diarization.num_speakers == 2
+
+    def test_soniox_labels_stay_when_the_diarizer_fails(self, diarizer_on: None) -> None:
+        _, later = services._soniox_speaker_info(_task(), self.TOKENS)
+
+        assert later is not None
+        final = later(None)
+        assert final is not None
+        assert final.diarization.engine.startswith("soniox:")
+        assert final.diarization.reason == "diarizer_unavailable"
+        assert final.diarization.status == "done"
+
+    def test_short_audio_has_nothing_to_wait_for(self, diarizer_on: None) -> None:
+        info, later = services._soniox_speaker_info(_task(30), self.TOKENS)
+
+        assert later is None
+        assert info is not None
+        assert info.diarization.status == "skipped"
 
 
 class TestSidecarSpeakers:
@@ -260,15 +286,23 @@ class TestShenavaWithWords:
 
         assert await engine.transcribe_with_words(b"OGG") == ("سلام", 1.5, [])
 
-    async def test_shenava_and_diarizer_run_together(self, diarizer_on: None) -> None:
-        engine = MagicMock()
-        engine.transcribe_with_words = AsyncMock(return_value=("متن", 600.0, []))
-        with patch.object(diarizer, "diarize", AsyncMock(return_value=TWO_SPEAKERS)):
-            result = await free_engine.transcribe_and_diarize(
-                engine, b"OGG", audio_seconds=600
-            )
+    def test_shenava_text_goes_out_before_the_speakers(
+        self, diarizer_on: None
+    ) -> None:
+        info, later = services.sidecar_speakers(
+            _task(), TestSidecarSpeakers.WORDS, audio_seconds=600, engine="shenava"
+        )
 
-        assert result == ("متن", 600.0, [], TWO_SPEAKERS)
+        assert info is not None
+        assert info.diarization.status == "pending"
+        assert {s.speaker for s in info.segments} == {1}
+        assert later is not None
+        final = later(TWO_SPEAKERS)
+        assert final is not None
+        assert [s.speaker for s in final.segments] == [1, 2]
+        failed = later(None)
+        assert failed is not None
+        assert failed.diarization.status == "failed"
 
 
 async def test_start_never_raises(diarizer_on: None) -> None:
@@ -278,3 +312,79 @@ async def test_start_never_raises(diarizer_on: None) -> None:
     diarizer.start(broken)  # logged, not raised
 
     assert "t9" not in diarizer._running
+
+
+class TestFollowUp:
+    """Final speakers reach the database later, without a second webhook."""
+
+    @pytest.fixture(autouse=True)
+    def no_webhooks(self, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+        emit = AsyncMock()
+        monkeypatch.setattr(TranscribeTask, "emit_signals", emit)
+        return emit
+
+    async def _saved(self, status: str, **extra: object) -> TranscribeTask:
+        task = await TranscribeTask.create_item({
+            "tenant_id": "tenant",
+            "user_id": str(uuid4()),
+            "file_url": f"https://media.test/{uuid4()}.ogg",
+            **extra,
+        })
+        pending = speakers.build(
+            [speakers.Segment(start=0, end=3, speaker=1, text="الو سلام")],
+            audio_seconds=600,
+            engine="shenava",
+            pending=status == "pending",
+        )
+        assert pending is not None
+        task.segments, task.speakers = pending.segments, pending.speakers
+        task.diarization = pending.diarization
+        await task.save()
+        return task
+
+    async def test_final_speakers_replace_pending_ones(
+        self, db: None, diarizer_on: None, no_webhooks: AsyncMock
+    ) -> None:
+        task = await self._saved("pending")
+        waiter = await self._saved("pending", cache_source_uid=task.uid)
+        _, later = services.sidecar_speakers(
+            task, TestSidecarSpeakers.WORDS, audio_seconds=600, engine="shenava"
+        )
+        with patch.object(diarizer, "turns_for", AsyncMock(return_value=TWO_SPEAKERS)):
+            diarizer.follow_up(task, later)
+            await asyncio.gather(*diarizer._follow_ups)
+
+        for uid in (task.uid, waiter.uid):
+            saved = await TranscribeTask.get_by_uid(uid)
+            assert saved is not None
+            assert saved.diarization is not None
+            assert saved.diarization.status == "done"
+            assert saved.diarization.num_speakers == 2
+            assert [s.speaker for s in saved.segments or []] == [1, 2]
+        no_webhooks.assert_not_awaited()
+
+    async def test_a_row_that_is_not_pending_is_left_alone(
+        self, db: None, diarizer_on: None
+    ) -> None:
+        task = await self._saved("done")
+        final = services.sidecar_speaker_info(
+            TestSidecarSpeakers.WORDS, TWO_SPEAKERS, audio_seconds=600, engine="x"
+        )
+        assert final is not None
+
+        await diarizer.store(task.uid, final)
+
+        saved = await TranscribeTask.get_by_uid(task.uid)
+        assert saved is not None
+        assert saved.diarization is not None
+        assert saved.diarization.num_speakers == 1
+
+    async def test_a_failing_follow_up_is_logged_not_raised(
+        self, diarizer_on: None
+    ) -> None:
+        with patch.object(diarizer, "turns_for", AsyncMock(side_effect=RuntimeError)):
+            diarizer.follow_up(_task(), lambda _: None)
+            await asyncio.gather(*diarizer._follow_ups)
+
+        diarizer.follow_up(_task(), None)  # nothing to finish: no task
+        assert not diarizer._follow_ups
