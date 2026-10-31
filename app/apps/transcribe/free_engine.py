@@ -35,10 +35,11 @@ MIN_SECONDS_FOR_SPEECH_CHECK = 30.0
 class UnsupportedLanguageError(RuntimeError):
     """The sidecar heard a language its local models do not know."""
 
-    def __init__(self, language: str) -> None:
-        """Keep the language the sidecar heard (e.g. "ar")."""
+    def __init__(self, language: str, seconds: float = 0.0) -> None:
+        """Keep the language the sidecar heard (e.g. "ar") and the audio length."""
         super().__init__(f"unsupported_language: {language}")
         self.language = language
+        self.seconds = seconds
 
 
 class NoClearSpeechError(RuntimeError):
@@ -123,9 +124,9 @@ class SidecarAsrEngine:
                 files={"file": (filename, audio)},
             )
             if resp.status_code == 422:
-                language = _unsupported_language(resp)
-                if language:
-                    raise UnsupportedLanguageError(language)
+                refusal = _unsupported_language(resp)
+                if refusal:
+                    raise UnsupportedLanguageError(*refusal)
             resp.raise_for_status()
             body = resp.json()
         try:
@@ -146,15 +147,19 @@ class SidecarAsrEngine:
         )
 
 
-def _unsupported_language(resp: httpx.Response) -> str | None:
-    """Return the language of a sidecar ``unsupported_language`` 422, or None."""
+def _unsupported_language(resp: httpx.Response) -> tuple[str, float] | None:
+    """Return (language, audio seconds) of an ``unsupported_language`` 422."""
     try:
         detail = resp.json().get("detail")
     except ValueError:
         return None
-    if isinstance(detail, dict) and detail.get("code") == "unsupported_language":
-        return str(detail.get("language") or "unknown")
-    return None
+    if not isinstance(detail, dict) or detail.get("code") != "unsupported_language":
+        return None
+    try:
+        seconds = max(0.0, float(detail.get("seconds") or 0.0))
+    except (TypeError, ValueError):
+        seconds = 0.0
+    return str(detail.get("language") or "unknown"), seconds
 
 
 def get_engine() -> SidecarAsrEngine:

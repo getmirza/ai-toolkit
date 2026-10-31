@@ -54,6 +54,9 @@ async def process_economy(
             diarizer.start(task, audio)  # runs while the sidecar transcribes
             result = await engine.transcribe_result(audio)
     except UnsupportedLanguageError as exc:
+        if exc.seconds > 0:
+            # The credit check for Soniox needs the real length, not a guess.
+            task.audio_duration_seconds = exc.seconds
         return await _move_to_standard(task, exc.language, sync=sync)
     except NoClearSpeechError as exc:
         logger.warning("economy.no_clear_speech task=%s %s", task.uid, exc)

@@ -63,6 +63,8 @@ WORD_TAIL_SECONDS = 0.6
 LID_WINDOW_SECONDS = 29  # Whisper takes under 30 s; 30 logs a warning per window
 LID_WINDOW_POSITIONS = (0.1, 0.45, 0.8)
 LID_MIN_SAMPLES = SAMPLE_RATE  # one second
+# Chunks shorter than this (a split can leave a few ms at the end) are skipped.
+MIN_CHUNK_SAMPLES = SAMPLE_RATE // 5  # 0.2 s
 SUPPORTED = ("fa", "en")
 # English chosen by the check but almost no English text came back: the
 # English model writes nothing or a few words on Persian (lab, 2026-10-31),
@@ -273,6 +275,8 @@ def transcribe_samples(
     parts = []
     words: list[dict[str, object]] = []
     for start, end in split_points(audio):
+        if end - start < MIN_CHUNK_SAMPLES:
+            continue  # nothing to hear, and near-empty input can crash sherpa-onnx
         stream = model.create_stream()
         stream.accept_waveform(SAMPLE_RATE, audio[start:end])
         model.decode_stream(stream)
@@ -403,7 +407,11 @@ async def transcriptions(
             logger.info("unsupported language=%s audio_seconds=%.1f", exc.language, exc.seconds)
             raise HTTPException(
                 status_code=422,
-                detail={"code": "unsupported_language", "language": exc.language},
+                detail={
+                    "code": "unsupported_language",
+                    "language": exc.language,
+                    "seconds": round(exc.seconds, 3),
+                },
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

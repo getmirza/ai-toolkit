@@ -189,7 +189,7 @@ def test_auto_refuses_another_language_without_transcribing(models: dict[str, li
     with TestClient(server.app) as client:
         resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
     assert resp.status_code == 422
-    assert resp.json()["detail"] == {"code": "unsupported_language", "language": "ar"}
+    assert resp.json()["detail"] == {"code": "unsupported_language", "language": "ar", "seconds": 100.0}
     assert models["model"] == []
 
 
@@ -237,3 +237,20 @@ def test_no_language_check_on_empty_or_tiny_audio(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(server, "language_detector", explode)
     assert server.detect_votes(np.zeros(int(seconds * SR), dtype=np.float32)) == []
+
+
+def test_a_few_milliseconds_at_the_end_are_not_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A split can leave a sliver; near-empty input can crash sherpa-onnx."""
+    seen: list[int] = []
+
+    class Stream:
+        result = type("R", (), {"text": "x", "tokens": [], "timestamps": []})()
+
+        def accept_waveform(self, rate: int, samples: np.ndarray) -> None:
+            seen.append(len(samples))
+
+    model = type("M", (), {"create_stream": lambda self: Stream(), "decode_stream": lambda self, s: None})()
+    monkeypatch.setattr(server, "recognizer", lambda: model)
+    monkeypatch.setattr(server, "split_points", lambda audio: [(0, 30 * SR), (30 * SR, 30 * SR + 100)])
+    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32))
+    assert seen == [30 * SR]

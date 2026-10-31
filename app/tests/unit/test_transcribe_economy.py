@@ -373,3 +373,35 @@ class TestEconomyLanguages:
 
         meter.assert_not_awaited()
         assert save_error.await_args.args[1] == "no_clear_speech"
+
+
+@pytest.mark.unit
+class TestOtherLanguageLength:
+    async def test_the_422_carries_the_audio_length(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(
+            url="http://stt/audio/transcriptions",
+            status_code=422,
+            json={"detail": {"code": "unsupported_language", "language": "ar", "seconds": 1800.5}},
+        )
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        with pytest.raises(stt_engine.UnsupportedLanguageError) as caught:
+            await engine.transcribe_result(b"x")
+        assert caught.value.seconds == pytest.approx(1800.5)
+
+    async def test_the_standard_credit_check_uses_the_real_length(self) -> None:
+        """Not the 1-minute guess for an unknown length (review, 2026-11-01)."""
+        task = _task(meta_data={}, audio_duration_seconds=None)
+        engine = _engine()
+        engine.transcribe_result = AsyncMock(
+            side_effect=stt_engine.UnsupportedLanguageError("ar", 1800.0)
+        )
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch.object(economy, "_move_to_standard", AsyncMock(return_value=task)) as move,
+        ):
+            await economy.process_economy(task)
+
+        assert task.audio_duration_seconds == 1800.0
+        move.assert_awaited_once_with(task, "ar", sync=False)
