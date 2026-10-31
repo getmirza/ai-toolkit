@@ -12,8 +12,9 @@ Reading guide:
 2. ``roundtrip_score`` matches each source line to the rebuilt line that
    holds its text and scores, all 0..1 (higher is better, None = not
    measurable on this file):
-   - text_found  share of source text (by characters) found in the rebuild;
-   - in_place    of the found lines, share on the same page within
+   - text_found  share of source words found in the rebuild (by word, so a
+                 line wrapped or split into table cells still counts);
+   - in_place    of the found words, share on the same page within
                  PLACE_TOLERANCE of their source spot;
    - font, size  of the found lines, family match / within 1 pt;
    - paragraphs  agreement on whether two consecutive source lines share a
@@ -27,6 +28,7 @@ Reading guide:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
@@ -93,13 +95,80 @@ def lines_of(pdf: pymupdf.Document) -> list[Line]:
     return out
 
 
+@dataclass(frozen=True)
+class Word:
+    """One word of a PDF and its centre (page fractions)."""
+
+    page: int
+    text: str
+    centre: tuple[float, float]
+
+
+_NOT_LETTERS = re.compile(r"[^\w]+")
+
+
+def words_of(pdf: pymupdf.Document) -> list[Word]:
+    """Read every word (letters and digits only, two or more) with its centre."""
+    out: list[Word] = []
+    for page in pdf:
+        w, h = page.rect.width, page.rect.height
+        for x0, y0, x1, y1, raw, *_ in page.get_text("words"):
+            text = _NOT_LETTERS.sub("", norm(raw))
+            if len(text) >= 2:
+                out.append(Word(page.number, text, ((x0 + x1) / 2 / w, (y0 + y1) / 2 / h)))
+    return out
+
+
+def match_words(source: list[Word], rebuilt: list[Word]) -> list[tuple[Word, Word]]:
+    """Pair each source word with an unused equal rebuilt word, the nearest first."""
+    pool: dict[str, list[Word]] = {}
+    for word in rebuilt:
+        pool.setdefault(word.text, []).append(word)
+    pairs = []
+    for word in source:
+        candidates = pool.get(word.text)
+        if not candidates:
+            continue
+        best = min(
+            candidates,
+            key=lambda c: (
+                c.page != word.page,
+                abs(c.centre[0] - word.centre[0]) + abs(c.centre[1] - word.centre[1]),
+            ),
+        )
+        candidates.remove(best)
+        pairs.append((word, best))
+    return pairs
+
+
+def _word_in_place(source: Word, rebuilt: Word) -> bool:
+    return (
+        source.page == rebuilt.page
+        and abs(source.centre[0] - rebuilt.centre[0]) <= PLACE_TOLERANCE
+        and abs(source.centre[1] - rebuilt.centre[1]) <= PLACE_TOLERANCE
+    )
+
+
+def has_real_text(page: pymupdf.Page) -> bool:
+    """
+    Tell whether the page's text layer can be read back as the reader sees it.
+
+    The same test production uses to choose native mode: a slide, a scan or
+    a page in glyph-only fonts is judged as a picture (where text sits).
+    """
+    from apps.ocr.document_intelligence.native.page import is_native_page
+
+    return len(page.get_text("text").strip()) >= TEXT_PAGE_CHARS and is_native_page(page)
+
+
 def _best_match(line: Line, rebuilt: list[Line]) -> Line | None:
     """Return the rebuilt line holding this line's text; the same page wins a tie."""
     best, best_key = None, (MATCH_RATIO - 1, False)
     for other in rebuilt:
-        # A short rebuilt line ("12") is inside many long source lines; it may
-        # hold a source line only when it is at least most of that line.
-        if len(other.text) < max(MIN_LINE_CHARS, 0.6 * len(line.text)):
+        # A short rebuilt line ("12") is inside many long source lines; a
+        # shorter rebuilt line (a wrapped piece, a table cell) counts only
+        # when it is a real phrase.
+        if len(other.text) < max(MIN_LINE_CHARS, min(8, 0.6 * len(line.text))):
             continue
         ratio = _partial_ratio(line.text, other.text)
         key = (ratio, other.page == line.page)
@@ -110,6 +179,8 @@ def _best_match(line: Line, rebuilt: list[Line]) -> Line | None:
 
 def _in_place(source: Line, rebuilt: Line) -> bool:
     """
+    Tell whether the rebuilt line sits where the source line was.
+
     Same page, same height, and the rebuilt line covers the source line across.
 
     A source PDF often stores one printed line as two pieces; the rebuilt
@@ -204,25 +275,21 @@ def roundtrip_score(
     source = pymupdf.open(stream=source_pdf, filetype="pdf")
     rebuilt = pymupdf.open(stream=rebuilt_pdf, filetype="pdf")
     rebuilt_lines = lines_of(rebuilt)
-    text_pages = {
-        page.number
-        for page in source
-        if len(page.get_text("text").strip()) >= TEXT_PAGE_CHARS
-    }
+    text_pages = {page.number for page in source if has_real_text(page)}
     source_lines = [
         ln
         for ln in lines_of(source)
         if ln.page in text_pages and len(ln.text) >= MIN_LINE_CHARS
     ]
-
-    pairs: list[tuple[Line, Line]] = []
-    found_chars = 0
-    for line in source_lines:
-        match = _best_match(line, rebuilt_lines)
-        if match is not None:
-            pairs.append((line, match))
-            found_chars += len(line.text)
-    total_chars = sum(len(ln.text) for ln in source_lines)
+    # Fonts and paragraphs by line; text and places by word, so a line the
+    # rebuild wraps or splits into table cells still counts as found.
+    pairs = [
+        (line, match)
+        for line in source_lines
+        if (match := _best_match(line, rebuilt_lines)) is not None
+    ]
+    source_words = [w for w in words_of(source) if w.page in text_pages]
+    word_pairs = match_words(source_words, words_of(rebuilt))
 
     def share(values: list[bool]) -> float | None:
         return sum(values) / len(values) if values else None
@@ -244,8 +311,8 @@ def roundtrip_score(
         for page, box in wanted
     ]
     return {
-        "text_found": found_chars / total_chars if total_chars else None,
-        "in_place": share([_in_place(s, r) for s, r in pairs]),
+        "text_found": len(word_pairs) / len(source_words) if source_words else None,
+        "in_place": share([_word_in_place(s, r) for s, r in word_pairs]),
         "font": share([
             family(r.font).startswith(family(s.font))
             or family(s.font).startswith(family(r.font))

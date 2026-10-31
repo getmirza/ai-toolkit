@@ -106,8 +106,8 @@ async def main() -> None:
     for page in args.pages.split(","):
         source_pdf = (SET / f"{page}.pdf").read_bytes()
         with pymupdf.open(stream=source_pdf, filetype="pdf") as doc:
-            chars = sum(len(p.get_text("text").strip()) for p in doc)
-        kind = "text" if chars >= roundtrip.TEXT_PAGE_CHARS else "picture"
+            real = any(roundtrip.has_real_text(p) for p in doc)
+        kind = "text" if real else "picture"
         for pipeline in args.pipelines.split(","):
             if pipeline == "comic" and not page.startswith("comic"):
                 continue
