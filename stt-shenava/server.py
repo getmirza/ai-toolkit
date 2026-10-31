@@ -1,12 +1,22 @@
 """
-Free STT engine: Shenava Koochik (Persian, CPU) behind an OpenAI-style API.
+Local CPU speech-to-text: Persian (Shenava Koochik) and English (Parakeet).
 
-ai-toolkit's free tier (apps/transcribe/free_engine.py) posts the whole file to
-``POST /audio/transcriptions`` and expects ``{"text": ...}``. This server owns
-decoding (ffmpeg, any container) and long-audio chunking.
+ai-toolkit's economy tier, free tier and transcription hedge
+(apps/transcribe/free_engine.py) post the whole file to
+``POST /audio/transcriptions`` and expect ``{"text": ...}``. This server owns
+decoding (ffmpeg, any container), long-audio chunking and, with
+``language=auto``, the choice of model.
 
-Benchmark (benchmarks/persian-asr-2026-09-21, 20 Persian samples): WER 0.28,
-RTF 0.047 with 4 threads on the i5-13500.
+``language``:
+- ``fa`` (default, the old contract): the Persian model, always.
+- ``en``: the English model.
+- ``auto``: a Whisper language check picks Persian or English; any other
+  language is answered with HTTP 422 ``unsupported_language`` (nothing is
+  transcribed), so the caller can use a model that knows it.
+
+Benchmarks: Persian (benchmarks/persian-asr-2026-09-21, 20 samples) WER 0.28,
+RTF 0.047 with 4 threads on the i5-13500. English: a 171 s X video in 17 s on
+2 threads (lab, 2026-10-31). Language check: see ``choose_language``.
 """
 
 from __future__ import annotations
@@ -16,6 +26,7 @@ import logging
 import os
 import subprocess
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,10 +38,13 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 SAMPLE_RATE = 16000
 MODEL_DIR = Path(os.getenv("STT_MODEL_DIR", "/models/shenava-koochik"))
 MODEL_NAME = os.getenv("STT_MODEL_NAME", "shenava-koochik-v1.0")
+EN_MODEL_DIR = Path(os.getenv("STT_EN_MODEL_DIR", "/models/parakeet-tdt-0.6b-v2"))
+EN_MODEL_NAME = os.getenv("STT_EN_MODEL_NAME", "parakeet-tdt-0.6b-v2")
+LID_MODEL_DIR = Path(os.getenv("STT_LID_MODEL_DIR", "/models/whisper-small"))
 # Jobs decoded at the same time, and CPU threads each job uses.
 WORKERS = max(1, int(os.getenv("STT_WORKERS", "5")))
 THREADS = max(1, int(os.getenv("STT_THREADS", "2")))
-# The CTC model runs on whole chunks; cut long audio near a quiet point.
+# The models run on whole chunks; cut long audio near a quiet point.
 CHUNK_MAX_SECONDS = float(os.getenv("STT_CHUNK_MAX_SECONDS", "30"))
 CHUNK_MIN_SECONDS = float(os.getenv("STT_CHUNK_MIN_SECONDS", "20"))
 FFMPEG_TIMEOUT_SECONDS = float(os.getenv("STT_FFMPEG_TIMEOUT_SECONDS", "300"))
@@ -39,18 +53,45 @@ FFMPEG_TIMEOUT_SECONDS = float(os.getenv("STT_FFMPEG_TIMEOUT_SECONDS", "300"))
 TOKEN_SECONDS = 0.08
 WORD_TAIL_SECONDS = 0.6
 
+# Language check: Whisper looks at up to three 30 s windows spread over the
+# file. It is often wrong on clips of a few seconds (lab, 2026-10-31: 2 of 10
+# Persian 3-5 s clips came out as other languages), so a file is sent away
+# from the local models only when it is long enough and the windows agree.
+LID_WINDOW_SECONDS = 30
+LID_WINDOW_POSITIONS = (0.1, 0.45, 0.8)
+LID_MIN_SECONDS_TO_REJECT = float(os.getenv("STT_LID_MIN_SECONDS_TO_REJECT", "20"))
+SUPPORTED = ("fa", "en")
+
 logger = logging.getLogger("stt-shenava")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 
 _recognizer: sherpa_onnx.OfflineRecognizer | None = None
+_en_recognizer: sherpa_onnx.OfflineRecognizer | None = None
+_detector: sherpa_onnx.SpokenLanguageIdentification | None = None
 _slots = asyncio.Semaphore(WORKERS)
+
+
+class UnsupportedLanguageError(Exception):
+    """The audio is in a language neither local model knows."""
+
+    def __init__(self, language: str, seconds: float) -> None:
+        super().__init__(language)
+        self.language = language
+        self.seconds = seconds
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Load the model before accepting requests."""
+    """Load the models before accepting requests."""
     recognizer()
-    logger.info("stt-shenava ready model=%s workers=%s threads=%s", MODEL_NAME, WORKERS, THREADS)
+    if english_available():
+        english_recognizer()
+    if detector_available():
+        language_detector()
+    logger.info(
+        "stt-shenava ready model=%s english=%s lid=%s workers=%s threads=%s",
+        MODEL_NAME, english_available(), detector_available(), WORKERS, THREADS,
+    )
     yield
 
 
@@ -58,7 +99,7 @@ app = FastAPI(title="stt-shenava", lifespan=lifespan)
 
 
 def recognizer() -> sherpa_onnx.OfflineRecognizer:
-    """Load the model once; sessions are shared across worker threads."""
+    """Load the Persian model once; sessions are shared across worker threads."""
     global _recognizer
     if _recognizer is None:
         _recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
@@ -70,6 +111,47 @@ def recognizer() -> sherpa_onnx.OfflineRecognizer:
             decoding_method="greedy_search",
         )
     return _recognizer
+
+
+def english_available() -> bool:
+    """True when the English model is in the image."""
+    return (EN_MODEL_DIR / "encoder.int8.onnx").is_file()
+
+
+def english_recognizer() -> sherpa_onnx.OfflineRecognizer:
+    """Load the English model (NeMo Parakeet TDT, int8) once."""
+    global _en_recognizer
+    if _en_recognizer is None:
+        _en_recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(EN_MODEL_DIR / "encoder.int8.onnx"),
+            decoder=str(EN_MODEL_DIR / "decoder.int8.onnx"),
+            joiner=str(EN_MODEL_DIR / "joiner.int8.onnx"),
+            tokens=str(EN_MODEL_DIR / "tokens.txt"),
+            num_threads=THREADS,
+            sample_rate=SAMPLE_RATE,
+            model_type="nemo_transducer",
+        )
+    return _en_recognizer
+
+
+def detector_available() -> bool:
+    """True when the language-check model is in the image."""
+    return (LID_MODEL_DIR / "small-encoder.int8.onnx").is_file()
+
+
+def language_detector() -> sherpa_onnx.SpokenLanguageIdentification:
+    """Load the Whisper language check once."""
+    global _detector
+    if _detector is None:
+        config = sherpa_onnx.SpokenLanguageIdentificationConfig(
+            whisper=sherpa_onnx.SpokenLanguageIdentificationWhisperConfig(
+                encoder=str(LID_MODEL_DIR / "small-encoder.int8.onnx"),
+                decoder=str(LID_MODEL_DIR / "small-decoder.int8.onnx"),
+            ),
+            num_threads=THREADS,
+        )
+        _detector = sherpa_onnx.SpokenLanguageIdentification(config)
+    return _detector
 
 
 def decode_audio(data: bytes) -> np.ndarray:
@@ -89,6 +171,50 @@ def decode_audio(data: bytes) -> np.ndarray:
         detail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
         raise ValueError(f"ffmpeg could not decode the input: {detail}")
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def lid_windows(audio: np.ndarray) -> list[np.ndarray]:
+    """Up to three 30 s windows spread over the file (the whole file if short)."""
+    window = LID_WINDOW_SECONDS * SAMPLE_RATE
+    if len(audio) <= window * 1.5:
+        return [audio[:window]]
+    return [
+        audio[start : start + window]
+        for start in (int((len(audio) - window) * at) for at in LID_WINDOW_POSITIONS)
+    ]
+
+
+def detect_votes(audio: np.ndarray) -> list[str]:
+    """The language Whisper hears in each window, e.g. ["fa", "fa", "en"]."""
+    detector = language_detector()
+    votes = []
+    for window in lid_windows(audio):
+        stream = detector.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, window)
+        votes.append(str(detector.compute(stream)))
+    return votes
+
+
+def choose_language(votes: list[str], seconds: float) -> str:
+    """
+    Pick the model language from the window votes.
+
+    - Any Persian vote: Persian. Whisper hears Persian as Arabic or another
+      language far more often than the reverse, and Persian is most traffic.
+    - Else a majority for English: English.
+    - Else, for a file long enough to trust, a language most windows agree
+      on is returned as is (the caller then refuses it as unsupported).
+    - Anything else (short clips, split votes): Persian, the old behaviour;
+      the caller's too-little-text guard catches a wrong guess.
+    """
+    if not votes or "fa" in votes:
+        return "fa"
+    top, count = Counter(votes).most_common(1)[0]
+    if top == "en" and count * 2 > len(votes):
+        return "en"
+    if seconds >= LID_MIN_SECONDS_TO_REJECT and count * 2 > len(votes):
+        return top
+    return "fa"
 
 
 def split_points(audio: np.ndarray) -> list[tuple[int, int]]:
@@ -115,9 +241,11 @@ def split_points(audio: np.ndarray) -> list[tuple[int, int]]:
     return ranges
 
 
-def transcribe_samples(audio: np.ndarray) -> tuple[str, list[dict[str, object]]]:
+def transcribe_samples(
+    audio: np.ndarray, language: str = "fa"
+) -> tuple[str, list[dict[str, object]]]:
     """Transcribe every chunk in order; return the joined text and its words."""
-    model = recognizer()
+    model = english_recognizer() if language == "en" else recognizer()
     parts = []
     words: list[dict[str, object]] = []
     for start, end in split_points(audio):
@@ -135,7 +263,7 @@ def chunk_words(result: object, offset_seconds: float) -> list[dict[str, object]
     """
     Join one chunk's tokens into words with their start and end times.
 
-    The CTC model gives each token its start time; a token that begins with a
+    Both models give each token its start time; a token that begins with a
     space (or "▁") starts a new word. ``offset_seconds`` is where the chunk
     starts in the file.
     """
@@ -166,17 +294,55 @@ def close_word_gaps(words: list[dict[str, object]]) -> list[dict[str, object]]:
     return words
 
 
-def transcribe_bytes(data: bytes) -> tuple[str, float, list[dict[str, object]]]:
-    """Return (text, audio seconds, words with times) for an encoded file."""
+def resolve_language(audio: np.ndarray, requested: str) -> tuple[str, list[str]]:
+    """
+    Turn the requested language into the model language, with the votes.
+
+    Raises UnsupportedLanguageError when ``auto`` hears another language.
+    """
+    requested = (requested or "fa").strip().lower()
+    if requested == "en" and english_available():
+        return "en", []
+    if requested != "auto" or not detector_available():
+        return "fa", []
+    seconds = len(audio) / SAMPLE_RATE
+    votes = detect_votes(audio)
+    language = choose_language(votes, seconds)
+    if language == "en" and not english_available():
+        language = "fa"
+    if language not in SUPPORTED:
+        raise UnsupportedLanguageError(language, seconds)
+    return language, votes
+
+
+def transcribe_bytes(
+    data: bytes, language: str = "fa"
+) -> tuple[str, float, list[dict[str, object]], str]:
+    """Return (text, audio seconds, words with times, model language)."""
     audio = decode_audio(data)
-    text, words = transcribe_samples(audio)
-    return text, len(audio) / SAMPLE_RATE, words
+    chosen, votes = resolve_language(audio, language)
+    if votes:
+        logger.info("language votes=%s chosen=%s", ",".join(votes), chosen)
+    text, words = transcribe_samples(audio, chosen)
+    return text, len(audio) / SAMPLE_RATE, words, chosen
+
+
+def model_name(language: str) -> str:
+    """The model id reported for a model language."""
+    return EN_MODEL_NAME if language == "en" else MODEL_NAME
 
 
 @app.get("/health")
 def health() -> dict[str, object]:
     """Liveness and the active settings."""
-    return {"status": "ok", "model": MODEL_NAME, "workers": WORKERS, "threads": THREADS}
+    return {
+        "status": "ok",
+        "model": MODEL_NAME,
+        "english_model": EN_MODEL_NAME if english_available() else None,
+        "language_check": detector_available(),
+        "workers": WORKERS,
+        "threads": THREADS,
+    }
 
 
 @app.post("/audio/transcriptions")
@@ -184,7 +350,7 @@ def health() -> dict[str, object]:
 async def transcriptions(
     file: UploadFile = File(...),
     model: str = Form(MODEL_NAME),  # noqa: ARG001 - accepted for API compatibility
-    language: str = Form("fa"),  # noqa: ARG001 - the model is Persian-only
+    language: str = Form("fa"),
     timestamp_granularities: list[str] | None = Form(
         None, alias="timestamp_granularities[]"
     ),
@@ -193,7 +359,8 @@ async def transcriptions(
     OpenAI-style transcription; waits for a free slot instead of failing.
 
     Send ``timestamp_granularities[]=word`` (as OpenAI does) to also get
-    ``words``: [{"word", "start", "end"}] in seconds.
+    ``words``: [{"word", "start", "end"}] in seconds. The reply's
+    ``language`` and ``model`` say which model wrote the text.
     """
     data = await file.read()
     if not data:
@@ -201,18 +368,27 @@ async def transcriptions(
     async with _slots:
         started = time.perf_counter()
         try:
-            text, seconds, words = await asyncio.to_thread(transcribe_bytes, data)
+            text, seconds, words, chosen = await asyncio.to_thread(
+                transcribe_bytes, data, language
+            )
+        except UnsupportedLanguageError as exc:
+            logger.info("unsupported language=%s audio_seconds=%.1f", exc.language, exc.seconds)
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "unsupported_language", "language": exc.language},
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elapsed = time.perf_counter() - started
     logger.info(
-        "transcribed audio_seconds=%.1f elapsed=%.1f rtf=%.3f chars=%d",
-        seconds, elapsed, elapsed / seconds if seconds else 0, len(text),
+        "transcribed language=%s audio_seconds=%.1f elapsed=%.1f rtf=%.3f chars=%d",
+        chosen, seconds, elapsed, elapsed / seconds if seconds else 0, len(text),
     )
     body: dict[str, object] = {
         "text": text,
         "duration": round(seconds, 3),
-        "model": MODEL_NAME,
+        "model": model_name(chosen),
+        "language": chosen,
     }
     if "word" in (timestamp_granularities or []):
         body["words"] = words

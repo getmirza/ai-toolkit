@@ -9,6 +9,7 @@ Grace-tier output is not metered (zero cost).
 
 import asyncio
 import logging
+from dataclasses import dataclass
 
 import httpx
 
@@ -22,6 +23,47 @@ from .models import TranscribeTask
 logger = logging.getLogger(__name__)
 
 PROVIDER = "shenava-koochik"
+
+# Too little text for the audio length means the local model did not
+# understand it (2026-10-31: an English X video gave "است است است است" for
+# 171 s, 1.4 words a minute). Normal speech is 100+ words a minute; Soniox
+# goes under 5 only for music or silence (3 of 360 recent tasks).
+MIN_WORDS_PER_MINUTE = 5.0
+MIN_SECONDS_FOR_SPEECH_CHECK = 30.0
+
+
+class UnsupportedLanguageError(RuntimeError):
+    """The sidecar heard a language its local models do not know."""
+
+    def __init__(self, language: str) -> None:
+        super().__init__(f"unsupported_language: {language}")
+        self.language = language
+
+
+class NoClearSpeechError(RuntimeError):
+    """The transcript is far too short for the audio: do not deliver it."""
+
+
+@dataclass(frozen=True)
+class SidecarResult:
+    """One sidecar transcription: text, seconds, timed words and its model."""
+
+    text: str
+    duration: float
+    words: list[dict]
+    language: str
+    model: str
+
+
+def check_enough_speech(text: str, duration: float) -> None:
+    """Raise NoClearSpeechError when ``text`` is implausibly short for ``duration``."""
+    if duration < MIN_SECONDS_FOR_SPEECH_CHECK:
+        return
+    words = len(text.split())
+    if words / (duration / 60) < MIN_WORDS_PER_MINUTE:
+        raise NoClearSpeechError(
+            f"no_clear_speech: {words} words in {duration:.0f} s"
+        )
 
 
 class SidecarAsrEngine:
@@ -53,6 +95,18 @@ class SidecarAsrEngine:
         Words are [{"word", "start", "end"}]; an older sidecar without word
         times returns an empty list and everything else still works.
         """
+        result = await self.transcribe_result(audio, filename=filename)
+        return result.text, result.duration, result.words
+
+    async def transcribe_result(
+        self, audio: bytes, *, filename: str = "audio"
+    ) -> SidecarResult:
+        """
+        Transcribe with the sidecar's language check (Persian or English).
+
+        Raises UnsupportedLanguageError when the audio is in another
+        language, and NoClearSpeechError when the text is far too short.
+        """
         async with httpx.AsyncClient(
             timeout=Settings.free_fallback_job_timeout_seconds
         ) as client:
@@ -60,23 +114,44 @@ class SidecarAsrEngine:
                 f"{self.base_url}/audio/transcriptions",
                 data={
                     "model": self.model,
-                    "language": "fa",
+                    "language": "auto",
                     "timestamp_granularities[]": "word",
                 },
                 files={"file": (filename, audio)},
             )
+            if resp.status_code == 422:
+                language = _unsupported_language(resp)
+                if language:
+                    raise UnsupportedLanguageError(language)
             resp.raise_for_status()
             body = resp.json()
         try:
             duration = float(body.get("duration") or 0.0)
         except (TypeError, ValueError):
             duration = 0.0
+        duration = max(0.0, duration)
+        text = str(body.get("text") or "")
+        check_enough_speech(text, duration)
         words = body.get("words")
-        return (
-            str(body.get("text") or ""),
-            max(0.0, duration),
-            words if isinstance(words, list) else [],
+        return SidecarResult(
+            text=text,
+            duration=duration,
+            words=words if isinstance(words, list) else [],
+            # An older sidecar sends neither: it was Persian-only.
+            language=str(body.get("language") or "fa"),
+            model=str(body.get("model") or self.model),
         )
+
+
+def _unsupported_language(resp: httpx.Response) -> str | None:
+    """The language of a sidecar ``unsupported_language`` 422, else None."""
+    try:
+        detail = resp.json().get("detail")
+    except ValueError:
+        return None
+    if isinstance(detail, dict) and detail.get("code") == "unsupported_language":
+        return str(detail.get("language") or "unknown")
+    return None
 
 
 def get_engine() -> SidecarAsrEngine:
@@ -86,9 +161,23 @@ def get_engine() -> SidecarAsrEngine:
     )
 
 
+def failure_code(exc: BaseException) -> str | None:
+    """A stable code for the two refusals users are told about, else None."""
+    if isinstance(exc, UnsupportedLanguageError):
+        return "unsupported_language"
+    if isinstance(exc, NoClearSpeechError):
+        return "no_clear_speech"
+    return None
+
+
 async def _fail(task: TranscribeTask, exc: BaseException) -> None:
     task.fallback_state = "failed"
-    await services.save_error(task, f"free_fallback_failed: {type(exc).__name__}")
+    code = failure_code(exc)
+    await services.save_error(
+        task,
+        code or f"free_fallback_failed: {type(exc).__name__}",
+        error_message=str(exc) if code else None,
+    )
 
 
 async def run_free_task(uid: str) -> None:
@@ -103,14 +192,15 @@ async def run_free_task(uid: str) -> None:
                 await services._prepare_x_video(task)
             audio = (await task.file_content()).getvalue()
             diarizer.start(task, audio)  # runs while Shenava transcribes
-            text, duration, words = await engine.transcribe_with_words(audio)
+            result = await engine.transcribe_result(audio)
     except Exception as exc:
         logger.exception("free_fallback.stt_failed task=%s", uid)
         await _fail(task, exc)
         return
 
+    text, duration, words = result.text, result.duration, result.words
     task.provider = PROVIDER
-    task.model = engine.model
+    task.model = result.model
     task.fallback_state = "completed"
     if duration > 0 and not task.audio_duration_seconds:
         task.audio_duration_seconds = duration

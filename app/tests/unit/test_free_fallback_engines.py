@@ -123,7 +123,9 @@ class TestSttEngine:
         task = _queued_task(file_url="https://x.com/a/status/1")
         task.file_content = AsyncMock(return_value=BytesIO(b"audio"))
         engine = MagicMock(model="nemo")
-        engine.transcribe_with_words = AsyncMock(return_value=("متن", 0.0, []))
+        engine.transcribe_result = AsyncMock(
+            return_value=stt_engine.SidecarResult("متن", 0.0, [], "fa", "nemo")
+        )
         services = stt_engine.services
         with (
             patch.object(

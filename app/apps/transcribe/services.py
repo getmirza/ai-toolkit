@@ -479,8 +479,13 @@ async def process_transcribe(
     if provider == ECONOMY_PROVIDER:
         from .economy import process_economy
 
-        return await process_economy(task)
+        return await process_economy(task, sync=sync)
 
+    return await run_on_soniox(task, sync=sync)
+
+
+async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> TranscribeTask:
+    """Transcribe a prepared task (audio ready, quota checked) on Soniox."""
     task.processing_phase = "soniox_transcription"
     await task.update_and_emit(processing_phase=task.processing_phase)
     if Settings.transcribe_enable_chunking:
