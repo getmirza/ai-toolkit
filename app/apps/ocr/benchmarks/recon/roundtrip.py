@@ -125,6 +125,7 @@ def match_words(source: list[Word], rebuilt: list[Word]) -> list[tuple[Word, Wor
     pool: dict[str, list[Word]] = {}
     for word in rebuilt:
         pool.setdefault(word.text, []).append(word)
+
     def nearest(word: Word, candidates: list[Word]) -> Word:
         return min(
             candidates,
