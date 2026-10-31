@@ -14,6 +14,11 @@ from pydantic import BaseModel, Field
 
 from utils.downloaders import download_bytes
 from utils.free_fallback.policy import FreeFallbackFieldsMixin
+from utils.integrations.media import (
+    download_by_storage_uri,
+    media_file_uid,
+    media_storage_uri,
+)
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -47,6 +52,12 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
                 self._file_content.seek(0)
                 return self._file_content
             self._file_content.seek(0)
+            return self._file_content
+
+        file_uid = media_file_uid(self.file_url)
+        if file_uid:
+            audio = await download_by_storage_uri(media_storage_uri(file_uid))
+            self._file_content = BytesIO(audio)
             return self._file_content
 
         self._file_content = await download_bytes(self.file_url)
@@ -200,6 +211,12 @@ class TranscribeTaskSchema(
                 self._file_content.seek(0)
                 return self._file_content
             self._file_content.seek(0)
+            return self._file_content
+
+        file_uid = media_file_uid(self.file_url)
+        if file_uid:
+            audio = await download_by_storage_uri(media_storage_uri(file_uid))
+            self._file_content = BytesIO(audio)
             return self._file_content
 
         self._file_content = await download_bytes(self.file_url)

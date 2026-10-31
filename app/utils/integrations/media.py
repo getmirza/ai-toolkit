@@ -209,6 +209,21 @@ def internal_media_url(url: str | None) -> str | None:
     return f"{rewritten}?{parts.query}" if parts.query else rewritten
 
 
+def media_file_uid(url: str | None) -> str | None:
+    """
+    Return the file uid of ``url`` when it is a file on our own Media, else None.
+
+    Such files are read through Media (signed URL), not the public downloader:
+    a bot upload carries the internal ``http://media:8000`` address, which the
+    SSRF guard rightly refuses (2026-10-31: the diarizer got no audio).
+    """
+    if internal_media_url(url) is None:
+        return None
+    suffix = urlsplit(url or "").path.split(MEDIA_FILE_PATH_MARKER, 1)[1]
+    uid = unquote(suffix.split("/", 1)[0])
+    return uid or None
+
+
 def parse_media_uid(storage_uri: str) -> str:
     """Extract the Media file uid from a durable ``media:{uid}`` URI."""
     if not storage_uri.startswith(MEDIA_URI_PREFIX):
