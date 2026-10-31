@@ -147,17 +147,21 @@ async def file_title(
     content = text.strip()[:MAX_TITLE_INPUT_CHARS]
     if not content:
         return None
-    task = await PrompticTask.create_item({
-        "prompt_name": TITLE_PROMPT,
-        "input_variables": {"content": content, "language": "auto"},
-        "idempotency_key": hashlib.sha256(
-            f"{TITLE_PROMPT}:{user_id}:{content}".encode()
-        ).hexdigest(),
-        "tenant_id": tenant_id,
-        "user_id": user_id,
-        "workspace_id": workspace_id,
-        "meta_data": {"source": "file_title", "client": "qalam"},
-    })
+    try:
+        task = await PrompticTask.create_item({
+            "prompt_name": TITLE_PROMPT,
+            "input_variables": {"content": content, "language": "auto"},
+            "idempotency_key": hashlib.sha256(
+                f"{TITLE_PROMPT}:{user_id}:{content}".encode()
+            ).hexdigest(),
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "workspace_id": workspace_id,
+            "meta_data": {"source": "file_title", "client": "qalam"},
+        })
+    except Exception:
+        logger.exception("file_title: could not create the task")
+        return None
     task.task_status = TaskStatusEnum.processing
     try:
         await asyncio.wait_for(
@@ -166,6 +170,13 @@ async def file_title(
         )
     except TimeoutError:
         logger.warning("file_title %s timed out; the app keeps its title", task.uid)
+        # Cancelled mid-run, the task was never saved again: record why it ended.
+        task.task_status = TaskStatusEnum.error
+        task.error = "title_timeout"
+        try:
+            await task.save()
+        except Exception:
+            logger.exception("file_title %s: could not record the timeout", task.uid)
         return None
     if task.task_status != TaskStatusEnum.completed:
         logger.warning("file_title %s failed: %s", task.uid, task.error)

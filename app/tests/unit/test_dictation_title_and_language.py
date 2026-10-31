@@ -201,7 +201,21 @@ class TestFileTitle:
             async def slow(*_a: object, **_k: object) -> None:
                 await asyncio.sleep(1)
 
+            task.save = AsyncMock()
             assert await self._run(task, AsyncMock(side_effect=slow)) is None
+        # The cancelled task is saved as ended, not left half done.
+        assert task.task_status == TaskStatusEnum.error
+        assert task.error == "title_timeout"
+        task.save.assert_awaited_once()
+
+    async def test_database_failure_returns_none(self) -> None:
+        with patch.object(
+            services.PrompticTask, "create_item", AsyncMock(side_effect=RuntimeError)
+        ):
+            title = await services.file_title(
+                text=ENGLISH, tenant_id="t1", user_id="u1", workspace_id=None
+            )
+        assert title is None
 
     async def test_blank_text_makes_no_model_call(self) -> None:
         with patch.object(services.PrompticTask, "create_item", AsyncMock()) as create:
