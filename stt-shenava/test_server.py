@@ -150,7 +150,7 @@ def test_short_audio_has_one_language_window() -> None:
 
 def test_long_audio_has_three_language_windows() -> None:
     windows = server.lid_windows(np.zeros(600 * SR, dtype=np.float32))
-    assert [len(w) for w in windows] == [30 * SR] * 3
+    assert [len(w) for w in windows] == [29 * SR] * 3
 
 
 @pytest.fixture

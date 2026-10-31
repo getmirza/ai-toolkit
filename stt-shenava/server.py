@@ -60,7 +60,7 @@ WORD_TAIL_SECONDS = 0.6
 # Persian clips under 20 s and a 23 s Persian clip (heard as French) were
 # wrong. So a file is sent away from the local models only when all three
 # windows were heard and most of them agree on another language.
-LID_WINDOW_SECONDS = 30
+LID_WINDOW_SECONDS = 29  # Whisper takes under 30 s; 30 logs a warning per window
 LID_WINDOW_POSITIONS = (0.1, 0.45, 0.8)
 LID_MIN_SAMPLES = SAMPLE_RATE  # one second
 SUPPORTED = ("fa", "en")
