@@ -1,0 +1,87 @@
+"""Round-trip compare: the rebuilt file printed to PDF, laid over the source."""
+
+import pymupdf
+import pytest
+
+from apps.ocr.benchmarks.recon.roundtrip import roundtrip_score, text_area_overlap
+
+LINES = [
+    "Quarterly report on water use",
+    "The first paragraph starts here and",
+    "goes on to a second line of it.",
+    "A new paragraph after a gap.",
+]
+
+
+def _pdf(dy: float = 0, font: str = "helv", size: float = 11, gap: float = 40) -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=500)
+    y = 60 + dy
+    for index, text in enumerate(LINES):
+        if index == 3:
+            y += gap
+        page.insert_text((40, y), text, fontname=font, fontsize=size)
+        y += 16
+    return doc.tobytes()
+
+
+def _no_detect(page: pymupdf.Page) -> list:
+    return []
+
+
+@pytest.mark.unit
+def test_the_same_file_scores_full_marks() -> None:
+    score = roundtrip_score(_pdf(), _pdf(), detect=_no_detect)
+    assert score["text_found"] == 1
+    assert score["in_place"] == 1
+    assert score["font"] == 1
+    assert score["size"] == 1
+    assert score["pages"] == 1
+
+
+@pytest.mark.unit
+def test_moved_text_is_found_but_not_in_place() -> None:
+    score = roundtrip_score(_pdf(), _pdf(dy=150), detect=_no_detect)
+    assert score["text_found"] == 1
+    assert score["in_place"] == 0
+
+
+@pytest.mark.unit
+def test_wrong_font_and_size_are_caught() -> None:
+    score = roundtrip_score(_pdf(), _pdf(font="tiro", size=16), detect=_no_detect)
+    assert score["text_found"] == 1
+    assert score["font"] == 0
+    assert score["size"] == 0
+
+
+@pytest.mark.unit
+def test_missing_text_lowers_text_found() -> None:
+    doc = pymupdf.open()
+    doc.new_page(width=400, height=500).insert_text((40, 60), LINES[0])
+    score = roundtrip_score(_pdf(), doc.tobytes(), detect=_no_detect)
+    assert 0.1 < score["text_found"] < 0.4
+
+
+@pytest.mark.unit
+def test_where_text_is_on_a_picture_page() -> None:
+    box = (0.1, 0.1, 0.5, 0.2)
+    assert text_area_overlap([box], [box], aspect=1.4) == 1
+    assert text_area_overlap([box], [(0.1, 0.7, 0.5, 0.8)], aspect=1.4) == 0
+    assert text_area_overlap([], [box], aspect=1.4) is None
+
+
+@pytest.mark.unit
+def test_picture_pages_use_the_detector() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=500)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 50), False)
+    page.insert_image(page.rect, pixmap=pix)
+    picture = doc.tobytes()
+    rebuilt = pymupdf.open()
+    rebuilt.new_page(width=400, height=500).insert_text((40, 60), "Hello there world")
+    # The detector says the text sits where the rebuilt line is.
+    score = roundtrip_score(
+        picture, rebuilt.tobytes(), detect=lambda p: [(0.1, 0.09, 0.4, 0.13)]
+    )
+    assert score["text_found"] is None
+    assert score["text_area"] > 0.3

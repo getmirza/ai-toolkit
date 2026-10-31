@@ -111,10 +111,20 @@ async def run_native(
     )
 
 
+async def run_comic(
+    pdf: bytes, model: str, client: ChatJsonClient, workdir: Path
+) -> Rebuild:
+    """Page mode with the comic prompt: panels placed, bubble text after each."""
+    return await _run_pipeline(
+        pdf, workdir, mode="comic", page_models=[model], openrouter_client=client
+    )
+
+
 PipelineFn = Callable[[bytes, str, ChatJsonClient, Path], Awaitable[Rebuild]]
 
 PIPELINES: dict[str, PipelineFn] = {
     "element": run_element,
     "page": run_page,
     "native": run_native,
+    "comic": run_comic,
 }
