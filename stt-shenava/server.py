@@ -34,6 +34,10 @@ THREADS = max(1, int(os.getenv("STT_THREADS", "2")))
 CHUNK_MAX_SECONDS = float(os.getenv("STT_CHUNK_MAX_SECONDS", "30"))
 CHUNK_MIN_SECONDS = float(os.getenv("STT_CHUNK_MIN_SECONDS", "20"))
 FFMPEG_TIMEOUT_SECONDS = float(os.getenv("STT_FFMPEG_TIMEOUT_SECONDS", "300"))
+# Word times: a token is about one 80 ms model frame; a word may last at most
+# this much longer than its last token before the next word or a pause.
+TOKEN_SECONDS = 0.08
+WORD_TAIL_SECONDS = 0.6
 
 logger = logging.getLogger("stt-shenava")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -111,10 +115,11 @@ def split_points(audio: np.ndarray) -> list[tuple[int, int]]:
     return ranges
 
 
-def transcribe_samples(audio: np.ndarray) -> str:
-    """Transcribe every chunk in order and join the texts."""
+def transcribe_samples(audio: np.ndarray) -> tuple[str, list[dict[str, object]]]:
+    """Transcribe every chunk in order; return the joined text and its words."""
     model = recognizer()
     parts = []
+    words: list[dict[str, object]] = []
     for start, end in split_points(audio):
         stream = model.create_stream()
         stream.accept_waveform(SAMPLE_RATE, audio[start:end])
@@ -122,13 +127,50 @@ def transcribe_samples(audio: np.ndarray) -> str:
         text = stream.result.text.strip()
         if text:
             parts.append(text)
-    return " ".join(parts)
+        words.extend(chunk_words(stream.result, start / SAMPLE_RATE))
+    return " ".join(parts), close_word_gaps(words)
 
 
-def transcribe_bytes(data: bytes) -> tuple[str, float]:
-    """Return (text, audio seconds) for an encoded file."""
+def chunk_words(result: object, offset_seconds: float) -> list[dict[str, object]]:
+    """
+    Join one chunk's tokens into words with their start and end times.
+
+    The CTC model gives each token its start time; a token that begins with a
+    space (or "▁") starts a new word. ``offset_seconds`` is where the chunk
+    starts in the file.
+    """
+    words: list[dict[str, object]] = []
+    tokens = getattr(result, "tokens", None) or []
+    times = getattr(result, "timestamps", None) or []
+    for token, start in zip(tokens, times, strict=False):
+        piece = str(token).replace("▁", " ")
+        at = round(offset_seconds + float(start), 2)
+        if piece.startswith(" ") or not words:
+            words.append({"word": piece.strip(), "start": at, "end": at})
+        else:
+            words[-1]["word"] = f"{words[-1]['word']}{piece}"
+        words[-1]["end"] = round(at + TOKEN_SECONDS, 2)
+    return [word for word in words if word["word"]]
+
+
+def close_word_gaps(words: list[dict[str, object]]) -> list[dict[str, object]]:
+    """
+    Let each word last until the next one starts (at most WORD_TAIL_SECONDS).
+
+    Token times mark where a token begins, so a word's true end is unknown;
+    this keeps words touching inside a sentence and short before a pause.
+    """
+    for word, following in zip(words, words[1:], strict=False):
+        tail = float(word["end"]) + WORD_TAIL_SECONDS
+        word["end"] = round(max(float(word["end"]), min(float(following["start"]), tail)), 2)
+    return words
+
+
+def transcribe_bytes(data: bytes) -> tuple[str, float, list[dict[str, object]]]:
+    """Return (text, audio seconds, words with times) for an encoded file."""
     audio = decode_audio(data)
-    return transcribe_samples(audio), len(audio) / SAMPLE_RATE
+    text, words = transcribe_samples(audio)
+    return text, len(audio) / SAMPLE_RATE, words
 
 
 @app.get("/health")
@@ -143,15 +185,23 @@ async def transcriptions(
     file: UploadFile = File(...),
     model: str = Form(MODEL_NAME),  # noqa: ARG001 - accepted for API compatibility
     language: str = Form("fa"),  # noqa: ARG001 - the model is Persian-only
+    timestamp_granularities: list[str] | None = Form(
+        None, alias="timestamp_granularities[]"
+    ),
 ) -> dict[str, object]:
-    """OpenAI-style transcription; waits for a free slot instead of failing."""
+    """
+    OpenAI-style transcription; waits for a free slot instead of failing.
+
+    Send ``timestamp_granularities[]=word`` (as OpenAI does) to also get
+    ``words``: [{"word", "start", "end"}] in seconds.
+    """
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
     async with _slots:
         started = time.perf_counter()
         try:
-            text, seconds = await asyncio.to_thread(transcribe_bytes, data)
+            text, seconds, words = await asyncio.to_thread(transcribe_bytes, data)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elapsed = time.perf_counter() - started
@@ -159,4 +209,11 @@ async def transcriptions(
         "transcribed audio_seconds=%.1f elapsed=%.1f rtf=%.3f chars=%d",
         seconds, elapsed, elapsed / seconds if seconds else 0, len(text),
     )
-    return {"text": text, "duration": round(seconds, 3), "model": MODEL_NAME}
+    body: dict[str, object] = {
+        "text": text,
+        "duration": round(seconds, 3),
+        "model": MODEL_NAME,
+    }
+    if "word" in (timestamp_granularities or []):
+        body["words"] = words
+    return body
