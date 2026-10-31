@@ -94,6 +94,68 @@ def _is_punctuation(text: str) -> bool:
     return not any(char.isalnum() for char in text)
 
 
+class _SegmentBuilder:
+    """Collects words, one at a time, into finished segments."""
+
+    def __init__(self, offset_ms: int) -> None:
+        self.offset_ms = offset_ms
+        self.segments: list[Segment] = []
+        self.parts: list[str] = []  # text pieces of the segment being built
+        self.speaker = 1
+        self.start = self.end = 0
+
+    def add_word(self, word: _Word, speaker: int) -> None:
+        """Add a word, first closing the current segment if the word starts a new one."""
+        if self.parts and self._starts_new_segment(word, speaker):
+            self.flush()
+        if not self.parts:
+            self.start = self.end = word.start_ms
+            self.speaker = speaker
+        self.parts.append(word.text)
+        self.end = max(self.end, word.end_ms)
+        self._flush_at_sentence_end()
+
+    def add_punctuation(self, text: str) -> None:
+        """
+        Attach punctuation to the text before it; it never starts a segment.
+
+        Real Soniox output sometimes has a lone "." after a pause.
+        """
+        if self.parts:
+            self.parts.append(text)
+            self._flush_at_sentence_end()
+        elif self.segments:
+            last = self.segments[-1]
+            self.segments[-1] = last.model_copy(update={"text": last.text + text.strip()})
+
+    def flush(self) -> None:
+        """Close the segment being built, if it has any text."""
+        text = " ".join("".join(self.parts).split())
+        if text:
+            self.segments.append(
+                Segment(
+                    start=round((self.start + self.offset_ms) / 1000, 2),
+                    end=round((max(self.end, self.start) + self.offset_ms) / 1000, 2),
+                    speaker=self.speaker,
+                    text=text,
+                )
+            )
+        self.parts.clear()
+
+    def _starts_new_segment(self, word: _Word, speaker: int) -> bool:
+        new_speaker = speaker != self.speaker
+        long_pause = word.start_ms - self.end > _PAUSE_MS
+        # Only split a long segment between words, never inside one.
+        too_long = (
+            word.end_ms - self.start > _MAX_SEGMENT_MS and word.text[:1].isspace()
+        )
+        return new_speaker or long_pause or too_long
+
+    def _flush_at_sentence_end(self) -> None:
+        if _SENTENCE_END.search("".join(self.parts).strip()):
+            self.flush()
+
+
 def segments_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Segment]:
     """
     Group word tokens into segments.
@@ -102,62 +164,18 @@ def segments_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Segm
     appearance. A word without a label keeps the current speaker.
     ``offset_ms`` shifts a chunk's words to their place in the whole file.
     """
-    numbers: dict[str, int] = {}
-    segments: list[Segment] = []
-    parts: list[str] = []
-    speaker = 1
-    start = end = 0
-
-    def flush() -> None:
-        text = " ".join("".join(parts).split())
-        if text:
-            segments.append(
-                Segment(
-                    start=round((start + offset_ms) / 1000, 2),
-                    end=round((max(end, start) + offset_ms) / 1000, 2),
-                    speaker=speaker,
-                    text=text,
-                )
-            )
-        parts.clear()
-
+    numbers: dict[str, int] = {}  # Soniox label -> our speaker number
+    builder = _SegmentBuilder(offset_ms)
     for word in _words(tokens):
-        # A lone "." or "،" never starts a segment (seen on real Soniox output
-        # after a pause): it belongs to the text before it.
         if _is_punctuation(word.text):
-            if parts:
-                parts.append(word.text)
-                if _SENTENCE_END.search("".join(parts).strip()):
-                    flush()
-            elif segments:
-                last = segments[-1]
-                segments[-1] = last.model_copy(
-                    update={"text": last.text + word.text.strip()}
-                )
+            builder.add_punctuation(word.text)
             continue
-
-        word_speaker = speaker
+        speaker = builder.speaker
         if word.speaker is not None:
-            word_speaker = numbers.setdefault(word.speaker, len(numbers) + 1)
-
-        if parts:
-            new_speaker = word_speaker != speaker
-            long_pause = word.start_ms - end > _PAUSE_MS
-            # Only split a long segment between words, never inside one.
-            too_long = word.end_ms - start > _MAX_SEGMENT_MS and word.text[:1].isspace()
-            if new_speaker or long_pause or too_long:
-                flush()
-
-        if not parts:
-            start = end = word.start_ms
-            speaker = word_speaker
-        parts.append(word.text)
-        end = max(end, word.end_ms)
-        if _SENTENCE_END.search("".join(parts).strip()):
-            flush()
-
-    flush()
-    return segments
+            speaker = numbers.setdefault(word.speaker, len(numbers) + 1)
+        builder.add_word(word, speaker)
+    builder.flush()
+    return builder.segments
 
 
 def summarize(segments: Sequence[Segment]) -> list[SpeakerSummary]:
