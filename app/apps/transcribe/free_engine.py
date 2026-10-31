@@ -16,7 +16,7 @@ from server.config import Settings
 from utils import conditions
 from utils.free_fallback.routing import begin_processing
 
-from . import diarizer, services, speakers
+from . import diarizer, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -79,28 +79,6 @@ class SidecarAsrEngine:
         )
 
 
-async def transcribe_and_diarize(
-    engine: "SidecarAsrEngine", audio: bytes, *, audio_seconds: float
-) -> tuple[str, float, list[dict], list[speakers.Turn] | None]:
-    """
-    Run Shenava and our diarizer on the same audio at the same time.
-
-    Returns (text, duration, words, turns). ``turns`` is None when diarizing
-    is not wanted (short audio) or failed; a diarizer problem never fails the
-    transcription.
-    """
-    if not diarizer.wanted(audio_seconds):
-        text, duration, words = await engine.transcribe_with_words(audio)
-        return text, duration, words, None
-    (text, duration, words), turns = await asyncio.gather(
-        engine.transcribe_with_words(audio),
-        diarizer.diarize(
-            audio, limit_seconds=diarizer.wait_seconds(audio_seconds or 3600)
-        ),
-    )
-    return text, duration, words, turns
-
-
 def get_engine() -> SidecarAsrEngine:
     """Build the engine from settings (policy guarantees the URL is set)."""
     return SidecarAsrEngine(
@@ -123,10 +101,9 @@ async def run_free_task(uid: str) -> None:
         async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
             if services.is_social_video_url(task.file_url):
                 await services._prepare_x_video(task)
-            audio = await task.file_content()
-            text, duration, words, turns = await transcribe_and_diarize(
-                engine, audio.getvalue(), audio_seconds=task.audio_duration
-            )
+            audio = (await task.file_content()).getvalue()
+            diarizer.start(task, audio)  # runs while Shenava transcribes
+            text, duration, words = await engine.transcribe_with_words(audio)
     except Exception as exc:
         logger.exception("free_fallback.stt_failed task=%s", uid)
         await _fail(task, exc)
@@ -137,12 +114,11 @@ async def run_free_task(uid: str) -> None:
     task.fallback_state = "completed"
     if duration > 0 and not task.audio_duration_seconds:
         task.audio_duration_seconds = duration
-    await services.save_result(
-        task,
-        text,
-        usage_amount=0.0,
-        speaker_info=services.sidecar_speaker_info(
-            words, turns, audio_seconds=task.audio_duration, engine=PROVIDER
-        ),
+    speaker_info, finish_speakers = services.sidecar_speakers(
+        task, words, audio_seconds=task.audio_duration, engine=PROVIDER
     )
+    saved = await services.save_result(
+        task, text, usage_amount=0.0, speaker_info=speaker_info
+    )
+    diarizer.follow_up(saved, finish_speakers)
     await conditions.get_conditions().release_condition(task.uid)

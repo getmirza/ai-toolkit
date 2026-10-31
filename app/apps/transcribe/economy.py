@@ -14,8 +14,8 @@ from server.config import Settings
 from utils import conditions, task_metrics
 from utils.billing import finance
 
-from . import services
-from .free_engine import get_engine, transcribe_and_diarize
+from . import diarizer, services
+from .free_engine import get_engine
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -36,10 +36,9 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
     await task.update_and_emit(processing_phase=task.processing_phase)
     try:
         async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
-            audio = await task.file_content()
-            text, duration, words, turns = await transcribe_and_diarize(
-                engine, audio.getvalue(), audio_seconds=task.audio_duration
-            )
+            audio = (await task.file_content()).getvalue()
+            diarizer.start(task, audio)  # runs while Shenava transcribes
+            text, duration, words = await engine.transcribe_with_words(audio)
     except Exception as exc:
         logger.exception("economy.stt_failed task=%s", task.uid)
         return await services.save_error(
@@ -73,17 +72,16 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
         # The transcript exists; a billing failure must not withhold it.
         finance.log_metering_failure(task.uid, exc, kind="economy")
 
+    speaker_info, finish_speakers = services.sidecar_speakers(
+        task, words, audio_seconds=duration, engine=services.ECONOMY_PROVIDER
+    )
     saved = await services.save_result(
         task,
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
-        speaker_info=services.sidecar_speaker_info(
-            words,
-            turns,
-            audio_seconds=duration,
-            engine=services.ECONOMY_PROVIDER,
-        ),
+        speaker_info=speaker_info,
     )
+    diarizer.follow_up(saved, finish_speakers)
     await conditions.get_conditions().release_condition(task.uid)
     return saved

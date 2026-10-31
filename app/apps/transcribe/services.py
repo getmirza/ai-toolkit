@@ -716,6 +716,7 @@ def _safe_speaker_info(
     skip_reason: str | None = None,
     failed_reason: str | None = None,
     note: str | None = None,
+    pending: bool = False,
 ) -> speakers.SpeakerInfo | None:
     """Speaker fields to save; a failure here never fails the task."""
     try:
@@ -726,33 +727,50 @@ def _safe_speaker_info(
             skip_reason=skip_reason,
             failed_reason=failed_reason,
             note=note,
+            pending=pending,
         )
     except Exception:
         logging.exception("transcribe.speaker_info_failed")
         return None
 
 
-async def _soniox_speaker_info(
+def _soniox_speaker_info(
     task: TranscribeTask, transcript: object
-) -> speakers.SpeakerInfo | None:
+) -> tuple[speakers.SpeakerInfo | None, diarizer.Rebuild | None]:
     """
-    Speakers for a finished Soniox transcription.
+    Speakers to save with a finished Soniox text now, and how to finish later.
 
-    Our diarizer's turns when it answers in time (it usually started together
-    with the Soniox job); otherwise Soniox's own speaker labels, with a note.
+    Our diarizer started together with the Soniox job. If it is done, its
+    speakers go out with the text. If not, the text goes out at once with
+    Soniox's labels marked "pending", and the returned rebuild swaps in our
+    speakers when they come (or keeps Soniox's, with a note, if they fail).
     """
-    turns = await diarizer.turns_for(task)
-    if turns:
+    audio_seconds = task.audio_duration
+
+    def rebuild(turns: list[speakers.Turn] | None) -> speakers.SpeakerInfo | None:
+        if turns:
+            return _safe_speaker_info(
+                _safe_segments(transcript, turns=turns),
+                audio_seconds=audio_seconds,
+                engine=diarizer.ENGINE,
+            )
         return _safe_speaker_info(
-            _safe_segments(transcript, turns=turns),
-            audio_seconds=task.audio_duration,
-            engine=diarizer.ENGINE,
+            _safe_segments(transcript),
+            audio_seconds=audio_seconds,
+            note="diarizer_unavailable",
         )
-    return _safe_speaker_info(
-        _safe_segments(transcript),
-        audio_seconds=task.audio_duration,
-        note="diarizer_unavailable" if diarizer.wanted(task.audio_duration) else None,
+
+    if not diarizer.wanted(audio_seconds):
+        return _safe_speaker_info(
+            _safe_segments(transcript), audio_seconds=audio_seconds
+        ), None
+    turns = diarizer.finished_turns(task)
+    if turns:
+        return rebuild(turns), None
+    pending = _safe_speaker_info(
+        _safe_segments(transcript), audio_seconds=audio_seconds, pending=True
     )
+    return pending, rebuild
 
 
 def sidecar_speaker_info(
@@ -783,6 +801,42 @@ def sidecar_speaker_info(
         engine=diarizer.ENGINE if turns else engine,
         failed_reason=None if turns else "diarizer_unavailable",
     )
+
+
+def sidecar_speakers(
+    task: TranscribeTask,
+    words: Sequence[dict] | None,
+    *,
+    audio_seconds: float,
+    engine: str,
+) -> tuple[speakers.SpeakerInfo | None, diarizer.Rebuild | None]:
+    """
+    Speakers to save with a finished Shenava text now, and how to finish later.
+
+    Same rule as the Soniox path: our speakers if the diarizer is already
+    done; otherwise everyone is speaker 1, marked "pending", until it is.
+    """
+
+    def rebuild(turns: list[speakers.Turn] | None) -> speakers.SpeakerInfo | None:
+        return sidecar_speaker_info(
+            words, turns, audio_seconds=audio_seconds, engine=engine
+        )
+
+    if not diarizer.wanted(audio_seconds):
+        return rebuild(None), None
+    turns = diarizer.finished_turns(task)
+    if turns:
+        return rebuild(turns), None
+    try:
+        timed = speakers.words_from_sidecar(words or [])
+        segments = speakers.segments_from_words(timed)
+    except Exception:
+        logging.exception("transcribe.sidecar_segments_failed")
+        return None, rebuild
+    pending = _safe_speaker_info(
+        segments, audio_seconds=audio_seconds, engine=engine, pending=True
+    )
+    return pending, rebuild
 
 
 async def _transcribe_chunks(
@@ -1058,9 +1112,9 @@ async def process_transcription_webhook(
     if isinstance(duration_ms, int | float) and duration_ms > 0:
         task.audio_duration_seconds = float(duration_ms) / 1000.0
 
-    speaker_info = await _soniox_speaker_info(task, result)
+    speaker_info, finish_speakers = _soniox_speaker_info(task, result)
     await conditions.get_conditions().release_condition(task.uid)
-    return await save_result(
+    saved = await save_result(
         task,
         result.text,
         float(usage.amount) if usage else transcription_cost,
@@ -1068,6 +1122,8 @@ async def process_transcription_webhook(
         cues=_safe_cues(result),
         speaker_info=speaker_info,
     )
+    diarizer.follow_up(saved, finish_speakers)
+    return saved
 
 
 async def process_error_webhook(
