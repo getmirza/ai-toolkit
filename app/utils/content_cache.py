@@ -286,6 +286,13 @@ async def _legacy_source(
         .to_list()
     )
     for candidate in candidates:
+        # A row that already went through the cache keeps the key it was made
+        # with. Recomputing it would use today's settings and wrongly match a
+        # result made with older ones (e.g. another Soniox model); the caller
+        # then rejects that row by its stored key and asks again, forever.
+        stored_key = getattr(candidate, "content_cache_key", None)
+        if stored_key is not None and stored_key != key:
+            continue
         if await cache_key(candidate) == key and _usable(candidate, now):
             return candidate
     return None

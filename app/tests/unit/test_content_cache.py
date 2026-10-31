@@ -171,7 +171,10 @@ async def test_transcripts_of_another_soniox_model_are_not_reused(db, owner, mon
     await source.save()
     monkeypatch.setattr(content_cache.Settings, "soniox_async_model", "stt-async-v6")
     target = await make_task(owner)
-    assert not await content_cache.reuse_or_register(target)
+    # Before the fix this looped forever: the old row was found again and again.
+    reused = await asyncio.wait_for(content_cache.reuse_or_register(target), 5)
+    assert not reused
+    assert (await TranscribeTask.get(target.id)).cache_source_uid is None
 
 
 async def test_waiter_fails_clearly_when_source_fails(db, owner):
