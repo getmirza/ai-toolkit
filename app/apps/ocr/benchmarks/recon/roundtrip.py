@@ -63,7 +63,7 @@ class Line:
 
     @property
     def centre(self) -> tuple[float, float]:
-        """Return the centre of the box."""
+        """Centre of the box."""
         return ((self.box[0] + self.box[2]) / 2, (self.box[1] + self.box[3]) / 2)
 
 
@@ -94,7 +94,7 @@ def lines_of(pdf: pymupdf.Document) -> list[Line]:
 
 
 def _best_match(line: Line, rebuilt: list[Line]) -> Line | None:
-    """The rebuilt line holding this line's text; the same page wins a tie."""
+    """Return the rebuilt line holding this line's text; the same page wins a tie."""
     best, best_key = None, (MATCH_RATIO - 1, False)
     for other in rebuilt:
         # A short rebuilt line ("12") is inside many long source lines; it may
@@ -117,8 +117,10 @@ def _in_place(source: Line, rebuilt: Line) -> bool:
 
 def _paragraph_agreement(pairs: list[tuple[Line, Line]]) -> float | None:
     """
-    Share of consecutive source line pairs whose rebuilt lines agree on
-    "same paragraph" vs "new paragraph".
+    Share of consecutive source line pairs whose rebuilt lines agree.
+
+    Both sides must say the same: the two lines share a paragraph, or a new
+    paragraph starts between them.
     """
     votes = []
     for (s1, r1), (s2, r2) in pairwise(pairs):
@@ -166,7 +168,8 @@ def _paddle_detector() -> object:
 def detect_text_boxes(page: pymupdf.Page) -> list[tuple[float, float, float, float]]:
     """Where text is on a picture page (Paddle text detection), as page fractions."""
     pix = page.get_pixmap(dpi=110)
-    image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    image = np.frombuffer(pix.samples, dtype=np.uint8)
+    image = image.reshape(pix.height, pix.width, pix.n)
     if pix.n == 4:
         image = image[:, :, :3]
     boxes = []

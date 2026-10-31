@@ -1,4 +1,4 @@
-"""
+r"""
 Score every method by round trip on real pages: rebuild, print to PDF, compare.
 
 Each pipeline runs once per page (cached in --out); each of its Word outputs
@@ -52,9 +52,10 @@ def _score(run_dir: Path, output: str, source_pdf: bytes) -> dict | None:
     try:
         rebuilt_pdf = style_check.docx_to_pdf(docx)
     except Exception as exc:
-        score = {"error": f"print failed: {type(exc).__name__}"}
-    else:
-        score = roundtrip.roundtrip_score(source_pdf, rebuilt_pdf)
+        # Not cached: LibreOffice may be missing here (the service image has
+        # none); a later --score-only run on the host scores it.
+        return {"error": f"print failed: {type(exc).__name__}"}
+    score = roundtrip.roundtrip_score(source_pdf, rebuilt_pdf)
     cache.write_text(json.dumps(score))
     return score
 
@@ -71,7 +72,8 @@ def summarize(rows: list[dict]) -> str:
         if not mine:
             continue
         out.append(f"\n## {kind} pages\n")
-        out.append("| method | output | " + " | ".join(METRICS) + " | coins/page | s/page |")
+        head = " | ".join(METRICS)
+        out.append(f"| method | output | {head} | coins/page | s/page |")
         out.append("|" + "---|" * (len(METRICS) + 4))
         for key in sorted({(r["pipeline"], r["output"]) for r in mine}):
             group = [r for r in mine if (r["pipeline"], r["output"]) == key]
@@ -95,6 +97,9 @@ async def main() -> None:
     parser.add_argument("--outputs", default="word,layout,site")
     parser.add_argument("--pages", default=",".join(TEXT_PAGES + PICTURE_PAGES))
     parser.add_argument("--out", type=Path, default=ROOT / "roundtrip")
+    parser.add_argument(
+        "--score-only", action="store_true", help="never call a model; score saved runs"
+    )
     args = parser.parse_args()
 
     rows = []
@@ -108,6 +113,8 @@ async def main() -> None:
                 continue
             run_dir = args.out / f"{pipeline}@{_slug(args.model)}" / page
             if not (run_dir / "run.json").exists():
+                if args.score_only:
+                    continue
                 source_dir = args.out / "_sources" / page
                 source_dir.mkdir(parents=True, exist_ok=True)
                 (source_dir / "source.pdf").write_bytes(source_pdf)
