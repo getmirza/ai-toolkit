@@ -123,7 +123,7 @@ class TestSttEngine:
         task = _queued_task(file_url="https://x.com/a/status/1")
         task.file_content = AsyncMock(return_value=BytesIO(b"audio"))
         engine = MagicMock(model="nemo")
-        engine.transcribe = AsyncMock(return_value="متن")
+        engine.transcribe_with_words = AsyncMock(return_value=("متن", 0.0, []))
         services = stt_engine.services
         with (
             patch.object(
@@ -137,7 +137,9 @@ class TestSttEngine:
             await stt_engine.run_free_task("task-1")
 
         assert prepare.await_count == int(social)
-        save_result.assert_awaited_once_with(task, "متن", usage_amount=0.0)
+        save_result.assert_awaited_once_with(
+            task, "متن", usage_amount=0.0, speaker_info=None
+        )
         assert task.provider == stt_engine.PROVIDER
         assert task.fallback_state == "completed"
 

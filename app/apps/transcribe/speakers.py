@@ -11,6 +11,7 @@ transcription (see docs/DIARIZATION_RESEARCH_2026-10.md, section 6).
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -27,6 +28,9 @@ SHORT_AUDIO_SECONDS = 120
 _SENTENCE_END = re.compile(r"[.!?؟؛…]$")
 _PAUSE_MS = 1000
 _MAX_SEGMENT_MS = 20_000
+# How many earlier turns may still overlap a word (people talking over each
+# other); more than this many at once does not happen in practice.
+_OVERLAP_LOOKBACK = 8
 
 _PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
@@ -54,7 +58,9 @@ class Diarization(BaseModel):
     status: Literal["done", "skipped", "failed"]
     engine: str  # e.g. "soniox:stt-async-v5"; for debugging only
     num_speakers: int
-    reason: str | None = None  # why it was skipped, e.g. "short_audio"
+    # Why it was skipped or failed ("short_audio", "chunked",
+    # "diarizer_unavailable"), or why a second-best source was used.
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,11 +73,76 @@ class SpeakerInfo:
 
 
 @dataclass(frozen=True)
+class Turn:
+    """One stretch of time spoken by one speaker, from our diarizer."""
+
+    start_ms: int
+    end_ms: int
+    speaker: int
+
+
+@dataclass(frozen=True)
 class _Word:
     text: str  # Soniox pieces carry their own leading space
     start_ms: int
     end_ms: int
     speaker: str | None
+
+
+def words_from_sidecar(words: Sequence[dict[str, Any]]) -> list[_Word]:
+    """Read Shenava's ``words`` ([{"word", "start", "end"}] in seconds)."""
+    out = []
+    for word in words:
+        text = str(word.get("word") or "").strip()
+        if not text:
+            continue
+        start = round(float(word.get("start") or 0) * 1000)
+        end = max(round(float(word.get("end") or 0) * 1000), start)
+        out.append(_Word(" " + text, start, end, None))
+    return out
+
+
+def apply_turns(words: Sequence[_Word], turns: Sequence[Turn]) -> list[_Word]:
+    """
+    Give every word the speaker of the turn it overlaps most.
+
+    A word in a gap between turns takes the nearest turn. A piece that does
+    not start with a space continues the word before it and keeps its
+    speaker, so a word is never split between two speakers.
+    """
+    ordered = sorted(turns, key=lambda turn: turn.start_ms)
+    starts = [turn.start_ms for turn in ordered]
+    out: list[_Word] = []
+    for word in words:
+        if out and not word.text[:1].isspace():
+            speaker = out[-1].speaker
+        else:
+            speaker = _speaker_at(ordered, starts, word.start_ms, word.end_ms)
+        out.append(_Word(word.text, word.start_ms, word.end_ms, speaker))
+    return out
+
+
+def _speaker_at(
+    turns: Sequence[Turn], starts: Sequence[int], start_ms: int, end_ms: int
+) -> str | None:
+    """Speaker of the turn overlapping [start_ms, end_ms] most, else the nearest."""
+    if not turns:
+        return None
+    index = bisect_right(starts, end_ms)
+    # Turns that start before the word ends; a few may still overlap it.
+    nearby = turns[max(0, index - _OVERLAP_LOOKBACK) : index + 1]
+    best_overlap, best_gap = 0, None
+    speaker = None
+    for turn in nearby:
+        overlap = min(end_ms, turn.end_ms) - max(start_ms, turn.start_ms)
+        gap = max(turn.start_ms - end_ms, start_ms - turn.end_ms, 0)
+        if overlap > best_overlap or (
+            best_overlap == 0 and (best_gap is None or gap < best_gap)
+        ):
+            speaker = str(turn.speaker)
+            best_overlap = max(overlap, 0)
+            best_gap = gap
+    return speaker
 
 
 def _words(tokens: Sequence[Any]) -> Iterator[_Word]:
@@ -158,17 +229,34 @@ class _SegmentBuilder:
             self.flush()
 
 
-def segments_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Segment]:
+def segments_from_tokens(
+    tokens: Sequence[Any],
+    offset_ms: int = 0,
+    turns: Sequence[Turn] | None = None,
+) -> list[Segment]:
     """
-    Group word tokens into segments.
+    Group Soniox word tokens into segments.
 
-    Soniox speaker labels are renumbered 1, 2, ... in order of first
-    appearance. A word without a label keeps the current speaker.
-    ``offset_ms`` shifts a chunk's words to their place in the whole file.
+    With ``turns`` (from our diarizer) each word takes the speaker of its
+    turn; without, Soniox's own speaker labels are used. ``offset_ms`` shifts
+    a chunk's words to their place in the whole file.
     """
-    numbers: dict[str, int] = {}  # Soniox label -> our speaker number
+    words = list(_words(tokens))
+    if turns:
+        words = apply_turns(words, turns)
+    return segments_from_words(words, offset_ms)
+
+
+def segments_from_words(words: Sequence[_Word], offset_ms: int = 0) -> list[Segment]:
+    """
+    Group timed words into segments.
+
+    Speaker labels are renumbered 1, 2, ... in order of first appearance. A
+    word without a label keeps the current speaker.
+    """
+    numbers: dict[str, int] = {}  # engine's label -> our speaker number
     builder = _SegmentBuilder(offset_ms)
-    for word in _words(tokens):
+    for word in words:
         if _is_punctuation(word.text):
             builder.add_punctuation(word.text)
             continue
@@ -207,19 +295,33 @@ def build(
     audio_seconds: float,
     engine: str,
     skip_reason: str | None = None,
+    failed_reason: str | None = None,
+    note: str | None = None,
 ) -> SpeakerInfo | None:
     """
     Decide what to store for a finished transcription.
 
-    Speakers are kept only when the audio is at least two minutes long and no
-    ``skip_reason`` is given; otherwise every segment becomes speaker 1 and
-    the reason is recorded. Returns None when there are no segments at all.
+    | case                                   | status  | speakers   | reason        |
+    |----------------------------------------|---------|------------|---------------|
+    | audio under two minutes                | skipped | all 1      | short_audio   |
+    | ``skip_reason`` given (e.g. chunked)   | skipped | all 1      | skip_reason   |
+    | ``failed_reason``: no speaker source   | failed  | all 1      | failed_reason |
+    | otherwise                              | done    | as labelled| ``note``      |
+
+    ``note`` says why a second-best source was used (e.g. Soniox's speakers
+    because our diarizer was unavailable). Returns None without segments.
     """
     if not segments:
         return None
     if skip_reason is None and audio_seconds < SHORT_AUDIO_SECONDS:
         skip_reason = "short_audio"
+    status: Literal["done", "skipped", "failed"] = "done"
+    reason = note
     if skip_reason is not None:
+        status, reason = "skipped", skip_reason
+    elif failed_reason is not None:
+        status, reason = "failed", failed_reason
+    if status != "done":
         segments = as_one_speaker(segments)
 
     speakers = summarize(segments)
@@ -227,9 +329,9 @@ def build(
         segments=list(segments),
         speakers=speakers,
         diarization=Diarization(
-            status="skipped" if skip_reason else "done",
+            status=status,
             engine=engine,
             num_speakers=len(speakers),
-            reason=skip_reason,
+            reason=reason,
         ),
     )

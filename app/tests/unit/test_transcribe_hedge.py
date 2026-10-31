@@ -64,7 +64,7 @@ async def test_finished_task_cannot_be_claimed(db: None) -> None:
 
 def _engine(text: str = "سلام دنیا", duration: float = 23.5) -> MagicMock:
     engine = MagicMock(model="shenava-koochik-v1.0")
-    engine.transcribe_with_duration = AsyncMock(return_value=(text, duration))
+    engine.transcribe_with_words = AsyncMock(return_value=(text, duration, []))
     return engine
 
 
@@ -129,7 +129,7 @@ async def test_soniox_error_waits_while_hedge_runs(db: None) -> None:
 async def test_failed_hedge_applies_the_held_soniox_error(db: None, hedge_on: None) -> None:
     task = await _task(db, meta_data={"held_soniox_error": "boom"})
     engine = _engine()
-    engine.transcribe_with_duration = AsyncMock(side_effect=RuntimeError)
+    engine.transcribe_with_words = AsyncMock(side_effect=RuntimeError)
     applied = AsyncMock()
     with (
         patch("apps.transcribe.free_engine.get_engine", return_value=engine),

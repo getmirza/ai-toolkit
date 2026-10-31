@@ -292,6 +292,17 @@ class Settings(config.Settings):
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
     free_stt_model: str = os.getenv("FREE_STT_MODEL", "shenava-koochik-v1.0")
+    # Our own speaker diarization sidecar (stt-diarizer, Nemotron-3). Unset
+    # means speakers come from Soniox as before (apps/transcribe/diarizer.py).
+    diarizer_base_url: str | None = os.getenv("DIARIZER_BASE_URL")
+    # How long a finished transcription may wait for its speakers, as fixed
+    # seconds plus seconds per second of audio; past that, Soniox's are used.
+    diarizer_wait_base_seconds: float = float(
+        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "60")
+    )
+    diarizer_wait_per_audio_second: float = float(
+        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.1")
+    )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
     pricing: ClassVar[dict] = json.loads(os.getenv("AI_TOOLKIT_PRICING", "{}"))
