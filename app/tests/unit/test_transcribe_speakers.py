@@ -1,6 +1,7 @@
 """Speaker segments from Soniox tokens, and how a finished task stores them."""
 
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -62,7 +63,8 @@ class TestSegmentsFromTokens:
 
         assert len(segments) > 1
         assert all(s.end - s.start <= 20.0 for s in segments)
-        assert " ".join(s.text for s in segments) == " ".join(f"w{i}" for i in range(60))
+        expected = " ".join(f"w{i}" for i in range(60))
+        assert " ".join(s.text for s in segments) == expected
 
     def test_markers_and_translations_are_skipped(self) -> None:
         tokens = [
@@ -83,7 +85,7 @@ class TestSegmentsFromTokens:
 
 
 class TestBuild:
-    SEGMENTS = [
+    SEGMENTS: ClassVar[list[Segment]] = [
         Segment(start=0.0, end=40.0, speaker=1, text="الف"),
         Segment(start=40.0, end=100.0, speaker=2, text="ب"),
         Segment(start=100.0, end=130.0, speaker=1, text="ج"),

@@ -158,7 +158,7 @@ def summarize(segments: Sequence[Segment]) -> list[SpeakerSummary]:
 
 
 def as_one_speaker(segments: Sequence[Segment]) -> list[Segment]:
-    """The same segments, all labelled speaker 1."""
+    """Return the same segments, all labelled speaker 1."""
     return [segment.model_copy(update={"speaker": 1}) for segment in segments]
 
 

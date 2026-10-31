@@ -38,10 +38,9 @@ from utils.integrations.media import (
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
-from . import eta
+from . import eta, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
-from . import speakers
 from .schemas import ChunkMetadata
 from .subtitles import SubtitleCue, cues_from_tokens, from_stored, to_stored
 from .x_media import XMediaDownloadError, download_x_audio
