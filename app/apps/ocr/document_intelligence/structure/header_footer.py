@@ -104,6 +104,7 @@ class _Occurrence:
     text: str
     page_number: int
     rel_y: float  # bbox top / page height -- for position-slot grouping
+    marked: bool = False  # the page reader marked it (page mode)
 
 
 def detect_header_footer_regions(
@@ -113,8 +114,8 @@ def detect_header_footer_regions(
     total_pages = len(ast.pages)
     header_occ = _collect_occurrences(ast, LayoutType.header)
     footer_occ = _collect_occurrences(ast, LayoutType.footer)
-    header_plan = _detect_plan(header_occ, total_pages)
-    footer_plan = _detect_plan(footer_occ, total_pages)
+    header_plan = _marked_plan(header_occ) or _detect_plan(header_occ, total_pages)
+    footer_plan = _marked_plan(footer_occ) or _detect_plan(footer_occ, total_pages)
 
     page_number_occ = _collect_occurrences(ast, LayoutType.page_number)
     page_number_region = _page_number_only_region(
@@ -140,8 +141,57 @@ def _collect_occurrences(
             if node.type != layout_type or not node.text.strip():
                 continue
             rel_y = (node.bbox[1] / height) if height else 0.0
-            result.append(_Occurrence(node.text.strip(), page.page_number, rel_y))
+            result.append(
+                _Occurrence(node.text.strip(), page.page_number, rel_y, node.marked)
+            )
     return result
+
+
+# Page mode writes the page number in a marked footer as {PAGE} and the page
+# count as {PAGES} (prompts/page.prompt).
+_PAGE_TOKEN_RE = re.compile(r"(\{PAGES?\})")
+
+
+def _marked_plan(occurrences: list[_Occurrence]) -> HeaderFooterPlan | None:
+    """
+    Plan for lines the page reader marked as running header/footer.
+
+    The reader saw the page, so no repetition across pages is needed (a
+    one-page letter has a header too). Every marked line of the first page
+    that has any is kept, in reading order; lines at the same height (boxes
+    side by side) become one line. None when nothing was marked; the
+    detection below then decides.
+    """
+    marked = [o for o in occurrences if o.marked]
+    if not marked:
+        return None
+    first_page = min(o.page_number for o in marked)
+    lines: list[tuple[float, list[str]]] = []
+    for occ in (o for o in marked if o.page_number == first_page):
+        if lines and abs(lines[-1][0] - occ.rel_y) < _SAME_LINE:
+            if occ.text not in lines[-1][1]:
+                lines[-1][1].append(occ.text)
+        else:
+            lines.append((occ.rel_y, [occ.text]))
+    regions = tuple(_region_from_text("  |  ".join(parts)) for _, parts in lines)
+    return HeaderFooterPlan(regions=regions)
+
+
+# Marked lines whose tops are this close (share of page height) sit side by side.
+_SAME_LINE = 0.012
+
+
+def _region_from_text(text: str) -> PromotedRegion:
+    """One header/footer paragraph; {PAGE} and {PAGES} become real fields."""
+    segments: list[RegionSegment] = []
+    for part in _PAGE_TOKEN_RE.split(text):
+        if part == "{PAGE}":
+            segments.append(RegionSegment("page", "1"))
+        elif part == "{PAGES}":
+            segments.append(RegionSegment("numpages", "1"))
+        elif part:
+            segments.append(RegionSegment("text", part))
+    return PromotedRegion(tuple(segments))
 
 
 def _slot_key(rel_y: float) -> int:

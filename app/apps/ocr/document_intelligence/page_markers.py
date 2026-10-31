@@ -1,0 +1,92 @@
+"""
+Marker lines in a page-mode transcription: pictures, running header, footer.
+
+Page mode reads a whole page with one VLM call (page_reader.py). Text,
+tables and lists come back as Markdown, but a Markdown transcription cannot
+carry a chart, a logo or a stamp, and it cannot say which line is the
+running header. So the page prompt asks the model for three kinds of
+marker line, and this module takes them out of the text:
+
+    @picture: 120,80,430,920      a picture; box as ymin,xmin,ymax,xmax (0-1000)
+    @header: شرکت آرکان — گزارش   the running header line
+    @footer: صفحه {PAGE}          the running footer; {PAGE} is the page number
+
+A picture's line becomes a placeholder paragraph, so the picture keeps its
+place in reading order; the pipeline swaps the placeholder for the cropped
+image after parsing. Measured on the synthetic reconstruction set
+(2026-10-30): page mode without markers kept 0 of 5 pictures and 0 of 2
+running headers.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+_PICTURE_RE = re.compile(
+    r"^\s*@picture:\s*\[?\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,"
+    r"\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\]?\s*$",
+    re.IGNORECASE,
+)
+_REGION_RE = re.compile(r"^\s*@(header|footer):\s*(.*?)\s*$", re.IGNORECASE)
+# A picture smaller than this share of the page side is noise, not a picture.
+_MIN_SIDE = 0.01
+
+
+def placeholder(index: int) -> str:
+    """Return the paragraph text that stands in for picture ``index``."""
+    return f"MIRZAPICTURE{index}"
+
+
+@dataclass
+class PictureBox:
+    """A picture's box as fractions of the page (0..1): left, top, right, bottom."""
+
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+
+@dataclass
+class PageMarkers:
+    """A transcription with its marker lines taken out."""
+
+    markdown: str
+    pictures: list[PictureBox] = field(default_factory=list)
+    headers: list[str] = field(default_factory=list)
+    footers: list[str] = field(default_factory=list)
+
+
+def _box(ymin: str, xmin: str, ymax: str, xmax: str) -> PictureBox | None:
+    """Turn a 0-1000 box into page fractions; None when it is not a real box."""
+    top, left, bottom, right = (
+        min(1.0, max(0.0, float(v) / 1000)) for v in (ymin, xmin, ymax, xmax)
+    )
+    if bottom - top < _MIN_SIDE or right - left < _MIN_SIDE:
+        return None
+    return PictureBox(left=left, top=top, right=right, bottom=bottom)
+
+
+def split_markers(markdown: str) -> PageMarkers:
+    """Take the marker lines out of ``markdown``; see the module docstring."""
+    result = PageMarkers(markdown="")
+    lines: list[str] = []
+    for line in markdown.split("\n"):
+        picture = _PICTURE_RE.match(line)
+        if picture:
+            box = _box(*picture.groups())
+            if box is not None:
+                # Blank lines around the placeholder keep it a paragraph of its own.
+                lines += ["", placeholder(len(result.pictures)), ""]
+                result.pictures.append(box)
+            continue
+        region = _REGION_RE.match(line)
+        if region:
+            kind, text = region.group(1).lower(), region.group(2)
+            if text:
+                (result.headers if kind == "header" else result.footers).append(text)
+            continue
+        lines.append(line)
+    result.markdown = "\n".join(lines).strip()
+    return result

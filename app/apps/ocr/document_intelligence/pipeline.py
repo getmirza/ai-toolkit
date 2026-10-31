@@ -22,6 +22,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
+import pymupdf
 from PIL import Image
 
 from apps.ocr import checkpoint_store
@@ -31,6 +32,11 @@ from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
 from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
+from .markdown_parser import parse_markdown
+from .native.formulas import clean_latex
+from .native.page import is_native_page, read_native_page
+from .page_markers import PageMarkers, placeholder, split_markers
+from .page_reader import PageReader
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
 from .renderers.docx_absolute import render_docx_absolute
@@ -63,6 +69,11 @@ def _node_to_dict(node: ASTNode) -> dict:
         "bbox": list(node.bbox),
         "ordered": node.ordered,
         "repeat_header_row": node.repeat_header_row,
+        "marked": node.marked,
+        "font": node.font,
+        "font_size": node.font_size,
+        "bold": node.bold,
+        "color": node.color,
     }
 
 
@@ -85,6 +96,11 @@ def _node_from_dict(data: dict) -> ASTNode:
         bbox=tuple(data.get("bbox", (0.0, 0.0, 0.0, 0.0))),
         ordered=data.get("ordered", False),
         repeat_header_row=data.get("repeat_header_row", False),
+        marked=data.get("marked", False),
+        font=data.get("font", ""),
+        font_size=data.get("font_size", 0.0),
+        bold=data.get("bold", False),
+        color=data.get("color", ""),
     )
 
 
@@ -174,6 +190,32 @@ class PipelineResult:
     document_ast: DocumentAST
 
 
+def _placeholder_index(node: ASTNode, count: int) -> int | None:
+    """Return the picture index a placeholder paragraph stands for, else None."""
+    if node.type != LayoutType.paragraph:
+        return None
+    for index in range(count):
+        if node.text.strip() == placeholder(index):
+            return index
+    return None
+
+
+def _region_nodes(marked: PageMarkers, image: Image.Image) -> list[ASTNode]:
+    """Header and footer nodes for the lines the page reader marked."""
+    width, height = image.size
+    top = (0.0, 0.0, float(width), height * 0.05)
+    bottom = (0.0, height * 0.95, float(width), float(height))
+    headers = [
+        ASTNode(type=LayoutType.header, text=text, bbox=top, marked=True)
+        for text in marked.headers
+    ]
+    footers = [
+        ASTNode(type=LayoutType.footer, text=text, bbox=bottom, marked=True)
+        for text in marked.footers
+    ]
+    return headers + footers
+
+
 def summarize_stats(stats: PipelineStats, include_elements: bool = False) -> dict:
     """
     Compact, Mongo-friendly summary of per-page timing/confidence.
@@ -222,10 +264,22 @@ class DocumentIntelligencePipeline:
         vlm_model: str | None = None,
         openrouter_client: ChatJsonClient | None = None,
         output_dir: str | Path | None = None,
+        mode: str | None = None,
+        page_models: list[str] | None = None,
     ) -> None:
         """Initialize the instance."""
         from server.config import Settings
 
+        self.mode = (mode or Settings.ocr_di_mode or "element").lower()
+        self.page_reader = (
+            PageReader(
+                page_models or Settings.ocr_page_models,
+                client=openrouter_client,
+                max_side=Settings.ocr_page_max_side,
+            )
+            if self.mode in ("page", "native")
+            else None
+        )
         self.dpi = dpi or Settings.ocr_pipeline_dpi
         self.output_dir = (
             Path(output_dir)
@@ -233,6 +287,8 @@ class DocumentIntelligencePipeline:
             else Path(tempfile.mkdtemp(prefix="di_output_"))
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        # Native mode: the source PDF, opened once, read page by page.
+        self._native_pdf: pymupdf.Document | None = None
 
         self.layout_detector = LayoutDetector(
             confidence_threshold=(
@@ -322,6 +378,8 @@ class DocumentIntelligencePipeline:
         file_bytes.seek(0)
         file_bytes.name = filename
         document: Document = load_document(file_bytes, dpi=self.dpi)
+        if self.mode == "native" and document.pdf_data:
+            self._native_pdf = pymupdf.open(stream=document.pdf_data, filetype="pdf")
         total_pages = len(document.pages)
         checkpoints = await checkpoint_store.load_pages(task_uid) if task_uid else {}
 
@@ -408,6 +466,9 @@ class DocumentIntelligencePipeline:
         try:
             # Render inside the caller's semaphore and drop right after, so
             # only max_concurrent_pages images are in memory.
+            native = self._native_page(page)
+            if native is not None:
+                return await self._read_native(page, native)
             await asyncio.to_thread(page.ensure_image)
             return await self._process_page(page)
         except Exception as exc:
@@ -495,7 +556,176 @@ class DocumentIntelligencePipeline:
                 self.layout_detector.detect, page.image, page
             )
 
+    @property
+    def model_label(self) -> str:
+        """The model (or page-mode chain) this pipeline reads pages with."""
+        if self.page_reader is not None:
+            return ",".join(self.page_reader.models)
+        return self.element_processor.vlm_model
+
+    async def _read_whole_page(self, page: Page) -> tuple[PageAST, PageStats]:
+        """Page mode: one VLM call for the whole page, parsed into AST nodes."""
+        assert self.page_reader is not None  # ruff: ignore[assert] -- page mode only
+        image = page.ensure_image()
+        reading = await self.page_reader.read(image)
+        marked = split_markers(reading.markdown)
+        nodes = parse_markdown(marked.markdown).pages[0].nodes
+        nodes = self._place_pictures(nodes, marked, image, page.id)
+        nodes = _region_nodes(marked, image) + nodes
+        for node in nodes:
+            node.page_number = page.page_number
+        return (
+            PageAST(
+                page_number=page.page_number,
+                nodes=nodes,
+                page_width=page.width,
+                page_height=page.height,
+                page_dpi=page.dpi,
+            ),
+            PageStats(
+                page_number=page.page_number,
+                layout_time=0.0,
+                vlm_time=reading.duration,
+                elements=[
+                    {
+                        "id": f"{page.id}_page",
+                        "type": "page",
+                        "confidence": 1.0,
+                        "duration": round(reading.duration, 3),
+                        "tokens": reading.tokens,
+                        "model": reading.model,
+                    }
+                ],
+            ),
+        )
+
+    def _native_page(self, page: Page) -> pymupdf.Page | None:
+        """Return the source PDF page when native mode can rebuild it, else None."""
+        if self._native_pdf is None:
+            return None
+        pdf_page = self._native_pdf[page.page_number - 1]
+        return pdf_page if is_native_page(pdf_page) else None
+
+    async def _read_native(
+        self, page: Page, pdf_page: pymupdf.Page
+    ) -> tuple[PageAST, PageStats]:
+        """Native mode: rebuild a Word-made page from its own text, fonts and lines."""
+        t0 = time.time()
+        nodes = read_native_page(
+            pdf_page, page.page_number, self.dpi, self.asset_manager, page.id
+        )
+        scale = self.dpi / 72
+        layout_time = time.time() - t0
+        t1 = time.time()
+        for node in nodes:
+            if node.type == LayoutType.formula:
+                await self._read_formula(node)
+            elif node.description and node.asset_path:
+                await self._read_text_picture(node)
+        vlm_time = time.time() - t1
+        duration = layout_time + vlm_time
+        return (
+            PageAST(
+                page_number=page.page_number,
+                nodes=nodes,
+                page_width=pdf_page.rect.width * scale,
+                page_height=pdf_page.rect.height * scale,
+                page_dpi=self.dpi,
+            ),
+            PageStats(
+                page_number=page.page_number,
+                layout_time=layout_time,
+                vlm_time=vlm_time,
+                elements=[
+                    {
+                        "id": f"{page.id}_native",
+                        "type": "native",
+                        "duration": round(duration, 3),
+                    }
+                ],
+            ),
+        )
+
+    async def _read_formula(self, node: ASTNode) -> None:
+        """
+        Ask the page model for a formula's LaTeX; keep it as a picture otherwise.
+
+        A formula the model cannot read stays on the page as its picture, so a
+        missing model or a failed call never drops it.
+        """
+        if self.page_reader is not None:
+            try:
+                with Image.open(node.asset_path) as picture:
+                    reading = await self.page_reader.ask(
+                        picture.convert("RGB"), node.description, max_tokens=1024
+                    )
+                node.latex = clean_latex(reading.markdown)
+            except Exception:
+                logger.warning("Formula not read; keeping its picture", exc_info=True)
+        node.description = ""
+        if not node.latex:
+            node.type = LayoutType.figure
+
+    async def _read_text_picture(self, node: ASTNode) -> None:
+        """
+        Read a line the PDF cannot give (Nastaliq) from its picture.
+
+        Kept as its picture when the model is missing or fails: the line is
+        never dropped and never left as scrambled letters.
+        """
+        text = ""
+        if self.page_reader is not None:
+            try:
+                with Image.open(node.asset_path) as picture:
+                    reading = await self.page_reader.ask(
+                        picture.convert("RGB"), node.description, max_tokens=512
+                    )
+                text = reading.markdown.strip()
+            except Exception:
+                logger.warning("Text picture not read; keeping it", exc_info=True)
+        node.description = ""
+        if text:
+            node.text = text
+            node.asset_path = ""
+        else:
+            node.type = LayoutType.figure
+            node.text = ""
+
+    def _place_pictures(
+        self,
+        nodes: list[ASTNode],
+        marked: PageMarkers,
+        image: Image.Image,
+        page_id: str,
+    ) -> list[ASTNode]:
+        """Swap each picture placeholder paragraph for the cropped picture."""
+        width, height = image.size
+        pad = 0.01  # a little margin, so a tightly drawn box does not clip the edge
+        out: list[ASTNode] = []
+        for node in nodes:
+            index = _placeholder_index(node, len(marked.pictures))
+            if index is None:
+                out.append(node)
+                continue
+            box = marked.pictures[index]
+            bbox = (
+                max(0.0, box.left - pad) * width,
+                max(0.0, box.top - pad) * height,
+                min(1.0, box.right + pad) * width,
+                min(1.0, box.bottom + pad) * height,
+            )
+            crop = image.crop(tuple(int(v) for v in bbox))
+            asset = self.asset_manager.save_image(
+                crop, f"{page_id}_picture{index}", asset_type="figure"
+            )
+            out.append(
+                ASTNode(type=LayoutType.figure, asset_path=asset.path, bbox=bbox)
+            )
+        return out
+
     async def _process_page(self, page: Page) -> tuple[PageAST, PageStats]:
+        if self.page_reader is not None:
+            return await self._read_whole_page(page)
         t0 = time.time()
         layout_elements = await self._detect_layout(page)
         layout_time = time.time() - t0

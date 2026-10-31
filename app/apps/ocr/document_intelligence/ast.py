@@ -35,6 +35,15 @@ class ASTNode:
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     ordered: bool = False  # for list items: numbered ("1.") vs bulleted
     repeat_header_row: bool = False  # for tables: repeat row 0 on every printed page
+    # header/footer: the page reader marked this line as the running header or
+    # footer itself, so it is trusted even on a one-page document.
+    marked: bool = False
+    # The source's own style, when the source says it (a Word-made PDF):
+    # font name as installed, size in points, bold. Empty: the renderer decides.
+    font: str = ""
+    font_size: float = 0.0
+    bold: bool = False
+    color: str = ""  # source text colour, RRGGBB; empty: default
 
 
 @dataclass
