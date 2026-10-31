@@ -186,5 +186,6 @@ def test_comic_mode_reads_with_the_comic_prompt() -> None:
         assert pipe.page_reader.prompt == "comic"
         assert "speech bubbles" in _prompt("comic")
         assert "Do not describe the pictures" in _prompt("comic")
+        assert "sound effects" in _prompt("comic")
     finally:
         pipe.cleanup()
