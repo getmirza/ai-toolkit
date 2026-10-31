@@ -36,6 +36,15 @@ if TYPE_CHECKING:
     type ExtractionTask = OcrTask | TranscribeTask | WebpageTask | YoutubeTranscriptTask
 
 logger = logging.getLogger(__name__)
+
+
+def _ocr_refine_models() -> tuple[str, ...]:
+    """Return the OCR refine model list, so changing it changes the cache key."""
+    from apps.ocr.refine import refine_model_chain
+
+    return refine_model_chain().models
+
+
 REVISION = 1
 WAIT_LIMIT = timedelta(hours=2)
 FREE_FALLBACK_FIELDS = (
@@ -169,7 +178,8 @@ async def cache_key(task: ExtractionTask) -> str | None:
             "ocr_engine": ocr.ocr_engine or Settings.ocr_engine,
             "ocr_refine": ocr.ocr_refine or ("on" if Settings.ocr_refine else "off"),
             "vlm_model": Settings.ocr_vlm_model,
-            "refine_model": Settings.ocr_refine_model,
+            # The refine models live in ocr_refine.yaml, not in Settings.
+            "refine_models": list(_ocr_refine_models()),
             "refine_briefing_max_chars": Settings.ocr_refine_briefing_max_chars,
             "refine_chunk_max_chars": Settings.ocr_refine_chunk_max_chars,
             "fast_lang_engine": Settings.ocr_fast_lang_engine,
