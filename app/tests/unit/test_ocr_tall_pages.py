@@ -184,6 +184,11 @@ def test_comic_mode_reads_with_the_comic_prompt() -> None:
     try:
         assert pipe.page_reader is not None
         assert pipe.page_reader.prompt == "comic"
+        assert pipe.dpi == 120
+        from PIL import Image
+
+        asset = pipe.asset_manager.save_image(Image.new("RGB", (40, 60), "white"), "e")
+        assert asset.path.endswith(".jpg")
         assert "speech bubbles" in _prompt("comic")
         assert "Do not describe the pictures" in _prompt("comic")
         assert "sound effects" in _prompt("comic")
