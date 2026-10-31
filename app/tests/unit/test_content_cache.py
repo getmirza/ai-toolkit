@@ -272,3 +272,15 @@ async def test_waiter_of_a_hedged_run_gets_the_backup_note(db, owner):
     assert saved.meta_data["hedged"] is True
     assert saved.meta_data["served_by"] == "shenava"
     assert saved.meta_data["chat_id"] == 7  # its own routing is kept
+
+
+async def test_ocr_tasks_get_a_cache_key(db, owner):
+    """Regression: the OCR key once read a removed setting and failed every OCR request."""
+    from apps.ocr.models import OcrTask
+    from apps.ocr.refine import refine_model_chain
+
+    first = await OcrTask.create_item({**owner, "file_url": "https://media.test/f.pdf"})
+    second = await OcrTask.create_item({**owner, "file_url": "https://media.test/f.pdf"})
+    key = await content_cache.cache_key(first)
+    assert key == await content_cache.cache_key(second)
+    assert refine_model_chain().models
