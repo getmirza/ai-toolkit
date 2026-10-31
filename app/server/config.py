@@ -104,6 +104,10 @@ class Settings(config.Settings):
     soniox_ws_url: str = os.getenv(
         "SONIOX_WS_URL", "wss://stt-rt.soniox.com/transcribe-websocket"
     )
+    # File (async) model. "stt-async-preview" was retired by Soniox and points
+    # to an older model; v5 is current and was tested on Persian meetings
+    # (docs/DIARIZATION_RESEARCH_2026-10.md). Set the env var to roll back.
+    soniox_async_model: str = os.getenv("SONIOX_ASYNC_MODEL", "stt-async-v5")
     soniox_rt_model: str = os.getenv("SONIOX_RT_MODEL", "stt-rt-v5")
     soniox_rt_language_hints: ClassVar[list[str]] = json.loads(
         os.getenv("SONIOX_RT_LANGUAGE_HINTS", '["fa", "en"]')

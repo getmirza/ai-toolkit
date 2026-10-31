@@ -30,6 +30,32 @@ the bot submits the URL to Toolkit and never calls Cobalt or Media directly.
 - `POST /api/ai/v1/transcribes/upload/base64`
 - `GET /api/ai/v1/transcribes/{uid}/result`
 
+## Speakers and segments
+
+A completed Soniox transcription also has who-said-what-when
+(`speakers.py`), returned by `GET /api/ai/v1/transcribes/{uid}` next to
+`result`, which is unchanged:
+
+```json
+{
+  "segments": [{"start": 1.1, "end": 20.9, "speaker": 1, "text": "…"}],
+  "speakers": [{"id": 1, "label": "گویندهٔ ۱", "seconds": 546.0}],
+  "diarization": {"status": "done", "engine": "soniox:stt-async-v5", "num_speakers": 2, "reason": null}
+}
+```
+
+- Times are seconds from the start of the file. Speakers are numbered 1, 2, …
+  in order of first appearance. A segment has one speaker and ends at a
+  speaker change, a sentence end, a pause over 1 s, or 20 s.
+- `diarization.status` is `done`, or `skipped` with a `reason`: `short_audio`
+  (under 2 minutes) or `chunked` (speaker numbers do not carry across chunks).
+  When skipped, every segment is speaker 1 but the times are real.
+- All three are `null` until the task completes, and stay `null` for engines
+  without word times (economy/Shenava, X posts). `segments` is not sent in
+  task webhooks; `speakers` and `diarization` are.
+- The Soniox file model is `SONIOX_ASYNC_MODEL` (default `stt-async-v5`).
+  Background: `docs/DIARIZATION_RESEARCH_2026-10.md` in the platform repo.
+
 ## Realtime WebSocket
 
 `WS /api/ai/v1/transcribes/realtime` proxies live audio to Soniox and streams

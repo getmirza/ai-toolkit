@@ -19,8 +19,8 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
 
     @property
     def webhook_exclude_fields(self) -> set[str]:
-        """Keep subtitle data out of the webhook payload."""
-        return {"subtitle_cues", "subtitle_exports"}
+        """Keep subtitle and segment data out of the webhook payload (it is large)."""
+        return {"subtitle_cues", "subtitle_exports", "segments"}
 
     async def start_processing(self, **kwargs: object) -> None:
         """Queue the task for submission, or start it now when the queue is off."""
