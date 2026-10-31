@@ -19,7 +19,10 @@ COPY server.py .
 
 RUN useradd --system --uid 10001 diar
 USER diar
-ENV HF_HUB_OFFLINE=1
+# librosa (used by the feature extractor) compiles with numba, which needs a
+# writable cache; the package folder is read-only for this user.
+ENV HF_HUB_OFFLINE=1 \
+    NUMBA_CACHE_DIR=/tmp/numba-cache
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
