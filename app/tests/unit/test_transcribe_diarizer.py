@@ -201,7 +201,9 @@ class TestSonioxSpeakers:
         assert final.diarization.status == "done"
         assert final.diarization.num_speakers == 2
 
-    def test_soniox_labels_stay_when_the_diarizer_fails(self, diarizer_on: None) -> None:
+    def test_soniox_labels_stay_when_the_diarizer_fails(
+        self, diarizer_on: None
+    ) -> None:
         _, later = services._soniox_speaker_info(_task(), self.TOKENS)
 
         assert later is not None
@@ -286,9 +288,7 @@ class TestShenavaWithWords:
 
         assert await engine.transcribe_with_words(b"OGG") == ("سلام", 1.5, [])
 
-    def test_shenava_text_goes_out_before_the_speakers(
-        self, diarizer_on: None
-    ) -> None:
+    def test_shenava_text_goes_out_before_the_speakers(self, diarizer_on: None) -> None:
         info, later = services.sidecar_speakers(
             _task(), TestSidecarSpeakers.WORDS, audio_seconds=600, engine="shenava"
         )
