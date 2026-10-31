@@ -111,23 +111,37 @@ def test_word_lasts_until_the_next_one_but_not_across_a_pause() -> None:
 
 
 @pytest.mark.parametrize(
-    ("votes", "seconds", "expected"),
+    ("votes", "expected"),
     [
-        (["fa"], 4, "fa"),
-        (["ar", "fa", "fa"], 137, "fa"),  # persian-long-01 with Whisper tiny
-        (["en", "en", "en"], 171, "en"),  # the X video that came out as "است است"
-        (["en"], 5, "en"),
-        (["ar"], 3, "fa"),  # a 3 s Persian clip heard as Arabic stays Persian
-        (["ar"], 14, "fa"),  # too short to trust a refusal
-        (["ar"], 25, "ar"),
-        (["ar", "ar", "tr"], 300, "ar"),
-        (["ar", "tr", "de"], 300, "fa"),  # no agreement: keep the old behaviour
-        (["en", "de", "fr"], 300, "fa"),
-        ([], 100, "fa"),
+        (["fa"], "fa"),
+        (["ar", "fa", "fa"], "fa"),  # persian-long-01 with Whisper tiny
+        (["en", "fa", "fa"], "fa"),
+        (["en", "en", "en"], "en"),  # the X video that came out as "است است"
+        (["en"], "en"),
+        (["ar"], "fa"),  # a short Persian clip heard as Arabic stays Persian
+        (["fr"], "fa"),  # the 23 s Persian clip Whisper small heard as French
+        (["ar", "ar", "ar"], "ar"),
+        (["ar", "ar", "tr"], "ar"),
+        (["ar", "tr", "de"], "fa"),  # no agreement: keep the old behaviour
+        (["en", "de", "fr"], "fa"),
+        ([], "fa"),
     ],
 )
-def test_choose_language(votes: list[str], seconds: float, expected: str) -> None:
-    assert server.choose_language(votes, seconds) == expected
+def test_choose_language(votes: list[str], expected: str) -> None:
+    assert server.choose_language(votes) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds", "expected"),
+    [
+        ("", 31, True),  # the English model on a Persian voice note
+        ("Jesus, honey along.", 3, False),
+        ("one two three", 60, True),
+        (" ".join(["word"] * 300), 171, False),
+    ],
+)
+def test_too_little_english(text: str, seconds: float, expected: bool) -> None:
+    assert server.too_little_english(text, seconds) is expected
 
 
 def test_short_audio_has_one_language_window() -> None:
@@ -148,9 +162,11 @@ def models(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
     monkeypatch.setattr(server, "detector_available", lambda: True)
     monkeypatch.setattr(server, "detect_votes", lambda audio: list(ran["votes"]))
 
+    english = " ".join(["hello"] * 300)
+
     def fake_samples(audio: np.ndarray, language: str = "fa") -> tuple[str, list]:
         ran["model"].append(language)
-        return ("hello" if language == "en" else "سلام"), []
+        return (ran.get("english", english) if language == "en" else "سلام"), []
 
     monkeypatch.setattr(server, "transcribe_samples", fake_samples)
     monkeypatch.setattr(server, "recognizer", lambda: None)
@@ -191,4 +207,22 @@ def test_auto_without_english_model_falls_back_to_persian(
     monkeypatch.setattr(server, "english_available", lambda: False)
     with TestClient(server.app) as client:
         resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.json()["language"] == "fa"
+
+
+def test_english_that_writes_nothing_is_redone_in_persian(models: dict) -> None:
+    models["english"] = ""  # what the English model gives for Persian speech
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.json()["language"] == "fa"
+    assert resp.json()["text"] == "سلام"
+    assert models["model"] == ["en", "fa"]
+
+
+def test_one_window_of_another_language_stays_persian(models: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "decode_audio", lambda data: np.zeros(23 * SR, dtype=np.float32))
+    models["votes"] = ["fr"]
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 200
     assert resp.json()["language"] == "fa"

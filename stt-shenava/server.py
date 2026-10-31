@@ -53,14 +53,21 @@ FFMPEG_TIMEOUT_SECONDS = float(os.getenv("STT_FFMPEG_TIMEOUT_SECONDS", "300"))
 TOKEN_SECONDS = 0.08
 WORD_TAIL_SECONDS = 0.6
 
-# Language check: Whisper looks at up to three 30 s windows spread over the
-# file. It is often wrong on clips of a few seconds (lab, 2026-10-31: 2 of 10
-# Persian 3-5 s clips came out as other languages), so a file is sent away
-# from the local models only when it is long enough and the windows agree.
+# Language check: Whisper small looks at up to three 30 s windows spread over
+# the file. Lab, 2026-10-31, on 99 recent Mirza files (Soniox transcripts as
+# truth): every Persian file with three windows had a Persian vote, all 17
+# long English files and all 6 long Arabic files were right; but 9 of 37
+# Persian clips under 20 s and a 23 s Persian clip (heard as French) were
+# wrong. So a file is sent away from the local models only when all three
+# windows were heard and most of them agree on another language.
 LID_WINDOW_SECONDS = 30
 LID_WINDOW_POSITIONS = (0.1, 0.45, 0.8)
-LID_MIN_SECONDS_TO_REJECT = float(os.getenv("STT_LID_MIN_SECONDS_TO_REJECT", "20"))
 SUPPORTED = ("fa", "en")
+# English chosen by the check but almost no English text came back: the
+# English model writes nothing or a few words on Persian (lab, 2026-10-31),
+# so such a file is written again by the Persian model. Real English speech
+# is over 100 words a minute.
+EN_RECHECK_WORDS_PER_MINUTE = 30.0
 
 logger = logging.getLogger("stt-shenava")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -195,26 +202,34 @@ def detect_votes(audio: np.ndarray) -> list[str]:
     return votes
 
 
-def choose_language(votes: list[str], seconds: float) -> str:
+def choose_language(votes: list[str]) -> str:
     """
     Pick the model language from the window votes.
 
-    - Any Persian vote: Persian. Whisper hears Persian as Arabic or another
-      language far more often than the reverse, and Persian is most traffic.
-    - Else a majority for English: English.
-    - Else, for a file long enough to trust, a language most windows agree
+    - Any Persian vote: Persian. Whisper hears Persian as another language
+      far more often than the reverse, and Persian is most traffic.
+    - Else a majority for English: English (rechecked after transcription,
+      see ``transcribe_bytes``).
+    - Else, when all three windows were heard, a language most of them agree
       on is returned as is (the caller then refuses it as unsupported).
-    - Anything else (short clips, split votes): Persian, the old behaviour;
-      the caller's too-little-text guard catches a wrong guess.
+    - Anything else (one window, split votes): Persian, the old behaviour.
     """
     if not votes or "fa" in votes:
         return "fa"
     top, count = Counter(votes).most_common(1)[0]
-    if top == "en" and count * 2 > len(votes):
+    if count * 2 <= len(votes):
+        return "fa"
+    if top == "en":
         return "en"
-    if seconds >= LID_MIN_SECONDS_TO_REJECT and count * 2 > len(votes):
+    if len(votes) >= len(LID_WINDOW_POSITIONS):
         return top
     return "fa"
+
+
+def too_little_english(text: str, seconds: float) -> bool:
+    """True when the English model wrote far too little for the audio."""
+    minutes = max(seconds, 1.0) / 60
+    return len(text.split()) / minutes < EN_RECHECK_WORDS_PER_MINUTE
 
 
 def split_points(audio: np.ndarray) -> list[tuple[int, int]]:
@@ -305,13 +320,12 @@ def resolve_language(audio: np.ndarray, requested: str) -> tuple[str, list[str]]
         return "en", []
     if requested != "auto" or not detector_available():
         return "fa", []
-    seconds = len(audio) / SAMPLE_RATE
     votes = detect_votes(audio)
-    language = choose_language(votes, seconds)
+    language = choose_language(votes)
     if language == "en" and not english_available():
         language = "fa"
     if language not in SUPPORTED:
-        raise UnsupportedLanguageError(language, seconds)
+        raise UnsupportedLanguageError(language, len(audio) / SAMPLE_RATE)
     return language, votes
 
 
@@ -320,11 +334,16 @@ def transcribe_bytes(
 ) -> tuple[str, float, list[dict[str, object]], str]:
     """Return (text, audio seconds, words with times, model language)."""
     audio = decode_audio(data)
+    seconds = len(audio) / SAMPLE_RATE
     chosen, votes = resolve_language(audio, language)
+    text, words = transcribe_samples(audio, chosen)
+    if votes and chosen == "en" and too_little_english(text, seconds):
+        logger.info("english recheck: %d words in %.0f s, writing as Persian", len(text.split()), seconds)
+        chosen = "fa"
+        text, words = transcribe_samples(audio, chosen)
     if votes:
         logger.info("language votes=%s chosen=%s", ",".join(votes), chosen)
-    text, words = transcribe_samples(audio, chosen)
-    return text, len(audio) / SAMPLE_RATE, words, chosen
+    return text, seconds, words, chosen
 
 
 def model_name(language: str) -> str:
