@@ -771,6 +771,14 @@ async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask
     return await save_error(task, f"OCR failed for {failed} of {total} pages")
 
 
+def _failed_source_pages(result: object, tall: "TallSplit | None") -> list[int]:
+    """Return the unread pages, numbered as the user sent them (not in pieces)."""
+    failed = _failed_pages(result)
+    if tall is None:
+        return failed
+    return sorted({tall.source_of(number) for number in failed})
+
+
 def _pick_pipeline[P](
     pipeline_cls: Callable[..., P], *, tall: "TallSplit | None", native: bool
 ) -> P:
@@ -909,10 +917,7 @@ async def _process_with_document_intelligence(
         return await save_error(task, f"Document Intelligence pipeline failed: {exc}")
     di_pipeline.cleanup()
 
-    failed_pages = _failed_pages(result)
-    if tall is not None:
-        # Charged and reported in the pages the user sent, not in pieces.
-        failed_pages = sorted({tall.source_of(number) for number in failed_pages})
+    failed_pages = _failed_source_pages(result, tall)
     delivered_pages = page_count - len(failed_pages)
     if len(failed_pages) * 2 > page_count:
         shutil.rmtree(result.output_dir, ignore_errors=True)
