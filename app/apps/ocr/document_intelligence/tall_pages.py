@@ -20,6 +20,7 @@ Reading guide:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 import pymupdf
@@ -43,7 +44,7 @@ class TallSplit:
     source_pages: tuple[int, ...]
 
     def source_of(self, page_number: int) -> int:
-        """The source page a cut page (1-based) came from."""
+        """Return the source page a cut page (1-based) came from."""
         return self.source_pages[page_number - 1]
 
 
@@ -73,12 +74,12 @@ def split_tall_pages(pdf_bytes: bytes) -> TallSplit | None:
 
 
 def _pieces(page: pymupdf.Page) -> list[tuple[float, float]]:
-    """The (top, bottom) of each non-blank piece of a tall page, in points."""
+    """Return the (top, bottom) of each non-blank piece of a tall page, in points."""
     blank = _blank_rows(page)
     row_height = page.rect.height / len(blank)
     gaps = [centre * row_height for centre in _gap_centres(blank)]
     cuts = cut_points(page.rect.height, page.rect.width * TARGET_RATIO, gaps)
-    pieces = list(zip(cuts, cuts[1:], strict=False))
+    pieces = list(pairwise(cuts))
     kept = [
         (top, bottom)
         for top, bottom in pieces
@@ -98,7 +99,8 @@ def cut_points(height: float, target: float, gaps: list[float]) -> list[float]:
     while height - cuts[-1] > (1 + _WINDOW) * target:
         top = cuts[-1]
         aim = top + target
-        near = [g for g in gaps if top + _WINDOW * target <= g <= top + (1 + _WINDOW) * target]
+        low, high = top + _WINDOW * target, top + (1 + _WINDOW) * target
+        near = [g for g in gaps if low <= g <= high]
         cuts.append(min(near, key=lambda g: abs(g - aim)) if near else aim)
     cuts.append(height)
     return cuts

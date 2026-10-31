@@ -109,7 +109,7 @@ class PageReader:
         prompt: str = "page",
     ) -> None:
         """Keep the chain (primary first) and an optional client for tests."""
-        self.prompt = prompt  # prompts/<name>.prompt: "page", or "comic" for comic pieces
+        self.prompt = prompt  # prompts/<name>.prompt: "page", or "comic"
         self.models = tuple(models)
         self.client = client
         self.max_side = max_side

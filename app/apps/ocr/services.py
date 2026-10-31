@@ -771,6 +771,21 @@ async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask
     return await save_error(task, f"OCR failed for {failed} of {total} pages")
 
 
+def _pick_pipeline[P](
+    pipeline_cls: Callable[..., P], *, tall: "TallSplit | None", native: bool
+) -> P:
+    """Return the pipeline for this file: comic strips, Word-made PDFs, or the rest."""
+    if tall is not None:
+        # Strips cut into normal pages: each piece read as panels and bubbles.
+        return pipeline_cls(mode="comic")
+    if native:
+        # Formulas are the only part read by a model: the model OCR uses today.
+        return pipeline_cls(
+            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
+        )
+    return pipeline_cls()
+
+
 def _split_tall_pages(file_content: BytesIO, file_type: str) -> "TallSplit | None":
     """
     Cut the PDF's very tall pages (comic strips) into normal pages, or None.
@@ -877,16 +892,7 @@ async def _process_with_document_intelligence(
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
     tall = _split_tall_pages(file_content, file_type)
     native = tall is None and _use_native(file_content, file_type)
-    if tall is not None:
-        # Strips cut into normal pages: each piece read as panels and bubbles.
-        di_pipeline = DocumentIntelligencePipeline(mode="comic")
-    elif native:
-        # Formulas are the only part read by a model: the model OCR uses today.
-        di_pipeline = DocumentIntelligencePipeline(
-            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
-        )
-    else:
-        di_pipeline = DocumentIntelligencePipeline()
+    di_pipeline = _pick_pipeline(DocumentIntelligencePipeline, tall=tall, native=native)
     try:
         result = await di_pipeline.process(
             BytesIO(tall.pdf_bytes) if tall else file_content,

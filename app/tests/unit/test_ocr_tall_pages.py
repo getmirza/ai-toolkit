@@ -1,6 +1,7 @@
 """Tall PDF pages (comic strips) are cut at panel gaps and read as comic pages."""
 
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,12 +41,14 @@ def test_cuts_land_on_the_gap_nearest_one_page_height() -> None:
     cuts = cut_points(1000, 280, gaps=[150, 260, 330, 600, 880])
     assert cuts[:3] == [0.0, 260, 600]
     assert cuts[-1] == 1000
-    assert all(b - a <= 1.5 * 280 for a, b in zip(cuts, cuts[1:], strict=False))
+    assert all(b - a <= 1.5 * 280 for a, b in pairwise(cuts))
 
 
 @pytest.mark.unit
 def test_art_with_no_gap_is_cut_at_page_height() -> None:
-    assert cut_points(1000, 280, gaps=[]) == [0.0, 280, 560, 1000]
+    # 440 pt would be left after 560: more than 1.5 pages, so one more cut.
+    assert cut_points(1000, 280, gaps=[]) == [0.0, 280, 560, 840, 1000]
+    assert cut_points(980, 280, gaps=[]) == [0.0, 280, 560, 980]
 
 
 @pytest.mark.unit
@@ -104,7 +107,7 @@ async def _run(tmp_path: Path, pdf: bytes, failed: list[int]) -> SimpleNamespace
     result = SimpleNamespace(markdown="body", assets=[], output_dir=out_dir, stats=stats, docx_bytes=None)
     reports: list[str] = []
 
-    async def process(content, filename, on_page_done, task_uid):  # noqa: ARG001
+    async def process(content, filename, on_page_done, task_uid):
         for done in range(1, pieces + 1):
             await on_page_done(done, pieces)
         return result
