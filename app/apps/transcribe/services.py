@@ -828,7 +828,8 @@ def sidecar_speakers(
     if turns:
         return rebuild(turns), None
     try:
-        segments = speakers.segments_from_words(speakers.words_from_sidecar(words or []))
+        timed = speakers.words_from_sidecar(words or [])
+        segments = speakers.segments_from_words(timed)
     except Exception:
         logging.exception("transcribe.sidecar_segments_failed")
         return None, rebuild

@@ -155,7 +155,7 @@ async def turns_for(task: TranscribeTask) -> list[Turn] | None:
 
 
 def finished_turns(task: TranscribeTask) -> list[Turn] | None:
-    """Turns of an early run that has already ended; None means "not yet"."""
+    """Return the turns of an early run that has already ended, else None."""
     job = _running.get(task.uid)
     if job is None or not job.done() or job.cancelled():
         return None
