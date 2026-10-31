@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 from fastapi_mongo_base.models import BaseEntity
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from pydantic import BaseModel
 from pymongo import ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
@@ -53,6 +54,9 @@ FREE_FALLBACK_FIELDS = (
     "fallback_state",
     "fallback_notice",
 )
+# Speaker data of a transcription (apps/transcribe/speakers.py). A reused
+# result must come with the same speakers as the original, or none.
+SPEAKER_FIELDS = ("segments", "speakers", "diarization")
 KINDS = {
     "TranscribeTask": "file_url",
     "OcrTask": "file_url",
@@ -160,6 +164,8 @@ async def cache_key(task: ExtractionTask) -> str | None:
     }
     if type(task).__name__ == "TranscribeTask":
         options.update({
+            # A fixed label, not the model in use: a Soniox model upgrade must
+            # keep returning saved results for repeated files (no second charge).
             "soniox_model": "stt-async-preview",
             "language_hints": ("fa", "en"),
             "language_identification": True,
@@ -281,6 +287,13 @@ async def _legacy_source(
         .to_list()
     )
     for candidate in candidates:
+        # A row that already went through the cache keeps the key it was made
+        # with. Recomputing it would use today's settings and wrongly match a
+        # result made with older ones (e.g. another Soniox model); the caller
+        # then rejects that row by its stored key and asks again, forever.
+        stored_key = getattr(candidate, "content_cache_key", None)
+        if stored_key is not None and stored_key != key:
+            continue
         if await cache_key(candidate) == key and _usable(candidate, now):
             return candidate
     return None
@@ -405,6 +418,11 @@ async def resolve_follower(
         "updated_at": now,
     }
     if success:
+        fields.update({
+            name: _plain(getattr(source, name, None))
+            for name in SPEAKER_FIELDS
+            if hasattr(source, name)
+        })
         # A waiter that shared a free-tier run keeps its notice and top-up hint.
         fields.update({
             name: getattr(source, name)
@@ -444,6 +462,15 @@ async def resolve_follower(
     EVENTS.inc(outcome=outcome)
     logger.info("content_cache.settled task=%s outcome=%s", task.uid, outcome)
     return True
+
+
+def _plain(value: object) -> object:
+    """Pydantic models (or lists of them) as plain dicts, ready for Mongo $set."""
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    return value
 
 
 def _models() -> tuple[type[ExtractionTask], ...]:

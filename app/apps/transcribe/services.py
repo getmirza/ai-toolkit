@@ -38,7 +38,7 @@ from utils.integrations.media import (
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
-from . import eta
+from . import eta, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -669,6 +669,13 @@ async def _process_chunked_transcribe(
         float(usage.amount) if usage else total_cost,
         usage.uid if usage else None,
         cues=[cue for result in ordered_results for cue in from_stored(result.cues)],
+        # Each chunk numbers its speakers on its own, so "speaker 2" in one
+        # chunk is not "speaker 2" in the next: keep the times, drop speakers.
+        speaker_info=_safe_speaker_info(
+            [segment for result in ordered_results for segment in result.segments],
+            audio_seconds=task.audio_duration,
+            skip_reason="chunked",
+        ),
     )
 
 
@@ -679,6 +686,35 @@ def _safe_cues(transcript: object, offset_ms: int = 0) -> list[SubtitleCue]:
     except Exception:
         logging.exception("transcribe.subtitle_cues_failed")
         return []
+
+
+def _safe_segments(transcript: object, offset_ms: int = 0) -> list[speakers.Segment]:
+    """Speaker segments from a Soniox result; a failure here never fails the task."""
+    try:
+        tokens = getattr(transcript, "tokens", None) or []
+        return speakers.segments_from_tokens(tokens, offset_ms)
+    except Exception:
+        logging.exception("transcribe.speaker_segments_failed")
+        return []
+
+
+def _safe_speaker_info(
+    segments: Sequence[speakers.Segment],
+    *,
+    audio_seconds: float,
+    skip_reason: str | None = None,
+) -> speakers.SpeakerInfo | None:
+    """Speaker fields to save; a failure here never fails the task."""
+    try:
+        return speakers.build(
+            segments,
+            audio_seconds=audio_seconds,
+            engine=f"soniox:{Settings.soniox_async_model}",
+            skip_reason=skip_reason,
+        )
+    except Exception:
+        logging.exception("transcribe.speaker_info_failed")
+        return None
 
 
 async def _transcribe_chunks(
@@ -721,6 +757,7 @@ async def _transcribe_chunks(
                 ),
                 transcription_cost=transcription_cost,
                 cues=to_stored(_safe_cues(transcript, audio_chunk.start_ms)),
+                segments=_safe_segments(transcript, audio_chunk.start_ms),
             )
 
     tasks = [asyncio.create_task(run_chunk(chunk)) for chunk in chunk_plan.chunks]
@@ -782,7 +819,7 @@ def _build_transcription_config(
 
         webhook_url = append_webhook_auth(webhook_url, task.uid)
     return TranscriptionConfig(
-        model="stt-async-preview",
+        model=Settings.soniox_async_model,
         context=None,
         language_hints=[Language.PERSIAN, Language.ENGLISH],
         enable_language_identification=True,
@@ -848,6 +885,7 @@ async def save_result(
     usage_id: str | None = None,
     *,
     cues: Sequence[SubtitleCue] | None = None,
+    speaker_info: speakers.SpeakerInfo | None = None,
 ) -> TranscribeTask:
     """Save successful result for a transcription task."""
     transcript = texttools.normalize_text(result)
@@ -856,6 +894,11 @@ async def save_result(
     task.usage_id = usage_id
     if cues:
         task.subtitle_cues = to_stored(cues)
+    # Always written together with ``result`` so the two never disagree; an
+    # engine without word times (economy, X posts) leaves all three empty.
+    task.segments = speaker_info.segments if speaker_info else None
+    task.speakers = speaker_info.speakers if speaker_info else None
+    task.diarization = speaker_info.diarization if speaker_info else None
     provider_meta: dict[str, object] = {
         "provider": task.provider,
         "model": task.model,
@@ -954,6 +997,9 @@ async def process_transcription_webhook(
         float(usage.amount) if usage else transcription_cost,
         usage.uid if usage else None,
         cues=_safe_cues(result),
+        speaker_info=_safe_speaker_info(
+            _safe_segments(result), audio_seconds=task.audio_duration
+        ),
     )
 
 

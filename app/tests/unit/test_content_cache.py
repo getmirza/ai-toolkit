@@ -142,6 +142,54 @@ async def test_waiter_of_a_free_tier_run_keeps_the_notice(db, owner):
     assert saved.usage_amount == 0
 
 
+async def test_waiter_gets_the_same_speakers_as_the_source(db, owner):
+    from apps.transcribe import speakers
+
+    source, target = await make_task(owner), await make_task(owner)
+    await content_cache.reuse_or_register(source)
+    assert await content_cache.reuse_or_register(target)
+    info = speakers.build(
+        [speakers.Segment(start=0, end=150, speaker=1, text="متن")],
+        audio_seconds=150,
+        engine="soniox:stt-async-v5",
+    )
+    source.task_status, source.result = "completed", "متن"
+    source.segments, source.speakers = info.segments, info.speakers
+    source.diarization = info.diarization
+    await source.save()
+    assert await content_cache.resolve_follower(target)
+    saved = await TranscribeTask.get(target.id)
+    assert saved.segments == info.segments
+    assert saved.speakers == info.speakers
+    assert saved.diarization == info.diarization
+
+
+async def test_a_soniox_model_upgrade_keeps_reusing_saved_transcripts(
+    db, owner, monkeypatch
+):
+    source = await make_task(owner)
+    assert not await content_cache.reuse_or_register(source)
+    source.task_status, source.result = "completed", "old model text"
+    await source.save()
+    monkeypatch.setattr(content_cache.Settings, "soniox_async_model", "stt-async-v6")
+    target = await make_task(owner)
+    assert await content_cache.reuse_or_register(target)
+    assert (await TranscribeTask.get(target.id)).cache_source_uid == source.uid
+
+
+async def test_a_row_made_with_another_key_is_skipped_not_looped(db, owner):
+    source = await make_task(owner)
+    assert not await content_cache.reuse_or_register(source)
+    source.task_status, source.result = "completed", "text"
+    source.content_cache_key = "a key from older settings"
+    await source.save()
+    target = await make_task(owner)
+    # Before the fix this looped forever: the row was found again and again.
+    reused = await asyncio.wait_for(content_cache.reuse_or_register(target), 5)
+    assert not reused
+    assert (await TranscribeTask.get(target.id)).cache_source_uid is None
+
+
 async def test_waiter_fails_clearly_when_source_fails(db, owner):
     source, target = await make_task(owner), await make_task(owner)
     await content_cache.reuse_or_register(source)

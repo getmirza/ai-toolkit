@@ -17,6 +17,7 @@ from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
+from .speakers import Diarization, Segment, SpeakerSummary
 from .subtitles import StoredCue
 
 
@@ -178,6 +179,12 @@ class TranscribeTaskSchema(
     # Finished subtitle files by language ("orig" or a code), so a repeat tap
     # is answered from here and never billed twice.
     subtitle_exports: dict[str, str] | None = None
+    # Who said what and when (see speakers.py). All three stay None until the
+    # task completes, and also when the engine gives no word times (economy
+    # engine, X posts). ``segments`` is left out of webhooks (see models.py).
+    segments: list[Segment] | None = None
+    speakers: list[SpeakerSummary] | None = None
+    diarization: Diarization | None = None
 
     async def file_content(self) -> BytesIO:
         """Fetch and return audio file content from URL."""
