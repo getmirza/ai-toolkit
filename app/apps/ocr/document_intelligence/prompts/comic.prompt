@@ -1,0 +1,14 @@
+This image is one piece of a comic page (manhwa, manga, webtoon or comic strip). Rebuild it as a reader would follow it, top to bottom.
+
+For every panel or drawing, in reading order, write one line on its own:
+@picture: ymin,xmin,ymax,xmax
+with the panel's box in 0-1000 image coordinates. Right after that line, write the text read in that panel, each on its own line, in the order it is read: speech bubbles, thought bubbles, narration and caption boxes, and signs that matter to the story.
+
+Leave out:
+- sound effects and noises drawn into the art (onomatopoeia such as BOOM, 쿵, ドン, 轰), in any script;
+- watermarks, website addresses, scan or translation group credits, and advertisement banners;
+- marks that are not words (stray strokes, symbols, sparkles).
+
+Keep the original language, script and spelling; do not translate, summarize, correct, or explain. Do not describe the pictures.
+
+When the piece has no text, write only the @picture lines. Output only the rebuild.
