@@ -105,7 +105,7 @@ class _SegmentBuilder:
         self.start = self.end = 0
 
     def add_word(self, word: _Word, speaker: int) -> None:
-        """Add a word, first closing the current segment if the word starts a new one."""
+        """Add a word; close the current segment first if the word starts one."""
         if self.parts and self._starts_new_segment(word, speaker):
             self.flush()
         if not self.parts:
@@ -126,7 +126,9 @@ class _SegmentBuilder:
             self._flush_at_sentence_end()
         elif self.segments:
             last = self.segments[-1]
-            self.segments[-1] = last.model_copy(update={"text": last.text + text.strip()})
+            self.segments[-1] = last.model_copy(
+                update={"text": last.text + text.strip()}
+            )
 
     def flush(self) -> None:
         """Close the segment being built, if it has any text."""
