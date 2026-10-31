@@ -157,24 +157,69 @@ def _marked_plan(occurrences: list[_Occurrence]) -> HeaderFooterPlan | None:
     Plan for lines the page reader marked as running header/footer.
 
     The reader saw the page, so no repetition across pages is needed (a
-    one-page letter has a header too). Every marked line of the first page
-    that has any is kept, in reading order; lines at the same height (boxes
-    side by side) become one line. None when nothing was marked; the
+    one-page letter has a header too). Lines at the same height (boxes side
+    by side) become one line. A printed page number that rises with the page
+    ("1" on page 2, "40" on page 41) becomes a real page-number field; then
+    the lines most pages share are kept. None when nothing was marked; the
     detection below then decides.
     """
     marked = [o for o in occurrences if o.marked]
     if not marked:
         return None
-    first_page = min(o.page_number for o in marked)
-    lines: list[tuple[float, list[str]]] = []
-    for occ in (o for o in marked if o.page_number == first_page):
+    offset = _page_number_offset(marked)
+    by_page: dict[int, list[tuple[float, list[str]]]] = {}
+    for occ in marked:
+        text = _with_page_field(occ.text, occ.page_number, offset)
+        lines = by_page.setdefault(occ.page_number, [])
         if lines and abs(lines[-1][0] - occ.rel_y) < _SAME_LINE:
-            if occ.text not in lines[-1][1]:
-                lines[-1][1].append(occ.text)
+            if text not in lines[-1][1]:
+                lines[-1][1].append(text)
         else:
-            lines.append((occ.rel_y, [occ.text]))
-    regions = tuple(_region_from_text("  |  ".join(parts)) for _, parts in lines)
-    return HeaderFooterPlan(regions=regions)
+            lines.append((occ.rel_y, [text]))
+    layouts = Counter(
+        tuple("  |  ".join(parts) for _, parts in lines) for lines in by_page.values()
+    )
+    common = max(layouts.items(), key=lambda item: (item[1], -min(by_page)))[0]
+    return HeaderFooterPlan(regions=tuple(_region_from_text(t) for t in common))
+
+
+# A whole number: not part of a decimal, a date or a version ("3.1", "1404/08").
+_NUMBER_RE = re.compile(r"(?<![0-9۰-۹٫٬.,/])[0-9۰-۹]+(?![0-9۰-۹٫٬.,/])")  # ruff: ignore[ambiguous-unicode-character-string]
+_TO_ASCII = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+
+
+def _page_number_offset(marked: list[_Occurrence]) -> int | None:
+    """
+    Return the constant between printed page numbers and page positions.
+
+    A whole number that equals page position + the same offset on at least
+    70% of the pages with marked lines (two or more) is the printed page
+    number; None when there is none.
+    """
+    pages = {o.page_number for o in marked}
+    if len(pages) < 2:
+        return None
+    seen: dict[int, set[int]] = {}
+    for occ in marked:
+        for match in _NUMBER_RE.finditer(occ.text):
+            value = int(match.group(0).translate(_TO_ASCII))
+            seen.setdefault(value - occ.page_number, set()).add(occ.page_number)
+    best = max(seen.items(), key=lambda item: len(item[1]), default=None)
+    if best is None or len(best[1]) < max(2, 0.7 * len(pages)):
+        return None
+    return best[0]
+
+
+def _with_page_field(text: str, page_number: int, offset: int | None) -> str:
+    """Replace the printed page number of this page with {PAGE}."""
+    if offset is None:
+        return text
+
+    def swap(match: re.Match) -> str:
+        value = int(match.group(0).translate(_TO_ASCII))
+        return "{PAGE}" if value == page_number + offset else match.group(0)
+
+    return _NUMBER_RE.sub(swap, text)
 
 
 # Marked lines whose tops are this close (share of page height) sit side by side.

@@ -663,11 +663,21 @@ def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
     return out
 
 
+# Share of pages with real text from which a PDF is rebuilt natively. A Word
+# file with a picture cover or a scanned appendix page still qualifies; its
+# pages without text are read from their picture (owner's 117-page manual:
+# 116 of 117 pages, the cover a picture; 2026-10-31).
+NATIVE_SHARE = 0.8
+
+
 def is_word_made_pdf(pdf_bytes: bytes) -> bool:
-    """Tell whether every page of a PDF holds real text (none is a scan)."""
+    """Tell whether most pages of a PDF hold real text (a Word-made file)."""
     try:
         with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-            return doc.page_count > 0 and all(is_native_page(page) for page in doc)
+            if doc.page_count == 0:
+                return False
+            native = sum(1 for page in doc if is_native_page(page))
+            return native >= NATIVE_SHARE * doc.page_count
     except Exception:
         return False
 
