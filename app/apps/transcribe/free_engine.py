@@ -162,7 +162,7 @@ def get_engine() -> SidecarAsrEngine:
 
 
 def failure_code(exc: BaseException) -> str | None:
-    """A stable code for the two refusals users are told about, else None."""
+    """Return a stable code for the two refusals users are told about."""
     if isinstance(exc, UnsupportedLanguageError):
         return "unsupported_language"
     if isinstance(exc, NoClearSpeechError):
@@ -173,11 +173,10 @@ def failure_code(exc: BaseException) -> str | None:
 async def _fail(task: TranscribeTask, exc: BaseException) -> None:
     task.fallback_state = "failed"
     code = failure_code(exc)
-    await services.save_error(
-        task,
-        code or f"free_fallback_failed: {type(exc).__name__}",
-        error_message=str(exc) if code else None,
-    )
+    if code is None:
+        await services.save_error(task, f"free_fallback_failed: {type(exc).__name__}")
+        return
+    await services.save_error(task, code, error_message=str(exc))
 
 
 async def run_free_task(uid: str) -> None:
