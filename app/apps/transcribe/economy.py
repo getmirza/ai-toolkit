@@ -15,7 +15,7 @@ from utils import conditions, task_metrics
 from utils.billing import finance
 
 from . import services
-from .free_engine import get_engine
+from .free_engine import get_engine, transcribe_and_diarize
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,9 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
     try:
         async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
             audio = await task.file_content()
-            text, duration = await engine.transcribe_with_duration(audio.getvalue())
+            text, duration, words, turns = await transcribe_and_diarize(
+                engine, audio.getvalue(), audio_seconds=task.audio_duration
+            )
     except Exception as exc:
         logger.exception("economy.stt_failed task=%s", task.uid)
         return await services.save_error(
@@ -76,6 +78,12 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
+        speaker_info=services.sidecar_speaker_info(
+            words,
+            turns,
+            audio_seconds=duration,
+            engine=services.ECONOMY_PROVIDER,
+        ),
     )
     await conditions.get_conditions().release_condition(task.uid)
     return saved

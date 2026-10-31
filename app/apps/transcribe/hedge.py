@@ -145,7 +145,9 @@ async def _race(task: TranscribeTask) -> None:
     engine = get_engine()
     async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
         audio = await task.file_content()
-        text, duration = await engine.transcribe_with_duration(audio.getvalue())
+        # Hedged clips are short (TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS), so they
+        # get sentence times but no diarizer run: all speaker 1.
+        text, duration, words = await engine.transcribe_with_words(audio.getvalue())
     if not await claim(task.uid, SHENAVA):
         _event(task, "skip", "soniox finished first")
         return
@@ -179,6 +181,9 @@ async def _race(task: TranscribeTask) -> None:
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
+        speaker_info=services.sidecar_speaker_info(
+            words, None, audio_seconds=duration, engine=SHENAVA
+        ),
     )
     await conditions.get_conditions().release_condition(task.uid)
     logger.warning("stt_hedge won task=%s", task.uid)

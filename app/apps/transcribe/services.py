@@ -38,7 +38,7 @@ from utils.integrations.media import (
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
-from . import eta, speakers
+from . import diarizer, eta, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -548,6 +548,8 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
     task.task_status = TaskStatusEnum.processing
     task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
+    # Our diarizer works while Soniox does, so speakers rarely add waiting.
+    diarizer.start(task)
     if not sync:
         from . import hedge
 
@@ -688,33 +690,99 @@ def _safe_cues(transcript: object, offset_ms: int = 0) -> list[SubtitleCue]:
         return []
 
 
-def _safe_segments(transcript: object, offset_ms: int = 0) -> list[speakers.Segment]:
+def _safe_segments(
+    transcript: object,
+    offset_ms: int = 0,
+    turns: Sequence[speakers.Turn] | None = None,
+) -> list[speakers.Segment]:
     """Speaker segments from a Soniox result; a failure here never fails the task."""
     try:
         tokens = getattr(transcript, "tokens", None) or []
-        return speakers.segments_from_tokens(tokens, offset_ms)
+        return speakers.segments_from_tokens(tokens, offset_ms, turns)
     except Exception:
         logging.exception("transcribe.speaker_segments_failed")
         return []
+
+
+def _soniox_engine() -> str:
+    return f"soniox:{Settings.soniox_async_model}"
 
 
 def _safe_speaker_info(
     segments: Sequence[speakers.Segment],
     *,
     audio_seconds: float,
+    engine: str | None = None,
     skip_reason: str | None = None,
+    failed_reason: str | None = None,
+    note: str | None = None,
 ) -> speakers.SpeakerInfo | None:
     """Speaker fields to save; a failure here never fails the task."""
     try:
         return speakers.build(
             segments,
             audio_seconds=audio_seconds,
-            engine=f"soniox:{Settings.soniox_async_model}",
+            engine=engine or _soniox_engine(),
             skip_reason=skip_reason,
+            failed_reason=failed_reason,
+            note=note,
         )
     except Exception:
         logging.exception("transcribe.speaker_info_failed")
         return None
+
+
+async def _soniox_speaker_info(
+    task: TranscribeTask, transcript: object
+) -> speakers.SpeakerInfo | None:
+    """
+    Speakers for a finished Soniox transcription.
+
+    Our diarizer's turns when it answers in time (it usually started together
+    with the Soniox job); otherwise Soniox's own speaker labels, with a note.
+    """
+    turns = await diarizer.turns_for(task)
+    if turns:
+        return _safe_speaker_info(
+            _safe_segments(transcript, turns=turns),
+            audio_seconds=task.audio_duration,
+            engine=diarizer.ENGINE,
+        )
+    return _safe_speaker_info(
+        _safe_segments(transcript),
+        audio_seconds=task.audio_duration,
+        note="diarizer_unavailable" if diarizer.wanted(task.audio_duration) else None,
+    )
+
+
+def sidecar_speaker_info(
+    words: Sequence[dict] | None,
+    turns: Sequence[speakers.Turn] | None,
+    *,
+    audio_seconds: float,
+    engine: str,
+) -> speakers.SpeakerInfo | None:
+    """
+    Speakers for a Shenava transcription (economy, free tier, hedge).
+
+    Shenava gives word times but no speakers, so speakers come only from our
+    diarizer; without its turns a long audio is stored as "failed" (all
+    speaker 1, times kept). Never raises.
+    """
+    try:
+        timed = speakers.words_from_sidecar(words or [])
+        if turns:
+            timed = speakers.apply_turns(timed, turns)
+        segments = speakers.segments_from_words(timed)
+    except Exception:
+        logging.exception("transcribe.sidecar_segments_failed")
+        return None
+    return _safe_speaker_info(
+        segments,
+        audio_seconds=audio_seconds,
+        engine=diarizer.ENGINE if turns else engine,
+        failed_reason=None if turns else "diarizer_unavailable",
+    )
 
 
 async def _transcribe_chunks(
@@ -990,6 +1058,7 @@ async def process_transcription_webhook(
     if isinstance(duration_ms, int | float) and duration_ms > 0:
         task.audio_duration_seconds = float(duration_ms) / 1000.0
 
+    speaker_info = await _soniox_speaker_info(task, result)
     await conditions.get_conditions().release_condition(task.uid)
     return await save_result(
         task,
@@ -997,9 +1066,7 @@ async def process_transcription_webhook(
         float(usage.amount) if usage else transcription_cost,
         usage.uid if usage else None,
         cues=_safe_cues(result),
-        speaker_info=_safe_speaker_info(
-            _safe_segments(result), audio_seconds=task.audio_duration
-        ),
+        speaker_info=speaker_info,
     )
 
 
