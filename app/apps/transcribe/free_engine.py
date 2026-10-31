@@ -36,12 +36,17 @@ class UnsupportedLanguageError(RuntimeError):
     """The sidecar heard a language its local models do not know."""
 
     def __init__(self, language: str) -> None:
+        """Keep the language the sidecar heard (e.g. "ar")."""
         super().__init__(f"unsupported_language: {language}")
         self.language = language
 
 
 class NoClearSpeechError(RuntimeError):
     """The transcript is far too short for the audio: do not deliver it."""
+
+    def __init__(self, words: int, seconds: float) -> None:
+        """Keep how many words came back for how many seconds of audio."""
+        super().__init__(f"no_clear_speech: {words} words in {seconds:.0f} s")
 
 
 @dataclass(frozen=True)
@@ -61,9 +66,7 @@ def check_enough_speech(text: str, duration: float) -> None:
         return
     words = len(text.split())
     if words / (duration / 60) < MIN_WORDS_PER_MINUTE:
-        raise NoClearSpeechError(
-            f"no_clear_speech: {words} words in {duration:.0f} s"
-        )
+        raise NoClearSpeechError(words, duration)
 
 
 class SidecarAsrEngine:
@@ -144,7 +147,7 @@ class SidecarAsrEngine:
 
 
 def _unsupported_language(resp: httpx.Response) -> str | None:
-    """The language of a sidecar ``unsupported_language`` 422, else None."""
+    """Return the language of a sidecar ``unsupported_language`` 422, or None."""
     try:
         detail = resp.json().get("detail")
     except ValueError:

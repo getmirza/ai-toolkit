@@ -33,7 +33,9 @@ logger = logging.getLogger(__name__)
 STANDARD_PROVIDER = "soniox"
 
 
-async def process_economy(task: TranscribeTask, *, sync: bool = False) -> TranscribeTask:
+async def process_economy(
+    task: TranscribeTask, *, sync: bool = False
+) -> TranscribeTask:
     """Transcribe ``task`` on the local sidecar and meter it."""
     if not Settings.free_stt_base_url:
         return await services.save_error(
@@ -127,7 +129,9 @@ async def _move_to_standard(
             task,
             "unsupported_language",
             failure_stage="economy_transcription",
-            error_message=f"economy cannot write {language}; not enough credit for standard",
+            error_message=(
+                f"economy cannot write {language}; not enough credit for standard"
+            ),
         )
     task.provider = STANDARD_PROVIDER
     task_metrics.mark_started(task, provider=STANDARD_PROVIDER)

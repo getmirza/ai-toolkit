@@ -362,7 +362,7 @@ class TestEconomyLanguages:
     async def test_no_clear_speech_is_an_error_and_is_not_billed(self) -> None:
         task = _task(meta_data={})
         engine = _engine()
-        engine.transcribe_result = AsyncMock(side_effect=stt_engine.NoClearSpeechError("4 words in 171 s"))
+        engine.transcribe_result = AsyncMock(side_effect=stt_engine.NoClearSpeechError(4, 171))
         with (
             patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
             patch.object(economy, "get_engine", return_value=engine),
