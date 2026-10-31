@@ -36,7 +36,7 @@ _running: dict[str, asyncio.Task[list[Turn] | None]] = {}
 
 
 def enabled() -> bool:
-    """True when the sidecar is configured."""
+    """Return True when the sidecar is configured."""
     return bool(Settings.diarizer_base_url)
 
 
@@ -53,11 +53,11 @@ def wait_seconds(audio_seconds: float) -> float:
     )
 
 
-async def diarize(audio: bytes, *, timeout: float) -> list[Turn] | None:
+async def diarize(audio: bytes, *, limit_seconds: float) -> list[Turn] | None:
     """Ask the sidecar for speaker turns; None on any error."""
     base_url = (Settings.diarizer_base_url or "").rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=limit_seconds) as client:
             response = await client.post(
                 f"{base_url}/diarize", files={"file": ("audio", audio)}
             )
@@ -76,13 +76,13 @@ async def diarize(audio: bytes, *, timeout: float) -> list[Turn] | None:
         return None
 
 
-async def _diarize_task(task: TranscribeTask, timeout: float) -> list[Turn] | None:
+async def _diarize_task(task: TranscribeTask, limit_seconds: float) -> list[Turn] | None:
     try:
         audio = await task.file_content()
     except Exception:
         logger.exception("diarizer.audio_unavailable task=%s", task.uid)
         return None
-    return await diarize(audio.getvalue(), timeout=timeout)
+    return await diarize(audio.getvalue(), limit_seconds=limit_seconds)
 
 
 def start(task: TranscribeTask) -> None:

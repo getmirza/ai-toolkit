@@ -3,6 +3,7 @@
 import asyncio
 from io import BytesIO
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -62,7 +63,7 @@ class TestApplyTurns:
 
 
 class TestBuildStatuses:
-    SEGMENTS = [speakers.Segment(start=0, end=200, speaker=2, text="x")]
+    SEGMENTS: ClassVar[list[speakers.Segment]] = [speakers.Segment(start=0, end=200, speaker=2, text="x")]
 
     def test_failed_keeps_times_but_drops_speakers(self) -> None:
         info = speakers.build(
@@ -99,14 +100,14 @@ class TestDiarizeCall:
             json={"turns": [{"start": 0.0, "end": 2.5, "speaker": 1}], "num_speakers": 1},
         )
 
-        assert await diarizer.diarize(b"OGG", timeout=5) == [Turn(0, 2500, 1)]
+        assert await diarizer.diarize(b"OGG", limit_seconds=5) == [Turn(0, 2500, 1)]
 
     async def test_any_error_is_none(
         self, diarizer_on: None, httpx_mock: HTTPXMock
     ) -> None:
         httpx_mock.add_response(url="http://diar/diarize", status_code=503)
 
-        assert await diarizer.diarize(b"OGG", timeout=5) is None
+        assert await diarizer.diarize(b"OGG", limit_seconds=5) is None
 
     def test_off_without_a_url_and_for_short_audio(self, diarizer_on: None) -> None:
         assert diarizer.wanted(600)
@@ -181,7 +182,7 @@ class TestSonioxSpeakers:
 
 
 class TestSidecarSpeakers:
-    WORDS = [
+    WORDS: ClassVar[list[dict]] = [
         {"word": "الو", "start": 0.1, "end": 1.0},
         {"word": "سلام", "start": 2.5, "end": 3.0},
     ]

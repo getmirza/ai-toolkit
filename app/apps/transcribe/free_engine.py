@@ -94,7 +94,7 @@ async def transcribe_and_diarize(
         return text, duration, words, None
     (text, duration, words), turns = await asyncio.gather(
         engine.transcribe_with_words(audio),
-        diarizer.diarize(audio, timeout=diarizer.wait_seconds(audio_seconds or 3600)),
+        diarizer.diarize(audio, limit_seconds=diarizer.wait_seconds(audio_seconds or 3600)),
     )
     return text, duration, words, turns
 
