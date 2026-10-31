@@ -226,3 +226,14 @@ def test_one_window_of_another_language_stays_persian(models: dict, monkeypatch:
         resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
     assert resp.status_code == 200
     assert resp.json()["language"] == "fa"
+
+
+@pytest.mark.parametrize("seconds", [0, 0.5])
+def test_no_language_check_on_empty_or_tiny_audio(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """sherpa-onnx segfaults on empty input; the check must not even start."""
+
+    def explode() -> None:
+        raise AssertionError("detector must not be used")
+
+    monkeypatch.setattr(server, "language_detector", explode)
+    assert server.detect_votes(np.zeros(int(seconds * SR), dtype=np.float32)) == []

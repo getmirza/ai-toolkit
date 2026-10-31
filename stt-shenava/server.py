@@ -62,6 +62,7 @@ WORD_TAIL_SECONDS = 0.6
 # windows were heard and most of them agree on another language.
 LID_WINDOW_SECONDS = 30
 LID_WINDOW_POSITIONS = (0.1, 0.45, 0.8)
+LID_MIN_SAMPLES = SAMPLE_RATE  # one second
 SUPPORTED = ("fa", "en")
 # English chosen by the check but almost no English text came back: the
 # English model writes nothing or a few words on Persian (lab, 2026-10-31),
@@ -192,7 +193,15 @@ def lid_windows(audio: np.ndarray) -> list[np.ndarray]:
 
 
 def detect_votes(audio: np.ndarray) -> list[str]:
-    """The language Whisper hears in each window, e.g. ["fa", "fa", "en"]."""
+    """
+    The language Whisper hears in each window, e.g. ["fa", "fa", "en"].
+
+    No votes for under a second of audio: sherpa-onnx crashes the whole
+    process (SIGSEGV) on an empty input (lab, 2026-11-01, a file that
+    decodes to zero samples).
+    """
+    if len(audio) < LID_MIN_SAMPLES:
+        return []
     detector = language_detector()
     votes = []
     for window in lid_windows(audio):
