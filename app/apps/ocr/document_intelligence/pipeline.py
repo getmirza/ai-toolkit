@@ -276,8 +276,10 @@ class DocumentIntelligencePipeline:
                 page_models or Settings.ocr_page_models,
                 client=openrouter_client,
                 max_side=Settings.ocr_page_max_side,
+                # Comic mode is page mode with the panel-and-bubble prompt.
+                prompt="comic" if self.mode == "comic" else "page",
             )
-            if self.mode in ("page", "native")
+            if self.mode in ("page", "native", "comic")
             else None
         )
         self.dpi = dpi or Settings.ocr_pipeline_dpi
