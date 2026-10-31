@@ -88,7 +88,21 @@ async def _diarize_task(
 
 
 def start(task: TranscribeTask) -> None:
-    """Begin diarizing ``task`` in the background, if it is wanted."""
+    """
+    Begin diarizing ``task`` in the background, if it is wanted.
+
+    Called on the main transcription path, so it never raises: if starting
+    fails, ``turns_for`` will simply run the diarizer later.
+    """
+    if not enabled():
+        return
+    try:
+        _start(task)
+    except Exception:
+        logger.exception("diarizer.start_failed task=%s", task.uid)
+
+
+def _start(task: TranscribeTask) -> None:
     if not wanted(task.audio_duration) or task.uid in _running:
         return
     timeout = wait_seconds(task.audio_duration or 3600)

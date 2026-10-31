@@ -269,3 +269,12 @@ class TestShenavaWithWords:
             )
 
         assert result == ("متن", 600.0, [], TWO_SPEAKERS)
+
+
+async def test_start_never_raises(diarizer_on: None) -> None:
+    broken = MagicMock(uid="t9")
+    type(broken).audio_duration = property(lambda _: 1 / 0)
+
+    diarizer.start(broken)  # logged, not raised
+
+    assert "t9" not in diarizer._running
