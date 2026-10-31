@@ -29,14 +29,8 @@ def _task(url: str) -> TranscribeTask:
     return TranscribeTask.model_construct(file_url=url)
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        f"{INTERNAL}/f/01a192d9-c3aa/voice.ogg",
-        "https://getmirza.ir/api/media/v1/f/01a192d9-c3aa/voice.ogg",
-    ],
-)
-async def test_own_media_file_is_read_through_media(url: str) -> None:
+async def test_internal_media_file_is_read_through_media() -> None:
+    url = f"{INTERNAL}/f/01a192d9-c3aa/voice.ogg"
     media_read = AsyncMock(return_value=b"OGG")
     public = AsyncMock(side_effect=AssertionError("public downloader used"))
     with (
@@ -49,7 +43,15 @@ async def test_own_media_file_is_read_through_media(url: str) -> None:
     media_read.assert_awaited_once_with("media:01a192d9-c3aa")
 
 
-async def test_other_hosts_still_use_the_safe_downloader() -> None:
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/a.mp3",
+        # Public Media links keep the downloader's longer fresh-upload retries.
+        "https://getmirza.ir/api/media/v1/f/01a192d9-c3aa/voice.ogg",
+    ],
+)
+async def test_other_urls_still_use_the_safe_downloader(url: str) -> None:
     from io import BytesIO
 
     media_read = AsyncMock(side_effect=AssertionError("media used"))
@@ -58,14 +60,14 @@ async def test_other_hosts_still_use_the_safe_downloader() -> None:
         patch.object(schemas, "download_by_storage_uri", media_read),
         patch.object(schemas, "download_bytes", public),
     ):
-        content = await _task("https://example.com/a.mp3").file_content()
+        content = await _task(url).file_content()
 
     assert content.getvalue() == b"MP3"
-    public.assert_awaited_once_with("https://example.com/a.mp3")
+    public.assert_awaited_once_with(url)
 
 
 def test_a_path_escape_is_not_our_file() -> None:
-    from utils.integrations.media import media_file_uid
+    from utils.integrations.media import internal_media_file_uid
 
-    assert media_file_uid(f"{INTERNAL}/f/../admin") is None
-    assert media_file_uid("https://example.com/api/media/v1/f/x") is None
+    assert internal_media_file_uid(f"{INTERNAL}/f/../admin") is None
+    assert internal_media_file_uid("https://example.com/api/media/v1/f/x") is None

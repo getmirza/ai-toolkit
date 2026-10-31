@@ -209,17 +209,22 @@ def internal_media_url(url: str | None) -> str | None:
     return f"{rewritten}?{parts.query}" if parts.query else rewritten
 
 
-def media_file_uid(url: str | None) -> str | None:
+def internal_media_file_uid(url: str | None) -> str | None:
     """
-    Return the file uid of ``url`` when it is a file on our own Media, else None.
+    Return the file uid of ``url`` when it points at the internal Media base.
 
     Such files are read through Media (signed URL), not the public downloader:
     a bot upload carries the internal ``http://media:8000`` address, which the
-    SSRF guard rightly refuses (2026-10-31: the diarizer got no audio).
+    SSRF guard rightly refuses (2026-10-31: the diarizer got no audio). Public
+    Media URLs keep using the downloader, whose 404 retries cover a fresh
+    upload for longer.
     """
+    internal = (Settings.media_base_url or "").rstrip("/")
+    if not internal or not url or not url.startswith(internal + "/"):
+        return None
     if internal_media_url(url) is None:
         return None
-    suffix = urlsplit(url or "").path.split(MEDIA_FILE_PATH_MARKER, 1)[1]
+    suffix = urlsplit(url).path.split(MEDIA_FILE_PATH_MARKER, 1)[1]
     uid = unquote(suffix.split("/", 1)[0])
     return uid or None
 
