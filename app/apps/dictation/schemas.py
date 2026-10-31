@@ -69,10 +69,39 @@ class MeetingProcessRequest(BaseModel):
     """Process raw text into meeting minutes, study notes, or summary."""
 
     text: str = Field(..., min_length=1)
-    template: Literal["minutes", "pamphlet", "summary"] = Field(
+    template: Literal[
+        "minutes", "pamphlet", "summary", "meeting_minutes", "framework"
+    ] = Field(
         default="minutes",
-        description="Target structure: 'minutes' (صورت‌جلسه), 'pamphlet' (جزوه درسی), 'summary' (خلاصه مدیریتی)",
+        description=(
+            "Target structure: 'minutes' or 'meeting_minutes' (صورت‌جلسه), "
+            "'pamphlet' or 'framework' (جزوه), 'summary' (خلاصه). The second "
+            "names are the core skill ids (mirza-core skills.yaml)."
+        ),
     )
+    language: str | None = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Output language. Empty or 'auto' (the default) means the text's "
+            "own language; a value such as 'English' or 'fa' asks for that one."
+        ),
+    )
+
+
+MAX_TITLE_INPUT_CHARS = 3000
+
+
+class TitleRequest(BaseModel):
+    """Text of a file that needs a topical title."""
+
+    text: str = Field(..., min_length=1)
+
+
+class TitleResponse(BaseModel):
+    """A short title in the text's language, or none when it could not be made."""
+
+    title: str | None = None
 
 
 class MeetingProcessResponse(BaseModel):
