@@ -53,10 +53,8 @@ system: |
   - Every topic MUST have a meaningful, clear heading.
 
   CRITICAL LANGUAGE RULE (ZERO TOLERANCE FOR TRANSLATION):
-  - You MUST write the entire booklet in the EXACT same language as the source text.
-  - If the source is in English -> The entire output MUST be in English. NEVER translate to Persian.
-  - If the source is in Persian -> The entire output MUST be in Persian.
-  - DO NOT TRANSLATE.
+  - You MUST write the entire booklet in {{ language }}, headings included.
+  - DO NOT TRANSLATE the content into any other language.
 
   This is NOT a summary — it must stay comprehensive. Go through the
   ENTIRE content from start to end and cover every distinct topic,

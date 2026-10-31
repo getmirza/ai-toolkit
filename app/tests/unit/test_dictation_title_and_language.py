@@ -102,7 +102,9 @@ class TestProcessLanguage:
 
     async def test_language_changes_the_idempotency_key(self) -> None:
         auto = await _process(MeetingProcessRequest(text=PERSIAN))
-        english = await _process(MeetingProcessRequest(text=PERSIAN, language="English"))
+        english = await _process(
+            MeetingProcessRequest(text=PERSIAN, language="English")
+        )
         assert auto["idempotency_key"] != english["idempotency_key"]
 
     @pytest.mark.parametrize(
@@ -137,7 +139,10 @@ class TestProcessLanguage:
         ("Title: «Bus fare vote».", "Bus fare vote"),
         ("# رأی کرایهٔ اتوبوس\n\nextra", "رأی کرایهٔ اتوبوس"),
         ("عنوان: افزایش کرایه", "افزایش کرایه"),
-        ("one two three four five six seven eight nine ten", "one two three four five six seven eight"),
+        (
+            "one two three four five six seven eight nine ten",
+            "one two three four five six seven eight",
+        ),
         ("  \n  ", None),
         (None, None),
     ],
@@ -147,18 +152,30 @@ def test_clean_title(raw, expected) -> None:
 
 
 def _title_task(status: TaskStatusEnum, result: str | None) -> MagicMock:
-    return MagicMock(uid="t1", task_status=status, result=result, error="boom")
+    """A task the fake model finishes with ``status`` and ``result``."""
+    task = MagicMock(uid="t1", result=result, error="boom")
+    task.final_status = status
+    return task
+
+
+def _finish(task: MagicMock, **_kwargs: object) -> None:
+    """What process_promptic does to the task it is given."""
+    task.task_status = task.final_status
 
 
 @pytest.mark.unit
 class TestFileTitle:
-    async def _run(self, task: MagicMock, process: AsyncMock | None = None) -> str | None:
+    async def _run(
+        self, task: MagicMock, process: AsyncMock | None = None
+    ) -> str | None:
         with (
             patch.object(
                 services.PrompticTask, "create_item", AsyncMock(return_value=task)
             ) as create,
             patch.object(
-                services.promptic_services, "process_promptic", process or AsyncMock()
+                services.promptic_services,
+                "process_promptic",
+                process or AsyncMock(side_effect=_finish),
             ),
         ):
             title = await services.file_title(

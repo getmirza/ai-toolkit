@@ -350,9 +350,11 @@ async def process_meeting(
 
 
 @router.post("/title", response_model=TitleResponse)
-async def make_title(data: TitleRequest, user: UserData = Depends(auth)) -> TitleResponse:
+async def make_title(
+    data: TitleRequest, user: UserData = Depends(auth)
+) -> TitleResponse:
     """
-    A short topical title for a file's text, in the text's language.
+    Name a file from its text: a short topical title in the text's language.
 
     Always 200: ``title`` is null when no title could be made in time, and
     the app then keeps the quick title it made on the phone.
