@@ -164,14 +164,27 @@ async def test_waiter_gets_the_same_speakers_as_the_source(db, owner):
     assert saved.diarization == info.diarization
 
 
-async def test_transcripts_of_another_soniox_model_are_not_reused(db, owner, monkeypatch):
+async def test_a_soniox_model_upgrade_keeps_reusing_saved_transcripts(
+    db, owner, monkeypatch
+):
     source = await make_task(owner)
     assert not await content_cache.reuse_or_register(source)
     source.task_status, source.result = "completed", "old model text"
     await source.save()
     monkeypatch.setattr(content_cache.Settings, "soniox_async_model", "stt-async-v6")
     target = await make_task(owner)
-    # Before the fix this looped forever: the old row was found again and again.
+    assert await content_cache.reuse_or_register(target)
+    assert (await TranscribeTask.get(target.id)).cache_source_uid == source.uid
+
+
+async def test_a_row_made_with_another_key_is_skipped_not_looped(db, owner):
+    source = await make_task(owner)
+    assert not await content_cache.reuse_or_register(source)
+    source.task_status, source.result = "completed", "text"
+    source.content_cache_key = "a key from older settings"
+    await source.save()
+    target = await make_task(owner)
+    # Before the fix this looped forever: the row was found again and again.
     reused = await asyncio.wait_for(content_cache.reuse_or_register(target), 5)
     assert not reused
     assert (await TranscribeTask.get(target.id)).cache_source_uid is None

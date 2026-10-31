@@ -164,8 +164,9 @@ async def cache_key(task: ExtractionTask) -> str | None:
     }
     if type(task).__name__ == "TranscribeTask":
         options.update({
-            # A different model gives a different transcript, so it is a new key.
-            "soniox_model": Settings.soniox_async_model,
+            # A fixed label, not the model in use: a Soniox model upgrade must
+            # keep returning saved results for repeated files (no second charge).
+            "soniox_model": "stt-async-preview",
             "language_hints": ("fa", "en"),
             "language_identification": True,
             "speaker_diarization": True,
