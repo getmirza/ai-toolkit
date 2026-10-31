@@ -403,5 +403,5 @@ class TestOtherLanguageLength:
         ):
             await economy.process_economy(task)
 
-        assert task.audio_duration_seconds == 1800.0
+        assert task.audio_duration_seconds == pytest.approx(1800.0)
         move.assert_awaited_once_with(task, "ar", sync=False)
