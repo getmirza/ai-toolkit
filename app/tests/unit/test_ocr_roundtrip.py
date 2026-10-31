@@ -75,6 +75,16 @@ def test_missing_text_lowers_text_found() -> None:
 
 
 @pytest.mark.unit
+def test_a_word_stored_in_pieces_counts_as_found() -> None:
+    from apps.ocr.benchmarks.recon.roundtrip import Word, match_words
+
+    source = [Word(0, "ضو", (0.5, 0.1)), Word(0, "ابط", (0.45, 0.1))]
+    rebuilt = [Word(0, "ضوابط", (0.48, 0.1))]
+    assert len(match_words(source, rebuilt)) == 2
+    assert match_words([Word(1, "ضو", (0.5, 0.1))], rebuilt) == []
+
+
+@pytest.mark.unit
 def test_where_text_is_on_a_picture_page() -> None:
     box = (0.1, 0.1, 0.5, 0.2)
     assert text_area_overlap([box], [box], aspect=1.4) == 1

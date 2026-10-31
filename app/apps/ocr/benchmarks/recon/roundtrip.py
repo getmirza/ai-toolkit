@@ -115,7 +115,8 @@ def words_of(pdf: pymupdf.Document) -> list[Word]:
         for x0, y0, x1, y1, raw, *_ in page.get_text("words"):
             text = _NOT_LETTERS.sub("", norm(raw))
             if len(text) >= 2:
-                out.append(Word(page.number, text, ((x0 + x1) / 2 / w, (y0 + y1) / 2 / h)))
+                centre = ((x0 + x1) / 2 / w, (y0 + y1) / 2 / h)
+                out.append(Word(page.number, text, centre))
     return out
 
 
@@ -124,20 +125,29 @@ def match_words(source: list[Word], rebuilt: list[Word]) -> list[tuple[Word, Wor
     pool: dict[str, list[Word]] = {}
     for word in rebuilt:
         pool.setdefault(word.text, []).append(word)
-    pairs = []
-    for word in source:
-        candidates = pool.get(word.text)
-        if not candidates:
-            continue
-        best = min(
+    def nearest(word: Word, candidates: list[Word]) -> Word:
+        return min(
             candidates,
             key=lambda c: (
                 c.page != word.page,
                 abs(c.centre[0] - word.centre[0]) + abs(c.centre[1] - word.centre[1]),
             ),
         )
-        candidates.remove(best)
-        pairs.append((word, best))
+
+    pairs = []
+    for word in source:
+        candidates = pool.get(word.text)
+        if candidates:
+            best = nearest(word, candidates)
+            candidates.remove(best)
+            pairs.append((word, best))
+            continue
+        # Many source PDFs store one word in pieces ("ضو" + "ابط", a date in
+        # three parts); the rebuild writes it whole. A piece inside a rebuilt
+        # word on the same page counts as found.
+        holders = [w for w in rebuilt if w.page == word.page and word.text in w.text]
+        if holders:
+            pairs.append((word, nearest(word, holders)))
     return pairs
 
 
@@ -158,7 +168,8 @@ def has_real_text(page: pymupdf.Page) -> bool:
     """
     from apps.ocr.document_intelligence.native.page import is_native_page
 
-    return len(page.get_text("text").strip()) >= TEXT_PAGE_CHARS and is_native_page(page)
+    enough = len(page.get_text("text").strip()) >= TEXT_PAGE_CHARS
+    return enough and is_native_page(page)
 
 
 def _best_match(line: Line, rebuilt: list[Line]) -> Line | None:
