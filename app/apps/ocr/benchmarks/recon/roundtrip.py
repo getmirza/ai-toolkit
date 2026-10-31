@@ -109,10 +109,20 @@ def _best_match(line: Line, rebuilt: list[Line]) -> Line | None:
 
 
 def _in_place(source: Line, rebuilt: Line) -> bool:
+    """
+    Same page, same height, and the rebuilt line covers the source line across.
+
+    A source PDF often stores one printed line as two pieces; the rebuilt
+    line holds both, so its centre is compared across by overlap, not centre.
+    """
     if source.page != rebuilt.page:
         return False
-    (sx, sy), (rx, ry) = source.centre, rebuilt.centre
-    return abs(sx - rx) <= PLACE_TOLERANCE and abs(sy - ry) <= PLACE_TOLERANCE
+    if abs(source.centre[1] - rebuilt.centre[1]) > PLACE_TOLERANCE:
+        return False
+    s0, _, s1, _ = source.box
+    r0, _, r1, _ = rebuilt.box
+    overlap = max(0.0, min(s1, r1) - max(s0, r0))
+    return overlap >= 0.5 * max(s1 - s0, 1e-6)
 
 
 def _paragraph_agreement(pairs: list[tuple[Line, Line]]) -> float | None:

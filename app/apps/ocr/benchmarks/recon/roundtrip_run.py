@@ -127,7 +127,7 @@ async def main() -> None:
                 row = {"page": page, "kind": kind, "pipeline": pipeline,
                        "output": output, **record, **score}  # fmt: skip
                 rows.append(row)
-                print(page, pipeline, output, {m: score.get(m) for m in METRICS},
+                print(page, pipeline, output, {m: score.get(m) for m in METRICS},  # ruff: ignore[print] -- progress
                       flush=True)  # fmt: skip
 
     args.out.mkdir(parents=True, exist_ok=True)

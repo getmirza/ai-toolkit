@@ -47,6 +47,18 @@ def test_moved_text_is_found_but_not_in_place() -> None:
 
 
 @pytest.mark.unit
+def test_a_line_moved_sideways_is_not_in_place() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=500)
+    page.insert_text((40, 60), LINES[0])
+    moved = pymupdf.open()
+    moved.new_page(width=400, height=500).insert_text((230, 60), LINES[0])
+    score = roundtrip_score(doc.tobytes(), moved.tobytes(), detect=_no_detect)
+    assert score["text_found"] == 1
+    assert score["in_place"] == 0
+
+
+@pytest.mark.unit
 def test_wrong_font_and_size_are_caught() -> None:
     score = roundtrip_score(_pdf(), _pdf(font="tiro", size=16), detect=_no_detect)
     assert score["text_found"] == 1
