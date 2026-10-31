@@ -58,7 +58,7 @@ class AssetManager:
         if self.photo_jpeg:
             filename = f"{asset_type}_{asset_id}.jpg"
             path = self.assets_dir / filename
-            image.convert("RGB").save(path, "JPEG", quality=85, optimize=True)
+            image.convert("RGB").save(path, "JPEG", quality=80, optimize=True)
         else:
             filename = f"{asset_type}_{asset_id}.png"
             path = self.assets_dir / filename

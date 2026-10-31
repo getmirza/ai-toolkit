@@ -50,7 +50,7 @@ ProgressCallback = Callable[[int, int], Awaitable[None]]
 logger = logging.getLogger(__name__)
 
 # Comic mode renders pieces near their source resolution (see __init__).
-COMIC_DPI = 120
+COMIC_DPI = 96
 
 
 def _node_to_dict(node: ASTNode) -> dict:
