@@ -32,6 +32,9 @@ models:
   - direct:openrouter/openrouter/free
 temperature: 0.3
 max_tokens: 8000
+# The output language is decided in code (engine/output_language.py), as in
+# summarize.yaml: `auto` or no value means the source's own language.
+output_language: source
 system: |
   You are a professional meeting minutes writer. Your job is to take a
   raw transcript of a meeting or discussion and produce structured,
@@ -60,7 +63,7 @@ system: |
   | [تسک] | [فرد] | [تاریخ] |
 
   Rules:
-  - Keep the output in the EXACT same language as the source text (do not translate)
+  - Write the whole output in {{ language }} (do not translate)
   - Extract ALL decisions, action items, and key discussion points
   - Assign tasks to specific people when mentioned
   - Preserve important details and numbers

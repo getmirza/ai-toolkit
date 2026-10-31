@@ -1,0 +1,210 @@
+"""
+The Qalam app's outputs follow the text's language, and files get a quick title.
+
+Before: ``/dictation/meeting/process`` always sent ``language: "Persian"``, so
+an English meeting got a Persian summary, and ``format_notes`` received the
+bot's ``language: "auto"`` as the literal word "auto". Now the language is
+resolved in code from the text unless the caller names one, and
+``/dictation/title`` names a file from its text (null when it cannot).
+"""
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi_mongo_base.tasks import TaskStatusEnum
+from pydantic import ValidationError
+
+from apps.dictation import routes, services
+from apps.dictation.schemas import MeetingProcessRequest, TitleRequest
+from apps.language.promptic.engine import PromptEngine
+
+PROMPTS_DIR = Path(__file__).parents[2] / "apps" / "language" / "promptic" / "prompts"
+
+ENGLISH = (
+    "The council voted to raise the bus fare by 10 percent from March. Two "
+    "members objected and the mayor asked for a review of concession fares. "
+) * 3
+PERSIAN = (
+    "شورای شهر به افزایش ده‌درصدی کرایهٔ اتوبوس از اسفند رأی داد. دو عضو مخالف "
+    "بودند و شهردار خواست پیش از نهایی شدن، تخفیف‌ها بازبینی شود. "
+) * 3
+
+
+def _user() -> SimpleNamespace:
+    return SimpleNamespace(uid="u1", tenant_id="t1", workspace_id="ws1")
+
+
+def _render(prompt: str, variables: dict) -> str:
+    system, user, _ = PromptEngine(base_dir=PROMPTS_DIR).generate(
+        PROMPTS_DIR / f"{prompt}.yaml", variables
+    )
+    return system + "\n" + user
+
+
+# ---------- the prompts name the text's language ----------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", ["minutes", "format_notes", "file_title"])
+@pytest.mark.parametrize(
+    ("content", "language"), [(ENGLISH, "English"), (PERSIAN, "Persian")]
+)
+def test_auto_names_the_texts_own_language(prompt, content, language) -> None:
+    rendered = _render(prompt, {"content": content, "language": "auto"})
+    assert f"in {language}" in rendered
+    assert "auto" not in rendered.replace(content, "")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", ["minutes", "format_notes", "file_title"])
+def test_a_named_language_wins_over_the_text(prompt) -> None:
+    rendered = _render(prompt, {"content": PERSIAN, "language": "English"})
+    assert "in English" in rendered
+    assert "in Persian" not in rendered
+
+
+# ---------- /dictation/meeting/process ----------
+
+
+def _completed(result: str = "## Minutes") -> MagicMock:
+    return MagicMock(
+        uid="p1", task_status=TaskStatusEnum.completed, result=result, error=None
+    )
+
+
+async def _process(data: MeetingProcessRequest) -> dict:
+    """Run the route and return the PrompticTask fields it created."""
+    with (
+        patch.object(
+            routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
+        ) as create,
+        patch.object(routes, "process_promptic", AsyncMock(return_value=_completed())),
+    ):
+        await routes.process_meeting(data, user=_user())
+    return create.await_args.args[0]
+
+
+@pytest.mark.unit
+class TestProcessLanguage:
+    async def test_no_language_means_the_texts_own(self) -> None:
+        fields = await _process(MeetingProcessRequest(text=ENGLISH, template="summary"))
+        assert fields["prompt_name"] == "summarize"
+        assert fields["input_variables"]["language"] == "auto"
+
+    async def test_named_language_is_passed_on(self) -> None:
+        fields = await _process(
+            MeetingProcessRequest(text=PERSIAN, template="minutes", language="English")
+        )
+        assert fields["input_variables"]["language"] == "English"
+
+    async def test_language_changes_the_idempotency_key(self) -> None:
+        auto = await _process(MeetingProcessRequest(text=PERSIAN))
+        english = await _process(MeetingProcessRequest(text=PERSIAN, language="English"))
+        assert auto["idempotency_key"] != english["idempotency_key"]
+
+    @pytest.mark.parametrize(
+        ("template", "prompt"),
+        [
+            ("minutes", "minutes"),
+            ("meeting_minutes", "minutes"),
+            ("pamphlet", "format_notes"),
+            ("framework", "format_notes"),
+            ("summary", "summarize"),
+        ],
+    )
+    async def test_old_names_and_core_skill_ids_pick_the_prompt(
+        self, template, prompt
+    ) -> None:
+        fields = await _process(MeetingProcessRequest(text="x", template=template))
+        assert fields["prompt_name"] == prompt
+
+    def test_unknown_template_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            MeetingProcessRequest(text="x", template="poem")
+
+
+# ---------- /dictation/title ----------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Bus fare vote", "Bus fare vote"),
+        ("Title: «Bus fare vote».", "Bus fare vote"),
+        ("# رأی کرایهٔ اتوبوس\n\nextra", "رأی کرایهٔ اتوبوس"),
+        ("عنوان: افزایش کرایه", "افزایش کرایه"),
+        ("one two three four five six seven eight nine ten", "one two three four five six seven eight"),
+        ("  \n  ", None),
+        (None, None),
+    ],
+)
+def test_clean_title(raw, expected) -> None:
+    assert services.clean_title(raw) == expected
+
+
+def _title_task(status: TaskStatusEnum, result: str | None) -> MagicMock:
+    return MagicMock(uid="t1", task_status=status, result=result, error="boom")
+
+
+@pytest.mark.unit
+class TestFileTitle:
+    async def _run(self, task: MagicMock, process: AsyncMock | None = None) -> str | None:
+        with (
+            patch.object(
+                services.PrompticTask, "create_item", AsyncMock(return_value=task)
+            ) as create,
+            patch.object(
+                services.promptic_services, "process_promptic", process or AsyncMock()
+            ),
+        ):
+            title = await services.file_title(
+                text=ENGLISH, tenant_id="t1", user_id="u1", workspace_id=None
+            )
+        fields = create.await_args.args[0]
+        assert fields["prompt_name"] == "file_title"
+        assert fields["input_variables"]["language"] == "auto"
+        assert len(fields["input_variables"]["content"]) <= 3000
+        return title
+
+    async def test_returns_the_cleaned_title(self) -> None:
+        task = _title_task(TaskStatusEnum.completed, "«Bus fare vote»")
+        assert await self._run(task) == "Bus fare vote"
+
+    async def test_failure_returns_none(self) -> None:
+        assert await self._run(_title_task(TaskStatusEnum.error, None)) is None
+
+    async def test_slow_model_returns_none(self) -> None:
+        task = _title_task(TaskStatusEnum.completed, "late")
+        with patch.object(services, "TITLE_TIMEOUT_SECONDS", 0.01):
+
+            async def slow(*_a: object, **_k: object) -> None:
+                await asyncio.sleep(1)
+
+            assert await self._run(task, AsyncMock(side_effect=slow)) is None
+
+    async def test_blank_text_makes_no_model_call(self) -> None:
+        with patch.object(services.PrompticTask, "create_item", AsyncMock()) as create:
+            title = await services.file_title(
+                text="   ", tenant_id="t1", user_id="u1", workspace_id=None
+            )
+        assert title is None
+        create.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestTitleRoute:
+    async def test_null_title_is_still_ok(self) -> None:
+        with patch.object(routes.services, "file_title", AsyncMock(return_value=None)):
+            resp = await routes.make_title(TitleRequest(text="x"), user=_user())
+        assert resp.title is None
+
+    async def test_passes_the_users_workspace(self) -> None:
+        run = AsyncMock(return_value="Bus fare vote")
+        with patch.object(routes.services, "file_title", run):
+            resp = await routes.make_title(TitleRequest(text=ENGLISH), user=_user())
+        assert resp.title == "Bus fare vote"
+        assert run.await_args.kwargs["workspace_id"] == "ws1"

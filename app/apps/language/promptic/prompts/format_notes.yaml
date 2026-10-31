@@ -38,6 +38,10 @@ max_tokens: 8000
 # (topic/audience/tone) and term glossary; both are attached to every part.
 chunk_max_chars: 12000
 use_glossary: true
+# The output language is decided in code (engine/output_language.py), as in
+# summarize.yaml. Without it, the bot's `language: auto` reached the model as
+# the literal word "auto".
+output_language: source
 system: |
   You are an expert at turning raw source material (a transcript, an
   OCR'd document, a chapter) into a study booklet (جزوه) a student can

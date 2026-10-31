@@ -1,5 +1,6 @@
 """USSO-authenticated Mirza Qalam dictation API."""
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -18,6 +19,8 @@ from .schemas import (
     FeedbackRequest,
     MeetingProcessRequest,
     MeetingProcessResponse,
+    TitleRequest,
+    TitleResponse,
     VocabularyUpdate,
 )
 from apps.language.promptic.models import PrompticTask
@@ -26,6 +29,16 @@ from apps.language.promptic.services import process_promptic
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
 logger = logging.getLogger(__name__)
 auth = get_usso(raise_exception=True)
+
+# Template -> prompt. The first three are the app's old names, the last two
+# the core skill ids (mirza-core contract/skills.yaml).
+PROCESS_PROMPTS = {
+    "minutes": "minutes",
+    "meeting_minutes": "minutes",
+    "pamphlet": "format_notes",
+    "framework": "format_notes",
+    "summary": "summarize",
+}
 
 
 def _workspace_id(user: UserData) -> str | None:
@@ -293,21 +306,19 @@ async def process_meeting(
     user_id = require_user_id(user)
     workspace_id = _workspace_id(user)
 
-    prompt_map = {
-        "minutes": "minutes",
-        "pamphlet": "format_notes",
-        "summary": "summarize",
-    }
-    prompt_name = prompt_map.get(data.template, "minutes")
+    prompt_name = PROCESS_PROMPTS[data.template]
+    # Empty or "auto" means the text's own language; the prompts resolve it
+    # in code (engine/output_language.py). It used to be fixed to "Persian",
+    # so an English meeting got a Persian summary.
+    language = (data.language or "").strip() or "auto"
 
-    import hashlib
     idempotency_key = hashlib.sha256(
-        f"{prompt_name}:{user_id}:{data.text[:200]}:{len(data.text)}".encode()
+        f"{prompt_name}:{language}:{user_id}:{data.text[:200]}:{len(data.text)}".encode()
     ).hexdigest()
 
     input_variables = {
         "content": data.text,
-        "language": "Persian",
+        "language": language,
     }
 
     task = await PrompticTask.create_item({
@@ -336,6 +347,23 @@ async def process_meeting(
             },
         )
     return MeetingProcessResponse(uid=str(completed.uid), template=data.template, result=completed.result)
+
+
+@router.post("/title", response_model=TitleResponse)
+async def make_title(data: TitleRequest, user: UserData = Depends(auth)) -> TitleResponse:
+    """
+    A short topical title for a file's text, in the text's language.
+
+    Always 200: ``title`` is null when no title could be made in time, and
+    the app then keeps the quick title it made on the phone.
+    """
+    title = await services.file_title(
+        text=data.text,
+        tenant_id=require_tenant_id(user),
+        user_id=require_user_id(user),
+        workspace_id=_workspace_id(user),
+    )
+    return TitleResponse(title=title)
 
 
 @router.post("/cleanup", response_model=CleanupResponse)

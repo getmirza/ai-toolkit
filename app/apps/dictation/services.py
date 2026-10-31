@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,7 +16,7 @@ from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
 
 from .models import DictationVocabulary
-from .schemas import normalize_terms
+from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,6 @@ async def cleanup_dictation(
 ) -> PrompticTask:
     """Run the ``cleanup`` prompt synchronously with the user's vocabulary."""
     # Strip trailing transcription artifacts such as end tokens
-    import re
     cleaned_input = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text).strip()
     if not cleaned_input:
         cleaned_input = text
@@ -108,6 +109,68 @@ async def cleanup_dictation(
     task.task_status = TaskStatusEnum.processing
     await promptic_services.process_promptic(task, sync=True)
     return task
+
+
+TITLE_PROMPT = "file_title"
+# The app already shows its own quick title; past this, keep that one.
+TITLE_TIMEOUT_SECONDS = 8.0
+MAX_TITLE_WORDS = 8
+MAX_TITLE_CHARS = 80
+_TITLE_QUOTES = "\"'«»“”‘’`"
+_TITLE_LABEL = re.compile(r"^(?:title|عنوان)\s*[:：]\s*", re.IGNORECASE)
+
+
+def clean_title(raw: str | None) -> str | None:
+    """One short line from a model answer: no label, quotes, heading mark or end dot."""
+    line = next((item for item in (raw or "").splitlines() if item.strip()), "")
+    line = _TITLE_LABEL.sub("", line.strip())
+    line = line.strip().lstrip("#").strip(_TITLE_QUOTES + " .،,:;؛!؟?-")
+    words = line.split()
+    if not words:
+        return None
+    return " ".join(words[:MAX_TITLE_WORDS])[:MAX_TITLE_CHARS].strip() or None
+
+
+async def file_title(
+    *,
+    text: str,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+) -> str | None:
+    """
+    Return a short topical title for a file's text, in the text's language.
+
+    ``None`` when the model fails, is out of credit or is slow: the caller
+    keeps its own title, so a title never blocks or fails a file.
+    """
+    content = text.strip()[:MAX_TITLE_INPUT_CHARS]
+    if not content:
+        return None
+    task = await PrompticTask.create_item({
+        "prompt_name": TITLE_PROMPT,
+        "input_variables": {"content": content, "language": "auto"},
+        "idempotency_key": hashlib.sha256(
+            f"{TITLE_PROMPT}:{user_id}:{content}".encode()
+        ).hexdigest(),
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "meta_data": {"source": "file_title", "client": "qalam"},
+    })
+    task.task_status = TaskStatusEnum.processing
+    try:
+        await asyncio.wait_for(
+            promptic_services.process_promptic(task, sync=True),
+            timeout=TITLE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        logger.warning("file_title %s timed out; the app keeps its title", task.uid)
+        return None
+    if task.task_status != TaskStatusEnum.completed:
+        logger.warning("file_title %s failed: %s", task.uid, task.error)
+        return None
+    return clean_title(task.result)
 
 
 async def record_feedback(
