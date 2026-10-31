@@ -101,18 +101,14 @@ class TestProcessEconomy:
         assert cost == pytest.approx(2 * 0.1 * 1.2)
         assert meter.await_args.kwargs["workspace_id"] == "ws-1"
         assert meter.await_args.kwargs["meta_data"]["provider"] == "shenava"
-        save.assert_awaited_once_with(
-            task, "سلام", 0.24, "usage-1", speaker_info=None
-        )
+        save.assert_awaited_once_with(task, "سلام", 0.24, "usage-1", speaker_info=None)
         assert task.audio_duration_seconds == pytest.approx(120)
         assert task.model == "shenava-koochik-v1.0"
 
     async def test_engine_failure_is_an_error_and_is_not_billed(self) -> None:
         task = _task()
         engine = _engine()
-        engine.transcribe_with_words = AsyncMock(
-            side_effect=httpx.ConnectError("down")
-        )
+        engine.transcribe_with_words = AsyncMock(side_effect=httpx.ConnectError("down"))
         with (
             patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
             patch.object(economy, "get_engine", return_value=engine),

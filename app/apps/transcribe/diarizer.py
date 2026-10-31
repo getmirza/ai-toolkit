@@ -76,7 +76,9 @@ async def diarize(audio: bytes, *, limit_seconds: float) -> list[Turn] | None:
         return None
 
 
-async def _diarize_task(task: TranscribeTask, limit_seconds: float) -> list[Turn] | None:
+async def _diarize_task(
+    task: TranscribeTask, limit_seconds: float
+) -> list[Turn] | None:
     try:
         audio = await task.file_content()
     except Exception:

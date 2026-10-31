@@ -63,7 +63,9 @@ class TestApplyTurns:
 
 
 class TestBuildStatuses:
-    SEGMENTS: ClassVar[list[speakers.Segment]] = [speakers.Segment(start=0, end=200, speaker=2, text="x")]
+    SEGMENTS: ClassVar[list[speakers.Segment]] = [
+        speakers.Segment(start=0, end=200, speaker=2, text="x")
+    ]
 
     def test_failed_keeps_times_but_drops_speakers(self) -> None:
         info = speakers.build(
@@ -80,7 +82,10 @@ class TestBuildStatuses:
 
     def test_a_note_keeps_status_done(self) -> None:
         info = speakers.build(
-            self.SEGMENTS, audio_seconds=200, engine="soniox:v5", note="diarizer_unavailable"
+            self.SEGMENTS,
+            audio_seconds=200,
+            engine="soniox:v5",
+            note="diarizer_unavailable",
         )
 
         assert info is not None
@@ -97,7 +102,10 @@ class TestDiarizeCall:
     ) -> None:
         httpx_mock.add_response(
             url="http://diar/diarize",
-            json={"turns": [{"start": 0.0, "end": 2.5, "speaker": 1}], "num_speakers": 1},
+            json={
+                "turns": [{"start": 0.0, "end": 2.5, "speaker": 1}],
+                "num_speakers": 1,
+            },
         )
 
         assert await diarizer.diarize(b"OGG", limit_seconds=5) == [Turn(0, 2500, 1)]
@@ -126,7 +134,9 @@ def _task(seconds: float = 600.0) -> MagicMock:
 class TestTurnsFor:
     async def test_the_early_run_is_used(self, diarizer_on: None) -> None:
         task = _task()
-        with patch.object(diarizer, "diarize", AsyncMock(return_value=TWO_SPEAKERS)) as call:
+        with patch.object(
+            diarizer, "diarize", AsyncMock(return_value=TWO_SPEAKERS)
+        ) as call:
             diarizer.start(task)
             assert await diarizer.turns_for(task) == TWO_SPEAKERS
 
@@ -171,7 +181,9 @@ class TestSonioxSpeakers:
         assert info.diarization.engine == diarizer.ENGINE
         assert info.diarization.num_speakers == 2
 
-    async def test_soniox_labels_when_the_diarizer_is_down(self, diarizer_on: None) -> None:
+    async def test_soniox_labels_when_the_diarizer_is_down(
+        self, diarizer_on: None
+    ) -> None:
         with patch.object(diarizer, "turns_for", AsyncMock(return_value=None)):
             info = await services._soniox_speaker_info(_task(), self.TOKENS)
 
@@ -241,7 +253,8 @@ class TestShenavaWithWords:
         self, httpx_mock: HTTPXMock
     ) -> None:
         httpx_mock.add_response(
-            url="http://stt/audio/transcriptions", json={"text": "سلام", "duration": 1.5}
+            url="http://stt/audio/transcriptions",
+            json={"text": "سلام", "duration": 1.5},
         )
         engine = free_engine.SidecarAsrEngine("http://stt", model="m")
 
