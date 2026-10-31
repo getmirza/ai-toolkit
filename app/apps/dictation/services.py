@@ -116,8 +116,8 @@ TITLE_PROMPT = "file_title"
 TITLE_TIMEOUT_SECONDS = 8.0
 MAX_TITLE_WORDS = 8
 MAX_TITLE_CHARS = 80
-_TITLE_QUOTES = "\"'«»“”‘’`"  # noqa: RUF001 -- the curly quotes are the point
-_TITLE_LABEL = re.compile(r"^(?:title|عنوان)\s*[:：]\s*", re.IGNORECASE)  # noqa: RUF001
+_TITLE_QUOTES = "\"'«»“”‘’`"  # ruff: ignore[RUF001] -- the curly quotes are the point
+_TITLE_LABEL = re.compile(r"^(?:title|عنوان)\s*[:：]\s*", re.IGNORECASE)  # ruff: ignore[RUF001]
 
 
 def clean_title(raw: str | None) -> str | None:

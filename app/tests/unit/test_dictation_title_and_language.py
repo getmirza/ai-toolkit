@@ -152,14 +152,14 @@ def test_clean_title(raw, expected) -> None:
 
 
 def _title_task(status: TaskStatusEnum, result: str | None) -> MagicMock:
-    """A task the fake model finishes with ``status`` and ``result``."""
+    """Make a task the fake model finishes with ``status`` and ``result``."""
     task = MagicMock(uid="t1", result=result, error="boom")
     task.final_status = status
     return task
 
 
 def _finish(task: MagicMock, **_kwargs: object) -> None:
-    """What process_promptic does to the task it is given."""
+    """Do to the task what process_promptic does: set its final status."""
     task.task_status = task.final_status
 
 
