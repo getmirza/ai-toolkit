@@ -152,8 +152,20 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
     }
     current_span = spans[0]
     frame = _source_frame(ast)
+    laid_pages = {p.page_number for p in ast.pages if any(n.align for n in p.nodes)}
+    all_pages = [p.page_number for p in ast.pages]
+
+    def span_frame(span: SectionSpan) -> Frame | None:
+        # Source margins only for a section whose every page says its layout:
+        # a scanned page beside Word-made ones keeps the usual margins.
+        pages = [
+            n for n in all_pages if span.start_page_number <= n <= span.end_page_number
+        ]
+        return frame if pages and set(pages) <= laid_pages else None
+
+    section_frame = span_frame(current_span)
     content_width_in = _apply_section_size(
-        doc.sections[0], current_span, default_width_in, default_height_in, frame
+        doc.sections[0], current_span, default_width_in, default_height_in, section_frame
     )
 
     if ast.title:
@@ -177,8 +189,13 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
         if prev_page > 0 and page.page_number > prev_page:
             if page_span is not current_span:
                 new_section = doc.add_section(WD_SECTION.NEW_PAGE)
+                section_frame = span_frame(page_span)
                 content_width_in = _apply_section_size(
-                    new_section, page_span, default_width_in, default_height_in, frame
+                    new_section,
+                    page_span,
+                    default_width_in,
+                    default_height_in,
+                    section_frame,
                 )
                 current_span = page_span
             else:
@@ -190,7 +207,7 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
             header_promoted=header_promoted,
             footer_promoted=footer_promoted,
             page_number_promoted=page_number_promoted,
-            frame=frame,
+            frame=section_frame,
         )
         prev_page = page.page_number
 
@@ -693,8 +710,10 @@ def _apply_source_layout(
         fmt.space_before = Pt(space_before if index == 0 else 0)
         fmt.space_after = Pt(0)
         if node.line_pitch_pt:
-            fmt.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+            # "At least", not "exactly": a substitute font with taller marks
+            # grows the line instead of being clipped (text first).
             fmt.line_spacing = Pt(node.line_pitch_pt)
+            fmt.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
         _set_indents(element, left, right, rtl=rtl)
         _set_alignment(paragraph, node.align, rtl=rtl)
 

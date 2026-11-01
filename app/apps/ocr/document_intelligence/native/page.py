@@ -313,9 +313,14 @@ def _classify(
         return ASTNode(type=LayoutType.paragraph, text=text, **style)
     if block.bbox[3] < page_height * MARGIN:
         return ASTNode(type=LayoutType.header, text=text, marked=True, **style)
-    # By the middle of the line: a page number whose top pokes just above
-    # the line (sadad-table: 2.5 pt) is still the footer.
-    if (block.bbox[1] + block.bbox[3]) / 2 > page_height * (1 - MARGIN):
+    # A one-line block counts by its middle: a page number whose top pokes
+    # just above the line (sadad-table: 2.5 pt) is still the footer. A longer
+    # block keeps the top rule, so a body paragraph ending low on the page
+    # never becomes footer (a promoted footer is not drawn in the body).
+    top = block.bbox[1]
+    if len(block.lines) == 1:
+        top = (block.bbox[1] + block.bbox[3]) / 2
+    if top > page_height * (1 - MARGIN):
         text = _page_number_token(text, page_number)
         return ASTNode(type=LayoutType.footer, text=text, marked=True, **style)
     looks_like_heading = first.size >= HEADING_RATIO * body or (
@@ -711,15 +716,19 @@ def _lines_alignment(block: Block, tolerance: float, rtl: bool) -> str:
     """
     Alignment of a paragraph of several lines, from where its lines start and end.
 
-    All lines but the last end exactly at both edges: justified (ragged
-    lines only roughly reach an edge, so that test is tighter).
+    At least two lines before the last end exactly at both edges: justified
+    (ragged lines only roughly reach an edge, so that test is tighter). With
+    two lines the box is the wider line itself, which proves nothing, so a
+    two-line paragraph is judged by its edges and centres only.
     """
     lines = block.lines
     x0, _, x1, _ = block.bbox
     starts = [abs(ln.bbox[0] - x0) for ln in lines]
     ends = [abs(ln.bbox[2] - x1) for ln in lines]
-    if all(s <= JUSTIFY_TOLERANCE_PT for s in starts[:-1]) and all(
-        e <= JUSTIFY_TOLERANCE_PT for e in ends[:-1]
+    if (
+        len(lines) >= 3
+        and all(s <= JUSTIFY_TOLERANCE_PT for s in starts[:-1])
+        and all(e <= JUSTIFY_TOLERANCE_PT for e in ends[:-1])
     ):
         return "justify"
     same_start = all(s <= tolerance for s in starts)
@@ -748,6 +757,13 @@ def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
     for node in nodes:
         if node.type == LayoutType.list and out and out[-1].type == LayoutType.list:
             out[-1].children.extend(node.children)
+            a, b = out[-1].bbox, node.bbox
+            out[-1].bbox = (
+                min(a[0], b[0]),
+                min(a[1], b[1]),
+                max(a[2], b[2]),
+                max(a[3], b[3]),
+            )
         else:
             out.append(node)
     return out

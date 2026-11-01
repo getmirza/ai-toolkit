@@ -93,7 +93,7 @@ def test_word_takes_margins_alignment_spacing_from_the_source(tmp_path) -> None:
     assert left.alignment == WD_ALIGN_PARAGRAPH.LEFT
 
     pf = justified.paragraph_format
-    assert pf.line_spacing_rule == WD_LINE_SPACING.EXACTLY
+    assert pf.line_spacing_rule == WD_LINE_SPACING.AT_LEAST
     assert 11 < pf.line_spacing.pt < 18
     # The source leaves about 42 pt between the title's text and the first
     # paragraph, and about 92 pt between the two paragraphs.
@@ -141,7 +141,10 @@ def test_nodes_without_source_layout_render_as_before() -> None:
     doc = WordDocument(BytesIO(render_docx(DocumentAST(pages=[page])).getvalue()))
     p = next(p for p in doc.paragraphs if p.text == "سلام دنیا")
 
-    assert p.paragraph_format.line_spacing_rule != WD_LINE_SPACING.EXACTLY
+    assert p.paragraph_format.line_spacing_rule not in (
+        WD_LINE_SPACING.EXACTLY,
+        WD_LINE_SPACING.AT_LEAST,
+    )
     assert p.paragraph_format.left_indent is None
 
 
@@ -159,3 +162,63 @@ def test_page_number_just_above_the_footer_line_is_the_footer(tmp_path) -> None:
 
     (number,) = [n for n in nodes if "PAGE" in n.text or n.text == "3"]
     assert number.type == LayoutType.footer
+
+
+@pytest.mark.unit
+def test_paragraph_ending_low_on_the_page_stays_body_text(tmp_path) -> None:
+    """Only one-line blocks count as footer by their middle; nothing is lost."""
+    from apps.ocr.document_intelligence.assets import AssetManager
+    from apps.ocr.document_intelligence.native.page import read_native_page
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 120), "Body text of the page sits up here.", fontsize=11)
+    # Two lines whose middle is in the bottom band but whose top is above it.
+    page.insert_text((72, 780), "The last paragraph of the page starts here", fontsize=11)
+    page.insert_text((72, 794), "and ends close to the bottom edge.", fontsize=11)
+    nodes = read_native_page(page, 1, 72, AssetManager(tmp_path), "p1")
+
+    (last,) = [n for n in nodes if "last paragraph" in n.text]
+    assert last.type != LayoutType.footer
+
+
+@pytest.mark.unit
+def test_centred_two_line_heading_is_centred_not_justified(tmp_path) -> None:
+    from apps.ocr.document_intelligence.assets import AssetManager
+    from apps.ocr.document_intelligence.native.page import read_native_page
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 300), BODY[:80], fontsize=11)
+    page.insert_textbox(
+        pymupdf.Rect(150, 100, 445, 140),
+        "A centred heading on two lines\nshorter second",
+        fontsize=12,
+        align=1,
+    )
+    nodes = read_native_page(page, 1, 72, AssetManager(tmp_path), "p1")
+
+    (heading,) = [n for n in nodes if "centred heading" in n.text]
+    assert heading.align == "center"
+
+
+@pytest.mark.unit
+def test_scanned_page_beside_word_pages_keeps_the_usual_margins() -> None:
+    laid = ASTNode(
+        type=LayoutType.paragraph,
+        text="from the source",
+        bbox=(120, 100, 475, 130),
+        align="justify",
+        line_pitch_pt=14,
+    )
+    read = ASTNode(type=LayoutType.paragraph, text="read by a model", bbox=(72, 100, 523, 130))
+    pages = [
+        PageAST(page_number=1, nodes=[laid], page_width=595, page_height=842, page_dpi=72),
+        PageAST(page_number=2, nodes=[read], page_width=595, page_height=842, page_dpi=72),
+    ]
+    alone = render_docx(
+        DocumentAST(pages=[PageAST(page_number=1, nodes=[read], page_width=595, page_height=842, page_dpi=72)])
+    )
+    mixed = render_docx(DocumentAST(pages=pages))
+    usual = WordDocument(BytesIO(alone.getvalue())).sections[0].left_margin
+    assert WordDocument(BytesIO(mixed.getvalue())).sections[0].left_margin == usual
