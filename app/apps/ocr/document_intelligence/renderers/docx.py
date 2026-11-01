@@ -165,7 +165,11 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
 
     section_frame = span_frame(current_span)
     content_width_in = _apply_section_size(
-        doc.sections[0], current_span, default_width_in, default_height_in, section_frame
+        doc.sections[0],
+        current_span,
+        default_width_in,
+        default_height_in,
+        section_frame,
     )
 
     if ast.title:

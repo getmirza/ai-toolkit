@@ -174,7 +174,9 @@ def test_paragraph_ending_low_on_the_page_stays_body_text(tmp_path) -> None:
     page = doc.new_page(width=595, height=842)
     page.insert_text((72, 120), "Body text of the page sits up here.", fontsize=11)
     # Two lines whose middle is in the bottom band but whose top is above it.
-    page.insert_text((72, 780), "The last paragraph of the page starts here", fontsize=11)
+    page.insert_text(
+        (72, 780), "The last paragraph of the page starts here", fontsize=11
+    )
     page.insert_text((72, 794), "and ends close to the bottom edge.", fontsize=11)
     nodes = read_native_page(page, 1, 72, AssetManager(tmp_path), "p1")
 
@@ -211,13 +213,29 @@ def test_scanned_page_beside_word_pages_keeps_the_usual_margins() -> None:
         align="justify",
         line_pitch_pt=14,
     )
-    read = ASTNode(type=LayoutType.paragraph, text="read by a model", bbox=(72, 100, 523, 130))
+    read = ASTNode(
+        type=LayoutType.paragraph, text="read by a model", bbox=(72, 100, 523, 130)
+    )
     pages = [
-        PageAST(page_number=1, nodes=[laid], page_width=595, page_height=842, page_dpi=72),
-        PageAST(page_number=2, nodes=[read], page_width=595, page_height=842, page_dpi=72),
+        PageAST(
+            page_number=1, nodes=[laid], page_width=595, page_height=842, page_dpi=72
+        ),
+        PageAST(
+            page_number=2, nodes=[read], page_width=595, page_height=842, page_dpi=72
+        ),
     ]
     alone = render_docx(
-        DocumentAST(pages=[PageAST(page_number=1, nodes=[read], page_width=595, page_height=842, page_dpi=72)])
+        DocumentAST(
+            pages=[
+                PageAST(
+                    page_number=1,
+                    nodes=[read],
+                    page_width=595,
+                    page_height=842,
+                    page_dpi=72,
+                )
+            ]
+        )
     )
     mixed = render_docx(DocumentAST(pages=pages))
     usual = WordDocument(BytesIO(alone.getvalue())).sections[0].left_margin
