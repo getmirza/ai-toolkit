@@ -50,7 +50,7 @@ class _Ocr:
         if self.calls == self.die_at:
             raise asyncio.CancelledError  # the process went away mid-page
         if self.calls == self.fail_at:
-            raise RuntimeError("provider error")
+            raise ConnectionError  # the provider failed this page
         return f"text {self.calls}"
 
 
@@ -74,7 +74,9 @@ async def _interrupted_then_failed(redis: fakeredis.FakeAsyncRedis) -> None:
     await services.save_error(first, "interrupted_repeatedly")
 
 
-async def test_resend_pays_only_for_the_missing_page(db: None, redis: object) -> None:
+async def test_resend_pays_only_for_the_missing_page(
+    db: None, redis: fakeredis.FakeAsyncRedis
+) -> None:
     await _interrupted_then_failed(redis)
 
     resend = await _task()  # a new task: new uid, same content
@@ -86,9 +88,8 @@ async def test_resend_pays_only_for_the_missing_page(db: None, redis: object) ->
     assert "text 2" in result
 
     await services.save_result(resend, result)
-    assert await checkpoint_store.load_pages(
-        await checkpoint_store.pages_id(resend, LAYOUT)
-    ) == {}  # done: the whole result is cached now, pages are dropped
+    # Done: the whole result is cached now, so the saved pages are dropped.
+    assert not await redis.exists("ocr:pages:content:same-file")
 
 
 async def test_explicit_refresh_runs_every_page_again(db: None, redis: object) -> None:
