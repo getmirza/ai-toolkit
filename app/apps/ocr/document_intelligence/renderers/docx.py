@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import logging
 import statistics
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
 import docx
 from docx.document import Document
 from docx.enum.section import WD_SECTION
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.enum.text import (
+    WD_ALIGN_PARAGRAPH,
+    WD_LINE_SPACING,
+    WD_TAB_ALIGNMENT,
+    WD_TAB_LEADER,
+)
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
@@ -27,6 +33,7 @@ from apps.ocr.docx_types import (
 )
 
 from ..ast import ASTNode, DocumentAST, PageAST
+from ..contents_line import contents_line
 from ..inline_markdown import parse_inline_segments
 from ..latex_omml import LatexConversionError, latex_to_omml
 from ..layout import LayoutType
@@ -677,11 +684,103 @@ def _render_page(
         if node.font or node.font_size or node.bold or node.color:
             _apply_source_style(added, node)
         is_body = node.type not in (LayoutType.header, LayoutType.footer)
-        if not (laid_out and is_body and node.bbox != (0.0, 0.0, 0.0, 0.0)):
-            continue
-        if node.align:
-            _apply_source_layout(added, node, page, frame, prev_bottom)
-        prev_bottom = node.bbox[3] * k
+        if laid_out and is_body and node.bbox != (0.0, 0.0, 0.0, 0.0):
+            if node.align:
+                _apply_source_layout(added, node, page, frame, prev_bottom)
+            prev_bottom = node.bbox[3] * k
+        if node.type != LayoutType.code:
+            for element in added:
+                if element.tag == qn("w:p"):
+                    _leader_dots_to_tab(element, content_width_in)
+
+
+_PLAIN_PARAGRAPH_CHILDREN = {qn("w:pPr"), qn("w:r"), qn("w:proofErr")}
+
+
+def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
+    """
+    Turn a contents line's typed dots into one tab with a dot leader.
+
+    A typed row of dots never matches the line's width in Word: it wraps and
+    pushes the page number onto a line of its own (manual-toc lost 17 words
+    that way). Word's own contents uses a tab stop at the far edge whose
+    leader draws the dots; this does the same. The tab stop is at the end of
+    the line, inside the paragraph's own end indent.
+    """
+    runs = _plain_runs(element)
+    if runs is None:
+        return
+    texts = ["".join(t.text or "" for t in run.findall(qn("w:t"))) for run in runs]
+    match = contents_line("".join(texts))
+    if match is None:
+        return
+    # The title's own runs stay as they are (bold, code, ...); the dots and
+    # the page number become a tab and the page in the last run's style.
+    page_rpr = runs[-1].find(qn("w:rPr"))
+    _keep_text_before(element, runs, texts, match.end("title"))
+    for piece in ("\t", match["page"]):
+        run = OxmlElement("w:r")
+        if page_rpr is not None:
+            run.append(deepcopy(page_rpr))
+        if piece == "\t":
+            run.append(OxmlElement("w:tab"))
+        else:
+            text_el = OxmlElement("w:t")
+            text_el.set(qn("xml:space"), "preserve")
+            text_el.text = piece
+            run.append(text_el)
+        element.append(run)
+    paragraph = DocxParagraph(element, None)
+    end_indent = _end_indent_pt(element)
+    position = Pt(max(36.0, content_width_in * 72 - end_indent))
+    paragraph.paragraph_format.tab_stops.add_tab_stop(
+        position, WD_TAB_ALIGNMENT.END, WD_TAB_LEADER.DOTS
+    )
+
+
+def _plain_runs(element: OxmlNode) -> list[OxmlNode] | None:
+    """
+    Return the paragraph's runs when it holds only plain text runs.
+
+    A formula, field, link or bookmark in the line would end up out of
+    order after the change, so such a line keeps its typed dots (None).
+    """
+    if any(child.tag not in _PLAIN_PARAGRAPH_CHILDREN for child in element):
+        return None
+    runs = element.findall(qn("w:r"))
+    plain = (qn("w:rPr"), qn("w:t"))
+    if not runs or any(c.tag not in plain for run in runs for c in run):
+        return None
+    return runs
+
+
+def _keep_text_before(
+    element: OxmlNode, runs: list[OxmlNode], texts: list[str], cut: int
+) -> None:
+    """Keep the runs' text up to character ``cut``; drop everything after it."""
+    start = 0
+    for run, text in zip(runs, texts, strict=True):
+        end = start + len(text)
+        if start >= cut:
+            element.remove(run)
+        elif end > cut:
+            pieces = run.findall(qn("w:t"))
+            pieces[0].text = text[: cut - start]
+            for extra in pieces[1:]:
+                run.remove(extra)
+        start = end
+
+
+def _end_indent_pt(element: OxmlNode) -> float:
+    """Return the paragraph's indent on its end side (right for LTR, left for RTL)."""
+    p_pr = element.pPr
+    ind = p_pr.find(qn("w:ind")) if p_pr is not None else None
+    if ind is None:
+        return 0.0
+    # Logical end first, then the physical side that is the end.
+    sides = ("w:end", "w:left") if _paragraph_is_rtl(element) else ("w:end", "w:right")
+    value = next((ind.get(qn(s)) for s in sides if ind.get(qn(s))), "0")
+    return int(value) / 20
 
 
 def _apply_source_layout(
@@ -1024,6 +1123,21 @@ def _add_heading(
     _apply_direction(p, p.text)
 
 
+def _add_text(paragraph: DocxParagraph, text: str, *, literal: bool) -> None:
+    """
+    Add a paragraph's text: as typed, or read as inline Markdown.
+
+    Text read straight from a Word-made PDF (``literal``: the node carries
+    the source's layout) is plain text, not Markdown: read as Markdown, a
+    form blank "________" lost half its underscores and a price "$12" began
+    a formula.
+    """
+    if literal:
+        paragraph.add_run(text)
+    else:
+        _add_inline_runs(paragraph, text)
+
+
 def _add_inline_runs(paragraph: DocxParagraph, text: str) -> None:
     """
     Add one styled run/hyperlink/inline-math object per inline-Markdown span.
@@ -1088,7 +1202,7 @@ def _add_paragraph(
         run = p.add_run(text or "")
         run.italic = True
     else:
-        _add_inline_runs(p, text or "")
+        _add_text(p, text or "", literal=bool(node and node.align))
     p.alignment = (
         _resolve_alignment(node, page_width_px) if node else WD_ALIGN_PARAGRAPH.RIGHT
     )
@@ -1099,7 +1213,7 @@ def _add_list(doc: Document, node: ASTNode) -> None:
     for child in node.children:
         style = "List Number" if getattr(child, "ordered", False) else "List Bullet"
         p = doc.add_paragraph(style=style)
-        _add_inline_runs(p, child.text or "")
+        _add_text(p, child.text or "", literal=bool(node.align))
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         _apply_direction(p, p.text)
 
