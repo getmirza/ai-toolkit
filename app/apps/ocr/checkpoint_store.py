@@ -39,13 +39,18 @@ def _content_id(content_key: str) -> str:
     return f"content:{content_key}"
 
 
-class _HasContent(Protocol):
+class _Task(Protocol):
     uid: str
-    content_cache_key: str | None
-    cache_refresh: bool
 
 
-async def pages_id(task: _HasContent, layout: str) -> str:
+def _shared_key(task: _Task) -> str | None:
+    """Return the content key whose pages this task may share, if any."""
+    if getattr(task, "cache_refresh", False):
+        return None
+    return getattr(task, "content_cache_key", None)
+
+
+async def pages_id(task: _Task, layout: str) -> str:
     """
     Return the id a run saves its pages under.
 
@@ -59,8 +64,8 @@ async def pages_id(task: _HasContent, layout: str) -> str:
     (e.g. a deploy changed how tall pages are split), the old pages do not
     fit and are dropped.
     """
-    key = task.content_cache_key
-    if not key or task.cache_refresh:
+    key = _shared_key(task)
+    if not key:
         return task.uid
     run = _content_id(key)
     redis = get_redis()
@@ -83,11 +88,12 @@ async def pages_id(task: _HasContent, layout: str) -> str:
     return run
 
 
-async def clear_finished(task: _HasContent) -> None:
+async def clear_finished(task: _Task) -> None:
     """Drop the pages of a completed task; its result is now cached whole."""
     await clear(task.uid)
-    if task.content_cache_key and not task.cache_refresh:
-        await clear(_content_id(task.content_cache_key))
+    key = _shared_key(task)
+    if key:
+        await clear(_content_id(key))
 
 
 async def save_page(task_uid: str, page_number: int, data: dict) -> None:
