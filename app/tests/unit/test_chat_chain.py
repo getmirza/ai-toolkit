@@ -321,3 +321,127 @@ async def test_a_request_with_an_image_keeps_the_router_combo(routes) -> None:
 
     assert resp.status_code == 200
     assert router.models == ["mirza-chat"]
+
+
+# --- a named model that fails falls back to the same list ------------------------
+# Owner, 2026-11-01: the general chain (what serves a chosen model that
+# failed) is the cheap group's order too, not the old router combo.
+
+NAMED = "cc/claude-sonnet-5-5"
+
+
+@pytest.mark.unit
+async def test_named_model_failure_walks_the_list(routes) -> None:
+    first, second = _models(CHAT)[:2]
+    router = Router({NAMED: RATE_LIMITED, first: GATEWAY_502, second: _ok(second)})
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED, first, second]
+    assert data[or_client.CHAIN_MODEL_KEY] == second
+    assert "mirza-chat" not in router.models
+
+
+@pytest.mark.unit
+async def test_the_failed_model_is_not_tried_again(routes) -> None:
+    models = _models(CHAT)
+    named, first, third = models[1], models[0], models[2]
+    router = Router({named: RATE_LIMITED, first: RATE_LIMITED, third: _ok(third)})
+    with _serve(router):
+        await or_client.complete_chat_json(_body(model=named))
+
+    assert router.models == [named, first, third]
+
+
+@pytest.mark.unit
+async def test_proxy_named_failure_walks_the_list(routes) -> None:
+    first = _models(CHAT)[0]
+    router = Router({NAMED: GATEWAY_502, first: _ok(first)})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body(model=NAMED))
+
+    assert resp.status_code == 200
+    assert router.models == [NAMED, first]
+
+
+@pytest.mark.unit
+async def test_proxy_returns_the_named_models_error_when_the_list_fails(
+    routes,
+) -> None:
+    router = Router({NAMED: RATE_LIMITED, **dict.fromkeys(_models(CHAT), GATEWAY_502)})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body(model=NAMED))
+
+    assert resp.status_code == 429
+    assert router.models[0] == NAMED
+    routes.critical.assert_called_once()  # fallback_failed alert
+
+
+@pytest.mark.unit
+async def test_json_raises_the_named_models_error_when_the_list_fails(
+    routes,
+) -> None:
+    router = Router({NAMED: RATE_LIMITED, **dict.fromkeys(_models(CHAT), GATEWAY_502)})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError) as caught:
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert caught.value.status_code == 429
+
+
+@pytest.mark.unit
+async def test_stream_named_failure_walks_the_list(routes) -> None:
+    first = _models(CHAT)[0]
+    router = Router({NAMED: GATEWAY_502, first: _sse(first, "درود")})
+    with _serve(router):
+        deltas = [d async for d in or_client.stream_chat_deltas(_body(model=NAMED))]
+
+    assert router.models == [NAMED, first]
+    assert "".join(deltas) == "درود"
+
+
+@pytest.mark.unit
+async def test_credits_alert_still_fires_on_the_new_fallback(routes) -> None:
+    first = _models(CHAT)[0]
+    credits = (402, {"error": {"message": "Insufficient credits"}})
+    router = Router({NAMED: credits, first: _ok(first)})
+    with _serve(router):
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert routes.critical.call_args.args[0].startswith("platform_credits.exhausted")
+
+
+@pytest.mark.unit
+async def test_bad_request_on_the_named_model_does_not_fall_back(routes) -> None:
+    bad = (400, {"error": {"message": "Invalid body", "type": "invalid_request_error"}})
+    router = Router({NAMED: bad})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError):
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED]
+
+
+@pytest.mark.unit
+async def test_named_image_request_keeps_the_old_fallback(routes) -> None:
+    router = Router({NAMED: GATEWAY_502, "mirza-chat": _ok("mirza-chat")})
+    body = _body(
+        model=NAMED,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,x"},
+                    },
+                ],
+            }
+        ],
+    )
+    with (
+        _serve(router),
+        patch.object(Settings, "llm_combo_first_steps", {}),
+    ):
+        resp = await or_client.post_chat_completion_unchecked(body)
+
+    assert resp.status_code == 200
+    assert router.models == [NAMED, "mirza-chat"]
