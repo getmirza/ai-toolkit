@@ -515,7 +515,8 @@ def _apply_section_size(
     section.right_margin = Inches(right_in)
     _insert_section_bidi(section._sectPr)
     _apply_column_count(section, span.column_count)
-    content_width_in = max(1.0, width_in - left_in - right_in)
+    sides_in = 2 * margin_in if frame is None else left_in + right_in
+    content_width_in = max(1.0, width_in - sides_in)
     return content_width_in / max(1, span.column_count)
 
 
@@ -555,7 +556,9 @@ def _source_frame(ast: DocumentAST) -> Frame | None:
         ))
     if not edges:
         return None
-    left, top, right, bottom = (statistics.median(side) for side in zip(*edges, strict=True))
+    left, top, right, bottom = (
+        statistics.median(side) for side in zip(*edges, strict=True)
+    )
     bottom = min(bottom, top)
     return (
         max(MIN_SOURCE_MARGIN_PT, left),

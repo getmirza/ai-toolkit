@@ -98,7 +98,8 @@ def test_word_takes_margins_alignment_spacing_from_the_source(tmp_path) -> None:
     # The source leaves about 42 pt between the title's text and the first
     # paragraph, and about 92 pt between the two paragraphs.
     assert justified.paragraph_format.space_before.pt == pytest.approx(42, abs=6)
-    assert left.paragraph_format.space_before.pt > justified.paragraph_format.space_before.pt
+    gap_between = left.paragraph_format.space_before.pt
+    assert gap_between > justified.paragraph_format.space_before.pt
     assert (pf.space_after is None) or pf.space_after.pt == 0
 
 
@@ -122,7 +123,7 @@ def test_indented_paragraph_keeps_its_indent() -> None:
         page_number=1, nodes=[body, quote], page_width=595, page_height=842, page_dpi=72
     )
     doc = WordDocument(BytesIO(render_docx(DocumentAST(pages=[page])).getvalue()))
-    quote_p = [p for p in doc.paragraphs if p.text == "an indented quote"][0]
+    quote_p = next(p for p in doc.paragraphs if p.text == "an indented quote")
 
     assert quote_p.paragraph_format.left_indent.pt == pytest.approx(50, abs=2)
     assert quote_p.paragraph_format.right_indent.pt == pytest.approx(50, abs=2)
@@ -131,12 +132,14 @@ def test_indented_paragraph_keeps_its_indent() -> None:
 @pytest.mark.unit
 def test_nodes_without_source_layout_render_as_before() -> None:
     """Pages read by a model carry no layout; nothing about them changes."""
-    node = ASTNode(type=LayoutType.paragraph, text="سلام دنیا", bbox=(72, 100, 523, 130))
+    node = ASTNode(
+        type=LayoutType.paragraph, text="سلام دنیا", bbox=(72, 100, 523, 130)
+    )
     page = PageAST(
         page_number=1, nodes=[node], page_width=595, page_height=842, page_dpi=72
     )
     doc = WordDocument(BytesIO(render_docx(DocumentAST(pages=[page])).getvalue()))
-    p = [p for p in doc.paragraphs if p.text == "سلام دنیا"][0]
+    p = next(p for p in doc.paragraphs if p.text == "سلام دنیا")
 
     assert p.paragraph_format.line_spacing_rule != WD_LINE_SPACING.EXACTLY
     assert p.paragraph_format.left_indent is None
