@@ -714,10 +714,13 @@ def _apply_source_layout(
         fmt.space_before = Pt(space_before if index == 0 else 0)
         fmt.space_after = Pt(0)
         if node.line_pitch_pt:
-            # "At least", not "exactly": a substitute font with taller marks
-            # grows the line instead of being clipped (text first).
-            fmt.line_spacing = Pt(node.line_pitch_pt)
-            fmt.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+            # Exactly the source's spacing ("at least" let Persian fonts' tall
+            # natural lines push pages over: 3 of 9 real files spilled). Never
+            # tighter than MIN_LINE_PITCH_RATIO x the font size, so a substitute
+            # font's marks still have room.
+            pitch = max(node.line_pitch_pt, MIN_LINE_PITCH_RATIO * node.font_size)
+            fmt.line_spacing = Pt(pitch)
+            fmt.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         _set_indents(element, left, right, rtl=rtl)
         _set_alignment(paragraph, node.align, rtl=rtl)
 
@@ -728,6 +731,7 @@ SOURCE_INDENT_MIN_PT = 2.0
 # taller in Word, and a big copied gap (a page number at the page foot)
 # would then push a lone line onto a new page.
 MAX_SOURCE_GAP_PT = 48.0
+MIN_LINE_PITCH_RATIO = 1.2
 
 
 def _paragraph_is_rtl(element: OxmlNode) -> bool:

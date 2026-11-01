@@ -93,7 +93,7 @@ def test_word_takes_margins_alignment_spacing_from_the_source(tmp_path) -> None:
     assert left.alignment == WD_ALIGN_PARAGRAPH.LEFT
 
     pf = justified.paragraph_format
-    assert pf.line_spacing_rule == WD_LINE_SPACING.AT_LEAST
+    assert pf.line_spacing_rule == WD_LINE_SPACING.EXACTLY
     assert 11 < pf.line_spacing.pt < 18
     # The source leaves about 42 pt between the title's text and the first
     # paragraph, and about 92 pt between the two paragraphs.
@@ -240,3 +240,22 @@ def test_scanned_page_beside_word_pages_keeps_the_usual_margins() -> None:
     mixed = render_docx(DocumentAST(pages=pages))
     usual = WordDocument(BytesIO(alone.getvalue())).sections[0].left_margin
     assert WordDocument(BytesIO(mixed.getvalue())).sections[0].left_margin == usual
+
+
+@pytest.mark.unit
+def test_line_spacing_never_tighter_than_the_safety_floor() -> None:
+    node = ASTNode(
+        type=LayoutType.paragraph,
+        text="tight lines",
+        bbox=(72, 100, 523, 130),
+        align="left",
+        line_pitch_pt=10,
+        font_size=12,
+    )
+    page = PageAST(
+        page_number=1, nodes=[node], page_width=595, page_height=842, page_dpi=72
+    )
+    doc = WordDocument(BytesIO(render_docx(DocumentAST(pages=[page])).getvalue()))
+    p = next(p for p in doc.paragraphs if p.text == "tight lines")
+
+    assert p.paragraph_format.line_spacing.pt == pytest.approx(14.4, abs=0.1)
