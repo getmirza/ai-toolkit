@@ -19,6 +19,10 @@ Reading guide:
    - font, size  of the found lines, family match / within 1 pt;
    - paragraphs  agreement on whether two consecutive source lines share a
                  paragraph;
+   - lost_words, broken_paragraphs, penalty  the owner's rule: each lost
+                 word costs 1, each source paragraph cut apart 0.5 (text
+                 first); penalty is that cost per 100 source words, lower
+                 is better;
    - text_area   pages with no real text (scans, infographics, comics):
                  overlap of where text is on the source page (detected on
                  the picture) and where the rebuilt page has text;
@@ -225,6 +229,28 @@ def _paragraph_agreement(pairs: list[tuple[Line, Line]]) -> float | None:
     return sum(votes) / len(votes) if votes else None
 
 
+def broken_paragraphs(pairs: list[tuple[Line, Line]]) -> int:
+    """
+    Count source paragraphs the rebuild cut apart.
+
+    A source paragraph (two or more lines) is broken when its found lines
+    land in more than one rebuilt paragraph: a text box per line, or a hard
+    line break where the source text flowed.
+    """
+    landed: dict[tuple[int, int], set[tuple[int, int]]] = {}
+    for source, rebuilt in pairs:
+        landed.setdefault((source.page, source.block), set()).add(
+            (rebuilt.page, rebuilt.block)
+        )
+    return sum(len(places) > 1 for places in landed.values())
+
+
+# The owner's rule (2026-11-01): text first. A lost word costs 1, a broken
+# paragraph half of that.
+LOST_WORD_COST = 1.0
+BROKEN_PARAGRAPH_COST = 0.5
+
+
 def _mask(boxes: list[tuple[float, float, float, float]], rows: int) -> np.ndarray:
     grid = np.zeros((rows, _GRID), dtype=bool)
     for x0, y0, x1, y1 in boxes:
@@ -322,7 +348,14 @@ def roundtrip_score(
         max((_iou(box, other) for page2, other in got if page2 == page), default=0.0)
         for page, box in wanted
     ]
+    lost = len(source_words) - len(word_pairs)
+    broken = broken_paragraphs(pairs)
+    penalty = LOST_WORD_COST * lost + BROKEN_PARAGRAPH_COST * broken
     return {
+        "lost_words": lost if source_words else None,
+        "broken_paragraphs": broken if source_words else None,
+        # per 100 source words, so pages of any length compare; lower is better
+        "penalty": 100 * penalty / len(source_words) if source_words else None,
         "text_found": len(word_pairs) / len(source_words) if source_words else None,
         "in_place": share([_word_in_place(s, r) for s, r in word_pairs]),
         "font": share([

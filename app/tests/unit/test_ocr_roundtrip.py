@@ -107,3 +107,30 @@ def test_picture_pages_use_the_detector() -> None:
     )
     assert score["text_found"] is None
     assert score["text_area"] > 0.3
+
+
+@pytest.mark.unit
+def test_owner_rule_lost_word_costs_one_broken_paragraph_half() -> None:
+    same = roundtrip_score(_pdf(), _pdf(), detect=_no_detect)
+    assert same["lost_words"] == 0
+    assert same["broken_paragraphs"] == 0
+    assert same["penalty"] == 0
+
+    doc = pymupdf.open()
+    doc.new_page(width=400, height=500).insert_text((40, 60), LINES[0])
+    missing = roundtrip_score(_pdf(), doc.tobytes(), detect=_no_detect)
+    assert missing["lost_words"] > 10
+    assert missing["penalty"] > 50
+
+
+@pytest.mark.unit
+def test_lines_split_into_separate_paragraphs_are_broken() -> None:
+    from apps.ocr.benchmarks.recon.roundtrip import Line, broken_paragraphs
+
+    def line(block: int, text: str) -> Line:
+        return Line(0, text, (0, 0, 1, 0.1), "Arial", 11, block)
+
+    whole = [(line(1, "a"), line(5, "a")), (line(1, "b"), line(5, "b"))]
+    cut = [(line(1, "a"), line(5, "a")), (line(1, "b"), line(6, "b"))]
+    assert broken_paragraphs(whole) == 0
+    assert broken_paragraphs(cut) == 1

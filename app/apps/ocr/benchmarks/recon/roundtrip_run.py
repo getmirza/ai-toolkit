@@ -37,8 +37,11 @@ PICTURE_PAGES = [
     "comic-1", "comic-2", "comic-3", "comic-4",
 ]  # fmt: skip
 METRICS = [
-    "text_found", "in_place", "font", "size", "paragraphs", "text_area", "pictures",
+    "penalty", "text_found", "in_place", "font", "size", "paragraphs", "text_area",
+    "pictures",
 ]  # fmt: skip
+# Shown as numbers, not shares: cost per 100 source words (lower is better).
+COUNTS = {"penalty"}
 
 
 def _score(run_dir: Path, output: str, source_pdf: bytes) -> dict | None:
@@ -60,8 +63,11 @@ def _score(run_dir: Path, output: str, source_pdf: bytes) -> dict | None:
     return score
 
 
-def _cell(values: list[float]) -> str:
-    return f"{statistics.mean(values):.0%}" if values else "-"
+def _cell(values: list[float], metric: str = "") -> str:
+    if not values:
+        return "-"
+    mean = statistics.mean(values)
+    return f"{mean:.1f}" if metric in COUNTS else f"{mean:.0%}"
 
 
 def summarize(rows: list[dict]) -> str:
@@ -78,7 +84,8 @@ def summarize(rows: list[dict]) -> str:
         for key in sorted({(r["pipeline"], r["output"]) for r in mine}):
             group = [r for r in mine if (r["pipeline"], r["output"]) == key]
             cells = [
-                _cell([r[m] for r in group if r.get(m) is not None]) for m in METRICS
+                _cell([r[m] for r in group if r.get(m) is not None], m)
+                for m in METRICS
             ]
             coins = statistics.mean(r["cost_usd"] * 100 for r in group)
             secs = statistics.mean(r["seconds"] for r in group)
