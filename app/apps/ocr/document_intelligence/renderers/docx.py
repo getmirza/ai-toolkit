@@ -694,7 +694,9 @@ def _render_page(
 
 
 # A contents line: a title, a row of dots, a page number at the end.
-_LEADER_LINE = re.compile(r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-–/]{1,12})\s*$")
+_LEADER_LINE = re.compile(
+    r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-–/]{1,12})\s*$"
+)
 
 
 def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
@@ -735,7 +737,7 @@ def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
 
 
 def _end_indent_pt(element: OxmlNode) -> float:
-    """The paragraph's indent on its end side (right for LTR, left for RTL)."""
+    """Return the paragraph's indent on its end side (right for LTR, left for RTL)."""
     p_pr = element.pPr
     ind = p_pr.find(qn("w:ind")) if p_pr is not None else None
     if ind is None:

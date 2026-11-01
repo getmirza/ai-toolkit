@@ -19,7 +19,9 @@ from apps.ocr.document_intelligence.renderers.docx import render_docx
 
 
 def _paragraph(text: str, **layout: object):
-    node = ASTNode(type=LayoutType.paragraph, text=text, bbox=(72, 100, 523, 115), **layout)
+    node = ASTNode(
+        type=LayoutType.paragraph, text=text, bbox=(72, 100, 523, 115), **layout
+    )
     page = PageAST(
         page_number=1, nodes=[node], page_width=595, page_height=842, page_dpi=72
     )
@@ -35,7 +37,9 @@ def _paragraph(text: str, **layout: object):
         ("3-14 پنل راهبری" + "." * 80 + "91", "3-14 پنل راهبری", "91"),
     ],
 )
-def test_dots_become_one_tab_with_a_dot_leader(text: str, title: str, number: str) -> None:
+def test_dots_become_one_tab_with_a_dot_leader(
+    text: str, title: str, number: str
+) -> None:
     p = _paragraph(text)
 
     assert "....." not in p.text
