@@ -109,10 +109,11 @@ class MeetingProcessRequest(BaseModel):
 
     @model_validator(mode="after")
     def _translate_names_a_language(self) -> "MeetingProcessRequest":
-        """A translation needs a target; 'auto' would mean 'the same language'."""
+        """Require a target for a translation; 'auto' would mean the same language."""
         target = (self.language or "").strip().lower()
         if self.template == "translate" and target in {"", "auto", "source"}:
-            raise ValueError("translate needs a target language")
+            msg = "translate needs a target language"
+            raise ValueError(msg)
         return self
 
 
