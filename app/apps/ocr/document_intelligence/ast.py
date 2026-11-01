@@ -44,6 +44,11 @@ class ASTNode:
     font_size: float = 0.0
     bold: bool = False
     color: str = ""  # source text colour, RRGGBB; empty: default
+    # The source's paragraph layout, when the source says it (a Word-made
+    # PDF): "left" | "right" | "center" | "justify", and the distance between
+    # its lines in points. Empty: the renderer decides as before.
+    align: str = ""
+    line_pitch_pt: float = 0.0
 
 
 @dataclass
