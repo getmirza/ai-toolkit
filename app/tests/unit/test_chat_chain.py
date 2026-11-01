@@ -267,4 +267,6 @@ async def test_missing_list_is_logged_and_the_name_is_sent_as_is(
 
     assert resp.status_code == 200
     assert router.models == ["mirza-chat"]
-    assert routes.exception.call_args.args[0].startswith("llm.auto_chat_chain_unreadable")
+    assert routes.exception.call_args.args[0].startswith(
+        "llm.auto_chat_chain_unreadable"
+    )

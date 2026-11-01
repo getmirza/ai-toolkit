@@ -786,7 +786,7 @@ def auto_chat_chain(model: object, *, api_key: str | None = None) -> ModelChain 
         logger.exception(
             "llm.auto_chat_chain_unreadable path=%s error=%s action=send_as_is",
             path,
-            _log_text(f"{type(error).__name__}: {error}"),
+            type(error).__name__,
         )
         return None
 
