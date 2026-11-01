@@ -583,6 +583,10 @@ def test_openai_reasoning_model_with_tools_turns_reasoning_off() -> None:
     assert "reasoning_effort" not in plain
     other = direct.adapt_request("groq", "gpt-oss", {"tools": tools}, stream=False)
     assert "reasoning_effort" not in other
+    # GPT-5 and the o-series answer 400 to "none".
+    for model in ("gpt-5-mini", "o4-mini"):
+        sent = direct.adapt_request("openai", model, {"tools": tools}, stream=False)
+        assert "reasoning_effort" not in sent
 
 
 @pytest.mark.unit

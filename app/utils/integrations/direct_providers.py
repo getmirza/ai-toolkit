@@ -145,6 +145,9 @@ def direct_target(entry: str) -> DirectTarget | None:
 # ("Use 'max_completion_tokens' instead") and any temperature but the
 # default 1 (verified live against the OpenAI API, 2026-10-24).
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|gpt-6|o\d)")
+# Of those, only the GPT-6 family takes reasoning_effort "none"; GPT-5 and
+# the o-series answer 400 to it.
+_OPENAI_REASONING_OFF = re.compile(r"^gpt-6")
 # A reasoning model spends tokens thinking before it writes; a title's 80
 # would leave nothing for the answer.
 MIN_REASONING_COMPLETION_TOKENS: Final = 2048
@@ -176,7 +179,7 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
                 request.pop("temperature")
             if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
                 max_tokens = max(max_tokens, MIN_REASONING_COMPLETION_TOKENS)
-            if request.get("tools"):
+            if request.get("tools") and _OPENAI_REASONING_OFF.match(model):
                 # Chat completions refuse function tools with reasoning on
                 # (400, live 2026-11-01 with the web_search tool).
                 request.setdefault("reasoning_effort", "none")

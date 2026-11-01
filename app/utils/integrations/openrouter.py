@@ -801,7 +801,33 @@ def _chain_for(
     chain = ModelChain.of(fallback_models)
     if chain is not None:
         return chain
-    return auto_chat_chain(body.get("model"), api_key=api_key)
+    return _auto_chain_for(body, api_key=api_key)
+
+
+def _has_image(body: dict) -> bool:
+    """Return True when a message of ``body`` carries an image part."""
+    for message in body.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for part in content
+        ):
+            return True
+    return False
+
+
+def _auto_chain_for(body: dict, *, api_key: str | None) -> ModelChain | None:
+    """
+    Return the automatic chat model's list for ``body``, or None.
+
+    A request with an image keeps the router combo: every combo model reads
+    images, while the list has text-only entries (DeepSeek, gpt-oss).
+    """
+    chain = auto_chat_chain(body.get("model"), api_key=api_key)
+    if chain is not None and _has_image(body):
+        logger.info("llm.auto_chat_chain_skipped reason=image model=%s", chain.name)
+        return None
+    return chain
 
 
 def _error_response(error: Exception) -> httpx.Response:
@@ -2004,7 +2030,33 @@ def _tag_chain_model[T](item: T, model: str) -> T:
     """Name the chain entry on a ``(delta, usage)`` item that carries usage."""
     if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict):
         return cast("T", (item[0], {**item[1], CHAIN_MODEL_KEY: model}))
+    if isinstance(item, bytes) and not isinstance(item, KeepaliveBytes):
+        return cast("T", _tag_sse_usage(item, model))
     return item
+
+
+def _tag_sse_usage(data: bytes, model: str) -> bytes:
+    """
+    Name the chain entry in the SSE events of ``data`` that carry usage.
+
+    Billing reads it (billed_model): the router may name another model, e.g.
+    auto/best-free answers as "openai/gpt-oss-120b", which is not free.
+    """
+    if b'"usage"' not in data:
+        return data
+    events = data.split(b"\n\n")
+    for index, event in enumerate(events):
+        payload = _sse_data(event)
+        if payload is None or b'"usage"' not in payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
+            parsed[CHAIN_MODEL_KEY] = model
+            events[index] = b"data: " + json.dumps(parsed).encode()
+    return b"\n\n".join(events)
 
 
 def _delta_and_usage(chunk_data: dict, body: dict) -> tuple[str, dict | None]:
@@ -2129,7 +2181,7 @@ async def post_chat_completion_unchecked(
     when no entry serves, the first entry's error comes back as a response.
     """
     model = body.get("model")
-    chain = auto_chat_chain(model, api_key=api_key)
+    chain = _auto_chain_for(body, api_key=api_key)
     if chain is not None:
         return await _post_with_chain(body, chain, http_timeout=http_timeout)
     async with httpx.AsyncClient() as client:
@@ -2211,7 +2263,7 @@ async def stream_chat_completion_bytes(
     walks its own list (auto_chat_chain); its errors are raised as
     OpenRouterError too, so callers handle one error type.
     """
-    chain = auto_chat_chain(body.get("model"), api_key=api_key)
+    chain = _auto_chain_for(body, api_key=api_key)
     chunks = (
         _stream_with_model_chain(
             _iter_completion_bytes,

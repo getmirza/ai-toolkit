@@ -270,3 +270,49 @@ async def test_missing_list_is_logged_and_the_name_is_sent_as_is(
     assert routes.exception.call_args.args[0].startswith(
         "llm.auto_chat_chain_unreadable"
     )
+
+
+# --- review fixes: billing names the list entry; images keep the combo ----------
+
+
+@pytest.mark.unit
+async def test_streamed_usage_names_the_list_entry_that_served(routes) -> None:
+    # The router answers auto/best-free as "openai/gpt-oss-120b" (not free);
+    # billing must see the list entry.
+    models = _models(CHAT)
+    free = "auto/best-free"
+    replies: dict[str, object] = dict.fromkeys(models[: models.index(free)], GATEWAY_502)
+    replies[free] = _sse("openai/gpt-oss-120b", "درود")
+    router = Router(replies)
+    with _serve(router):
+        chunks = [c async for c in or_client.stream_chat_completion_bytes(_body())]
+
+    events = [
+        json.loads(e.removeprefix("data: "))
+        for e in b"".join(chunks).decode().split("\n\n")
+        if e.startswith("data: {")
+    ]
+    usage_event = next(e for e in events if "usage" in e)
+    assert usage_event[or_client.CHAIN_MODEL_KEY] == free
+    assert or_client.billed_model(usage_event) == free
+
+
+@pytest.mark.unit
+async def test_a_request_with_an_image_keeps_the_router_combo(routes) -> None:
+    router = Router({"mirza-chat": _ok("mirza-chat")})
+    body = _body(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "این عکس چیه؟"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}},
+                ],
+            }
+        ]
+    )
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(body)
+
+    assert resp.status_code == 200
+    assert router.models == ["mirza-chat"]
