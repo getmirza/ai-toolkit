@@ -77,7 +77,7 @@ class OcrTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     @field_validator("meta_data")
     @classmethod
     def _starts_with_no_resumes(cls, meta: dict | None) -> dict | None:
-        """A new task has survived no restarts, whatever the client copied."""
+        """Start a new task at zero restarts, whatever the client copied."""
         if not meta or RESUME_COUNTER_KEY not in meta:
             return meta
         return {k: v for k, v in meta.items() if k != RESUME_COUNTER_KEY}
