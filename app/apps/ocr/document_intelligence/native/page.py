@@ -313,7 +313,9 @@ def _classify(
         return ASTNode(type=LayoutType.paragraph, text=text, **style)
     if block.bbox[3] < page_height * MARGIN:
         return ASTNode(type=LayoutType.header, text=text, marked=True, **style)
-    if block.bbox[1] > page_height * (1 - MARGIN):
+    # By the middle of the line: a page number whose top pokes just above
+    # the line (sadad-table: 2.5 pt) is still the footer.
+    if (block.bbox[1] + block.bbox[3]) / 2 > page_height * (1 - MARGIN):
         text = _page_number_token(text, page_number)
         return ASTNode(type=LayoutType.footer, text=text, marked=True, **style)
     looks_like_heading = first.size >= HEADING_RATIO * body or (

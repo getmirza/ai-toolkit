@@ -143,3 +143,19 @@ def test_nodes_without_source_layout_render_as_before() -> None:
 
     assert p.paragraph_format.line_spacing_rule != WD_LINE_SPACING.EXACTLY
     assert p.paragraph_format.left_indent is None
+
+
+@pytest.mark.unit
+def test_page_number_just_above_the_footer_line_is_the_footer(tmp_path) -> None:
+    from apps.ocr.document_intelligence.assets import AssetManager
+    from apps.ocr.document_intelligence.native.page import read_native_page
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 120), "Body text of the page sits up here.", fontsize=11)
+    # Top at about 734, below the 736.6 footer line only by its middle.
+    page.insert_text((303, 744), "3", fontsize=11)
+    nodes = read_native_page(page, 3, 72, AssetManager(tmp_path), "p3")
+
+    (number,) = [n for n in nodes if "PAGE" in n.text or n.text == "3"]
+    assert number.type == LayoutType.footer
