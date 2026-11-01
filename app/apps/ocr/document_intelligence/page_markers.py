@@ -29,6 +29,7 @@ _PICTURE_RE = re.compile(
     re.IGNORECASE,
 )
 _REGION_RE = re.compile(r"^\s*@(header|footer):\s*(.*?)\s*$", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^\s*```")
 # A picture smaller than this share of the page side is noise, not a picture.
 _MIN_SIDE = 0.01
 
@@ -68,11 +69,41 @@ def _box(ymin: str, xmin: str, ymax: str, xmax: str) -> PictureBox | None:
     return PictureBox(left=left, top=top, right=right, bottom=bottom)
 
 
+def _is_marker(line: str) -> bool:
+    return bool(_PICTURE_RE.match(line) or _REGION_RE.match(line))
+
+
+def _drop_fences_around_markers(lines: list[str]) -> list[str]:
+    """
+    Remove the fence lines of a code block that holds marker lines.
+
+    Models sometimes wrap the whole answer in "```text" or "```bubble". Real
+    code never holds a marker line, so such a block is the page itself; left
+    in, it became one code block and its pictures were never placed.
+    """
+    out = list(lines)
+    opened: int | None = None
+    has_marker = False
+    for i, line in enumerate(lines):
+        if _FENCE_RE.match(line):
+            if opened is None:
+                opened, has_marker = i, False
+                continue
+            if has_marker:
+                out[opened] = out[i] = ""
+            opened = None
+        elif opened is not None and _is_marker(line):
+            has_marker = True
+    if opened is not None and has_marker:  # fence never closed (answer cut off)
+        out[opened] = ""
+    return out
+
+
 def split_markers(markdown: str) -> PageMarkers:
     """Take the marker lines out of ``markdown``; see the module docstring."""
     result = PageMarkers(markdown="")
     lines: list[str] = []
-    for line in markdown.split("\n"):
+    for line in _drop_fences_around_markers(markdown.split("\n")):
         picture = _PICTURE_RE.match(line)
         if picture:
             box = _box(*picture.groups())
