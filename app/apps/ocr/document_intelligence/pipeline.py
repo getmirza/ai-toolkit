@@ -17,7 +17,7 @@ import logging
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -28,7 +28,14 @@ from PIL import Image
 from apps.ocr import checkpoint_store
 
 from .assets import Asset, AssetManager
-from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
+from .ast import (
+    ASTNode,
+    DocumentAST,
+    PageAST,
+    TextLine,
+    build_ast,
+    build_document_ast,
+)
 from .elements import ChatJsonClient, ElementProcessor, ProcessedElement
 from .layout import VISUAL_TYPES, LayoutDetector, LayoutElement, LayoutType
 from .loader import Document, Page, load_document, release_freed_memory
@@ -77,6 +84,9 @@ def _node_to_dict(node: ASTNode) -> dict:
         "font_size": node.font_size,
         "bold": node.bold,
         "color": node.color,
+        "lines": [
+            {**asdict(line), "bbox": list(line.bbox)} for line in node.lines
+        ],
     }
 
 
@@ -104,6 +114,10 @@ def _node_from_dict(data: dict) -> ASTNode:
         font_size=data.get("font_size", 0.0),
         bold=data.get("bold", False),
         color=data.get("color", ""),
+        lines=[
+            TextLine(**{**line, "bbox": tuple(line["bbox"])})
+            for line in data.get("lines", [])
+        ],
     )
 
 

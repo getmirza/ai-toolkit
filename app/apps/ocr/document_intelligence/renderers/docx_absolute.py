@@ -23,6 +23,7 @@ detected content elements (text/table/formula/image) are positioned.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from typing import TypedDict
@@ -33,11 +34,12 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from docx.shared import Inches
 
-from apps.ocr.docx_types import OxmlNode, OxmlParent
+from apps.ocr.docx_types import OxmlNode
 
-from ..ast import ASTNode, DocumentAST, PageAST
+from ..ast import ASTNode, DocumentAST, PageAST, TextLine
 from ..latex_omml import LatexConversionError, latex_to_omml
 from ..layout import LayoutType
+from ..native.text import is_rtl_line
 from .docx import (
     FONT_MATH,
     _collect_header_footer,
@@ -96,21 +98,32 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
         _set_section_footer(doc, footer_text)
 
     body = doc.element.body
-    shape_type_emitted = False
+
+    def add(element: OxmlNode) -> None:
+        # The section settings must stay the body's last child.
+        if body.sectPr is not None:
+            body.sectPr.addprevious(element)
+        else:
+            body.append(element)
+
+    shapetype_done = False
     prev_page = 0
     for page in ast.pages:
         if prev_page > 0 and page.page_number > prev_page:
-            body.append(_page_break_xml())
-        shape_type_emitted = _render_page_absolute(
+            add(_page_break_xml())
+        boxes = _page_boxes(
             doc,
-            body,
             page,
             font_cs,
             font_latin,
-            shape_type_emitted,
             header_promoted=bool(header_text),
             footer_promoted=bool(footer_text),
         )
+        if boxes:
+            if not shapetype_done:
+                boxes[0] = boxes[0].replace("<w:pict>", f"<w:pict>{_SHAPE_TYPE_XML}", 1)
+                shapetype_done = True
+            add(_anchor_xml(boxes))
         prev_page = page.page_number
 
     buf = BytesIO()
@@ -141,33 +154,40 @@ def _page_break_xml() -> OxmlNode:
     return parse_xml(f'<w:p {nsdecls("w")}><w:r><w:br w:type="page"/></w:r></w:p>')
 
 
-def _render_page_absolute(
+def _anchor_xml(boxes: list[str]) -> OxmlNode:
+    """
+    One paragraph holding all of a page's boxes.
+
+    A paragraph per box takes a line each in the page flow; a page with many
+    boxes then spills onto the next pages and takes its boxes along (a
+    one-page source came out as five, 2026-11-01).
+    """
+    return parse_xml(
+        f"<w:p {nsdecls('w')} {_VML_NS} {_O_NS} {_R_NS} {_M_NS}>"
+        '<w:pPr><w:spacing w:before="0" w:after="0" w:line="20" '
+        'w:lineRule="exact"/></w:pPr>'
+        f"{''.join(boxes)}</w:p>"
+    )
+
+
+def _page_boxes(
     doc: Document,
-    body: OxmlParent,
     page: PageAST,
     font_cs: str,
     font_latin: str,
-    shape_type_emitted: bool,
+    *,
     header_promoted: bool = True,
     footer_promoted: bool = True,
-) -> bool:
+) -> list[str]:
+    """Every box of one page, each a run for the page's one paragraph."""
+    boxes: list[str] = []
     for node in page.nodes:
         if node.type == LayoutType.header and header_promoted:
             continue  # promoted to real Word header, see _collect_header_footer
         if node.type == LayoutType.footer and footer_promoted:
             continue  # promoted to real Word footer, see _collect_header_footer
-        xml = _render_node_absolute(
-            doc,
-            node,
-            page,
-            font_cs,
-            font_latin,
-            include_shapetype=not shape_type_emitted,
-        )
-        if xml is not None:
-            body.append(xml)
-            shape_type_emitted = True
-    return shape_type_emitted
+        boxes.extend(_node_boxes(doc, node, page, font_cs, font_latin))
+    return boxes
 
 
 def _bbox_to_inches(
@@ -182,22 +202,43 @@ def _bbox_to_inches(
     return left, top, width, height
 
 
-def _render_node_absolute(
-    doc: Document,
-    node: ASTNode,
-    page: PageAST,
-    font_cs: str,
-    font_latin: str,
-    include_shapetype: bool,
-) -> OxmlNode | None:
+def _node_boxes(
+    doc: Document, node: ASTNode, page: PageAST, font_cs: str, font_latin: str
+) -> list[str]:
+    """
+    The boxes of one node.
+
+    A node whose source said its printed lines (a Word-made PDF) gets a box
+    per line, at the line's place, in its font, size and direction: with a
+    perfect reading this keeps 84% of the words in place against 31% for a
+    box per paragraph (benchmarks/recon/ceiling.py).
+    """
     if node.type in (LayoutType.figure, LayoutType.chart):
-        return _image_shape_xml(doc, node, page, include_shapetype)
+        box = _image_shape_xml(doc, node, page)
+        return [box] if box else []
+    if node.lines and node.type in _LINE_TYPES:
+        return [_line_box(line, page, font_cs, font_latin) for line in node.lines]
 
     width_in, height_in = _bbox_to_inches(node.bbox, page)[2:]
     inner = _node_inner_xml(node, font_cs, font_latin, width_in, height_in)
     if inner is None:
-        return None
-    return _textbox_shape_xml(node.bbox, page, inner, include_shapetype)
+        return []
+    return [_textbox_shape_xml(node.bbox, page, inner)]
+
+
+def _line_box(line: TextLine, page: PageAST, font_cs: str, font_latin: str) -> str:
+    """One source line, unwrapped, at its own place and in its own style."""
+    height_in = _bbox_to_inches(line.bbox, page)[3]
+    paragraph = _paragraph_xml(
+        line.text,
+        bold=line.bold,
+        size_pt=line.size,
+        font_cs=line.font or font_cs,
+        font_latin=line.font or font_latin,
+        color=line.color,
+        line_pt=height_in * 72,
+    )
+    return _textbox_shape_xml(line.bbox, page, paragraph, one_line=True)
 
 
 class SimpleParagraphKwargs(TypedDict, total=False):
@@ -210,7 +251,7 @@ class SimpleParagraphKwargs(TypedDict, total=False):
 # Node types rendered as a plain paragraph box, keyed to the bold/size_pt
 # overrides that distinguish them -- LayoutType.header/footer are only
 # reached here when not promoted to a real section header/footer (see
-# _render_page_absolute); page-specific text still needs a box.
+# _page_boxes); page-specific text still needs a box.
 _SIMPLE_PARAGRAPH_KWARGS: dict[LayoutType, SimpleParagraphKwargs] = {
     LayoutType.title: {"bold": True, "size_pt": 16},
     LayoutType.heading: {"bold": True, "size_pt": 13},
@@ -223,19 +264,26 @@ _SIMPLE_PARAGRAPH_KWARGS: dict[LayoutType, SimpleParagraphKwargs] = {
     LayoutType.figure_caption: {"size_pt": 9},
     LayoutType.unknown: {},
 }
+# Node types whose source lines, when known, each get their own box.
+_LINE_TYPES = {*_SIMPLE_PARAGRAPH_KWARGS, LayoutType.list}
 
 
 def _node_inner_xml(
     node: ASTNode, font_cs: str, font_latin: str, width_in: float, height_in: float
 ) -> str | None:
     if node.type in _SIMPLE_PARAGRAPH_KWARGS:
+        style = _SIMPLE_PARAGRAPH_KWARGS[node.type]
         return _paragraph_xml(
             node.text,
-            font_cs=font_cs,
-            font_latin=font_latin,
+            bold=node.bold or style.get("bold", False),
+            # The source's own size is kept as is; a guessed one may shrink.
+            size_pt=node.font_size or style.get("size_pt", 11),
+            autofit=not node.font_size,
+            font_cs=node.font or font_cs,
+            font_latin=node.font or font_latin,
+            color=node.color,
             width_in=width_in,
             height_in=height_in,
-            **_SIMPLE_PARAGRAPH_KWARGS[node.type],
         )
     if node.type == LayoutType.list:
         items = node.children or [node]
@@ -299,18 +347,29 @@ def _autofit_size_pt(
     return MIN_AUTOFIT_SIZE_PT
 
 
+def _is_rtl(text: str) -> bool:
+    """Right to left when Persian letters lead; text with no letters too."""
+    if not any(unicodedata.bidirectional(ch) in ("L", "R", "AL") for ch in text):
+        return True
+    return is_rtl_line(text)
+
+
 def _paragraph_xml(
     text: str,
     *,
     bold: bool = False,
-    size_pt: int = 11,
+    size_pt: float = 11,
     font_cs: str = "",
     font_latin: str = "",
     width_in: float = 0.0,
     height_in: float = 0.0,
+    autofit: bool = True,
+    color: str = "",
+    line_pt: float | None = None,
 ) -> str:
-    if width_in and height_in:
-        size_pt = _autofit_size_pt(text, width_in, height_in, size_pt)
+    if autofit and width_in and height_in:
+        size_pt = _autofit_size_pt(text, width_in, height_in, round(size_pt))
+    half_points = round(size_pt * 2)
     rfonts = ""
     if font_cs or font_latin:
         rfonts = (
@@ -325,10 +384,22 @@ def _paragraph_xml(
     # RTL, which resolves mixed Persian/English word ordering correctly on
     # wrap (verified word-by-word via PyMuPDF word positions after LibreOffice
     # render — matches hawzeh-tts's known-good docx_lang.py approach).
+    # English text reads left to right from the left edge; forcing it right
+    # moved every English word (test-en: 24% in place against 79%).
+    rtl = _is_rtl(text)
+    side = '<w:bidi/><w:jc w:val="right"/>' if rtl else '<w:jc w:val="left"/>'
+    lang = _LANG_XML if rtl else ""
+    spacing = (
+        f'<w:spacing w:before="0" w:after="0" w:line="{round(line_pt * 20)}" '
+        'w:lineRule="exact"/>'
+        if line_pt
+        else ""
+    )
+    color_xml = f'<w:color w:val="{color}"/>' if color else ""
     return (
-        f'<w:p><w:pPr><w:bidi/><w:jc w:val="right"/>{_LANG_XML}</w:pPr>'
-        f'<w:r><w:rPr>{rfonts}{bold_xml}<w:sz w:val="{size_pt * 2}"/>'
-        f'<w:szCs w:val="{size_pt * 2}"/>{_LANG_XML}</w:rPr>'
+        f"<w:p><w:pPr>{side}{spacing}{lang}</w:pPr>"
+        f'<w:r><w:rPr>{rfonts}{bold_xml}{color_xml}<w:sz w:val="{half_points}"/>'
+        f'<w:szCs w:val="{half_points}"/>{lang}</w:rPr>'
         f'<w:t xml:space="preserve">{_escape(text)}</w:t></w:r></w:p>'
     )
 
@@ -382,28 +453,34 @@ def _textbox_shape_xml(
     bbox: tuple[float, float, float, float],
     page: PageAST,
     inner_xml: str,
-    include_shapetype: bool,
-) -> OxmlNode:
+    *,
+    one_line: bool = False,
+) -> str:
+    """
+    A floating text box at a page position, as a run.
+
+    ``one_line``: a source line in a box of its exact size, never wrapped,
+    no padding; otherwise the box may grow to fit its text.
+    """
     left, top, width, height = _bbox_to_inches(bbox, page)
-    shapetype = _SHAPE_TYPE_XML if include_shapetype else ""
-    xml = (
-        f"<w:p {nsdecls('w')} {_VML_NS} {_O_NS} {_R_NS} {_M_NS}>"
+    if one_line:
+        no_wrap, textbox = "mso-wrap-style:none;", '<v:textbox inset="0,0,0,0">'
+    else:
+        no_wrap = ""
+        textbox = '<v:textbox style="mso-fit-shape-to-text:t" inset="1pt,1pt,1pt,1pt">'
+    return (
         "<w:r><w:pict>"
-        f"{shapetype}"
         f'<v:shape type="#_x0000_t202_di" style="position:absolute;'
         f"left:{left:.3f}in;top:{top:.3f}in;width:{width:.3f}in;height:{height:.3f}in;"
+        f"{no_wrap}"
         'mso-position-horizontal-relative:page;mso-position-vertical-relative:page" '
         'filled="f" stroked="f">'
-        '<v:textbox style="mso-fit-shape-to-text:t" inset="1pt,1pt,1pt,1pt">'
-        f"<w:txbxContent>{inner_xml}</w:txbxContent>"
-        "</v:textbox></v:shape></w:pict></w:r></w:p>"
+        f"{textbox}<w:txbxContent>{inner_xml}</w:txbxContent>"
+        "</v:textbox></v:shape></w:pict></w:r>"
     )
-    return parse_xml(xml)
 
 
-def _image_shape_xml(
-    doc: Document, node: ASTNode, page: PageAST, include_shapetype: bool
-) -> OxmlNode | None:
+def _image_shape_xml(doc: Document, node: ASTNode, page: PageAST) -> str | None:
     asset_path = node.asset_path
     if not asset_path or not Path(asset_path).exists():
         return None
@@ -415,16 +492,12 @@ def _image_shape_xml(
         return None
 
     left, top, width, height = _bbox_to_inches(node.bbox, page)
-    shapetype = _SHAPE_TYPE_XML if include_shapetype else ""
-    xml = (
-        f"<w:p {nsdecls('w')} {_VML_NS} {_O_NS} {_R_NS}>"
+    return (
         "<w:r><w:pict>"
-        f"{shapetype}"
         f'<v:shape style="position:absolute;left:{left:.3f}in;top:{top:.3f}in;'
         f"width:{width:.3f}in;height:{height:.3f}in;"
         'mso-position-horizontal-relative:page;mso-position-vertical-relative:page" '
         'filled="f" stroked="f">'
         f'<v:imagedata r:id="{rid}" o:title=""/>'
-        "</v:shape></w:pict></w:r></w:p>"
+        "</v:shape></w:pict></w:r>"
     )
-    return parse_xml(xml)

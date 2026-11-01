@@ -11,6 +11,23 @@ from .layout import LayoutElement, LayoutType
 
 
 @dataclass
+class TextLine:
+    """
+    One printed line of the source, where it was and in what style.
+
+    Only a source that says it (a Word-made PDF) gives lines; the layout
+    Word puts each one back at its place (renderers/docx_absolute.py).
+    """
+
+    text: str
+    bbox: tuple[float, float, float, float]  # pixels, like ASTNode.bbox
+    font: str
+    size: float  # points
+    bold: bool = False
+    color: str = ""  # RRGGBB; empty: default
+
+
+@dataclass
 class ASTNode:
     """A single node in the document AST (paragraph, heading, table, ...)."""
 
@@ -44,6 +61,9 @@ class ASTNode:
     font_size: float = 0.0
     bold: bool = False
     color: str = ""  # source text colour, RRGGBB; empty: default
+    # The source's printed lines of this node; empty when the source does not
+    # say them (pages read by a model). Only the layout Word uses them.
+    lines: list[TextLine] = field(default_factory=list)
 
 
 @dataclass

@@ -31,7 +31,7 @@ import pymupdf
 from PIL import Image
 
 from ..assets import AssetManager
-from ..ast import ASTNode
+from ..ast import ASTNode, TextLine
 from ..layout import LayoutType
 from .formulas import FormulaRegion, find_formulas, formula_prompt
 from .text import (
@@ -648,8 +648,22 @@ def read_native_page(
         node = block.node
         node.bbox = tuple(v * scale for v in block.bbox)
         node.page_number = page_number
+        if block.kind == "text" and not any(ln.unreliable for ln in block.lines):
+            node.lines = [_text_line(line, scale) for line in block.lines]
         nodes.append(node)
     return _merge_list_items(nodes)
+
+
+def _text_line(line: Line, scale: float) -> TextLine:
+    """A read line for the layout Word, its box in pixels."""
+    return TextLine(
+        text=line.text,
+        bbox=tuple(v * scale for v in line.bbox),
+        font=line.font,
+        size=line.size,
+        bold=line.bold,
+        color=line.color,
+    )
 
 
 def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
@@ -658,6 +672,7 @@ def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
     for node in nodes:
         if node.type == LayoutType.list and out and out[-1].type == LayoutType.list:
             out[-1].children.extend(node.children)
+            out[-1].lines.extend(node.lines)
         else:
             out.append(node)
     return out

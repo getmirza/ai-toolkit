@@ -120,4 +120,5 @@ def _merge_nodes(prev: ASTNode, nxt: ASTNode) -> ASTNode:
         confidence=min(prev.confidence, nxt.confidence),
         bbox=merged_bbox,
         page_number=prev.page_number,
+        lines=prev.lines + nxt.lines,
     )

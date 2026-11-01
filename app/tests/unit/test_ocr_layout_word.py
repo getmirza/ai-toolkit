@@ -12,6 +12,7 @@ from io import BytesIO
 import pymupdf
 import pytest
 from docx import Document as WordDocument
+from docx.oxml.ns import qn
 
 from apps.ocr.document_intelligence.ast import ASTNode, DocumentAST, PageAST, TextLine
 from apps.ocr.document_intelligence.layout import LayoutType
@@ -85,11 +86,12 @@ def test_all_boxes_of_a_page_share_one_paragraph() -> None:
         ASTNode(type=LayoutType.paragraph, text=f"line {i}", bbox=(72, 20 * i, 300, 20 * i + 15))
         for i in range(40)
     ]
-    xml = _xml(_page(nodes, 1), _page(nodes, 2))
-    body = re.search(r"<w:body>(.*)</w:body>", xml, flags=re.S).group(1)
-    anchors = [p for p in re.findall(r"<w:p[ >].*?</w:p>", body, flags=re.S) if "<v:shape" in p]
+    buf = render_docx_absolute(DocumentAST(pages=[_page(nodes, 1), _page(nodes, 2)]))
+    body = WordDocument(buf).element.body
+    shape = "{urn:schemas-microsoft-com:vml}shape"
+    anchors = [p for p in body.iterchildren(qn("w:p")) if next(p.iter(shape), None) is not None]
 
-    assert len(_shapes(xml)) == 80
+    assert len(_shapes(body.xml)) == 80
     assert len(anchors) == 2
 
 
@@ -158,3 +160,20 @@ def test_merged_paragraph_keeps_the_lines_of_both() -> None:
         lines=[TextLine("second", (0, 12, 100, 22), "Arial", 11)],
     )
     assert [ln.text for ln in _merge_nodes(a, b).lines] == ["first", "second"]
+
+
+@pytest.mark.unit
+def test_lines_survive_the_page_checkpoint() -> None:
+    """A page resumed after a crash keeps its lines (pipeline checkpoints)."""
+    from apps.ocr.document_intelligence.pipeline import (
+        _node_from_dict,
+        _node_to_dict,
+    )
+
+    node = ASTNode(
+        type=LayoutType.paragraph,
+        text="a",
+        lines=[TextLine("a", (1, 2, 3, 4), "B Zar", 11.5, bold=True, color="FF0000")],
+    )
+    back = _node_from_dict(_node_to_dict(node))
+    assert back.lines == node.lines
