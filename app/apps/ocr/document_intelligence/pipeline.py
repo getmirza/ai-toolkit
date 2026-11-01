@@ -370,8 +370,8 @@ class DocumentIntelligencePipeline:
         the document, so exceptions from it are only logged.
 
         ``task_uid``, if given, checkpoints each page's AST to Redis as it
-        completes and reuses any checkpoint left by a previous, crashed run
-        of the same task instead of reprocessing that page -- see
+        completes and reuses any checkpoint left by an earlier run of the
+        same content (crashed or failed) instead of reprocessing that page -- see
         ``_page_to_checkpoint`` for what is (and isn't) preserved.
 
         Pages run with bounded concurrency (``self.max_concurrent_pages``):

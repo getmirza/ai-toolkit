@@ -181,8 +181,8 @@ class DocumentPipeline:
         """
         Process every page, checkpointing each one to Redis when ``task_uid`` is given.
 
-        A page already checkpointed (from a previous run of this same task
-        that crashed mid-document) is reused instead of reprocessed --
+        A page already checkpointed (by an earlier run of the same content
+        that crashed or failed mid-document) is reused instead of reprocessed --
         that's what makes a restart resume instead of starting over. Only
         the page's text and inline visual assets are checkpointed; per-page
         layout/crops used for DOCX header/footer reconstruction are not, so
@@ -199,9 +199,11 @@ class DocumentPipeline:
                 page_text = cached["text"]
                 page_assets = _assets_from_checkpoint(cached["assets"])
             else:
+                failed = False
                 try:
                     page_text, page_assets = await self._process_page(image, page_num)
                 except Exception:
+                    failed = True
                     # A single page's unexpected failure (bad crop, corrupt
                     # image data, etc.) must not discard every other page's
                     # already-completed work in a potentially hours-long,
@@ -211,7 +213,8 @@ class DocumentPipeline:
                         page_num,
                     )
                     page_text, page_assets = "", []
-                if task_uid:
+                # A failed page is not saved: a later run should try it again.
+                if task_uid and not failed:
                     await checkpoint_store.save_page(
                         task_uid,
                         page_num,

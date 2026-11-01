@@ -66,6 +66,8 @@ class StoredTaskMixin(BaseModel):
     content_cache_key: str | None = None
     content_source: str | None = None
     cache_source_uid: str | None = None
+    # The client asked for a fresh run (refresh): reuse no earlier work.
+    cache_refresh: bool = False
 
     @property
     def webhook_exclude_fields(self) -> set[str] | None:
