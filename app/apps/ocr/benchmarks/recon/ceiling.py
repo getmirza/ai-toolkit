@@ -53,8 +53,9 @@ METRICS = ["text_found", "in_place", "font", "size", "paragraphs"]
 
 def font_name(raw: str) -> str:
     """'ABCDEF+BNazanin-Bold' -> 'BNazanin'; Word picks bold from the run."""
-    name = _SUBSET.sub("", raw or "")
-    return re.split(r"[-,]", name)[0] or "Arial"
+    name = re.split(r"[-,]", _SUBSET.sub("", raw or ""))[0]
+    name = re.sub(r"(Bold|Italic|Regular|Light|Medium|MT|PS)+$", "", name)
+    return name or "Arial"
 
 
 def _escape(text: str) -> str:
@@ -136,11 +137,8 @@ def build_docx(pdf: pymupdf.Document, mode: str, out: Path) -> None:
                 for line in lines:
                     runs = "".join(_run(s["text"], s) for s in _spans(line))
                     x0, y0, x1, y1 = line["bbox"]
-                    height = y1 - y0
-                    # Room on the far side so a wider substitute font is not cut.
-                    rect = (x0 - 40, y0, x1, y1) if rtl else (x0, y0, x1 + 40, y1)
-                    paragraph = _paragraph(runs, rtl, height)
-                    add(_box(rect, paragraph, wrap=False))
+                    paragraph = _paragraph(runs, rtl, y1 - y0)
+                    add(_box((x0, y0, x1, y1), paragraph, wrap=False))
             else:
                 runs = "".join(
                     _run(s["text"] + " ", s) for ln in lines for s in _spans(ln)
