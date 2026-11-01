@@ -26,6 +26,7 @@ import json
 import re
 import shutil
 import statistics
+from itertools import pairwise
 from pathlib import Path
 
 import pymupdf
@@ -101,7 +102,7 @@ def _anchor(boxes: list[str]) -> str:
 
 
 def _box(rect: tuple[float, float, float, float], inner: str, wrap: bool) -> str:
-    """A fixed text box (a run) at a page position given in points."""
+    """Return a fixed text box (a run) at a page position given in points."""
     x0, y0, x1, y1 = rect
     no_wrap = "" if wrap else "mso-wrap-style:none;"
     return (
@@ -160,7 +161,7 @@ def build_docx(pdf: pymupdf.Document, mode: str, out: Path) -> None:
                 heights = [ln["bbox"][3] - ln["bbox"][1] for ln in lines]
                 if len(lines) > 1:
                     tops = [ln["bbox"][1] for ln in lines]
-                    gaps = [b - a for a, b in zip(tops, tops[1:]) if b > a]
+                    gaps = [b - a for a, b in pairwise(tops) if b > a]
                     pitch = statistics.median(gaps) if gaps else max(heights)
                 else:
                     pitch = max(heights)
@@ -186,7 +187,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pages", default=",".join(TEXT_PAGES))
     parser.add_argument("--out", type=Path, default=ROOT / "ceiling")
-    parser.add_argument("--native", type=Path, default=ROOT / "roundtrip/native@production")
+    parser.add_argument(
+        "--native", type=Path, default=ROOT / "roundtrip/native@production"
+    )
     args = parser.parse_args()
 
     rows = []
@@ -227,7 +230,8 @@ def main() -> None:
     print("\nper page in_place")  # ruff: ignore[print] -- table
     for page in sorted({r["page"] for r in rows}):
         cells = {r["output"]: r["in_place"] for r in rows if r["page"] == page}
-        print(page, {k: (f"{v:.0%}" if v is not None else "-") for k, v in cells.items()})  # ruff: ignore[print] -- table
+        shown = {k: (f"{v:.0%}" if v is not None else "-") for k, v in cells.items()}
+        print(page, shown)  # ruff: ignore[print] -- table
 
 
 if __name__ == "__main__":
