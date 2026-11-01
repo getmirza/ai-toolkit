@@ -1,8 +1,10 @@
 """USSO-authenticated Mirza Qalam dictation API."""
 
+import asyncio
 import hashlib
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from fastapi import APIRouter, Depends, Response
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -24,6 +26,7 @@ from .schemas import (
     VocabularyUpdate,
 )
 from apps.language.promptic.models import PrompticTask
+from apps.language.promptic.engine.output_language import normalize_language
 from apps.language.promptic.services import process_promptic
 
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
@@ -38,7 +41,81 @@ PROCESS_PROMPTS = {
     "pamphlet": "format_notes",
     "framework": "format_notes",
     "summary": "summarize",
+    "translate": "translate",
 }
+
+
+NOTES_HEADER = (
+    "\n\n---\nThe listener's own marks and notes during the recording "
+    "(time, then note). Give these points weight:\n"
+)
+# A finished result is handed back again for this long.
+REUSE_WINDOW = timedelta(days=7)
+# A request still running is waited for, not started again, if it began this
+# recently; older ones are treated as lost.
+RUNNING_WINDOW = timedelta(minutes=20)
+RUNNING_WAIT_SECONDS = 240
+RUNNING_POLL_SECONDS = 3
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def _earlier_result(
+    key: str, tenant_id: str, user_id: str
+) -> PrompticTask | None:
+    """
+    Return the finished task of the same request, waiting for one still running.
+
+    None means nothing to reuse: a new task should run. If the same request
+    is still running after the wait, the caller gets 503 and asks again later.
+    """
+    now = datetime.now(UTC)
+    base = {
+        "idempotency_key": key,
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": False,
+    }
+    done = await (
+        PrompticTask.find({
+            **base,
+            "task_status": TaskStatusEnum.completed,
+            "created_at": {"$gte": now - REUSE_WINDOW},
+        })
+        .sort("-created_at")
+        .first_or_none()
+    )
+    if done is not None and done.result:
+        return done
+    running_query = {
+        **base,
+        "task_status": {"$in": [TaskStatusEnum.draft, TaskStatusEnum.init, TaskStatusEnum.processing]},
+        "created_at": {"$gte": now - RUNNING_WINDOW},
+    }
+    running = await PrompticTask.find(running_query).sort("-created_at").first_or_none()
+    if running is None:
+        return None
+    for _ in range(RUNNING_WAIT_SECONDS // RUNNING_POLL_SECONDS):
+        await asyncio.sleep(RUNNING_POLL_SECONDS)
+        fresh = await PrompticTask.get(running.id)
+        if fresh is None:
+            return None
+        if fresh.task_status == TaskStatusEnum.completed and fresh.result:
+            return fresh
+        if fresh.task_status not in (
+            TaskStatusEnum.draft,
+            TaskStatusEnum.init,
+            TaskStatusEnum.processing,
+        ):
+            return None
+    raise BaseHTTPException(
+        status_code=503,
+        error_code="still_processing",
+        detail="The same request is still being processed",
+        message={"en": "Still working on it", "fa": "هنوز در حال آماده شدن است"},
+    )
 
 
 def _workspace_id(user: UserData) -> str | None:
@@ -307,23 +384,39 @@ async def process_meeting(
     workspace_id = _workspace_id(user)
 
     prompt_name = PROCESS_PROMPTS[data.template]
+    translating = data.template == "translate"
     # Empty or "auto" means the text's own language; the prompts resolve it
     # in code (engine/output_language.py). It used to be fixed to "Persian",
-    # so an English meeting got a Persian summary.
+    # so an English meeting got a Persian summary. A translation names its
+    # target (the schema requires one).
     language = (data.language or "").strip() or "auto"
+    if translating:
+        language = normalize_language(language) or language
+
+    # The user's marks and notes go after the text, so the language is still
+    # read from the text's opening; a translation leaves them out.
+    notes = "" if translating else (data.notes or "").strip()
+    content = data.text + (NOTES_HEADER + notes if notes else "")
 
     idempotency_key = hashlib.sha256(
-        f"{prompt_name}:{language}:{user_id}:{data.text[:200]}:{len(data.text)}".encode()
+        f"{prompt_name}:{language}:{user_id}:{_digest(data.text)}:{_digest(notes)}".encode()
     ).hexdigest()
 
-    input_variables = {
-        "content": data.text,
-        "language": language,
-    }
+    # The app asks again when its connection drops or times out; the same
+    # request must not run (and bill) twice.
+    earlier = await _earlier_result(idempotency_key, tenant_id, user_id)
+    if earlier is not None:
+        logger.info(
+            "meeting_process_reused",
+            extra={"template": data.template, "task_uid": str(earlier.uid)},
+        )
+        return MeetingProcessResponse(
+            uid=str(earlier.uid), template=data.template, result=earlier.result
+        )
 
     task = await PrompticTask.create_item({
         "prompt_name": prompt_name,
-        "input_variables": input_variables,
+        "input_variables": {"content": content, "language": language},
         "idempotency_key": idempotency_key,
         "tenant_id": tenant_id,
         "user_id": user_id,
@@ -332,6 +425,7 @@ async def process_meeting(
             "source": "meeting_app",
             "template": data.template,
             "client": "qalam",
+            "notes": bool(notes),
         },
     })
     completed = await process_promptic(task)

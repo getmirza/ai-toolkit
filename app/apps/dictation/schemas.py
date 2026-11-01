@@ -3,7 +3,7 @@
 from typing import Literal
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
@@ -65,18 +65,27 @@ class CleanupResponse(BaseModel):
     raw_text: str
 
 
+MAX_PROCESS_NOTES_CHARS = 8000
+
+
 class MeetingProcessRequest(BaseModel):
     """Process raw text into meeting minutes, study notes, or summary."""
 
     text: str = Field(..., min_length=1)
     template: Literal[
-        "minutes", "pamphlet", "summary", "meeting_minutes", "framework"
+        "minutes",
+        "pamphlet",
+        "summary",
+        "meeting_minutes",
+        "framework",
+        "translate",
     ] = Field(
         default="minutes",
         description=(
             "Target structure: 'minutes' or 'meeting_minutes' (صورت‌جلسه), "
-            "'pamphlet' or 'framework' (جزوه), 'summary' (خلاصه). The second "
-            "names are the core skill ids (mirza-core skills.yaml)."
+            "'pamphlet' or 'framework' (جزوه), 'summary' (خلاصه), "
+            "'translate' (ترجمه, needs `language`). The second names are "
+            "the core skill ids (mirza-core skills.yaml)."
         ),
     )
     language: str | None = Field(
@@ -84,9 +93,27 @@ class MeetingProcessRequest(BaseModel):
         max_length=32,
         description=(
             "Output language. Empty or 'auto' (the default) means the text's "
-            "own language; a value such as 'English' or 'fa' asks for that one."
+            "own language; a value such as 'English' or 'fa' asks for that one. "
+            "For 'translate' it is the target language and is required."
         ),
     )
+    notes: str | None = Field(
+        default=None,
+        max_length=MAX_PROCESS_NOTES_CHARS,
+        description=(
+            "The user's own marks and notes from the recording, one per line "
+            "with its time ('12:30 — budget'). Minutes, booklet and summary "
+            "give these points weight; a translation ignores them."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _translate_names_a_language(self) -> "MeetingProcessRequest":
+        """A translation needs a target; 'auto' would mean 'the same language'."""
+        target = (self.language or "").strip().lower()
+        if self.template == "translate" and target in {"", "auto", "source"}:
+            raise ValueError("translate needs a target language")
+        return self
 
 
 MAX_TITLE_INPUT_CHARS = 3000
