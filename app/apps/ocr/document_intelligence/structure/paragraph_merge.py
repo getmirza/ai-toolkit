@@ -25,7 +25,7 @@ from ..ast import ASTNode, DocumentAST, PageAST
 from ..layout import LayoutType
 
 _SENTENCE_END_RE = re.compile(r"[.!؟?][\"'”’)\]]*\s*$")  # ruff: ignore[ambiguous-unicode-character-string]
-_LEADER_RE = re.compile(r"[.…·_]{5,}")  # ruff: ignore[ambiguous-unicode-character-string]
+_LEADER_RE = re.compile(r"[.…·_]{5,}")
 _LIST_MARKER_RE = re.compile(r"^\s*([-•●▪]|\d+[.)]|[۰-۹]+[.)])\s+")  # ruff: ignore[ambiguous-unicode-character-string]
 
 # How close two blocks' left edges must be (relative to page width) to
