@@ -139,7 +139,9 @@ async def test_fenced_comic_answer_places_its_pictures_in_word() -> None:
         nodes = result.document_ast.pages[0].nodes
         assert [n.type for n in nodes].count(LayoutType.figure) == 2
         assert LayoutType.code not in [n.type for n in nodes]
-        body = "\n".join(p.text for p in Document(BytesIO(result.docx_bytes)).paragraphs)
+        body = "\n".join(
+            p.text for p in Document(BytesIO(result.docx_bytes)).paragraphs
+        )
         assert "MIRZAPICTURE" not in body
         assert "PHEW..." in body and "NOW I UNDERSTAND." in body
     finally:
