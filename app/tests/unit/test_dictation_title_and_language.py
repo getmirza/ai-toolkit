@@ -394,8 +394,12 @@ class TestMakeAgainAndFailures:
     async def test_not_before_reaches_the_lookup(self) -> None:
         lookup = AsyncMock(return_value=None)
         with (
-            patch.object(routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())),
-            patch.object(routes, "process_promptic", AsyncMock(return_value=_completed())),
+            patch.object(
+                routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
+            ),
+            patch.object(
+                routes, "process_promptic", AsyncMock(return_value=_completed())
+            ),
             patch.object(routes, "_earlier_result", lookup),
         ):
             await routes.process_meeting(
@@ -417,12 +421,18 @@ class TestMakeAgainAndFailures:
         assert fields == {"updated_at", "created_at"}
 
     async def test_a_failed_run_is_422_so_the_app_does_not_retry_and_pay(self) -> None:
-        failed = MagicMock(uid="p1", task_status=TaskStatusEnum.error, result=None, error="boom")
+        failed = MagicMock(
+            uid="p1", task_status=TaskStatusEnum.error, result=None, error="boom"
+        )
         with (
-            patch.object(routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())),
+            patch.object(
+                routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
+            ),
             patch.object(routes, "process_promptic", AsyncMock(return_value=failed)),
             patch.object(routes, "_earlier_result", AsyncMock(return_value=None)),
             pytest.raises(routes.BaseHTTPException) as caught,
         ):
-            await routes.process_meeting(MeetingProcessRequest(text=PERSIAN), user=_user())
+            await routes.process_meeting(
+                MeetingProcessRequest(text=PERSIAN), user=_user()
+            )
         assert caught.value.status_code == 422
