@@ -77,6 +77,8 @@ def _node_to_dict(node: ASTNode) -> dict:
         "font_size": node.font_size,
         "bold": node.bold,
         "color": node.color,
+        "align": node.align,
+        "line_pitch_pt": node.line_pitch_pt,
     }
 
 
@@ -104,6 +106,8 @@ def _node_from_dict(data: dict) -> ASTNode:
         font_size=data.get("font_size", 0.0),
         bold=data.get("bold", False),
         color=data.get("color", ""),
+        align=data.get("align", ""),
+        line_pitch_pt=data.get("line_pitch_pt", 0.0),
     )
 
 

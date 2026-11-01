@@ -621,6 +621,7 @@ def read_native_page(
         block.node = _classify(block, page.rect.height, body, top_size, page_number)
         if any(line.unreliable for line in block.lines):
             _read_from_picture(block, page, dpi, assets, f"{page_id}_text{id(block)}")
+    _add_paragraph_layout(text_blocks, page.rect.width, rtl)
     blocks: list[Block] = list(text_blocks)
     blocks.extend(
         Block(kind="table", bbox=tuple(t.bbox), node=_table_node(t, spans, rtl))
@@ -650,6 +651,84 @@ def read_native_page(
         node.page_number = page_number
         nodes.append(node)
     return _merge_list_items(nodes)
+
+
+def _add_paragraph_layout(blocks: list[Block], page_width: float, rtl: bool) -> None:
+    """
+    Give each paragraph node its alignment and line spacing, read from its lines.
+
+    The flowing Word file uses them (renderers/docx.py) so it lays out like
+    the source without text boxes. The body area is where the page's body
+    paragraphs reach, left and right; header and footer lines are left out.
+    """
+    body = [
+        b
+        for b in blocks
+        if b.node is not None
+        and b.node.type not in (LayoutType.header, LayoutType.footer)
+    ]
+    if not body:
+        return
+    area = (min(b.bbox[0] for b in body), max(b.bbox[2] for b in body))
+    tolerance = max(3.0, 0.015 * page_width)
+    for block in body:
+        block.node.align = _alignment(block, area, tolerance, rtl)
+        block.node.line_pitch_pt = _line_pitch(block.lines)
+
+
+def _alignment(
+    block: Block, area: tuple[float, float], tolerance: float, rtl: bool
+) -> str:
+    """
+    Tell how a paragraph's lines sit: justify, center, right or left.
+
+    Several lines that all touch both edges but the last: justified. One
+    line: by where it sits in the page's body area.
+    """
+    lines = block.lines
+    x0, _, x1, _ = block.bbox
+
+    def near(a: float, b: float) -> bool:
+        return abs(a - b) <= tolerance
+
+    if len(lines) > 1:
+        inner = lines[:-1]
+        if all(near(ln.bbox[0], x0) and near(ln.bbox[2], x1) for ln in inner):
+            return "justify"
+        if all(near(ln.bbox[2], x1) for ln in lines) and not all(
+            near(ln.bbox[0], x0) for ln in lines
+        ):
+            return "right"
+        if all(near(ln.bbox[0], x0) for ln in lines) and not all(
+            near(ln.bbox[2], x1) for ln in lines
+        ):
+            return "left"
+        centres = [(ln.bbox[0] + ln.bbox[2]) / 2 for ln in lines]
+        if max(centres) - min(centres) <= 2 * tolerance:
+            return "center"
+        return "right" if rtl else "left"
+    left, right = area
+    touches_left, touches_right = near(x0, left), near(x1, right)
+    if touches_left and touches_right:
+        return "justify"
+    if not touches_left and not touches_right and near((x0 + x1) / 2, (left + right) / 2):
+        return "center"
+    if touches_right and not touches_left:
+        return "right"
+    if touches_left and not touches_right:
+        return "left"
+    return "right" if rtl else "left"
+
+
+def _line_pitch(lines: list[Line]) -> float:
+    """Distance from one line's top to the next, in points; one line: its height."""
+    tops = sorted(ln.bbox[1] for ln in lines)
+    steps = [b - a for a, b in zip(tops, tops[1:], strict=False) if b - a > 1]
+    if steps:
+        steps.sort()
+        return round(steps[len(steps) // 2], 1)
+    x0, y0, x1, y1 = lines[0].bbox
+    return round(y1 - y0, 1)
 
 
 def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
