@@ -9,6 +9,7 @@ resolved in code from the text unless the caller names one, and
 """
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -82,6 +83,7 @@ async def _process(data: MeetingProcessRequest) -> dict:
             routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
         ) as create,
         patch.object(routes, "process_promptic", AsyncMock(return_value=_completed())),
+        patch.object(routes, "_earlier_result", AsyncMock(return_value=None)),
     ):
         await routes.process_meeting(data, user=_user())
     return create.await_args.args[0]
@@ -126,6 +128,140 @@ class TestProcessLanguage:
     def test_unknown_template_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             MeetingProcessRequest(text="x", template="poem")
+
+
+# ---------- translate, the user's notes, and asking twice ----------
+
+
+@pytest.mark.unit
+class TestTranslateAndNotes:
+    async def test_translate_names_its_target(self) -> None:
+        fields = await _process(
+            MeetingProcessRequest(text=PERSIAN, template="translate", language="en")
+        )
+        assert fields["prompt_name"] == "translate"
+        assert fields["input_variables"]["language"] == "English"
+
+    @pytest.mark.parametrize("language", [None, "", "auto"])
+    def test_translate_without_a_target_is_rejected(self, language) -> None:
+        with pytest.raises(ValidationError):
+            MeetingProcessRequest(text="x", template="translate", language=language)
+
+    def test_translate_prompt_names_the_target(self) -> None:
+        rendered = _render("translate", {"content": PERSIAN, "language": "English"})
+        assert "to English" in rendered
+
+    async def test_notes_follow_the_text(self) -> None:
+        fields = await _process(
+            MeetingProcessRequest(text=PERSIAN, notes="۰۲:۱۰ — بودجه مهم است")
+        )
+        content = fields["input_variables"]["content"]
+        assert content.startswith(PERSIAN)
+        assert content.endswith("۰۲:۱۰ — بودجه مهم است")
+        assert routes.NOTES_HEADER in content
+        assert fields["meta_data"]["notes"] is True
+
+    async def test_a_translation_leaves_the_notes_out(self) -> None:
+        fields = await _process(
+            MeetingProcessRequest(
+                text=PERSIAN, template="translate", language="English", notes="x"
+            )
+        )
+        assert fields["input_variables"]["content"] == PERSIAN
+
+    async def test_notes_and_the_whole_text_change_the_key(self) -> None:
+        plain = await _process(MeetingProcessRequest(text=PERSIAN))
+        noted = await _process(MeetingProcessRequest(text=PERSIAN, notes="x"))
+        # Same opening and length, different ending: no longer the same request.
+        other = await _process(MeetingProcessRequest(text=PERSIAN[:-1] + "!"))
+        keys = {
+            plain["idempotency_key"],
+            noted["idempotency_key"],
+            other["idempotency_key"],
+        }
+        assert len(keys) == 3
+
+    def test_notes_have_a_limit(self) -> None:
+        with pytest.raises(ValidationError):
+            MeetingProcessRequest(text="x", notes="n" * 8001)
+
+    async def test_a_finished_same_request_is_returned_without_running(self) -> None:
+        earlier = MagicMock(uid="old1", result="## Old minutes")
+        with (
+            patch.object(routes, "_earlier_result", AsyncMock(return_value=earlier)),
+            patch.object(routes.PrompticTask, "create_item", AsyncMock()) as create,
+            patch.object(routes, "process_promptic", AsyncMock()) as run,
+        ):
+            out = await routes.process_meeting(
+                MeetingProcessRequest(text=PERSIAN), user=_user()
+            )
+        assert out.result == "## Old minutes"
+        assert out.uid == "old1"
+        create.assert_not_awaited()
+        run.assert_not_awaited()
+
+
+class _Query:
+    """Stands in for PrompticTask.find(...).sort(...).first_or_none()."""
+
+    def __init__(self, found) -> None:
+        self.found = found
+
+    def sort(self, *_args) -> "_Query":
+        return self
+
+    async def first_or_none(self):
+        return self.found
+
+
+@pytest.mark.unit
+class TestEarlierResult:
+    def _patch_find(self, done, running):
+        calls = iter([_Query(done), _Query(running)])
+        return patch.object(
+            routes.PrompticTask, "find", MagicMock(side_effect=lambda *_: next(calls))
+        )
+
+    async def test_nothing_earlier_means_run_it(self) -> None:
+        with self._patch_find(None, None):
+            assert await routes._earlier_result("k", "t1", "u1") is None
+
+    async def test_a_finished_one_is_reused(self) -> None:
+        done = MagicMock(result="## Minutes")
+        with self._patch_find(done, None):
+            assert await routes._earlier_result("k", "t1", "u1") is done
+
+    async def test_a_running_one_is_waited_for(self) -> None:
+        running = MagicMock(id="r1")
+        finished = MagicMock(task_status=TaskStatusEnum.completed, result="## Done")
+        with (
+            self._patch_find(None, running),
+            patch.object(routes.PrompticTask, "get", AsyncMock(return_value=finished)),
+            patch.object(routes.asyncio, "sleep", AsyncMock()),
+        ):
+            assert await routes._earlier_result("k", "t1", "u1") is finished
+
+    async def test_a_running_one_that_fails_means_run_again(self) -> None:
+        running = MagicMock(id="r1")
+        failed = MagicMock(task_status=TaskStatusEnum.error, result=None)
+        with (
+            self._patch_find(None, running),
+            patch.object(routes.PrompticTask, "get", AsyncMock(return_value=failed)),
+            patch.object(routes.asyncio, "sleep", AsyncMock()),
+        ):
+            assert await routes._earlier_result("k", "t1", "u1") is None
+
+    async def test_still_running_after_the_wait_is_503(self) -> None:
+        running = MagicMock(id="r1")
+        busy = MagicMock(task_status=TaskStatusEnum.processing, result=None)
+        with (
+            self._patch_find(None, running),
+            patch.object(routes.PrompticTask, "get", AsyncMock(return_value=busy)),
+            patch.object(routes.asyncio, "sleep", AsyncMock()),
+            pytest.raises(routes.BaseHTTPException) as caught,
+        ):
+            await routes._earlier_result("k", "t1", "u1")
+        assert caught.value.status_code == 503
 
 
 # ---------- /dictation/title ----------
@@ -239,3 +375,64 @@ class TestTitleRoute:
             resp = await routes.make_title(TitleRequest(text=ENGLISH), user=_user())
         assert resp.title == "Bus fare vote"
         assert run.await_args.kwargs["workspace_id"] == "ws1"
+
+
+@pytest.mark.unit
+class TestMakeAgainAndFailures:
+    async def test_make_again_only_reuses_a_newer_result(self) -> None:
+        seen = []
+
+        def find(query):
+            seen.append(query)
+            return _Query(None)
+
+        cutoff = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+        with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
+            assert await routes._earlier_result("k", "t1", "u1", cutoff) is None
+        assert seen[0]["created_at"]["$gte"] == cutoff
+
+    async def test_not_before_reaches_the_lookup(self) -> None:
+        lookup = AsyncMock(return_value=None)
+        with (
+            patch.object(
+                routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
+            ),
+            patch.object(
+                routes, "process_promptic", AsyncMock(return_value=_completed())
+            ),
+            patch.object(routes, "_earlier_result", lookup),
+        ):
+            await routes.process_meeting(
+                MeetingProcessRequest(text=PERSIAN, not_before_ms=1_790_000_000_000),
+                user=_user(),
+            )
+        assert lookup.await_args.args[3] == datetime.fromtimestamp(1_790_000_000, UTC)
+
+    async def test_a_running_one_counts_while_it_shows_life(self) -> None:
+        seen = []
+
+        def find(query):
+            seen.append(query)
+            return _Query(None)
+
+        with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
+            await routes._earlier_result("k", "t1", "u1")
+        fields = {next(iter(c)) for c in seen[1]["$or"]}
+        assert fields == {"updated_at", "created_at"}
+
+    async def test_a_failed_run_is_422_so_the_app_does_not_retry_and_pay(self) -> None:
+        failed = MagicMock(
+            uid="p1", task_status=TaskStatusEnum.error, result=None, error="boom"
+        )
+        with (
+            patch.object(
+                routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())
+            ),
+            patch.object(routes, "process_promptic", AsyncMock(return_value=failed)),
+            patch.object(routes, "_earlier_result", AsyncMock(return_value=None)),
+            pytest.raises(routes.BaseHTTPException) as caught,
+        ):
+            await routes.process_meeting(
+                MeetingProcessRequest(text=PERSIAN), user=_user()
+            )
+        assert caught.value.status_code == 422
