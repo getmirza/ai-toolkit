@@ -281,7 +281,9 @@ async def test_streamed_usage_names_the_list_entry_that_served(routes) -> None:
     # billing must see the list entry.
     models = _models(CHAT)
     free = "auto/best-free"
-    replies: dict[str, object] = dict.fromkeys(models[: models.index(free)], GATEWAY_502)
+    replies: dict[str, object] = dict.fromkeys(
+        models[: models.index(free)], GATEWAY_502
+    )
     replies[free] = _sse("openai/gpt-oss-120b", "درود")
     router = Router(replies)
     with _serve(router):
@@ -306,7 +308,10 @@ async def test_a_request_with_an_image_keeps_the_router_combo(routes) -> None:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "این عکس چیه؟"},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,x"},
+                    },
                 ],
             }
         ]
