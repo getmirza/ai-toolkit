@@ -653,6 +653,9 @@ def read_native_page(
     return _merge_list_items(nodes)
 
 
+JUSTIFY_TOLERANCE_PT = 1.5
+
+
 def _add_paragraph_layout(blocks: list[Block], page_width: float, rtl: bool) -> None:
     """
     Give each paragraph node its alignment and line spacing, read from its lines.
@@ -691,9 +694,13 @@ def _alignment(
     def near(a: float, b: float) -> bool:
         return abs(a - b) <= tolerance
 
+    def flush(a: float, b: float) -> bool:
+        # Justified lines end exactly at the edge; ragged ones only roughly.
+        return abs(a - b) <= JUSTIFY_TOLERANCE_PT
+
     if len(lines) > 1:
         inner = lines[:-1]
-        if all(near(ln.bbox[0], x0) and near(ln.bbox[2], x1) for ln in inner):
+        if all(flush(ln.bbox[0], x0) and flush(ln.bbox[2], x1) for ln in inner):
             return "justify"
         if all(near(ln.bbox[2], x1) for ln in lines) and not all(
             near(ln.bbox[0], x0) for ln in lines
