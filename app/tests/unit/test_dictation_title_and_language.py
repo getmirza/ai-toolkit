@@ -173,7 +173,11 @@ class TestTranslateAndNotes:
         noted = await _process(MeetingProcessRequest(text=PERSIAN, notes="x"))
         # Same opening and length, different ending: no longer the same request.
         other = await _process(MeetingProcessRequest(text=PERSIAN[:-1] + "!"))
-        keys = {plain["idempotency_key"], noted["idempotency_key"], other["idempotency_key"]}
+        keys = {
+            plain["idempotency_key"],
+            noted["idempotency_key"],
+            other["idempotency_key"],
+        }
         assert len(keys) == 3
 
     def test_notes_have_a_limit(self) -> None:
@@ -213,7 +217,9 @@ class _Query:
 class TestEarlierResult:
     def _patch_find(self, done, running):
         calls = iter([_Query(done), _Query(running)])
-        return patch.object(routes.PrompticTask, "find", MagicMock(side_effect=lambda *_: next(calls)))
+        return patch.object(
+            routes.PrompticTask, "find", MagicMock(side_effect=lambda *_: next(calls))
+        )
 
     async def test_nothing_earlier_means_run_it(self) -> None:
         with self._patch_find(None, None):

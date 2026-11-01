@@ -91,10 +91,18 @@ async def _earlier_result(
         return done
     running_query = {
         **base,
-        "task_status": {"$in": [TaskStatusEnum.draft, TaskStatusEnum.init, TaskStatusEnum.processing]},
+        "task_status": {
+            "$in": [
+                TaskStatusEnum.draft,
+                TaskStatusEnum.init,
+                TaskStatusEnum.processing,
+            ]
+        },
         "created_at": {"$gte": now - RUNNING_WINDOW},
     }
-    running = await PrompticTask.find(running_query).sort("-created_at").first_or_none()
+    running = (
+        await PrompticTask.find(running_query).sort("-created_at").first_or_none()
+    )
     if running is None:
         return None
     for _ in range(RUNNING_WAIT_SECONDS // RUNNING_POLL_SECONDS):
@@ -399,7 +407,8 @@ async def process_meeting(
     content = data.text + (NOTES_HEADER + notes if notes else "")
 
     idempotency_key = hashlib.sha256(
-        f"{prompt_name}:{language}:{user_id}:{_digest(data.text)}:{_digest(notes)}".encode()
+        f"{prompt_name}:{language}:{user_id}:"
+        f"{_digest(data.text)}:{_digest(notes)}".encode()
     ).hexdigest()
 
     # The app asks again when its connection drops or times out; the same
