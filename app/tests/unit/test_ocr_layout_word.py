@@ -245,6 +245,6 @@ def test_table_with_lines_is_drawn_cell_by_cell() -> None:
 
     assert "<w:tbl>" not in xml
     assert xml.count("<v:rect ") == 1
-    assert 'left:1.000in;top:1.000in;width:2.000in;height:0.500in' in xml
+    assert "left:1.000in;top:1.000in;width:2.000in;height:0.500in" in xml
     (shape,) = _shapes(xml)
     assert "Item" in shape
