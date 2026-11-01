@@ -30,7 +30,10 @@ def _reply(content: str | None = None, calls: list[str] | None = None) -> MagicM
             {
                 "id": f"call_{i}",
                 "type": "function",
-                "function": {"name": "web_search", "arguments": json.dumps({"query": q})},
+                "function": {
+                    "name": "web_search",
+                    "arguments": json.dumps({"query": q}),
+                },
             }
             for i, q in enumerate(calls)
         ]
@@ -48,7 +51,13 @@ def _found(query: str = "q", provider: str = "exa-search") -> web_search.SearchR
     return web_search.SearchRecord(
         query=query,
         provider=provider,
-        results=[{"title": "Alanchand", "url": "https://alanchand.com/usd", "snippet": "۲۷۲٬۹۰۰"}],
+        results=[
+            {
+                "title": "Alanchand",
+                "url": "https://alanchand.com/usd",
+                "snippet": "۲۷۲٬۹۰۰",
+            }
+        ],
         cost_usd=0.007,
     )
 
@@ -58,13 +67,18 @@ async def _chat(posts: list[MagicMock], search: AsyncMock, **kwargs: object):
     meter = AsyncMock()
     with (
         patch("apps.openai_compat.services.post_chat_completion_unchecked", post),
-        patch("apps.openai_compat.services.finance.check_quota", new_callable=AsyncMock),
+        patch(
+            "apps.openai_compat.services.finance.check_quota", new_callable=AsyncMock
+        ),
         patch("apps.openai_compat.services.finance.meter_cost", meter),
         patch("apps.openai_compat.web_search.run_search", search),
         patch("apps.openai_compat.web_search.tehran_now", return_value=NOW),
     ):
         result = await openai_services.handle_non_stream_chat(
-            {"model": "mirza-chat", "messages": [{"role": "user", "content": "قیمت دلار امروز؟"}]},
+            {
+                "model": "mirza-chat",
+                "messages": [{"role": "user", "content": "قیمت دلار امروز؟"}],
+            },
             user_id="u1",
             model="mirza-chat",
             **kwargs,
@@ -77,9 +91,15 @@ async def _chat(posts: list[MagicMock], search: AsyncMock, **kwargs: object):
 
 @pytest.mark.parametrize(
     ("gregorian", "jalali"),
-    [((2026, 11, 1), (1405, 8, 10)), ((2025, 3, 21), (1404, 1, 1)), ((2026, 3, 20), (1404, 12, 29))],
+    [
+        ((2026, 11, 1), (1405, 8, 10)),
+        ((2025, 3, 21), (1404, 1, 1)),
+        ((2026, 3, 20), (1404, 12, 29)),
+    ],
 )
-def test_jalali_date(gregorian: tuple[int, int, int], jalali: tuple[int, int, int]) -> None:
+def test_jalali_date(
+    gregorian: tuple[int, int, int], jalali: tuple[int, int, int]
+) -> None:
     assert web_search.to_jalali(*gregorian) == jalali
 
 
@@ -91,7 +111,10 @@ def test_date_note_names_today_in_both_calendars() -> None:
 
 
 def test_date_note_joins_an_existing_system_message() -> None:
-    messages = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "hi"},
+    ]
     out = web_search.with_date_note(messages, NOW)
     assert len(out) == 2
     assert out[0]["content"].startswith("Be brief.")
@@ -114,7 +137,10 @@ async def test_question_that_needs_no_search_is_one_call() -> None:
 
 async def test_model_searches_then_answers_with_results() -> None:
     search = AsyncMock(return_value=_found("قیمت دلار ۱۰ آبان ۱۴۰۵"))
-    posts = [_reply(calls=["قیمت دلار ۱۰ آبان ۱۴۰۵"]), _reply("۲۷۲٬۹۰۰ تومان\nمنابع: alanchand.com")]
+    posts = [
+        _reply(calls=["قیمت دلار ۱۰ آبان ۱۴۰۵"]),
+        _reply("۲۷۲٬۹۰۰ تومان\nمنابع: alanchand.com"),
+    ]
     data, post, meter = await _chat(posts, search, web_search=True)
 
     assert data["choices"][0]["message"]["content"].startswith("۲۷۲٬۹۰۰")
@@ -131,7 +157,9 @@ async def test_model_searches_then_answers_with_results() -> None:
 
 
 async def test_failed_search_is_told_to_the_model() -> None:
-    failed = web_search.SearchRecord(query="q", error="exa-search: timeout; brave-search: 503")
+    failed = web_search.SearchRecord(
+        query="q", error="exa-search: timeout; brave-search: 503"
+    )
     search = AsyncMock(return_value=failed)
     posts = [_reply(calls=["q"]), _reply("نتونستم جست‌وجو کنم")]
     _, post, _ = await _chat(posts, search, web_search=True)
@@ -171,7 +199,9 @@ async def test_without_the_flag_nothing_changes() -> None:
 
 
 def _search_resp(status: int, body: dict) -> httpx.Response:
-    return httpx.Response(status, json=body, request=httpx.Request("POST", "http://r/v1/search"))
+    return httpx.Response(
+        status, json=body, request=httpx.Request("POST", "http://r/v1/search")
+    )
 
 
 async def test_exa_first_then_brave_when_exa_fails() -> None:
@@ -180,7 +210,9 @@ async def test_exa_first_then_brave_when_exa_fails() -> None:
         "results": [{"title": "T", "url": "https://u", "snippet": "s" * 2000}],
         "usage": {"search_cost_usd": 0.005},
     }
-    post = AsyncMock(side_effect=[_search_resp(502, {"error": "down"}), _search_resp(200, ok)])
+    post = AsyncMock(
+        side_effect=[_search_resp(502, {"error": "down"}), _search_resp(200, ok)]
+    )
     client = MagicMock(post=post)
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
@@ -190,7 +222,10 @@ async def test_exa_first_then_brave_when_exa_fails() -> None:
     ):
         record = await web_search.run_search("python release")
 
-    assert [c.kwargs["json"]["provider"] for c in post.await_args_list] == ["exa-search", "brave-search"]
+    assert [c.kwargs["json"]["provider"] for c in post.await_args_list] == [
+        "exa-search",
+        "brave-search",
+    ]
     assert record.provider == "brave-search"
     assert record.error is None
     assert len(record.results[0]["snippet"]) == web_search.SNIPPET_CHARS
@@ -224,7 +259,9 @@ async def test_route_turns_search_on_for_non_stream_chat() -> None:
 
     handler = AsyncMock(return_value="ok")
     request = MagicMock()
-    request.json = AsyncMock(return_value={"messages": [{"role": "user", "content": "x"}]})
+    request.json = AsyncMock(
+        return_value={"messages": [{"role": "user", "content": "x"}]}
+    )
     request.headers = {}
     user = MagicMock(workspace_id=None)
     with (

@@ -122,7 +122,11 @@ def with_date_note(messages: list[dict], now: datetime) -> list[dict]:
     """Return a copy of ``messages`` with the date note in the system message."""
     note = date_note(now)
     first = messages[0] if messages else None
-    if first and first.get("role") == "system" and isinstance(first.get("content"), str):
+    if (
+        first
+        and first.get("role") == "system"
+        and isinstance(first.get("content"), str)
+    ):
         joined = {**first, "content": f"{first['content']}\n\n{note}"}
         return [joined, *messages[1:]]
     return [{"role": "system", "content": note}, *messages]
@@ -152,10 +156,14 @@ class SearchRecord:
 
     def summary(self) -> dict:
         """Short form returned to the caller (no result text)."""
-        return {"query": self.query, "provider": self.provider, "results": len(self.results)}
+        return {
+            "query": self.query,
+            "provider": self.provider,
+            "results": len(self.results),
+        }
 
     def tool_text(self) -> str:
-        """What the model reads as the tool result."""
+        """Return the text the model reads as the tool result."""
         if self.error:
             return json.dumps(
                 {
@@ -165,7 +173,9 @@ class SearchRecord:
                 },
                 ensure_ascii=False,
             )
-        return json.dumps({"query": self.query, "results": self.results}, ensure_ascii=False)
+        return json.dumps(
+            {"query": self.query, "results": self.results}, ensure_ascii=False
+        )
 
 
 def _clean_results(raw: object) -> list[dict]:
@@ -192,13 +202,21 @@ async def run_search(query: str) -> SearchRecord:
                 resp = await client.post(
                     f"{Settings.openai_base_url}/search",
                     headers=build_headers(),
-                    json={"query": query, "max_results": RESULTS_PER_SEARCH, "provider": provider},
+                    json={
+                        "query": query,
+                        "max_results": RESULTS_PER_SEARCH,
+                        "provider": provider,
+                    },
                 )
                 resp.raise_for_status()
                 data = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
                 errors.append(f"{provider}: {type(exc).__name__}")
-                logger.warning("web_search provider failed provider=%s error=%s", provider, type(exc).__name__)
+                logger.warning(
+                    "web_search provider failed provider=%s error=%s",
+                    provider,
+                    type(exc).__name__,
+                )
                 continue
             results = _clean_results(data.get("results"))
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -247,26 +265,42 @@ async def answer_search_calls(
     message = (data.get("choices") or [{}])[0].get("message") or {}
     messages = [
         *body["messages"],
-        {"role": "assistant", "content": message.get("content") or "", "tool_calls": message["tool_calls"]},
+        {
+            "role": "assistant",
+            "content": message.get("content") or "",
+            "tool_calls": message["tool_calls"],
+        },
     ]
     for call in message["tool_calls"]:
         query = _query(call)
         if (call.get("function") or {}).get("name") != TOOL_NAME or not query:
-            text = json.dumps({"status": "error", "note": "Unknown tool or empty query."})
+            text = json.dumps({
+                "status": "error",
+                "note": "Unknown tool or empty query.",
+            })
         elif len(records) >= MAX_SEARCHES:
-            text = json.dumps({"status": "limit", "note": "Search limit reached. Answer now."})
+            text = json.dumps({
+                "status": "limit",
+                "note": "Search limit reached. Answer now.",
+            })
         else:
             record = await run_search(query)
             records.append(record)
             text = record.tool_text()
-        messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": text})
+        messages.append({
+            "role": "tool",
+            "tool_call_id": call.get("id") or "",
+            "content": text,
+        })
     return {**body, "messages": messages}
 
 
 def final_body(body: dict, records: list[SearchRecord]) -> dict:
     """Ask for the answer without tools, handing over the results as text."""
     plain = [
-        m for m in body["messages"] if m.get("role") != "tool" and not m.get("tool_calls")
+        m
+        for m in body["messages"]
+        if m.get("role") != "tool" and not m.get("tool_calls")
     ]
     found = [json.loads(r.tool_text()) for r in records]
     plain.append({
@@ -275,4 +309,8 @@ def final_body(body: dict, records: list[SearchRecord]) -> dict:
         + json.dumps(found, ensure_ascii=False)
         + "\n\nAnswer my question now from these results. Do not ask for more searches.",
     })
-    return {k: v for k, v in {**body, "messages": plain}.items() if k not in ("tools", "tool_choice")}
+    return {
+        k: v
+        for k, v in {**body, "messages": plain}.items()
+        if k not in ("tools", "tool_choice")
+    }

@@ -295,7 +295,12 @@ async def handle_non_stream_chat(
         return await _grace_chat_response(body, stream=False)
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
-    meter = {"user_id": user_id, "model": model, "service": service, "workspace_id": workspace_id}
+    meter = {
+        "user_id": user_id,
+        "model": model,
+        "service": service,
+        "workspace_id": workspace_id,
+    }
     if web_search:
         body = search_tool.with_search(body)
     data = await _post_chat(body)
