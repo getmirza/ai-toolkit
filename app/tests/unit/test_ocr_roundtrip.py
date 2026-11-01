@@ -134,3 +134,15 @@ def test_lines_split_into_separate_paragraphs_are_broken() -> None:
     cut = [(line(1, "a"), line(5, "a")), (line(1, "b"), line(6, "b"))]
     assert broken_paragraphs(whole) == 0
     assert broken_paragraphs(cut) == 1
+
+
+@pytest.mark.unit
+def test_lines_inside_a_source_table_never_count_as_broken() -> None:
+    from apps.ocr.benchmarks.recon.roundtrip import Line, broken_paragraphs
+
+    def line(block: int, y: float) -> Line:
+        return Line(0, "cell", (0.1, y, 0.3, y + 0.02), "Arial", 11, block)
+
+    cut = [(line(1, 0.2), line(5, 0.2)), (line(1, 0.25), line(6, 0.25))]
+    assert broken_paragraphs(cut) == 1
+    assert broken_paragraphs(cut, {0: [(0.05, 0.15, 0.5, 0.4)]}) == 0

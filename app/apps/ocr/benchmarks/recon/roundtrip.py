@@ -229,19 +229,50 @@ def _paragraph_agreement(pairs: list[tuple[Line, Line]]) -> float | None:
     return sum(votes) / len(votes) if votes else None
 
 
-def broken_paragraphs(pairs: list[tuple[Line, Line]]) -> int:
+def broken_paragraphs(
+    pairs: list[tuple[Line, Line]],
+    tables: dict[int, list[tuple[float, float, float, float]]] | None = None,
+) -> int:
     """
     Count source paragraphs the rebuild cut apart.
 
     A source paragraph (two or more lines) is broken when its found lines
     land in more than one rebuilt paragraph: a text box per line, or a hard
-    line break where the source text flowed.
+    line break where the source text flowed. Lines inside a source table
+    (``tables``: boxes per page, as page fractions) are left out: a PDF
+    stores several cells as one block, and in Word each cell is rightly its
+    own paragraph.
     """
+    tables = tables or {}
     landed: dict[tuple[int, int], set[tuple[int, int]]] = {}
     for source, rebuilt in pairs:
+        cx, cy = source.centre
+        if any(
+            x0 <= cx <= x1 and y0 <= cy <= y1
+            for x0, y0, x1, y1 in tables.get(source.page, [])
+        ):
+            continue
         place = (rebuilt.page, rebuilt.block)
         landed.setdefault((source.page, source.block), set()).add(place)
     return sum(len(places) > 1 for places in landed.values())
+
+
+def _table_boxes(
+    pdf: pymupdf.Document, pages: set[int]
+) -> dict[int, list[tuple[float, float, float, float]]]:
+    """Drawn tables of each text page, as page fractions."""
+    out: dict[int, list[tuple[float, float, float, float]]] = {}
+    for number in pages:
+        page = pdf[number]
+        w, h = page.rect.width, page.rect.height
+        try:
+            found = page.find_tables(strategy="lines").tables
+        except Exception:
+            found = []
+        out[number] = [
+            (t.bbox[0] / w, t.bbox[1] / h, t.bbox[2] / w, t.bbox[3] / h) for t in found
+        ]
+    return out
 
 
 # The owner's rule (2026-11-01): text first. A lost word costs 1, a broken
@@ -348,7 +379,7 @@ def roundtrip_score(
         for page, box in wanted
     ]
     lost = len(source_words) - len(word_pairs)
-    broken = broken_paragraphs(pairs)
+    broken = broken_paragraphs(pairs, _table_boxes(source, text_pages))
     penalty = LOST_WORD_COST * lost + BROKEN_PARAGRAPH_COST * broken
     return {
         "lost_words": lost if source_words else None,
