@@ -13,6 +13,7 @@ from typing import Final, NoReturn, cast
 from urllib.parse import urlsplit
 
 import httpx
+import yaml
 
 from server.config import Settings
 from utils.billing.free_models import is_free_model
@@ -759,6 +760,90 @@ class ModelChain:
             self.start = max(self.start, self.models.index(model))
 
 
+# --- the automatic chat model ------------------------------------------------
+# "mirza-chat" (DEFAULT_MODEL) is what the bot, the app and chat threads ask
+# for. It is served by the ordered list in prompts/_chat.yaml, like a
+# prompt's own list (owner, 2026-11-01: the cheap group's order).
+AUTO_CHAT_MODEL: Final = "mirza-chat"
+AUTO_CHAT_FILE: Final = "_chat.yaml"
+
+
+def auto_chat_chain(model: object, *, api_key: str | None = None) -> ModelChain | None:
+    """
+    Return the model list that serves a request for ``model``, or None.
+
+    Only the automatic chat model on platform credentials has one. The file
+    is read on every call, so an edited order applies at once. A missing or
+    broken file is logged and the request goes to the router as sent.
+    """
+    if model != AUTO_CHAT_MODEL or api_key is not None:
+        return None
+    path = Settings.prompts_dir / AUTO_CHAT_FILE
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return ModelChain(tuple(raw["models"]), name=AUTO_CHAT_MODEL)
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ModelChainError) as error:
+        logger.exception(
+            "llm.auto_chat_chain_unreadable path=%s error=%s action=send_as_is",
+            path,
+            type(error).__name__,
+        )
+        return None
+
+
+def _chain_for(
+    body: dict,
+    fallback_models: "ModelChain | Sequence[str] | None",
+    *,
+    api_key: str | None,
+) -> ModelChain | None:
+    """Return the caller's list, else the automatic chat model's, else None."""
+    chain = ModelChain.of(fallback_models)
+    if chain is not None:
+        return chain
+    return _auto_chain_for(body, api_key=api_key)
+
+
+def _has_image(body: dict) -> bool:
+    """Return True when a message of ``body`` carries an image part."""
+    for message in body.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for part in content
+        ):
+            return True
+    return False
+
+
+def _auto_chain_for(body: dict, *, api_key: str | None) -> ModelChain | None:
+    """
+    Return the automatic chat model's list for ``body``, or None.
+
+    A request with an image keeps the router combo: every combo model reads
+    images, while the list has text-only entries (DeepSeek, gpt-oss).
+    """
+    chain = auto_chat_chain(body.get("model"), api_key=api_key)
+    if chain is not None and _has_image(body):
+        logger.info("llm.auto_chat_chain_skipped reason=image model=%s", chain.name)
+        return None
+    return chain
+
+
+def _error_response(error: Exception) -> httpx.Response:
+    """Turn a failed chain walk into the response a proxy caller expects."""
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int) or status < 400:
+        status = 503
+    detail = getattr(error, "upstream_body", None) or getattr(error, "detail", None)
+    if not isinstance(detail, str) or not detail:
+        error_body = {"error": {"message": str(error), "type": "upstream_error"}}
+        detail = json.dumps(error_body)
+    return httpx.Response(
+        status, content=detail.encode(), headers={"Content-Type": "application/json"}
+    )
+
+
 def chain_failure(error: object) -> UpstreamFailure | None:
     """
     Return why a per-prompt chain may try its next model after ``error``.
@@ -1138,9 +1223,10 @@ async def complete_chat_json(
 
     With ``fallback_models`` (a prompt's ``models:`` list) only those
     models are tried, in order, and ``body["model"]`` is ignored; see
-    _complete_with_chain.
+    _complete_with_chain. A request for the automatic chat model uses its
+    own list the same way (auto_chat_chain).
     """
-    chain = ModelChain.of(fallback_models)
+    chain = _chain_for(body, fallback_models, api_key=api_key)
     if chain is not None:
         return await _complete_with_chain(
             body, chain, api_key=api_key, http_timeout=http_timeout
@@ -1686,9 +1772,10 @@ async def stream_chat_deltas_with_usage(
     that served the reply, which differs after a platform-credits fallback.
 
     With ``fallback_models`` only the prompt's own models are tried, in
-    order (see _stream_with_model_chain).
+    order (see _stream_with_model_chain); so is the automatic chat model's
+    list (auto_chat_chain).
     """
-    chain = ModelChain.of(fallback_models)
+    chain = _chain_for(body, fallback_models, api_key=api_key)
     pairs = (
         _stream_with_model_chain(
             _iter_chat_deltas,
@@ -1943,7 +2030,33 @@ def _tag_chain_model[T](item: T, model: str) -> T:
     """Name the chain entry on a ``(delta, usage)`` item that carries usage."""
     if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict):
         return cast("T", (item[0], {**item[1], CHAIN_MODEL_KEY: model}))
+    if isinstance(item, bytes) and not isinstance(item, KeepaliveBytes):
+        return cast("T", _tag_sse_usage(item, model))
     return item
+
+
+def _tag_sse_usage(data: bytes, model: str) -> bytes:
+    """
+    Name the chain entry in the SSE events of ``data`` that carry usage.
+
+    Billing reads it (billed_model): the router may name another model, e.g.
+    auto/best-free answers as "openai/gpt-oss-120b", which is not free.
+    """
+    if b'"usage"' not in data:
+        return data
+    events = data.split(b"\n\n")
+    for index, event in enumerate(events):
+        payload = _sse_data(event)
+        if payload is None or b'"usage"' not in payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
+            parsed[CHAIN_MODEL_KEY] = model
+            events[index] = b"data: " + json.dumps(parsed).encode()
+    return b"\n\n".join(events)
 
 
 def _delta_and_usage(chunk_data: dict, body: dict) -> tuple[str, dict | None]:
@@ -2037,6 +2150,19 @@ async def _post_logged(
     return resp
 
 
+async def _post_with_chain(
+    body: dict, chain: ModelChain, *, http_timeout: float
+) -> httpx.Response:
+    """Serve a proxy request with ``chain``; a failure comes back as a response."""
+    try:
+        data = await _complete_with_chain(
+            body, chain, api_key=None, http_timeout=http_timeout
+        )
+    except (OpenRouterError, OpenRouterRequestError, ModelChainError) as error:
+        return _error_response(error)
+    return httpx.Response(200, json=data)
+
+
 async def post_chat_completion_unchecked(
     body: dict,
     *,
@@ -2050,8 +2176,14 @@ async def post_chat_completion_unchecked(
     account errors) on platform credentials, and returns the first successful
     fallback response. When every fallback fails the primary response is
     returned (or its connection error raised) so the caller sees the cause.
+
+    The automatic chat model walks its own list instead (auto_chat_chain);
+    when no entry serves, the first entry's error comes back as a response.
     """
     model = body.get("model")
+    chain = _auto_chain_for(body, api_key=api_key)
+    if chain is not None:
+        return await _post_with_chain(body, chain, http_timeout=http_timeout)
     async with httpx.AsyncClient() as client:
         resp: httpx.Response | None = None
         connection_error: httpx.RequestError | None = None
@@ -2127,14 +2259,32 @@ async def stream_chat_completion_bytes(
     Stream raw SSE bytes, re-framed into whole events.
 
     Raises OpenRouterError if the status is not OK or the stream carries an
-    in-band error event (which is not forwarded).
+    in-band error event (which is not forwarded). The automatic chat model
+    walks its own list (auto_chat_chain); its errors are raised as
+    OpenRouterError too, so callers handle one error type.
     """
-    chunks = _stream_with_platform_fallback(
-        _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
+    chain = _auto_chain_for(body, api_key=api_key)
+    chunks = (
+        _stream_with_model_chain(
+            _iter_completion_bytes,
+            body,
+            chain,
+            api_key=api_key,
+            http_timeout=http_timeout,
+        )
+        if chain is not None
+        else _stream_with_platform_fallback(
+            _iter_completion_bytes, body, api_key=api_key, http_timeout=http_timeout
+        )
     )
     try:
         async for chunk in chunks:
             yield bytes(chunk) if isinstance(chunk, KeepaliveBytes) else chunk
+    except (OpenRouterRequestError, ModelChainError) as error:
+        if chain is None:
+            raise
+        response = _error_response(error)
+        raise OpenRouterError(response.status_code, response.text) from error
     finally:
         await chunks.aclose()
 

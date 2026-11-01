@@ -305,7 +305,7 @@ async def suggest_title_from_exchange(
     provider_usage = provider_meta.get("usage")
     raw_cost = provider_meta.get("raw_cost")
     amount = finance.estimate_text_cost(
-        model=str(provider_meta.get("model") or model),
+        model=openrouter_client.billed_model(provider_meta, model),
         usage=provider_usage if isinstance(provider_usage, dict) else None,
         raw_cost=_text_cost_value(raw_cost),
     )
@@ -454,8 +454,9 @@ async def iter_billed_reply_stream(
     finally:
         # A billing-recording failure must never discard an
         # already-streamed reply -- see complete_assistant_message.
-        if last_usage and last_usage.get("model"):
-            model = str(last_usage["model"])  # platform-credits fallback
+        if last_usage and openrouter_client.billed_model(last_usage):
+            # The list entry that served, else the platform-fallback model.
+            model = openrouter_client.billed_model(last_usage)
         amount = (
             finance.estimate_text_cost(model=model, usage=last_usage)
             if last_usage
@@ -541,7 +542,7 @@ async def complete_assistant_message(
     provider_usage = provider_meta.get("usage")
     raw_cost = provider_meta.get("raw_cost")
     amount = finance.estimate_text_cost(
-        model=str(provider_meta.get("model") or payload["model"]),
+        model=openrouter_client.billed_model(provider_meta, payload["model"]),
         usage=provider_usage if isinstance(provider_usage, dict) else None,
         raw_cost=_text_cost_value(raw_cost),
     )
