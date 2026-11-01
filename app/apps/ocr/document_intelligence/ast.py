@@ -64,6 +64,8 @@ class ASTNode:
     # The source's printed lines of this node; empty when the source does not
     # say them (pages read by a model). Only the layout Word uses them.
     lines: list[TextLine] = field(default_factory=list)
+    # Tables only: each cell's box in pixels, when the source drew them.
+    cell_boxes: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 @dataclass

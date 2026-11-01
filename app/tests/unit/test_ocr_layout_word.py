@@ -183,3 +183,68 @@ def test_lines_survive_the_page_checkpoint() -> None:
     )
     back = _node_from_dict(_node_to_dict(node))
     assert back.lines == node.lines
+
+
+@pytest.mark.unit
+def test_header_with_lines_stays_at_its_place() -> None:
+    """A header the source placed (right edge) is not moved into Word's header."""
+    node = ASTNode(
+        type=LayoutType.footer,
+        text="سند راهنمای کاربران",
+        bbox=(450, 790, 520, 800),
+        lines=[TextLine("سند راهنمای کاربران", (450, 790, 520, 800), "B Zar", 9)],
+    )
+    buf = render_docx_absolute(DocumentAST(pages=[_page([node])]))
+    doc = WordDocument(buf)
+
+    assert not any(p.text for p in doc.sections[0].footer.paragraphs)
+    (shape,) = _shapes(doc.element.xml)
+    assert "سند راهنمای کاربران" in shape
+    assert "left:6.250in" in shape
+
+
+def _table_page() -> pymupdf.Document:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    for y in (200, 230, 260):
+        page.draw_line((60, y), (360, y))
+    for x in (60, 210, 360):
+        page.draw_line((x, 200), (x, 260))
+    page.insert_text((70, 220), "Item", fontsize=11)
+    page.insert_text((220, 220), "2025", fontsize=11)
+    page.insert_text((70, 250), "Sales", fontsize=11)
+    page.insert_text((220, 250), "43,445", fontsize=11)
+    return doc
+
+
+@pytest.mark.unit
+def test_native_table_keeps_cell_lines_and_cell_boxes(tmp_path) -> None:
+    from apps.ocr.document_intelligence.assets import AssetManager
+    from apps.ocr.document_intelligence.native.page import read_native_page
+
+    nodes = read_native_page(_table_page()[0], 1, 144, AssetManager(tmp_path), "p1")
+    (table,) = [n for n in nodes if n.type == LayoutType.table]
+
+    assert table.rows == [["Item", "2025"], ["Sales", "43,445"]]
+    assert sorted(ln.text for ln in table.lines) == ["2025", "43,445", "Item", "Sales"]
+    assert len(table.cell_boxes) == 4
+    x0, y0, _, _ = min(table.cell_boxes)
+    assert (x0, y0) == pytest.approx((120, 400), abs=2)  # 60, 200 pt at 144 dpi
+
+
+@pytest.mark.unit
+def test_table_with_lines_is_drawn_cell_by_cell() -> None:
+    node = ASTNode(
+        type=LayoutType.table,
+        rows=[["Item"]],
+        bbox=(72, 72, 216, 108),
+        lines=[TextLine("Item", (80, 80, 120, 96), "Arial", 11)],
+        cell_boxes=[(72, 72, 216, 108)],
+    )
+    xml = _xml(_page([node]))
+
+    assert "<w:tbl>" not in xml
+    assert xml.count("<v:rect ") == 1
+    assert 'left:1.000in;top:1.000in;width:2.000in;height:0.500in' in xml
+    (shape,) = _shapes(xml)
+    assert "Item" in shape

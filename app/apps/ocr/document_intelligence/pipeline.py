@@ -85,6 +85,7 @@ def _node_to_dict(node: ASTNode) -> dict:
         "bold": node.bold,
         "color": node.color,
         "lines": [{**asdict(line), "bbox": list(line.bbox)} for line in node.lines],
+        "cell_boxes": [list(box) for box in node.cell_boxes],
     }
 
 
@@ -116,6 +117,7 @@ def _node_from_dict(data: dict) -> ASTNode:
             TextLine(**{**line, "bbox": tuple(line["bbox"])})
             for line in data.get("lines", [])
         ],
+        cell_boxes=[tuple(box) for box in data.get("cell_boxes", [])],
     )
 
 

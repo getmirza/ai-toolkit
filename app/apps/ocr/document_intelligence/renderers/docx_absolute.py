@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import TypedDict
@@ -91,7 +92,7 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
     if ast.title:
         doc.core_properties.title = ast.title
 
-    header_text, footer_text = _collect_header_footer(ast)
+    header_text, footer_text = _collect_header_footer(_without_placed_chrome(ast))
     if header_text:
         _set_section_header(doc, header_text)
     if footer_text:
@@ -110,6 +111,20 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
     doc.save(buf)
     buf.seek(0)
     return buf
+
+
+def _placed(node: ASTNode) -> bool:
+    """Tell whether a header/footer keeps its place (its source lines are known)."""
+    return node.type in (LayoutType.header, LayoutType.footer) and bool(node.lines)
+
+
+def _without_placed_chrome(ast: DocumentAST) -> DocumentAST:
+    """Return the document minus placed headers/footers, for Word's own ones."""
+    pages = [
+        replace(page, nodes=[n for n in page.nodes if not _placed(n)])
+        for page in ast.pages
+    ]
+    return replace(ast, pages=pages)
 
 
 def _add_pages(
@@ -202,10 +217,11 @@ def _page_boxes(
     """Every box of one page, each a run for the page's one paragraph."""
     boxes: list[str] = []
     for node in page.nodes:
-        if node.type == LayoutType.header and header_promoted:
-            continue  # promoted to real Word header, see _collect_header_footer
-        if node.type == LayoutType.footer and footer_promoted:
-            continue  # promoted to real Word footer, see _collect_header_footer
+        if not _placed(node):
+            if node.type == LayoutType.header and header_promoted:
+                continue  # promoted to real Word header, see _collect_header_footer
+            if node.type == LayoutType.footer and footer_promoted:
+                continue  # promoted to real Word footer, see _collect_header_footer
         boxes.extend(_node_boxes(doc, node, page, font_cs, font_latin))
     return boxes
 
@@ -238,6 +254,11 @@ def _node_boxes(
         return [box] if box else []
     if node.lines and node.type in _LINE_TYPES:
         return [_line_box(line, page, font_cs, font_latin) for line in node.lines]
+    if node.lines and node.type == LayoutType.table:
+        # Drawn cell by cell: the grid, then each cell's lines in place.
+        cells = [_cell_rect_xml(box, page) for box in node.cell_boxes]
+        texts = [_line_box(line, page, font_cs, font_latin) for line in node.lines]
+        return cells + texts
 
     width_in, height_in = _bbox_to_inches(node.bbox, page)[2:]
     inner = _node_inner_xml(node, font_cs, font_latin, width_in, height_in)
@@ -497,6 +518,20 @@ def _textbox_shape_xml(
         'filled="f" stroked="f">'
         f"{textbox}<w:txbxContent>{inner_xml}</w:txbxContent>"
         "</v:textbox></v:shape></w:pict></w:r>"
+    )
+
+
+def _cell_rect_xml(box: tuple[float, float, float, float], page: PageAST) -> str:
+    """Return one table cell's border, a thin unfilled rectangle, as a run."""
+    dpi = page.page_dpi or 300.0
+    x0, y0, x1, y1 = (v / dpi for v in box)
+    return (
+        "<w:r><w:pict>"
+        f'<v:rect style="position:absolute;left:{x0:.3f}in;top:{y0:.3f}in;'
+        f"width:{x1 - x0:.3f}in;height:{y1 - y0:.3f}in;"
+        'mso-position-horizontal-relative:page;mso-position-vertical-relative:page" '
+        'filled="f" strokecolor="#999999" strokeweight="0.5pt"/>'
+        "</w:pict></w:r>"
     )
 
 

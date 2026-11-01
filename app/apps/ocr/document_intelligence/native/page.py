@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pymupdf
 from PIL import Image
@@ -397,15 +397,20 @@ def _table_node(table: pymupdf.table.Table, spans: list[dict], rtl: bool) -> AST
     columns = _column_edges(table)
     rows: list[list[str]] = []
     style: Counter = Counter()
+    # For the layout Word: every cell's lines and box, in points (scaled to
+    # pixels with the node's box in read_native_page).
+    lines: list[TextLine] = []
+    cell_boxes: list[tuple[float, float, float, float]] = []
     for top, bottom in _row_bands(table):
         cells = []
         for left, right in columns:
             inside = _spans_in(spans, (left, top, right, bottom))
             for s in inside:
                 style[font_name(s["font"]), round(s["size"], 1), is_bold(s)] += 1
-            cells.append(
-                " ".join(ln.text for ln in _lines(inside, rtl)) if inside else ""
-            )
+            cell_lines = _lines(inside, rtl) if inside else []
+            lines.extend(_text_line(ln, 1.0) for ln in cell_lines)
+            cell_boxes.append((left, top, right, bottom))
+            cells.append(" ".join(ln.text for ln in cell_lines))
         rows.append(cells)
     keep = [i for i in range(len(columns)) if any(row[i] for row in rows)]
     rows = [[row[i] for i in keep] for row in rows]
@@ -415,7 +420,13 @@ def _table_node(table: pymupdf.table.Table, spans: list[dict], rtl: bool) -> AST
     rows = _join_continuation_rows(rows)
     font, size, bold = style.most_common(1)[0][0] if style else ("", 0.0, False)
     return ASTNode(
-        type=LayoutType.table, rows=rows, font=font, font_size=size, bold=bold
+        type=LayoutType.table,
+        rows=rows,
+        font=font,
+        font_size=size,
+        bold=bold,
+        lines=lines,
+        cell_boxes=cell_boxes,
     )
 
 
@@ -529,6 +540,7 @@ def _table_as_chrome(block: Block, page_height: float, page_number: int) -> ASTN
         font=block.node.font,
         font_size=block.node.font_size,
         bold=block.node.bold,
+        lines=block.node.lines,  # the layout Word keeps it where it was
     )
 
 
@@ -650,6 +662,9 @@ def read_native_page(
         node.page_number = page_number
         if block.kind == "text" and not any(ln.unreliable for ln in block.lines):
             node.lines = [_text_line(line, scale) for line in block.lines]
+        elif block.kind == "table":
+            node.lines = [_scaled(line, scale) for line in node.lines]
+            node.cell_boxes = [tuple(v * scale for v in b) for b in node.cell_boxes]
         nodes.append(node)
     return _merge_list_items(nodes)
 
@@ -664,6 +679,11 @@ def _text_line(line: Line, scale: float) -> TextLine:
         bold=line.bold,
         color=line.color,
     )
+
+
+def _scaled(line: TextLine, scale: float) -> TextLine:
+    """Return the same line with its box in pixels."""
+    return replace(line, bbox=tuple(v * scale for v in line.bbox))
 
 
 def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
