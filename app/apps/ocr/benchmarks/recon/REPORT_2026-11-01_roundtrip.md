@@ -42,6 +42,37 @@ delivers its own `word`).
 - Picture pages: text lands where it was in at most a fifth of the area;
   comic mode puts all text under the picture (0%).
 
+## Ceiling: perfect reading, how much layout survives (`ceiling.py`)
+
+Word built from the source's own text layer (no model), 9 text pages, same
+round trip. Free metric-compatible fonts (Liberation, Carlito, Caladea) were
+added to the printer's user font folder; that moved the ceiling 83% -> 84%
+and the native outputs not at all, so missing fonts are not today's loss.
+
+| output | text found | in place | font | size | paragraphs |
+|---|---|---|---|---|---|
+| lines: a fixed box per source line, own font/size/side | 92% | 84% | 84% | 98% | 76% |
+| blocks: a fixed box per source paragraph, Word wraps | 95% | 69% | 85% | 98% | 79% |
+| native word (delivered today) | 97% | 18% | 77% | 87% | 75% |
+| native layout (`docx_absolute`) | 96% | 31% | 31% | 44% | 71% |
+
+- The loss is in the rebuild, not in the reading: with the same perfect
+  input, our fixed-position renderer keeps 31% in place, a plain per-line
+  rebuild 84%.
+- `docx_absolute` differs from `blocks` in three ways, each visible in the
+  table: font sizes fixed at 11/13/16 with a rough shrink (size 44%), one
+  font for the whole file (font 31%), every paragraph right-aligned, English
+  too (test-en 24% vs 79%).
+- Line breaks matter: letting Word wrap a paragraph (`blocks`) costs 15
+  points against keeping the source's lines (`lines`).
+- What `lines` still misses: justified source lines (words spread to the
+  edge; ours are not), a Nastaliq font the printer lacks (oit-text 56%), and
+  matcher noise on repeated words and words stored in pieces.
+- Found while building it: a paragraph per text box spills a full page onto
+  the next ones (1 page -> 5) and takes the boxes along. All boxes of a page
+  now share one paragraph. `docx_absolute` has the same pattern but did not
+  spill on these pages.
+
 ## Checks on the check
 
 - An identical file scores 100%, moved/resized/refonted text is caught
