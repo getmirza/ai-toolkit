@@ -96,3 +96,51 @@ async def test_page_mode_places_picture_and_promotes_marked_header_footer() -> N
         assert any(n.startswith("word/media/") for n in package.namelist())
     finally:
         pipe.cleanup()
+
+
+# A model sometimes wraps its whole answer in a code fence ("```bubble",
+# "```text"). Seen 2026-11-01 on 3 of 21 pages of a real webtoon: the page
+# became one code block, its pictures were never placed and "MIRZAPICTURE0"
+# was printed as text in the Word file.
+FENCED_PAGE = (
+    "```text\n"
+    "@picture: 0,0,400,1000\n"
+    "PHEW...\n"
+    "@picture: 500,0,900,1000\n"
+    "NOW I UNDERSTAND.\n"
+    "```\n"
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tag", ["", "text", "bubble", "markdown"])
+def test_a_fence_around_marker_lines_is_not_code(tag: str) -> None:
+    marked = split_markers(FENCED_PAGE.replace("```text", f"```{tag}"))
+    assert len(marked.pictures) == 2
+    assert "```" not in marked.markdown
+    assert "PHEW..." in marked.markdown
+
+
+@pytest.mark.unit
+def test_a_real_code_block_on_the_page_stays_code() -> None:
+    page = "Run this:\n\n```python\nprint('@picture: 1,2,3,4')\nx = 1\n```\n"
+    marked = split_markers(page)
+    assert marked.markdown.count("```") == 2
+    assert not marked.pictures
+
+
+@pytest.mark.unit
+async def test_fenced_comic_answer_places_its_pictures_in_word() -> None:
+    pipe = DocumentIntelligencePipeline(
+        mode="comic", page_models=["m1"], openrouter_client=FakeClient(FENCED_PAGE)
+    )
+    result = await pipe.process(_pdf(), "comic.pdf")
+    try:
+        nodes = result.document_ast.pages[0].nodes
+        assert [n.type for n in nodes].count(LayoutType.figure) == 2
+        assert LayoutType.code not in [n.type for n in nodes]
+        body = "\n".join(p.text for p in Document(BytesIO(result.docx_bytes)).paragraphs)
+        assert "MIRZAPICTURE" not in body
+        assert "PHEW..." in body and "NOW I UNDERSTAND." in body
+    finally:
+        pipe.cleanup()
