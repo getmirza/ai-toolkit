@@ -155,3 +155,21 @@ def test_the_title_keeps_its_own_formatting() -> None:
     assert p.text == "Chapter 1 Introduction\t5"
     bold = [r.text for r in p.runs if r.bold]
     assert bold == ["Chapter 1"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    ["امضا: ________ تاریخ", "Price $12 and $15 today", "a **b** c"],
+)
+def test_text_from_a_word_made_pdf_is_kept_as_typed(text: str) -> None:
+    """Native text is plain text: never read as Markdown, nothing eaten."""
+    p = _paragraph(text, align="right", line_pitch_pt=14)
+    assert p.text == text
+
+
+@pytest.mark.unit
+def test_model_read_text_still_reads_markdown() -> None:
+    p = _paragraph("a **bold** word")
+    assert p.text == "a bold word"
+    assert [r.text for r in p.runs if r.bold] == ["bold"]

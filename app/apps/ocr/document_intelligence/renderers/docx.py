@@ -1123,6 +1123,21 @@ def _add_heading(
     _apply_direction(p, p.text)
 
 
+def _add_text(paragraph: DocxParagraph, text: str, *, literal: bool) -> None:
+    """
+    Add a paragraph's text: as typed, or read as inline Markdown.
+
+    Text read straight from a Word-made PDF (``literal``: the node carries
+    the source's layout) is plain text, not Markdown: read as Markdown, a
+    form blank "________" lost half its underscores and a price "$12" began
+    a formula.
+    """
+    if literal:
+        paragraph.add_run(text)
+    else:
+        _add_inline_runs(paragraph, text)
+
+
 def _add_inline_runs(paragraph: DocxParagraph, text: str) -> None:
     """
     Add one styled run/hyperlink/inline-math object per inline-Markdown span.
@@ -1187,7 +1202,7 @@ def _add_paragraph(
         run = p.add_run(text or "")
         run.italic = True
     else:
-        _add_inline_runs(p, text or "")
+        _add_text(p, text or "", literal=bool(node and node.align))
     p.alignment = (
         _resolve_alignment(node, page_width_px) if node else WD_ALIGN_PARAGRAPH.RIGHT
     )
@@ -1198,7 +1213,7 @@ def _add_list(doc: Document, node: ASTNode) -> None:
     for child in node.children:
         style = "List Number" if getattr(child, "ordered", False) else "List Bullet"
         p = doc.add_paragraph(style=style)
-        _add_inline_runs(p, child.text or "")
+        _add_text(p, child.text or "", literal=bool(node.align))
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         _apply_direction(p, p.text)
 
