@@ -1,0 +1,231 @@
+"""
+Chat answers know today's date and can search the web (owner, 2026-11-01).
+
+The model decides when to search. Searches go through the model router's
+search API: Exa first, Brave when Exa fails. Search is not charged to the
+user for now; its cost is only logged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from apps.openai_compat import services as openai_services
+from apps.openai_compat import web_search
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+NOW = datetime(2026, 11, 1, 12, 30, tzinfo=TEHRAN)
+
+
+def _reply(content: str | None = None, calls: list[str] | None = None) -> MagicMock:
+    message: dict = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = [
+            {
+                "id": f"call_{i}",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps({"query": q})},
+            }
+            for i, q in enumerate(calls)
+        ]
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {
+        "choices": [{"message": message, "finish_reason": "stop"}],
+        "model": "codex/gpt-6.1-sol",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+    return resp
+
+
+def _found(provider: str = "exa-search") -> web_search.SearchRecord:
+    return web_search.SearchRecord(
+        query="q",
+        provider=provider,
+        results=[{"title": "Alanchand", "url": "https://alanchand.com/usd", "snippet": "۲۷۲٬۹۰۰"}],
+        cost_usd=0.007,
+    )
+
+
+async def _chat(posts: list[MagicMock], search: AsyncMock, **kwargs: object):
+    post = AsyncMock(side_effect=posts)
+    meter = AsyncMock()
+    with (
+        patch("apps.openai_compat.services.post_chat_completion_unchecked", post),
+        patch("apps.openai_compat.services.finance.check_quota", new_callable=AsyncMock),
+        patch("apps.openai_compat.services.finance.meter_cost", meter),
+        patch("apps.openai_compat.web_search.run_search", search),
+        patch("apps.openai_compat.web_search.tehran_now", return_value=NOW),
+    ):
+        result = await openai_services.handle_non_stream_chat(
+            {"model": "mirza-chat", "messages": [{"role": "user", "content": "قیمت دلار امروز؟"}]},
+            user_id="u1",
+            model="mirza-chat",
+            **kwargs,
+        )
+    return json.loads(result.body), post, meter
+
+
+# --- today's date -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("gregorian", "jalali"),
+    [((2026, 11, 1), (1405, 8, 10)), ((2025, 3, 21), (1404, 1, 1)), ((2026, 3, 20), (1404, 12, 29))],
+)
+def test_jalali_date(gregorian: tuple[int, int, int], jalali: tuple[int, int, int]) -> None:
+    assert web_search.to_jalali(*gregorian) == jalali
+
+
+def test_date_note_names_today_in_both_calendars() -> None:
+    note = web_search.date_note(NOW)
+    assert "Sunday 1 November 2026" in note
+    assert "یکشنبه ۱۰ آبان ۱۴۰۵" in note
+    assert "12:30" in note
+
+
+def test_date_note_joins_an_existing_system_message() -> None:
+    messages = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+    out = web_search.with_date_note(messages, NOW)
+    assert len(out) == 2
+    assert out[0]["content"].startswith("Be brief.")
+    assert "1 November 2026" in out[0]["content"]
+    assert messages[0]["content"] == "Be brief."  # caller's list untouched
+
+
+# --- the search loop ------------------------------------------------------------
+
+
+async def test_question_that_needs_no_search_is_one_call() -> None:
+    search = AsyncMock()
+    data, post, _ = await _chat([_reply("یه شعر")], search, web_search=True)
+    assert data["choices"][0]["message"]["content"] == "یه شعر"
+    search.assert_not_awaited()
+    sent = post.await_args.args[0]
+    assert sent["tools"][0]["function"]["name"] == "web_search"
+    assert "1 November 2026" in sent["messages"][0]["content"]
+
+
+async def test_model_searches_then_answers_with_results() -> None:
+    search = AsyncMock(return_value=_found())
+    posts = [_reply(calls=["قیمت دلار ۱۰ آبان ۱۴۰۵"]), _reply("۲۷۲٬۹۰۰ تومان\nمنابع: alanchand.com")]
+    data, post, meter = await _chat(posts, search, web_search=True)
+
+    assert data["choices"][0]["message"]["content"].startswith("۲۷۲٬۹۰۰")
+    search.assert_awaited_once_with("قیمت دلار ۱۰ آبان ۱۴۰۵")
+    second = post.await_args_list[1].args[0]["messages"]
+    assert second[-2]["tool_calls"][0]["id"] == "call_0"
+    assert second[-1]["role"] == "tool"
+    assert "https://alanchand.com/usd" in second[-1]["content"]
+    # Both model calls are charged; the search itself is not.
+    assert meter.await_count == 2
+    assert data["web_searches"] == [
+        {"query": "قیمت دلار ۱۰ آبان ۱۴۰۵", "provider": "exa-search", "results": 1}
+    ]
+
+
+async def test_failed_search_is_told_to_the_model() -> None:
+    failed = web_search.SearchRecord(query="q", error="exa-search: timeout; brave-search: 503")
+    search = AsyncMock(return_value=failed)
+    posts = [_reply(calls=["q"]), _reply("نتونستم جست‌وجو کنم")]
+    _, post, _ = await _chat(posts, search, web_search=True)
+    tool_msg = post.await_args_list[1].args[0]["messages"][-1]
+    assert "unavailable" in tool_msg["content"]
+    assert "could not" in tool_msg["content"]
+
+
+async def test_searches_stop_at_the_limit_and_the_model_answers_without_tools() -> None:
+    search = AsyncMock(return_value=_found())
+    posts = [
+        _reply(calls=["a", "b"]),
+        _reply(calls=["c", "d"]),  # "d" is over the limit of 3
+        _reply(calls=["e"]),  # still asking: answer without tools now
+        _reply("جواب نهایی"),
+    ]
+    data, post, _ = await _chat(posts, search, web_search=True)
+
+    assert search.await_count == web_search.MAX_SEARCHES == 3
+    final = post.await_args_list[-1].args[0]
+    assert "tools" not in final
+    assert not [m for m in final["messages"] if m["role"] == "tool"]
+    assert "https://alanchand.com/usd" in final["messages"][-1]["content"]
+    assert data["choices"][0]["message"]["content"] == "جواب نهایی"
+
+
+async def test_without_the_flag_nothing_changes() -> None:
+    search = AsyncMock()
+    data, post, _ = await _chat([_reply("hi")], search)
+    sent = post.await_args.args[0]
+    assert "tools" not in sent
+    assert sent["messages"] == [{"role": "user", "content": "قیمت دلار امروز؟"}]
+    assert "web_searches" not in data
+
+
+# --- run_search: providers and logging -------------------------------------------
+
+
+def _search_resp(status: int, body: dict) -> httpx.Response:
+    return httpx.Response(status, json=body, request=httpx.Request("POST", "http://r/v1/search"))
+
+
+async def test_exa_first_then_brave_when_exa_fails(caplog: pytest.LogCaptureFixture) -> None:
+    ok = {
+        "provider": "brave-search",
+        "results": [{"title": "T", "url": "https://u", "snippet": "s" * 2000}],
+        "usage": {"search_cost_usd": 0.005},
+    }
+    post = AsyncMock(side_effect=[_search_resp(502, {"error": "down"}), _search_resp(200, ok)])
+    client = MagicMock(post=post)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    with patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client), caplog.at_level(logging.INFO):
+        record = await web_search.run_search("python release")
+
+    assert [c.kwargs["json"]["provider"] for c in post.await_args_list] == ["exa-search", "brave-search"]
+    assert record.provider == "brave-search"
+    assert record.error is None
+    assert len(record.results[0]["snippet"]) == web_search.SNIPPET_CHARS
+    assert "web_search ok" in caplog.text
+    assert "provider=brave-search" in caplog.text
+
+
+async def test_all_providers_failing_is_an_error_log(caplog: pytest.LogCaptureFixture) -> None:
+    post = AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
+    client = MagicMock(post=post)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    with patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client):
+        record = await web_search.run_search("q")
+
+    assert record.error is not None
+    assert record.results == []
+    assert any(r.levelno == logging.ERROR and "web_search failed" in r.message for r in caplog.records)
+
+
+# --- the public route turns search on --------------------------------------------
+
+
+async def test_route_turns_search_on_for_non_stream_chat() -> None:
+    from apps.openai_compat import routes
+
+    handler = AsyncMock(return_value="ok")
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"messages": [{"role": "user", "content": "x"}]})
+    request.headers = {}
+    user = MagicMock(workspace_id=None)
+    with (
+        patch.object(routes.services, "handle_non_stream_chat", handler),
+        patch.object(routes, "require_user_id", return_value="u1"),
+        patch.object(routes, "resolve_on_behalf_ids", return_value=("u1", None)),
+        patch.object(routes, "is_free_fallback_denied", return_value=False),
+    ):
+        await routes.chat_completions(request, user)
+
+    assert handler.await_args.kwargs["web_search"] is True
