@@ -27,7 +27,7 @@ from .no_ocr_services import process_direct_file
 from .ocr_services import prepare_pages, process_pages_batch
 from .paddle_ocr_services import process_pages_with_paddle
 from .refine import refine_ocr_markdown, resolve_ocr_refine
-from .schemas import OcrEngineType
+from .schemas import RESUME_COUNTER_KEY, OcrEngineType
 
 if TYPE_CHECKING:
     from .document_intelligence.tall_pages import TallSplit
@@ -473,7 +473,7 @@ async def resume_stuck_ocr_tasks() -> None:
     }).to_list()
     for task in stuck_tasks:
         meta = dict(task.meta_data or {})
-        resumes = int(meta.get("ocr_resumes") or 0)
+        resumes = int(meta.get(RESUME_COUNTER_KEY) or 0)
         if resumes >= MAX_OCR_RESUMES:
             # A task that was mid-flight at every crash may be the crash:
             # resuming it again would restart-loop the whole service
@@ -485,7 +485,7 @@ async def resume_stuck_ocr_tasks() -> None:
             )
             await save_error(task, "interrupted_repeatedly")
             continue
-        meta["ocr_resumes"] = resumes + 1
+        meta[RESUME_COUNTER_KEY] = resumes + 1
         task.meta_data = meta
         await task.save()
         logger.warning(
