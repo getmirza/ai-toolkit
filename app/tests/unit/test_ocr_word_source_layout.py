@@ -95,9 +95,9 @@ def test_word_takes_margins_alignment_spacing_from_the_source(tmp_path) -> None:
     pf = justified.paragraph_format
     assert pf.line_spacing_rule == WD_LINE_SPACING.EXACTLY
     assert 11 < pf.line_spacing.pt < 18
-    # The source leaves about 25 pt between the title and the first paragraph
-    # and about 40 pt between the two paragraphs.
-    assert justified.paragraph_format.space_before.pt == pytest.approx(25, abs=8)
+    # The source leaves about 42 pt between the title's text and the first
+    # paragraph, and about 92 pt between the two paragraphs.
+    assert justified.paragraph_format.space_before.pt == pytest.approx(42, abs=6)
     assert left.paragraph_format.space_before.pt > justified.paragraph_format.space_before.pt
     assert (pf.space_after is None) or pf.space_after.pt == 0
 
