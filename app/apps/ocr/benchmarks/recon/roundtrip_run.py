@@ -84,8 +84,7 @@ def summarize(rows: list[dict]) -> str:
         for key in sorted({(r["pipeline"], r["output"]) for r in mine}):
             group = [r for r in mine if (r["pipeline"], r["output"]) == key]
             cells = [
-                _cell([r[m] for r in group if r.get(m) is not None], m)
-                for m in METRICS
+                _cell([r[m] for r in group if r.get(m) is not None], m) for m in METRICS
             ]
             coins = statistics.mean(r["cost_usd"] * 100 for r in group)
             secs = statistics.mean(r["seconds"] for r in group)

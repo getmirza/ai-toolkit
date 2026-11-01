@@ -239,9 +239,8 @@ def broken_paragraphs(pairs: list[tuple[Line, Line]]) -> int:
     """
     landed: dict[tuple[int, int], set[tuple[int, int]]] = {}
     for source, rebuilt in pairs:
-        landed.setdefault((source.page, source.block), set()).add(
-            (rebuilt.page, rebuilt.block)
-        )
+        place = (rebuilt.page, rebuilt.block)
+        landed.setdefault((source.page, source.block), set()).add(place)
     return sum(len(places) > 1 for places in landed.values())
 
 
