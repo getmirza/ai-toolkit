@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import statistics
 from copy import deepcopy
 from io import BytesIO
@@ -34,6 +33,7 @@ from apps.ocr.docx_types import (
 )
 
 from ..ast import ASTNode, DocumentAST, PageAST
+from ..contents_line import contents_line
 from ..inline_markdown import parse_inline_segments
 from ..latex_omml import LatexConversionError, latex_to_omml
 from ..layout import LayoutType
@@ -688,15 +688,13 @@ def _render_page(
             if node.align:
                 _apply_source_layout(added, node, page, frame, prev_bottom)
             prev_bottom = node.bbox[3] * k
-        for element in added:
-            if element.tag == qn("w:p"):
-                _leader_dots_to_tab(element, content_width_in)
+        if node.type != LayoutType.code:
+            for element in added:
+                if element.tag == qn("w:p"):
+                    _leader_dots_to_tab(element, content_width_in)
 
 
-# A contents line: a title, a row of dots, a page number at the end.
-_LEADER_LINE = re.compile(
-    r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-/]{1,12})\s*$"
-)
+_PLAIN_PARAGRAPH_CHILDREN = {qn("w:pPr"), qn("w:r"), qn("w:proofErr")}
 
 
 def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
@@ -709,26 +707,46 @@ def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
     leader draws the dots; this does the same. The tab stop is at the end of
     the line, inside the paragraph's own end indent.
     """
-    paragraph = DocxParagraph(element, None)
-    match = _LEADER_LINE.match(paragraph.text)
-    runs = element.findall(qn("w:r"))
-    if match is None or not runs or element.find(qn("w:hyperlink")) is not None:
+    # Only plain text runs: a formula, field, link or bookmark in the line
+    # would end up out of order, so such a line keeps its typed dots.
+    if any(child.tag not in _PLAIN_PARAGRAPH_CHILDREN for child in element):
         return
-    rpr = runs[0].find(qn("w:rPr"))
-    for run in runs:
-        element.remove(run)
-    for piece in (match["title"], "\t", match["page"]):
+    runs = element.findall(qn("w:r"))
+    plain = (qn("w:rPr"), qn("w:t"))
+    if not runs or any(c.tag not in plain for run in runs for c in run):
+        return
+    texts = ["".join(t.text or "" for t in run.findall(qn("w:t"))) for run in runs]
+    match = contents_line("".join(texts))
+    if match is None:
+        return
+    # The title's own runs stay as they are (bold, code, ...); the dots and
+    # the page number become a tab and the page in the last run's style.
+    page_rpr = runs[-1].find(qn("w:rPr"))
+    cut = match.end("title")
+    start = 0
+    for run, text in zip(runs, texts, strict=True):
+        end = start + len(text)
+        if start >= cut:
+            element.remove(run)
+        elif end > cut:
+            pieces = run.findall(qn("w:t"))
+            pieces[0].text = text[: cut - start]
+            for extra in pieces[1:]:
+                run.remove(extra)
+        start = end
+    for piece in ("\t", match["page"]):
         run = OxmlElement("w:r")
-        if rpr is not None:
-            run.append(deepcopy(rpr))
+        if page_rpr is not None:
+            run.append(deepcopy(page_rpr))
         if piece == "\t":
             run.append(OxmlElement("w:tab"))
         else:
-            text = OxmlElement("w:t")
-            text.set(qn("xml:space"), "preserve")
-            text.text = piece
-            run.append(text)
+            text_el = OxmlElement("w:t")
+            text_el.set(qn("xml:space"), "preserve")
+            text_el.text = piece
+            run.append(text_el)
         element.append(run)
+    paragraph = DocxParagraph(element, None)
     end_indent = _end_indent_pt(element)
     position = Pt(max(36.0, content_width_in * 72 - end_indent))
     paragraph.paragraph_format.tab_stops.add_tab_stop(

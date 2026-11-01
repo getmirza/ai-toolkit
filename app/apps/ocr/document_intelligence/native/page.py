@@ -33,6 +33,7 @@ from PIL import Image
 
 from ..assets import AssetManager
 from ..ast import ASTNode
+from ..contents_line import contents_line
 from ..layout import LayoutType
 from .formulas import FormulaRegion, find_formulas, formula_prompt
 from .text import (
@@ -683,7 +684,7 @@ def _add_paragraph_layout(blocks: list[Block], page_width: float, rtl: bool) -> 
     area = (min(b.bbox[0] for b in body), max(b.bbox[2] for b in body))
     tolerance = max(3.0, 0.015 * page_width)
     for block in body:
-        if _LEADER.search(block.node.text):
+        if contents_line(block.node.text):
             # A contents line: the renderer makes its dots one tab to the far
             # edge, so it starts on its own reading side.
             block.node.align = "right" if is_rtl_line(block.node.text) else "left"

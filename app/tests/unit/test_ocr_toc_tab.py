@@ -124,3 +124,34 @@ def test_a_merged_paragraph_keeps_the_source_layout_and_style() -> None:
         "justify",
         16,
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    [
+        "امضا: ________ تاریخ",
+        "He paused..... then went on.",
+        "1.....10",
+        "Total" + "." * 20 + " 12 items",
+    ],
+)
+def test_lines_that_are_not_contents_keep_their_typed_text(text: str) -> None:
+    p = _paragraph(text)
+    assert p.text == text
+    assert not list(p.paragraph_format.tab_stops)
+
+
+@pytest.mark.unit
+def test_a_formula_in_the_line_keeps_the_line_as_typed() -> None:
+    p = _paragraph("Proof of $x^2$ is here" + "." * 30 + "12")
+    assert "....." in p.text
+    assert not list(p.paragraph_format.tab_stops)
+
+
+@pytest.mark.unit
+def test_the_title_keeps_its_own_formatting() -> None:
+    p = _paragraph("**Chapter 1** Introduction" + "." * 40 + "5")
+    assert p.text == "Chapter 1 Introduction\t5"
+    bold = [r.text for r in p.runs if r.bold]
+    assert bold == ["Chapter 1"]
