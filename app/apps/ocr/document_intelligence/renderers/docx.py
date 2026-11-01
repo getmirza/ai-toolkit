@@ -684,7 +684,7 @@ def _apply_source_layout(
     left = x0 - frame[0]
     right = page.page_width * k - frame[2] - x1
     left, right = (v if v >= SOURCE_INDENT_MIN_PT else 0.0 for v in (left, right))
-    space_before = max(0.0, y0 - prev_bottom)
+    space_before = min(MAX_SOURCE_GAP_PT, max(0.0, y0 - prev_bottom))
     paragraphs = [e for e in elements if e.tag == qn("w:p")]
     for index, element in enumerate(paragraphs):
         paragraph = DocxParagraph(element, None)
@@ -701,6 +701,10 @@ def _apply_source_layout(
 
 # Indents smaller than this (points) are rounding, not a real indent.
 SOURCE_INDENT_MIN_PT = 2.0
+# A larger gap is kept at this size: tables and pictures come out a little
+# taller in Word, and a big copied gap (a page number at the page foot)
+# would then push a lone line onto a new page.
+MAX_SOURCE_GAP_PT = 48.0
 
 
 def _paragraph_is_rtl(element: OxmlNode) -> bool:
