@@ -21,6 +21,7 @@ import asyncio
 import logging
 import os
 import subprocess
+import tempfile
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
@@ -87,21 +88,31 @@ app = FastAPI(title="stt-diarizer", lifespan=lifespan)
 
 
 def decode_audio(data: bytes) -> np.ndarray:
-    """Decode any ffmpeg-readable input to 16 kHz mono float32."""
-    proc = subprocess.run(
-        [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-            "-f", "s16le", "pipe:1",
-        ],  # fmt: skip
-        input=data,
-        capture_output=True,
-        timeout=FFMPEG_TIMEOUT_SECONDS,
-        check=False,
-    )
+    """
+    Decode any ffmpeg-readable input to 16 kHz mono float32.
+
+    The input goes through a temporary file, not a pipe: phone recordings
+    (.m4a, .mp4) often keep their index at the end, which ffmpeg reaches only
+    by seeking. From a pipe it read them as empty audio (2026-10-31).
+    """
+    with tempfile.NamedTemporaryFile(suffix=".input") as source:
+        source.write(data)
+        source.flush()
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", source.name, "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                "-f", "s16le", "pipe:1",
+            ],  # fmt: skip
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+            check=False,
+        )
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
         raise ValueError(f"ffmpeg could not decode the input: {detail}")
+    if not proc.stdout:
+        raise ValueError("the input has no audio")
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
 
 
