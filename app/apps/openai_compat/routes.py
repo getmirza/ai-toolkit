@@ -21,6 +21,7 @@ from . import audio as audio_api
 from . import catalog as catalog_api
 from . import images as images_api
 from . import services
+from . import web_search as search_tool
 from .websocket import (
     _MAX_FILE_BYTES,
     handle_openai_compat_websocket,
@@ -202,6 +203,10 @@ async def chat_completions(
 
     allow_fallback = not is_free_fallback_denied(request=request, user=user)
     if stream:
+        # Streamed answers know today's date; web search is non-stream only.
+        or_body["messages"] = search_tool.with_date_note(
+            messages, search_tool.tehran_now()
+        )
         return await services.handle_stream_chat(
             or_body,
             user_id=user_id,
@@ -215,6 +220,7 @@ async def chat_completions(
         model=model,
         workspace_id=workspace_id,
         allow_free_fallback=allow_fallback,
+        web_search=True,
     )
 
 
