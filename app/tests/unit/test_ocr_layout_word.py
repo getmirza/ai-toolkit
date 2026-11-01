@@ -52,7 +52,8 @@ def test_each_source_line_is_a_box_at_its_place_in_its_style() -> None:
     assert len(shapes) == 2
     first, second = shapes
     assert "left:2.000in;top:1.000in" in first
-    assert "mso-wrap-style:none" in first
+    assert 'inset="0,0,0,0"' in first
+    assert "mso-fit-shape-to-text:t" in first  # too wide: wraps, never cut
     assert 'w:cs="B Nazanin"' in first
     assert '<w:sz w:val="25"/>' in first
     assert "<w:b/>" in first

@@ -317,9 +317,9 @@ def _node_inner_xml(
         return _paragraph_xml(
             node.text,
             bold=node.bold or style.get("bold", False),
-            # The source's own size is kept as is; a guessed one may shrink.
+            # Start from the source's own size when known; shrink only if
+            # the text clearly does not fit its box.
             size_pt=node.font_size or style.get("size_pt", 11),
-            autofit=not node.font_size,
             font_cs=node.font or font_cs,
             font_latin=node.font or font_latin,
             color=node.color,
@@ -404,11 +404,10 @@ def _paragraph_xml(
     font_latin: str = "",
     width_in: float = 0.0,
     height_in: float = 0.0,
-    autofit: bool = True,
     color: str = "",
     line_pt: float | None = None,
 ) -> str:
-    if autofit and width_in and height_in:
+    if width_in and height_in:
         size_pt = _autofit_size_pt(text, width_in, height_in, round(size_pt))
     half_points = round(size_pt * 2)
     rfonts = ""
@@ -500,20 +499,17 @@ def _textbox_shape_xml(
     """
     Return a floating text box at a page position, as a run.
 
-    ``one_line``: a source line in a box of its exact size, never wrapped,
-    no padding; otherwise the box may grow to fit its text.
+    ``one_line``: a source line in a box of its exact size with no padding.
+    Either way the box grows to fit its text: a line printed wider than its
+    box (a substitute font) wraps below rather than being cut off.
     """
     left, top, width, height = _bbox_to_inches(bbox, page)
-    if one_line:
-        no_wrap, textbox = "mso-wrap-style:none;", '<v:textbox inset="0,0,0,0">'
-    else:
-        no_wrap = ""
-        textbox = '<v:textbox style="mso-fit-shape-to-text:t" inset="1pt,1pt,1pt,1pt">'
+    inset = "0,0,0,0" if one_line else "1pt,1pt,1pt,1pt"
+    textbox = f'<v:textbox style="mso-fit-shape-to-text:t" inset="{inset}">'
     return (
         "<w:r><w:pict>"
         f'<v:shape type="#_x0000_t202_di" style="position:absolute;'
         f"left:{left:.3f}in;top:{top:.3f}in;width:{width:.3f}in;height:{height:.3f}in;"
-        f"{no_wrap}"
         'mso-position-horizontal-relative:page;mso-position-vertical-relative:page" '
         'filled="f" stroked="f">'
         f"{textbox}<w:txbxContent>{inner_xml}</w:txbxContent>"
