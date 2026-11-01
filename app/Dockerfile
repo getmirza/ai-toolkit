@@ -54,7 +54,7 @@ RUN apt-get update \
 # Persian fonts, all under the SIL Open Font License, pinned and checked.
 # - IRFonts: the Information Technology Organization of Iran's free fonts,
 #   one per well-known "B" design (IRZar for B Zar, IRNazanin for B Nazanin,
-#   ...); app/fonts/60-persian-aliases.conf maps the B names to them.
+#   ...); app/fonts/60-persian-aliases.conf makes each the backup of its B font.
 # - Saber Rastikerdar's fonts (Vazirmatn, Sahel, Samim, Shabnam, Tanha,
 #   Parastoo, Gandom), common in Persian designs.
 # Fetched here so curl/unzip never reach the final image.
@@ -127,10 +127,15 @@ RUN apt-get update \
 COPY --from=typst /usr/local/bin/typst /usr/local/bin/typst
 
 COPY --from=fonts /fonts /usr/share/fonts/truetype/persian
+# The B fonts (B Nazanin, B Zar, ...), licensed for this business by the
+# owner (2026-11-01); the repository is private.
+COPY fonts/b /usr/share/fonts/truetype/persian/b
 COPY fonts/60-persian-aliases.conf /etc/fonts/conf.d/60-persian-aliases.conf
 RUN fc-cache -f >/dev/null \
-    && fc-match -f '%{family[0]}\n' 'B Zar' | grep -qx IRZar \
-    && fc-match -f '%{family[0]}\n' 'BNazanin' | grep -qx IRNazanin \
+    && fc-match -f '%{family[0]}\n' 'B Zar' | grep -qx 'B Zar' \
+    && fc-match -f '%{family[0]}\n' 'BNazanin' | grep -qx 'B Nazanin' \
+    && fc-match -f '%{family[0]}\n' 'B Elham' | grep -qx 'B Elham' \
+    && fc-match -f '%{family[0]}\n' 'IRZar' | grep -qx IRZar \
     && fc-match -f '%{family[0]}\n' 'Calibri' | grep -qx Carlito
 
 # Copy installed site-packages from build stage (same layer across releases),
