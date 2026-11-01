@@ -86,20 +86,33 @@ def _paragraph(runs: str, rtl: bool, line_pt: float | None) -> str:
     return f'<w:p><w:pPr>{bidi}{spacing}<w:jc w:val="{side}"/></w:pPr>{runs}</w:p>'
 
 
+def _anchor(boxes: list[str]) -> str:
+    """
+    One paragraph holding all of a page's boxes.
+
+    A paragraph per box takes a line each in the page flow; a full page of
+    them spills onto the next page and takes its boxes along.
+    """
+    return (
+        f'<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        f'{_VML}><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" '
+        f'w:lineRule="exact"/></w:pPr>{"".join(boxes)}</w:p>'
+    )
+
+
 def _box(rect: tuple[float, float, float, float], inner: str, wrap: bool) -> str:
-    """A fixed text box at a page position given in points."""
+    """A fixed text box (a run) at a page position given in points."""
     x0, y0, x1, y1 = rect
     no_wrap = "" if wrap else "mso-wrap-style:none;"
     return (
-        f'<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
-        f"{_VML}><w:r><w:pict>{_SHAPETYPE}"
+        f"<w:r><w:pict>{_SHAPETYPE}"
         f'<v:shape type="#_t202" style="position:absolute;left:{x0:.2f}pt;'
         f"top:{y0:.2f}pt;width:{max(x1 - x0, 4):.2f}pt;height:{max(y1 - y0, 4):.2f}pt;"
         f"{no_wrap}mso-position-horizontal-relative:page;"
         'mso-position-vertical-relative:page" filled="f" stroked="f">'
         '<v:textbox inset="0,0,0,0">'
         f"<w:txbxContent>{inner}</w:txbxContent></v:textbox></v:shape>"
-        "</w:pict></w:r></w:p>"
+        "</w:pict></w:r>"
     )
 
 
@@ -127,6 +140,7 @@ def build_docx(pdf: pymupdf.Document, mode: str, out: Path) -> None:
     for index, page in enumerate(pdf):
         if index:
             add(_PAGE_BREAK)
+        boxes: list[str] = []
         for block in page.get_text("dict")["blocks"]:
             lines = [ln for ln in block.get("lines", []) if _spans(ln)]
             if not lines:
@@ -138,7 +152,7 @@ def build_docx(pdf: pymupdf.Document, mode: str, out: Path) -> None:
                     runs = "".join(_run(s["text"], s) for s in _spans(line))
                     x0, y0, x1, y1 = line["bbox"]
                     paragraph = _paragraph(runs, rtl, y1 - y0)
-                    add(_box((x0, y0, x1, y1), paragraph, wrap=False))
+                    boxes.append(_box((x0, y0, x1, y1), paragraph, wrap=False))
             else:
                 runs = "".join(
                     _run(s["text"] + " ", s) for ln in lines for s in _spans(ln)
@@ -151,7 +165,8 @@ def build_docx(pdf: pymupdf.Document, mode: str, out: Path) -> None:
                 else:
                     pitch = max(heights)
                 paragraph = _paragraph(runs, rtl, pitch)
-                add(_box(block["bbox"], paragraph, wrap=True))
+                boxes.append(_box(block["bbox"], paragraph, wrap=True))
+        add(_anchor(boxes))
     document.save(out)
 
 
