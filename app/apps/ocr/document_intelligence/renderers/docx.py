@@ -695,7 +695,7 @@ def _render_page(
 
 # A contents line: a title, a row of dots, a page number at the end.
 _LEADER_LINE = re.compile(
-    r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-–/]{1,12})\s*$"
+    r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-/]{1,12})\s*$"
 )
 
 
