@@ -227,7 +227,8 @@ async def run_search(query: str) -> SearchRecord:
                 cost_usd=float(usage.get("search_cost_usd") or 0.0),
             )
             logger.info(
-                "web_search ok provider=%s results=%d latency_ms=%d cost_usd=%.4f query=%r",
+                "web_search ok provider=%s results=%d latency_ms=%d"
+                " cost_usd=%.4f query=%r",
                 record.provider,
                 len(results),
                 (time.monotonic() - started) * 1000,
@@ -307,7 +308,8 @@ def final_body(body: dict, records: list[SearchRecord]) -> dict:
         "role": "user",
         "content": "Web search results so far:\n"
         + json.dumps(found, ensure_ascii=False)
-        + "\n\nAnswer my question now from these results. Do not ask for more searches.",
+        + "\n\nAnswer my question now from these results."
+        " Do not ask for more searches.",
     })
     return {
         k: v
