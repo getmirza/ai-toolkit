@@ -9,7 +9,6 @@ user for now; its cost is only logged.
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -45,9 +44,9 @@ def _reply(content: str | None = None, calls: list[str] | None = None) -> MagicM
     return resp
 
 
-def _found(provider: str = "exa-search") -> web_search.SearchRecord:
+def _found(query: str = "q", provider: str = "exa-search") -> web_search.SearchRecord:
     return web_search.SearchRecord(
-        query="q",
+        query=query,
         provider=provider,
         results=[{"title": "Alanchand", "url": "https://alanchand.com/usd", "snippet": "۲۷۲٬۹۰۰"}],
         cost_usd=0.007,
@@ -114,7 +113,7 @@ async def test_question_that_needs_no_search_is_one_call() -> None:
 
 
 async def test_model_searches_then_answers_with_results() -> None:
-    search = AsyncMock(return_value=_found())
+    search = AsyncMock(return_value=_found("قیمت دلار ۱۰ آبان ۱۴۰۵"))
     posts = [_reply(calls=["قیمت دلار ۱۰ آبان ۱۴۰۵"]), _reply("۲۷۲٬۹۰۰ تومان\nمنابع: alanchand.com")]
     data, post, meter = await _chat(posts, search, web_search=True)
 
@@ -175,7 +174,7 @@ def _search_resp(status: int, body: dict) -> httpx.Response:
     return httpx.Response(status, json=body, request=httpx.Request("POST", "http://r/v1/search"))
 
 
-async def test_exa_first_then_brave_when_exa_fails(caplog: pytest.LogCaptureFixture) -> None:
+async def test_exa_first_then_brave_when_exa_fails() -> None:
     ok = {
         "provider": "brave-search",
         "results": [{"title": "T", "url": "https://u", "snippet": "s" * 2000}],
@@ -185,28 +184,36 @@ async def test_exa_first_then_brave_when_exa_fails(caplog: pytest.LogCaptureFixt
     client = MagicMock(post=post)
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
-    with patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client), caplog.at_level(logging.INFO):
+    with (
+        patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client),
+        patch("apps.openai_compat.web_search.logger") as log,
+    ):
         record = await web_search.run_search("python release")
 
     assert [c.kwargs["json"]["provider"] for c in post.await_args_list] == ["exa-search", "brave-search"]
     assert record.provider == "brave-search"
     assert record.error is None
     assert len(record.results[0]["snippet"]) == web_search.SNIPPET_CHARS
-    assert "web_search ok" in caplog.text
-    assert "provider=brave-search" in caplog.text
+    log.warning.assert_called_once()
+    assert log.info.call_args.args[0].startswith("web_search ok")
+    assert "brave-search" in log.info.call_args.args
 
 
-async def test_all_providers_failing_is_an_error_log(caplog: pytest.LogCaptureFixture) -> None:
+async def test_all_providers_failing_is_an_error_log() -> None:
     post = AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
     client = MagicMock(post=post)
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
-    with patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client):
+    with (
+        patch("apps.openai_compat.web_search.httpx.AsyncClient", return_value=client),
+        patch("apps.openai_compat.web_search.logger") as log,
+    ):
         record = await web_search.run_search("q")
 
     assert record.error is not None
     assert record.results == []
-    assert any(r.levelno == logging.ERROR and "web_search failed" in r.message for r in caplog.records)
+    assert post.await_count == len(web_search.SEARCH_PROVIDERS)
+    assert log.error.call_args.args[0].startswith("web_search failed")
 
 
 # --- the public route turns search on --------------------------------------------
