@@ -1994,23 +1994,18 @@ async def _stream_with_platform_fallback[T](
             yield item
     except (OpenRouterError, OpenRouterRequestError) as error:
         failure = None if started else error.failure
-        fallback_chain = (
-            _fallback_chain(body, api_key=api_key) if failure is not None else None
+        fallback_chain, fallbacks = _fallback_plan(
+            body, api_key=api_key, failure=failure
         )
-        fallbacks = (
-            platform_fallback_bodies(body, api_key=api_key, failure=failure)
-            if failure is not None and fallback_chain is None
-            else []
-        )
-        if fallback_chain is None and not fallbacks:
+        if failure is None or (fallback_chain is None and not fallbacks):
             raise
         primary_error = error
     else:
         return
     finally:
         await items.aclose()
-    if fallback_chain is not None and failure is not None:
-        chained = _stream_fallback_chain(
+    rest = (
+        _stream_fallback_chain(
             open_stream,
             body,
             fallback_chain,
@@ -2018,12 +2013,45 @@ async def _stream_with_platform_fallback[T](
             primary_error,
             http_timeout=http_timeout,
         )
-        try:
-            async for item in chained:
-                yield item
-        finally:
-            await chained.aclose()
-        return
+        if fallback_chain is not None
+        else _stream_fallback_bodies(
+            open_stream,
+            body,
+            failure,
+            fallbacks,
+            primary_error,
+            http_timeout=http_timeout,
+        )
+    )
+    try:
+        async for item in rest:
+            yield item
+    finally:
+        await rest.aclose()
+
+
+def _fallback_plan(
+    body: dict, *, api_key: str | None, failure: UpstreamFailure | None
+) -> tuple[ModelChain | None, list[dict]]:
+    """Return what serves a failed call: the list, the older platform chain, or none."""
+    if failure is None:
+        return None, []
+    chain = _fallback_chain(body, api_key=api_key)
+    if chain is not None:
+        return chain, []
+    return None, platform_fallback_bodies(body, api_key=api_key, failure=failure)
+
+
+async def _stream_fallback_bodies[T](
+    open_stream: Callable[..., AsyncGenerator[T]],
+    body: dict,
+    failure: UpstreamFailure,
+    fallbacks: list[dict],
+    primary_error: Exception,
+    *,
+    http_timeout: float,
+) -> AsyncGenerator[T]:
+    """Stream the first of the older platform fallbacks that works."""
     _report_fallback_started(body, failure, fallbacks)
     for step, fallback in enumerate(fallbacks, start=1):
         fb_model = fallback.get("model")
@@ -2308,53 +2336,59 @@ async def post_chat_completion_unchecked(
             failure = classify_upstream_failure(
                 resp.status_code, _response_text(resp), resp.headers
             )
-        fallback_chain = (
-            _fallback_chain(body, api_key=api_key) if failure is not None else None
+        fallback_chain, fallbacks = _fallback_plan(
+            body, api_key=api_key, failure=failure
         )
-        if fallback_chain is not None and failure is not None:
+        served: httpx.Response | None = None
+        if failure is not None and fallback_chain is not None:
             data = await _complete_fallback_chain(
                 body, fallback_chain, failure, http_timeout=http_timeout
             )
-            if data is not None:
-                return httpx.Response(200, json=data)
-            if connection_error is not None:
-                raise connection_error
-            return resp
-        fallbacks = (
-            platform_fallback_bodies(body, api_key=api_key, failure=failure)
-            if failure is not None
-            else []
-        )
-        if failure is None or not fallbacks:
-            if connection_error is not None:
-                raise connection_error
-            return resp
-        _report_fallback_started(body, failure, fallbacks)
-        for step, fallback in enumerate(fallbacks, start=1):
-            fb_model = fallback.get("model")
-            fb_url, fb_headers = fallback_target_for_model(fb_model)
-            try:
-                free = await _post_logged(
-                    client,
-                    fallback,
-                    url=fb_url,
-                    headers=fb_headers,
-                    http_timeout=http_timeout,
-                    step=step,
-                )
-            except httpx.RequestError as error:
-                _report_fallback_model_failed(fallback, error)
-                continue
-            if free.is_success:
-                _report_fallback_served(body, fallback, step)
-                return free
-            _report_fallback_model_failed(
-                fallback, OpenRouterError(free.status_code, _response_text(free))
+            served = None if data is None else httpx.Response(200, json=data)
+        elif failure is not None and fallbacks:
+            served = await _post_fallback_bodies(
+                client, body, failure, fallbacks, http_timeout=http_timeout
             )
-        _report_fallback_exhausted(body)
+        if served is not None:
+            return served
         if connection_error is not None:
             raise connection_error
         return resp
+
+
+async def _post_fallback_bodies(
+    client: httpx.AsyncClient,
+    body: dict,
+    failure: UpstreamFailure,
+    fallbacks: list[dict],
+    *,
+    http_timeout: float,
+) -> httpx.Response | None:
+    """Return the first older platform fallback that answers, or None."""
+    _report_fallback_started(body, failure, fallbacks)
+    for step, fallback in enumerate(fallbacks, start=1):
+        fb_model = fallback.get("model")
+        fb_url, fb_headers = fallback_target_for_model(fb_model)
+        try:
+            free = await _post_logged(
+                client,
+                fallback,
+                url=fb_url,
+                headers=fb_headers,
+                http_timeout=http_timeout,
+                step=step,
+            )
+        except httpx.RequestError as error:
+            _report_fallback_model_failed(fallback, error)
+            continue
+        if free.is_success:
+            _report_fallback_served(body, fallback, step)
+            return free
+        _report_fallback_model_failed(
+            fallback, OpenRouterError(free.status_code, _response_text(free))
+        )
+    _report_fallback_exhausted(body)
+    return None
 
 
 def _response_text(resp: httpx.Response) -> str:

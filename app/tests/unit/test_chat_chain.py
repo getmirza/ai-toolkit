@@ -402,8 +402,8 @@ async def test_stream_named_failure_walks_the_list(routes) -> None:
 @pytest.mark.unit
 async def test_credits_alert_still_fires_on_the_new_fallback(routes) -> None:
     first = _models(CHAT)[0]
-    credits = (402, {"error": {"message": "Insufficient credits"}})
-    router = Router({NAMED: credits, first: _ok(first)})
+    out_of_credits = (402, {"error": {"message": "Insufficient credits"}})
+    router = Router({NAMED: out_of_credits, first: _ok(first)})
     with _serve(router):
         await or_client.complete_chat_json(_body(model=NAMED))
 
