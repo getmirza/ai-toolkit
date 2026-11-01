@@ -1,5 +1,10 @@
 """Unit tests for speaker numbering and the HTTP contract (the model is stubbed)."""
 
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -78,3 +83,30 @@ def test_health_reports_settings(client: TestClient) -> None:
 
     assert body["status"] == "ok"
     assert body["model"] == server.MODEL_NAME
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_phone_recording_with_its_index_at_the_end_is_decoded(tmp_path: Path) -> None:
+    # 2026-10-31: a 30-minute phone .m4a decoded as 0 seconds from a pipe.
+    path = tmp_path / "phone.m4a"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+         "-i", "sine=frequency=440:duration=3", "-c:a", "aac", str(path)],
+        check=True,
+    )  # fmt: skip
+    data = path.read_bytes()
+    assert data.find(b"moov") > data.find(b"mdat")  # index after the audio
+
+    audio = server.decode_audio(data)
+
+    assert abs(len(audio) / server.SAMPLE_RATE - 3) < 0.2
+
+
+def test_input_that_decodes_to_nothing_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    done = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+    monkeypatch.setattr(server.subprocess, "run", lambda *_, **__: done)
+
+    with pytest.raises(ValueError, match="no audio"):
+        server.decode_audio(b"not really audio")
