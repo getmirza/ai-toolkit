@@ -84,9 +84,7 @@ def _node_to_dict(node: ASTNode) -> dict:
         "font_size": node.font_size,
         "bold": node.bold,
         "color": node.color,
-        "lines": [
-            {**asdict(line), "bbox": list(line.bbox)} for line in node.lines
-        ],
+        "lines": [{**asdict(line), "bbox": list(line.bbox)} for line in node.lines],
     }
 
 

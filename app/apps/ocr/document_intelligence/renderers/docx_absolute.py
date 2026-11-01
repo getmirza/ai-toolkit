@@ -97,6 +97,31 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
     if footer_text:
         _set_section_footer(doc, footer_text)
 
+    _add_pages(
+        doc,
+        ast,
+        font_cs,
+        font_latin,
+        header_promoted=bool(header_text),
+        footer_promoted=bool(footer_text),
+    )
+
+    buf = BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def _add_pages(
+    doc: Document,
+    ast: DocumentAST,
+    font_cs: str,
+    font_latin: str,
+    *,
+    header_promoted: bool,
+    footer_promoted: bool,
+) -> None:
+    """Add each page as one paragraph of boxes, a page break between pages."""
     body = doc.element.body
 
     def add(element: OxmlNode) -> None:
@@ -116,8 +141,8 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
             page,
             font_cs,
             font_latin,
-            header_promoted=bool(header_text),
-            footer_promoted=bool(footer_text),
+            header_promoted=header_promoted,
+            footer_promoted=footer_promoted,
         )
         if boxes:
             if not shapetype_done:
@@ -125,11 +150,6 @@ def render_docx_absolute(ast: DocumentAST, pdf_data: bytes | None = None) -> Byt
                 shapetype_done = True
             add(_anchor_xml(boxes))
         prev_page = page.page_number
-
-    buf = BytesIO()
-    doc.save(buf)
-    buf.seek(0)
-    return buf
 
 
 def _setup_minimal_style(doc: Document, font_cs: str, font_latin: str) -> None:
@@ -206,7 +226,7 @@ def _node_boxes(
     doc: Document, node: ASTNode, page: PageAST, font_cs: str, font_latin: str
 ) -> list[str]:
     """
-    The boxes of one node.
+    Return the boxes of one node.
 
     A node whose source said its printed lines (a Word-made PDF) gets a box
     per line, at the line's place, in its font, size and direction: with a
@@ -457,7 +477,7 @@ def _textbox_shape_xml(
     one_line: bool = False,
 ) -> str:
     """
-    A floating text box at a page position, as a run.
+    Return a floating text box at a page position, as a run.
 
     ``one_line``: a source line in a box of its exact size, never wrapped,
     no padding; otherwise the box may grow to fit its text.

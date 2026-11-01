@@ -655,7 +655,7 @@ def read_native_page(
 
 
 def _text_line(line: Line, scale: float) -> TextLine:
-    """A read line for the layout Word, its box in pixels."""
+    """Turn a read line into a TextLine for the layout Word, its box in pixels."""
     return TextLine(
         text=line.text,
         bbox=tuple(v * scale for v in line.bbox),

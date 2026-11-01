@@ -83,13 +83,19 @@ def test_english_line_is_left_aligned_and_persian_right() -> None:
 def test_all_boxes_of_a_page_share_one_paragraph() -> None:
     """A paragraph per box fills a full page with empty lines and spills."""
     nodes = [
-        ASTNode(type=LayoutType.paragraph, text=f"line {i}", bbox=(72, 20 * i, 300, 20 * i + 15))
+        ASTNode(
+            type=LayoutType.paragraph,
+            text=f"line {i}",
+            bbox=(72, 20 * i, 300, 20 * i + 15),
+        )
         for i in range(40)
     ]
     buf = render_docx_absolute(DocumentAST(pages=[_page(nodes, 1), _page(nodes, 2)]))
     body = WordDocument(buf).element.body
     shape = "{urn:schemas-microsoft-com:vml}shape"
-    anchors = [p for p in body.iterchildren(qn("w:p")) if next(p.iter(shape), None) is not None]
+    anchors = [
+        p for p in body.iterchildren(qn("w:p")) if next(p.iter(shape), None) is not None
+    ]
 
     assert len(_shapes(body.xml)) == 80
     assert len(anchors) == 2
