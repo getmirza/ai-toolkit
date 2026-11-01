@@ -31,9 +31,19 @@ def _task(**attrs: object) -> MagicMock:
     return task
 
 
-def _engine(text: str = "سلام", duration: float = 120.0) -> MagicMock:
+def _engine(
+    text: str = "سلام",
+    duration: float = 120.0,
+    *,
+    language: str = "fa",
+    model: str = "shenava-koochik-v1.0",
+) -> MagicMock:
     engine = MagicMock(model="shenava-koochik-v1.0")
-    engine.transcribe_with_words = AsyncMock(return_value=(text, duration, []))
+    engine.transcribe_result = AsyncMock(
+        return_value=stt_engine.SidecarResult(
+            text=text, duration=duration, words=[], language=language, model=model
+        )
+    )
     return engine
 
 
@@ -108,7 +118,7 @@ class TestProcessEconomy:
     async def test_engine_failure_is_an_error_and_is_not_billed(self) -> None:
         task = _task()
         engine = _engine()
-        engine.transcribe_with_words = AsyncMock(side_effect=httpx.ConnectError("down"))
+        engine.transcribe_result = AsyncMock(side_effect=httpx.ConnectError("down"))
         with (
             patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
             patch.object(economy, "get_engine", return_value=engine),
@@ -180,7 +190,7 @@ class TestProcessTranscribeRouting:
         ):
             await process_transcribe(task)
 
-        run_economy.assert_awaited_once_with(task)
+        run_economy.assert_awaited_once_with(task, sync=False)
         soniox_job.assert_not_awaited()
         # Quota is reserved at the economy price (1 minute x 0.1 x markup).
         assert check_quota.await_args.args[1] == pytest.approx(0.1 * 1.2)
@@ -206,3 +216,192 @@ class TestProcessTranscribeRouting:
 
         route_unfunded.assert_awaited_once_with(task)
         run_economy.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestSidecarLanguage:
+    async def test_asks_for_the_language_check_and_reads_the_model(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(
+            url="http://stt/audio/transcriptions",
+            json={"text": "hello there", "duration": 2.0, "model": "parakeet-tdt-0.6b-v2", "language": "en"},
+        )
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        result = await engine.transcribe_result(b"x")
+
+        assert (result.language, result.model) == ("en", "parakeet-tdt-0.6b-v2")
+        sent = httpx_mock.get_request().read()
+        assert b'name="language"\r\n\r\nauto' in sent
+
+    async def test_old_sidecar_reply_means_persian(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(url="http://stt/audio/transcriptions", json={"text": "سلام", "duration": 2.0})
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        result = await engine.transcribe_result(b"x")
+
+        assert (result.language, result.model) == ("fa", "m")
+
+    async def test_unsupported_language_is_its_own_error(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(
+            url="http://stt/audio/transcriptions",
+            status_code=422,
+            json={"detail": {"code": "unsupported_language", "language": "ar"}},
+        )
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        with pytest.raises(stt_engine.UnsupportedLanguageError) as caught:
+            await engine.transcribe_result(b"x")
+        assert caught.value.language == "ar"
+
+    async def test_other_422_is_an_http_error(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(url="http://stt/audio/transcriptions", status_code=422, json={"detail": "bad form"})
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await engine.transcribe_result(b"x")
+
+    async def test_four_words_for_three_minutes_is_refused(self, httpx_mock: HTTPXMock) -> None:
+        # The real case of 2026-10-31: an English video through the Persian model.
+        httpx_mock.add_response(
+            url="http://stt/audio/transcriptions",
+            json={"text": "، است است است است", "duration": 170.5, "language": "fa"},
+        )
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        with pytest.raises(stt_engine.NoClearSpeechError):
+            await engine.transcribe_result(b"x")
+
+
+@pytest.mark.unit
+class TestEnoughSpeech:
+    @pytest.mark.parametrize(
+        ("words", "seconds"),
+        [(0, 10.0), (1, 29.0), (10, 60.0), (300, 180.0)],
+    )
+    def test_accepted(self, words: int, seconds: float) -> None:
+        stt_engine.check_enough_speech(" ".join(["کلمه"] * words), seconds)
+
+    @pytest.mark.parametrize(("words", "seconds"), [(0, 30.0), (4, 170.0), (9, 120.0)])
+    def test_refused(self, words: int, seconds: float) -> None:
+        with pytest.raises(stt_engine.NoClearSpeechError):
+            stt_engine.check_enough_speech(" ".join(["کلمه"] * words), seconds)
+
+
+@pytest.mark.unit
+class TestEconomyLanguages:
+    async def test_english_is_written_locally_at_the_economy_price(self) -> None:
+        task = _task(meta_data={})
+        usage = MagicMock(amount=0.24, uid="usage-1")
+        engine = _engine("hello world", 120, language="en", model="parakeet-tdt-0.6b-v2")
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch.object(economy.finance, "meter_cost", AsyncMock(return_value=usage)) as meter,
+            patch.object(economy.services, "save_result", AsyncMock(return_value=task)),
+            patch.object(economy.services, "run_on_soniox", AsyncMock()) as soniox,
+            patch.object(economy.conditions, "get_conditions") as get_conditions,
+        ):
+            get_conditions.return_value.release_condition = AsyncMock()
+            with patch("utils.billing.finance.Settings") as settings:
+                settings.pricing = PRODUCTION_PRICING
+                await economy.process_economy(task)
+
+        assert meter.await_args.args[1] == pytest.approx(2 * 0.1 * 1.2)
+        assert meter.await_args.kwargs["meta_data"]["language"] == "en"
+        assert task.model == "parakeet-tdt-0.6b-v2"
+        assert task.meta_data["stt_language"] == "en"
+        soniox.assert_not_awaited()
+
+    async def test_other_language_moves_to_soniox_at_the_soniox_price(self) -> None:
+        task = _task(meta_data={})
+        engine = _engine()
+        engine.transcribe_result = AsyncMock(side_effect=stt_engine.UnsupportedLanguageError("ar"))
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch.object(economy.finance, "meter_cost", AsyncMock()) as meter,
+            patch(
+                "apps.transcribe.services.finance.check_quota",
+                new_callable=AsyncMock,
+                return_value=100,
+            ) as check_quota,
+            patch.object(economy.services, "run_on_soniox", AsyncMock(return_value=task)) as soniox,
+        ):
+            await economy.process_economy(task)
+
+        soniox.assert_awaited_once_with(task, sync=False)
+        assert task.provider == "soniox"
+        assert task.meta_data["economy_language"] == "ar"
+        # Quota is checked again at the standard price (1 minute x 1 x markup).
+        assert check_quota.await_args.args[1] == pytest.approx(1 * 1.2)
+        meter.assert_not_awaited()  # Soniox meters when it finishes
+
+    async def test_other_language_without_credit_fails_clearly(self) -> None:
+        task = _task(meta_data={})
+        engine = _engine()
+        engine.transcribe_result = AsyncMock(side_effect=stt_engine.UnsupportedLanguageError("tr"))
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch(
+                "apps.transcribe.services.finance.check_quota",
+                new_callable=AsyncMock,
+                return_value=0,
+            ),
+            patch.object(economy.services, "run_on_soniox", AsyncMock()) as soniox,
+            patch.object(economy.services, "save_error", AsyncMock(return_value=task)) as save_error,
+        ):
+            await economy.process_economy(task)
+
+        soniox.assert_not_awaited()
+        assert save_error.await_args.args[1] == "unsupported_language"
+        assert task.provider == "shenava"
+
+    async def test_no_clear_speech_is_an_error_and_is_not_billed(self) -> None:
+        task = _task(meta_data={})
+        engine = _engine()
+        engine.transcribe_result = AsyncMock(side_effect=stt_engine.NoClearSpeechError(4, 171))
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch.object(economy.finance, "meter_cost", AsyncMock()) as meter,
+            patch.object(economy.services, "save_error", AsyncMock(return_value=task)) as save_error,
+        ):
+            await economy.process_economy(task)
+
+        meter.assert_not_awaited()
+        assert save_error.await_args.args[1] == "no_clear_speech"
+
+
+@pytest.mark.unit
+class TestOtherLanguageLength:
+    async def test_the_422_carries_the_audio_length(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(
+            url="http://stt/audio/transcriptions",
+            status_code=422,
+            json={"detail": {"code": "unsupported_language", "language": "ar", "seconds": 1800.5}},
+        )
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="m")
+
+        with pytest.raises(stt_engine.UnsupportedLanguageError) as caught:
+            await engine.transcribe_result(b"x")
+        assert caught.value.seconds == pytest.approx(1800.5)
+
+    async def test_the_standard_credit_check_uses_the_real_length(self) -> None:
+        """Not the 1-minute guess for an unknown length (review, 2026-11-01)."""
+        task = _task(meta_data={}, audio_duration_seconds=None)
+        engine = _engine()
+        engine.transcribe_result = AsyncMock(
+            side_effect=stt_engine.UnsupportedLanguageError("ar", 1800.0)
+        )
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch.object(economy, "_move_to_standard", AsyncMock(return_value=task)) as move,
+        ):
+            await economy.process_economy(task)
+
+        assert task.audio_duration_seconds == pytest.approx(1800.0)
+        move.assert_awaited_once_with(task, "ar", sync=False)

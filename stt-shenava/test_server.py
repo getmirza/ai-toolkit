@@ -37,7 +37,9 @@ def test_cut_lands_on_silence() -> None:
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(server, "recognizer", lambda: None)
     words = [{"word": "سلام", "start": 0.1, "end": 0.6}, {"word": "دنیا", "start": 0.6, "end": 1.2}]
-    monkeypatch.setattr(server, "transcribe_bytes", lambda data: ("سلام دنیا", 1.5, words))
+    monkeypatch.setattr(
+        server, "transcribe_bytes", lambda data, language="fa": ("سلام دنیا", 1.5, words, "fa")
+    )
     with TestClient(server.app) as test_client:
         yield test_client
 
@@ -50,6 +52,8 @@ def test_transcriptions_returns_openai_shape(client: TestClient) -> None:
     )
     assert resp.status_code == 200
     assert resp.json()["text"] == "سلام دنیا"
+    assert resp.json()["language"] == "fa"
+    assert resp.json()["model"] == server.MODEL_NAME
 
 
 def test_empty_file_is_rejected(client: TestClient) -> None:
@@ -58,7 +62,7 @@ def test_empty_file_is_rejected(client: TestClient) -> None:
 
 
 def test_undecodable_file_is_400(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(_: bytes) -> tuple[str, float, list]:
+    def broken(_: bytes, language: str = "fa") -> tuple[str, float, list, str]:
         raise ValueError("ffmpeg could not decode the input")
 
     monkeypatch.setattr(server, "transcribe_bytes", broken)
@@ -101,3 +105,152 @@ def test_word_lasts_until_the_next_one_but_not_across_a_pause() -> None:
 
     assert closed[0]["end"] == 0.3  # touches the next word
     assert closed[1]["end"] == 0.98  # pause: at most 0.6 s after its last token
+
+
+# --- language choice (votes come from Whisper; see choose_language) ---
+
+
+@pytest.mark.parametrize(
+    ("votes", "expected"),
+    [
+        (["fa"], "fa"),
+        (["ar", "fa", "fa"], "fa"),  # persian-long-01 with Whisper tiny
+        (["en", "fa", "fa"], "fa"),
+        (["en", "en", "en"], "en"),  # the X video that came out as "است است"
+        (["en"], "en"),
+        (["ar"], "fa"),  # a short Persian clip heard as Arabic stays Persian
+        (["fr"], "fa"),  # the 23 s Persian clip Whisper small heard as French
+        (["ar", "ar", "ar"], "ar"),
+        (["ar", "ar", "tr"], "ar"),
+        (["ar", "tr", "de"], "fa"),  # no agreement: keep the old behaviour
+        (["en", "de", "fr"], "fa"),
+        ([], "fa"),
+    ],
+)
+def test_choose_language(votes: list[str], expected: str) -> None:
+    assert server.choose_language(votes) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds", "expected"),
+    [
+        ("", 31, True),  # the English model on a Persian voice note
+        ("Jesus, honey along.", 3, False),
+        ("one two three", 60, True),
+        (" ".join(["word"] * 300), 171, False),
+    ],
+)
+def test_too_little_english(text: str, seconds: float, expected: bool) -> None:
+    assert server.too_little_english(text, seconds) is expected
+
+
+def test_short_audio_has_one_language_window() -> None:
+    assert len(server.lid_windows(np.zeros(40 * SR, dtype=np.float32))) == 1
+
+
+def test_long_audio_has_three_language_windows() -> None:
+    windows = server.lid_windows(np.zeros(600 * SR, dtype=np.float32))
+    assert [len(w) for w in windows] == [29 * SR] * 3
+
+
+@pytest.fixture
+def models(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """Stub decoding and the three models; record which recognizer ran."""
+    ran: dict[str, list[str]] = {"model": [], "votes": ["en", "en", "en"]}
+    monkeypatch.setattr(server, "decode_audio", lambda data: np.zeros(100 * SR, dtype=np.float32))
+    monkeypatch.setattr(server, "english_available", lambda: True)
+    monkeypatch.setattr(server, "detector_available", lambda: True)
+    monkeypatch.setattr(server, "detect_votes", lambda audio: list(ran["votes"]))
+
+    english = " ".join(["hello"] * 300)
+
+    def fake_samples(audio: np.ndarray, language: str = "fa") -> tuple[str, list]:
+        ran["model"].append(language)
+        return (ran.get("english", english) if language == "en" else "سلام"), []
+
+    monkeypatch.setattr(server, "transcribe_samples", fake_samples)
+    monkeypatch.setattr(server, "recognizer", lambda: None)
+    monkeypatch.setattr(server, "english_recognizer", lambda: None)
+    monkeypatch.setattr(server, "language_detector", lambda: None)
+    return ran
+
+
+def test_auto_sends_english_to_the_english_model(models: dict[str, list[str]]) -> None:
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 200
+    assert resp.json()["language"] == "en"
+    assert resp.json()["model"] == server.EN_MODEL_NAME
+    assert models["model"] == ["en"]
+
+
+def test_auto_refuses_another_language_without_transcribing(models: dict[str, list[str]]) -> None:
+    models["votes"] = ["ar", "ar", "ar"]
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == {"code": "unsupported_language", "language": "ar", "seconds": 100.0}
+    assert models["model"] == []
+
+
+def test_default_language_is_persian_without_a_check(models: dict[str, list[str]]) -> None:
+    models["votes"] = ["en", "en", "en"]
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", files={"file": ("a.ogg", b"OggS")})
+    assert resp.json()["language"] == "fa"
+    assert models["model"] == ["fa"]
+
+
+def test_auto_without_english_model_falls_back_to_persian(
+    models: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "english_available", lambda: False)
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.json()["language"] == "fa"
+
+
+def test_english_that_writes_nothing_is_redone_in_persian(models: dict) -> None:
+    models["english"] = ""  # what the English model gives for Persian speech
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.json()["language"] == "fa"
+    assert resp.json()["text"] == "سلام"
+    assert models["model"] == ["en", "fa"]
+
+
+def test_one_window_of_another_language_stays_persian(models: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "decode_audio", lambda data: np.zeros(23 * SR, dtype=np.float32))
+    models["votes"] = ["fr"]
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 200
+    assert resp.json()["language"] == "fa"
+
+
+@pytest.mark.parametrize("seconds", [0, 0.5])
+def test_no_language_check_on_empty_or_tiny_audio(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """sherpa-onnx segfaults on empty input; the check must not even start."""
+
+    def explode() -> None:
+        raise AssertionError("detector must not be used")
+
+    monkeypatch.setattr(server, "language_detector", explode)
+    assert server.detect_votes(np.zeros(int(seconds * SR), dtype=np.float32)) == []
+
+
+def test_a_few_milliseconds_at_the_end_are_not_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A split can leave a sliver; near-empty input can crash sherpa-onnx."""
+    seen: list[int] = []
+
+    class Stream:
+        result = type("R", (), {"text": "x", "tokens": [], "timestamps": []})()
+
+        def accept_waveform(self, rate: int, samples: np.ndarray) -> None:
+            seen.append(len(samples))
+
+    model = type("M", (), {"create_stream": lambda self: Stream(), "decode_stream": lambda self, s: None})()
+    monkeypatch.setattr(server, "recognizer", lambda: model)
+    monkeypatch.setattr(server, "split_points", lambda audio: [(0, 30 * SR), (30 * SR, 30 * SR + 100)])
+    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32))
+    assert seen == [30 * SR]

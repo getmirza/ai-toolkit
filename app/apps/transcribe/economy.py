@@ -1,10 +1,16 @@
 """
-Paid economy transcription on the local Shenava sidecar.
+Paid economy transcription on the local sidecar (Persian or English).
 
 Same engine as the free grace tier, but for funded users who chose it: it
 runs right away instead of waiting in the free queue, and it is metered at
 the ``shenava`` per-minute price (one tenth of Soniox). Billing happens only
 after a transcript exists, so a failed run costs the user nothing.
+
+The sidecar checks the language first. Persian and English stay here; any
+other language goes to Soniox at the Soniox price (the owner's decision,
+2026-10-31: the economy models cannot write it at all), and the task's
+``meta_data["economy_language"]`` tells the bot to say why. Without enough
+credit for Soniox the task fails with ``unsupported_language`` instead.
 """
 
 import asyncio
@@ -15,14 +21,22 @@ from utils import conditions, task_metrics
 from utils.billing import finance
 
 from . import diarizer, services
-from .free_engine import get_engine
+from .free_engine import (
+    NoClearSpeechError,
+    UnsupportedLanguageError,
+    get_engine,
+)
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
 
+STANDARD_PROVIDER = "soniox"
 
-async def process_economy(task: TranscribeTask) -> TranscribeTask:
-    """Transcribe ``task`` on the Shenava sidecar and meter it."""
+
+async def process_economy(
+    task: TranscribeTask, *, sync: bool = False
+) -> TranscribeTask:
+    """Transcribe ``task`` on the local sidecar and meter it."""
     if not Settings.free_stt_base_url:
         return await services.save_error(
             task,
@@ -37,8 +51,21 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
     try:
         async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
             audio = (await task.file_content()).getvalue()
-            diarizer.start(task, audio)  # runs while Shenava transcribes
-            text, duration, words = await engine.transcribe_with_words(audio)
+            diarizer.start(task, audio)  # runs while the sidecar transcribes
+            result = await engine.transcribe_result(audio)
+    except UnsupportedLanguageError as exc:
+        if exc.seconds > 0:
+            # The credit check for Soniox needs the real length, not a guess.
+            task.audio_duration_seconds = exc.seconds
+        return await _move_to_standard(task, exc.language, sync=sync)
+    except NoClearSpeechError as exc:
+        logger.warning("economy.no_clear_speech task=%s %s", task.uid, exc)
+        return await services.save_error(
+            task,
+            "no_clear_speech",
+            failure_stage="economy_transcription",
+            error_message=str(exc),
+        )
     except Exception as exc:
         logger.exception("economy.stt_failed task=%s", task.uid)
         return await services.save_error(
@@ -47,6 +74,9 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
             failure_stage="economy_transcription",
         )
 
+    text, duration, words = result.text, result.duration, result.words
+    task.model = result.model
+    task.meta_data = {**(task.meta_data or {}), "stt_language": result.language}
     if duration <= 0:
         duration = float(task.audio_duration or 0)
     if duration > 0:
@@ -62,7 +92,8 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
             meta_data={
                 "service": "transcribe",
                 "provider": services.ECONOMY_PROVIDER,
-                "model": engine.model,
+                "model": result.model,
+                "language": result.language,
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
             },
@@ -85,3 +116,26 @@ async def process_economy(task: TranscribeTask) -> TranscribeTask:
     diarizer.follow_up(saved, finish_speakers)
     await conditions.get_conditions().release_condition(task.uid)
     return saved
+
+
+async def _move_to_standard(
+    task: TranscribeTask, language: str, *, sync: bool
+) -> TranscribeTask:
+    """Send a task in another language to Soniox, if the user can pay for it."""
+    logger.warning(
+        "economy.other_language task=%s language=%s -> %s",
+        task.uid, language, STANDARD_PROVIDER,
+    )  # fmt: skip
+    task.meta_data = {**(task.meta_data or {}), "economy_language": language}
+    if not await services._check_and_deduct_quota(task, STANDARD_PROVIDER):
+        return await services.save_error(
+            task,
+            "unsupported_language",
+            failure_stage="economy_transcription",
+            error_message=(
+                f"economy cannot write {language}; not enough credit for standard"
+            ),
+        )
+    task.provider = STANDARD_PROVIDER
+    task_metrics.mark_started(task, provider=STANDARD_PROVIDER)
+    return await services.run_on_soniox(task, sync=sync)

@@ -147,7 +147,9 @@ async def _race(task: TranscribeTask) -> None:
         audio = await task.file_content()
         # Hedged clips are short (TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS), so they
         # get sentence times but no diarizer run: all speaker 1.
-        text, duration, words = await engine.transcribe_with_words(audio.getvalue())
+        # Another language (422) or too little text raises: Soniox keeps going.
+        result = await engine.transcribe_result(audio.getvalue())
+    text, duration, words = result.text, result.duration, result.words
     if not await claim(task.uid, SHENAVA):
         _event(task, "skip", "soniox finished first")
         return
@@ -165,7 +167,7 @@ async def _race(task: TranscribeTask) -> None:
             meta_data={
                 "service": "transcribe",
                 "provider": SHENAVA,
-                "model": engine.model,
+                "model": result.model,
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
                 "hedged_soniox_job": task.transcription_job_id,
@@ -174,7 +176,7 @@ async def _race(task: TranscribeTask) -> None:
         )
     except Exception as exc:
         finance.log_metering_failure(task.uid, exc, kind="hedge")
-    task.model = engine.model
+    task.model = result.model
     task.meta_data = {**(task.meta_data or {}), "served_by": SHENAVA, "hedged": True}
     await services.save_result(
         task,

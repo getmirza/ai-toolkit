@@ -178,6 +178,11 @@ async def cache_key(task: ExtractionTask) -> str | None:
             "chunk_format": Settings.transcribe_chunk_format,
             "chunking_fallback_single": Settings.transcribe_chunking_fallback_single,
         })
+        if options.get("provider") == "shenava":
+            # Economy results from before the language check (0.1.115) may be
+            # Persian-model text for English audio: never reuse them. Only
+            # economy keys change; Soniox results keep their keys.
+            options["economy_engine"] = 2
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
         options.update({
