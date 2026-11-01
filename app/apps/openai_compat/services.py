@@ -19,6 +19,7 @@ from utils.billing import finance
 from utils.free_fallback import FREE_FALLBACK_NOTICE, FREE_FALLBACK_TIER
 from utils.integrations.openrouter import (
     OpenRouterError,
+    billed_model,
     extract_provider_meta,
     post_chat_completion_unchecked,
     stream_chat_completion_bytes,
@@ -119,7 +120,8 @@ async def meter_chat_usage(
     )
     usage_raw = meta.get("usage")
     amount = finance.estimate_text_cost(
-        model=str(meta.get("model") or model),
+        # The list entry that served (the router may report another name).
+        model=billed_model(meta, model),
         usage=usage_raw if isinstance(usage_raw, dict) else usage,
         raw_cost=raw_cost,
     )

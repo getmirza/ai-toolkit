@@ -1,0 +1,28 @@
+name: mirza-chat
+# The automatic chat model. A request for "mirza-chat" (DEFAULT_MODEL, what
+# the bot, the app and chat threads send) tries these models in this order,
+# and only these (utils/integrations/chat_chain.py). Not a prompt: the
+# leading "_" keeps it out of the prompt list, but the prompt chain tests
+# still check it (prices, cheap cap, routes, free tail).
+#
+# Owner, 2026-11-01: exactly the cheap group's order (translate.yaml and the
+# other cheap prompts). Before this, "mirza-chat" was an Omniroute combo
+# made in the 2026-10-18 quota emergency (gpt-6.1-sol, gemini-3.8-flash-high,
+# claude-sonnet-4.5, gemini-3.7-flash-low); nobody chose that order.
+# tests/unit/test_chat_chain.py keeps this list equal to translate.yaml.
+#
+# Read on every call, so editing this file (mounted read-only into the
+# container) changes the order without a rebuild or restart.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
+  - direct:openai/gpt-6-luna
+  - direct:groq/openai/gpt-oss-120b
+  - auto/best-free
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
