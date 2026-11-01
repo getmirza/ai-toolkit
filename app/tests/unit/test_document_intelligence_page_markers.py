@@ -146,3 +146,40 @@ async def test_fenced_comic_answer_places_its_pictures_in_word() -> None:
         assert "PHEW..." in body and "NOW I UNDERSTAND." in body
     finally:
         pipe.cleanup()
+
+
+@pytest.mark.unit
+def test_a_cut_off_fence_around_markers_does_not_swallow_the_page() -> None:
+    marked = split_markers("```text\n@picture: 0,0,400,1000\nPHEW...\n")
+    assert len(marked.pictures) == 1
+    assert "```" not in marked.markdown
+
+
+@pytest.mark.unit
+def test_code_after_a_fenced_page_stays_code() -> None:
+    page = FENCED_PAGE + "\nThen run:\n\n```python\nx = 1\n```\n"
+    marked = split_markers(page)
+    assert len(marked.pictures) == 2
+    assert marked.markdown.count("```") == 2
+    assert marked.markdown.index("PHEW...") < marked.markdown.index("```python")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tag", ["text", "markdown", "md"])
+def test_a_page_wrapped_as_plain_text_is_unwrapped(tag: str) -> None:
+    marked = split_markers(f"```{tag}\n# Title\n\nFirst paragraph.\n```\n")
+    assert "```" not in marked.markdown
+    assert marked.markdown.startswith("# Title")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "page",
+    [
+        "```python\nx = 1\nprint(x)\n```\n",
+        "```\nx = 1\n```\n",
+        "```text\nintro\n```python\nx = 1\n```\nend\n```\n",
+    ],
+)
+def test_a_code_page_keeps_its_fence(page: str) -> None:
+    assert split_markers(page).markdown.count("```") == page.count("```")

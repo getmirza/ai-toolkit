@@ -96,6 +96,27 @@ def _drop_fences_around_markers(lines: list[str]) -> list[str]:
             has_marker = True
     if opened is not None and has_marker:  # fence never closed (answer cut off)
         out[opened] = ""
+    return _drop_prose_wrapper(out)
+
+
+# Fence tags that mean "this is plain text", never a programming language.
+_PROSE_FENCE_RE = re.compile(
+    r"^\s*```\s*(markdown|md|text|txt|plain|plaintext|bubble)\s*$", re.IGNORECASE
+)
+
+
+def _drop_prose_wrapper(lines: list[str]) -> list[str]:
+    """Unwrap an answer that is one "```text" (or "```markdown") block."""
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    if len(filled) < 2:
+        return lines
+    first, last = filled[0], filled[-1]
+    if not _PROSE_FENCE_RE.match(lines[first]) or lines[last].strip() != "```":
+        return lines
+    if any(_FENCE_RE.match(lines[i]) for i in filled[1:-1]):
+        return lines  # holds a real code block; leave it as the model wrote it
+    out = list(lines)
+    out[first] = out[last] = ""
     return out
 
 
