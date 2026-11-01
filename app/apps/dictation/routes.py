@@ -51,9 +51,11 @@ NOTES_HEADER = (
 )
 # A finished result is handed back again for this long.
 REUSE_WINDOW = timedelta(days=7)
-# A request still running is waited for, not started again, if it began this
-# recently; older ones are treated as lost.
-RUNNING_WINDOW = timedelta(minutes=20)
+# A request still running is waited for, not started again, while it shows
+# life: saved in the last 20 minutes, or started in the last hour (a long
+# translation runs part by part). Older ones are treated as lost.
+RUNNING_QUIET = timedelta(minutes=20)
+RUNNING_MAX_AGE = timedelta(hours=1)
 RUNNING_WAIT_SECONDS = 240
 RUNNING_POLL_SECONDS = 3
 
@@ -63,15 +65,19 @@ def _digest(text: str) -> str:
 
 
 async def _earlier_result(
-    key: str, tenant_id: str, user_id: str
+    key: str, tenant_id: str, user_id: str, not_before: datetime | None = None
 ) -> PrompticTask | None:
     """
     Return the finished task of the same request, waiting for one still running.
 
     None means nothing to reuse: a new task should run. If the same request
     is still running after the wait, the caller gets 503 and asks again later.
+    ``not_before`` («make again»): only a result made after it counts.
     """
     now = datetime.now(UTC)
+    since = now - REUSE_WINDOW
+    if not_before is not None:
+        since = max(since, not_before)
     base = {
         "idempotency_key": key,
         "tenant_id": tenant_id,
@@ -82,7 +88,7 @@ async def _earlier_result(
         PrompticTask.find({
             **base,
             "task_status": TaskStatusEnum.completed,
-            "created_at": {"$gte": now - REUSE_WINDOW},
+            "created_at": {"$gte": since},
         })
         .sort("-created_at")
         .first_or_none()
@@ -98,7 +104,10 @@ async def _earlier_result(
                 TaskStatusEnum.processing,
             ]
         },
-        "created_at": {"$gte": now - RUNNING_WINDOW},
+        "$or": [
+            {"updated_at": {"$gte": now - RUNNING_QUIET}},
+            {"created_at": {"$gte": now - RUNNING_MAX_AGE}},
+        ],
     }
     running = (
         await PrompticTask.find(running_query).sort("-created_at").first_or_none()
@@ -413,7 +422,12 @@ async def process_meeting(
 
     # The app asks again when its connection drops or times out; the same
     # request must not run (and bill) twice.
-    earlier = await _earlier_result(idempotency_key, tenant_id, user_id)
+    not_before = (
+        datetime.fromtimestamp(data.not_before_ms / 1000, UTC)
+        if data.not_before_ms
+        else None
+    )
+    earlier = await _earlier_result(idempotency_key, tenant_id, user_id, not_before)
     if earlier is not None:
         logger.info(
             "meeting_process_reused",
@@ -441,7 +455,9 @@ async def process_meeting(
     if completed.task_status != TaskStatusEnum.completed or not completed.result:
         insufficient = completed.error == "insufficient_quota"
         raise BaseHTTPException(
-            status_code=402 if insufficient else 502,
+            # 422, not 502: this run failed for good; the app must not retry
+            # (and pay) by itself. It shows the error with a retry button.
+            status_code=402 if insufficient else 422,
             error_code="insufficient_quota" if insufficient else "processing_failed",
             detail=completed.error or "Meeting processing failed",
             message={

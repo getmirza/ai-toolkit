@@ -9,6 +9,7 @@ resolved in code from the text unless the caller names one, and
 """
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -374,3 +375,54 @@ class TestTitleRoute:
             resp = await routes.make_title(TitleRequest(text=ENGLISH), user=_user())
         assert resp.title == "Bus fare vote"
         assert run.await_args.kwargs["workspace_id"] == "ws1"
+
+
+@pytest.mark.unit
+class TestMakeAgainAndFailures:
+    async def test_make_again_only_reuses_a_newer_result(self) -> None:
+        seen = []
+
+        def find(query):
+            seen.append(query)
+            return _Query(None)
+
+        cutoff = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+        with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
+            assert await routes._earlier_result("k", "t1", "u1", cutoff) is None
+        assert seen[0]["created_at"]["$gte"] == cutoff
+
+    async def test_not_before_reaches_the_lookup(self) -> None:
+        lookup = AsyncMock(return_value=None)
+        with (
+            patch.object(routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())),
+            patch.object(routes, "process_promptic", AsyncMock(return_value=_completed())),
+            patch.object(routes, "_earlier_result", lookup),
+        ):
+            await routes.process_meeting(
+                MeetingProcessRequest(text=PERSIAN, not_before_ms=1_790_000_000_000),
+                user=_user(),
+            )
+        assert lookup.await_args.args[3] == datetime.fromtimestamp(1_790_000_000, UTC)
+
+    async def test_a_running_one_counts_while_it_shows_life(self) -> None:
+        seen = []
+
+        def find(query):
+            seen.append(query)
+            return _Query(None)
+
+        with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
+            await routes._earlier_result("k", "t1", "u1")
+        fields = {next(iter(c)) for c in seen[1]["$or"]}
+        assert fields == {"updated_at", "created_at"}
+
+    async def test_a_failed_run_is_422_so_the_app_does_not_retry_and_pay(self) -> None:
+        failed = MagicMock(uid="p1", task_status=TaskStatusEnum.error, result=None, error="boom")
+        with (
+            patch.object(routes.PrompticTask, "create_item", AsyncMock(return_value=MagicMock())),
+            patch.object(routes, "process_promptic", AsyncMock(return_value=failed)),
+            patch.object(routes, "_earlier_result", AsyncMock(return_value=None)),
+            pytest.raises(routes.BaseHTTPException) as caught,
+        ):
+            await routes.process_meeting(MeetingProcessRequest(text=PERSIAN), user=_user())
+        assert caught.value.status_code == 422

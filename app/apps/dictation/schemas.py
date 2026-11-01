@@ -107,6 +107,16 @@ class MeetingProcessRequest(BaseModel):
         ),
     )
 
+    not_before_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "«Make again»: a result of the same request made before this time "
+            "(milliseconds since 1970) is not handed back; a new one is made. "
+            "Asking again with the same value reuses that new one."
+        ),
+    )
+
     @model_validator(mode="after")
     def _translate_names_a_language(self) -> "MeetingProcessRequest":
         """Require a target for a translation; 'auto' would mean the same language."""
