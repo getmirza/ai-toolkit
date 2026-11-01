@@ -707,13 +707,8 @@ def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
     leader draws the dots; this does the same. The tab stop is at the end of
     the line, inside the paragraph's own end indent.
     """
-    # Only plain text runs: a formula, field, link or bookmark in the line
-    # would end up out of order, so such a line keeps its typed dots.
-    if any(child.tag not in _PLAIN_PARAGRAPH_CHILDREN for child in element):
-        return
-    runs = element.findall(qn("w:r"))
-    plain = (qn("w:rPr"), qn("w:t"))
-    if not runs or any(c.tag not in plain for run in runs for c in run):
+    runs = _plain_runs(element)
+    if runs is None:
         return
     texts = ["".join(t.text or "" for t in run.findall(qn("w:t"))) for run in runs]
     match = contents_line("".join(texts))
@@ -722,18 +717,7 @@ def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
     # The title's own runs stay as they are (bold, code, ...); the dots and
     # the page number become a tab and the page in the last run's style.
     page_rpr = runs[-1].find(qn("w:rPr"))
-    cut = match.end("title")
-    start = 0
-    for run, text in zip(runs, texts, strict=True):
-        end = start + len(text)
-        if start >= cut:
-            element.remove(run)
-        elif end > cut:
-            pieces = run.findall(qn("w:t"))
-            pieces[0].text = text[: cut - start]
-            for extra in pieces[1:]:
-                run.remove(extra)
-        start = end
+    _keep_text_before(element, runs, texts, match.end("title"))
     for piece in ("\t", match["page"]):
         run = OxmlElement("w:r")
         if page_rpr is not None:
@@ -752,6 +736,39 @@ def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
     paragraph.paragraph_format.tab_stops.add_tab_stop(
         position, WD_TAB_ALIGNMENT.END, WD_TAB_LEADER.DOTS
     )
+
+
+def _plain_runs(element: OxmlNode) -> list[OxmlNode] | None:
+    """
+    Return the paragraph's runs when it holds only plain text runs.
+
+    A formula, field, link or bookmark in the line would end up out of
+    order after the change, so such a line keeps its typed dots (None).
+    """
+    if any(child.tag not in _PLAIN_PARAGRAPH_CHILDREN for child in element):
+        return None
+    runs = element.findall(qn("w:r"))
+    plain = (qn("w:rPr"), qn("w:t"))
+    if not runs or any(c.tag not in plain for run in runs for c in run):
+        return None
+    return runs
+
+
+def _keep_text_before(
+    element: OxmlNode, runs: list[OxmlNode], texts: list[str], cut: int
+) -> None:
+    """Keep the runs' text up to character ``cut``; drop everything after it."""
+    start = 0
+    for run, text in zip(runs, texts, strict=True):
+        end = start + len(text)
+        if start >= cut:
+            element.remove(run)
+        elif end > cut:
+            pieces = run.findall(qn("w:t"))
+            pieces[0].text = text[: cut - start]
+            for extra in pieces[1:]:
+                run.remove(extra)
+        start = end
 
 
 def _end_indent_pt(element: OxmlNode) -> float:

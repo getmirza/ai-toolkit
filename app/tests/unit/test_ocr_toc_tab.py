@@ -130,7 +130,7 @@ def test_a_merged_paragraph_keeps_the_source_layout_and_style() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "امضا: ________ تاریخ",
+        "امضا: ............ تاریخ",
         "He paused..... then went on.",
         "1.....10",
         "Total" + "." * 20 + " 12 items",

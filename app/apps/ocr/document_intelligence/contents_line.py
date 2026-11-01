@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import re
 
-_DIGITS = "0-9۰-۹٠-٩"  # Latin, Persian and Arabic digits
+# Latin, Persian and Arabic digits.
+_DIGITS = "0-9۰-۹٠-٩"  # ruff: ignore[ambiguous-unicode-character-string]
 _CONTENTS_LINE = re.compile(
     rf"^(?P<title>.*?\S)\s*[.…·]{{4,}}\s*"
     rf"(?P<page>[{_DIGITS}]+(?:[-/.][{_DIGITS}]+)*|[ivxlcdmIVXLCDM]{{1,7}})\s*$"
