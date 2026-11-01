@@ -158,7 +158,8 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
 
     - openai: ``max_tokens`` becomes ``max_completion_tokens``; reasoning
       models also drop a non-default temperature and get at least
-      MIN_REASONING_COMPLETION_TOKENS.
+      MIN_REASONING_COMPLETION_TOKENS; with tools they get
+      ``reasoning_effort: none`` unless the caller set one.
     - streams to openai/openrouter ask for usage (``stream_options``).
     - gemini, groq, openrouter, cerebras, mistral, deepseek: accepted as
       sent (OpenAI-compatible ``max_tokens``, ``temperature``,
@@ -175,6 +176,10 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
                 request.pop("temperature")
             if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
                 max_tokens = max(max_tokens, MIN_REASONING_COMPLETION_TOKENS)
+            if request.get("tools"):
+                # Chat completions refuse function tools with reasoning on
+                # (400, live 2026-11-01 with the web_search tool).
+                request.setdefault("reasoning_effort", "none")
         if max_tokens is not None:
             request.setdefault("max_completion_tokens", max_tokens)
     if stream and provider in _STREAM_USAGE_OPTION:

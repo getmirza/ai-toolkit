@@ -1,4 +1,5 @@
 name: mirza-chat
+# models: tried in this order, and only these (no global fallback chain).
 # The automatic chat model. A request for "mirza-chat" (DEFAULT_MODEL, what
 # the bot, the app and chat threads send) tries these models in this order,
 # and only these (utils/integrations/chat_chain.py). Not a prompt: the

@@ -40,7 +40,9 @@ def _ok(model: str, message: dict | None = None) -> tuple[int, dict]:
         {
             "id": f"chatcmpl-{model}",
             "model": model,
-            "choices": [{"message": message or {"role": "assistant", "content": "سلام"}}],
+            "choices": [
+                {"message": message or {"role": "assistant", "content": "سلام"}}
+            ],
             "usage": {"total_tokens": 5},
         },
     )
@@ -187,7 +189,7 @@ async def test_proxy_call_walks_the_list_and_keeps_the_search_tool(routes) -> No
 
 @pytest.mark.unit
 async def test_proxy_returns_the_first_error_when_no_model_serves(routes) -> None:
-    router = Router({model: RATE_LIMITED for model in _models(CHAT)})
+    router = Router(dict.fromkeys(_models(CHAT), RATE_LIMITED))
     with _serve(router):
         resp = await or_client.post_chat_completion_unchecked(_body())
 
@@ -223,7 +225,7 @@ async def test_text_stream_walks_the_list(routes) -> None:
 
 @pytest.mark.unit
 async def test_stream_error_is_an_openrouter_error(routes) -> None:
-    router = Router({model: GATEWAY_502 for model in _models(CHAT)})
+    router = Router(dict.fromkeys(_models(CHAT), GATEWAY_502))
     with _serve(router), pytest.raises(or_client.OpenRouterError) as caught:
         async for _ in or_client.stream_chat_completion_bytes(_body()):
             pass
@@ -265,4 +267,4 @@ async def test_missing_list_is_logged_and_the_name_is_sent_as_is(
 
     assert resp.status_code == 200
     assert router.models == ["mirza-chat"]
-    assert routes.error.call_args.args[0].startswith("llm.auto_chat_chain_unreadable")
+    assert routes.exception.call_args.args[0].startswith("llm.auto_chat_chain_unreadable")

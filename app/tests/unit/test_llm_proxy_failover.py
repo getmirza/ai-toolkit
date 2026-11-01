@@ -146,6 +146,10 @@ def routes():
         patch.object(or_client.Settings, "openai_base_url", GATEWAY),
         patch.object(or_client.Settings, "openrouter_api_key", "or-key"),
         patch.object(or_client.Settings, "openrouter_base_url", OPENROUTER),
+        # These tests cover the platform fallback chain and use "mirza-chat"
+        # as a router combo name. A request for the automatic chat model
+        # walks its own list instead (tests/unit/test_chat_chain.py).
+        patch.object(or_client, "auto_chat_chain", return_value=None),
         patch.object(or_client, "logger") as logger,
         patch.object(or_client, "call_logger") as call_logger,
     ):

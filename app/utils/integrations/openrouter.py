@@ -783,7 +783,7 @@ def auto_chat_chain(model: object, *, api_key: str | None = None) -> ModelChain 
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         return ModelChain(tuple(raw["models"]), name=AUTO_CHAT_MODEL)
     except (OSError, yaml.YAMLError, KeyError, TypeError, ModelChainError) as error:
-        logger.error(
+        logger.exception(
             "llm.auto_chat_chain_unreadable path=%s error=%s action=send_as_is",
             path,
             _log_text(f"{type(error).__name__}: {error}"),
@@ -811,7 +811,8 @@ def _error_response(error: Exception) -> httpx.Response:
         status = 503
     detail = getattr(error, "upstream_body", None) or getattr(error, "detail", None)
     if not isinstance(detail, str) or not detail:
-        detail = json.dumps({"error": {"message": str(error), "type": "upstream_error"}})
+        error_body = {"error": {"message": str(error), "type": "upstream_error"}}
+        detail = json.dumps(error_body)
     return httpx.Response(
         status, content=detail.encode(), headers={"Content-Type": "application/json"}
     )
@@ -2097,6 +2098,19 @@ async def _post_logged(
     return resp
 
 
+async def _post_with_chain(
+    body: dict, chain: ModelChain, *, http_timeout: float
+) -> httpx.Response:
+    """Serve a proxy request with ``chain``; a failure comes back as a response."""
+    try:
+        data = await _complete_with_chain(
+            body, chain, api_key=None, http_timeout=http_timeout
+        )
+    except (OpenRouterError, OpenRouterRequestError, ModelChainError) as error:
+        return _error_response(error)
+    return httpx.Response(200, json=data)
+
+
 async def post_chat_completion_unchecked(
     body: dict,
     *,
@@ -2117,13 +2131,7 @@ async def post_chat_completion_unchecked(
     model = body.get("model")
     chain = auto_chat_chain(model, api_key=api_key)
     if chain is not None:
-        try:
-            data = await _complete_with_chain(
-                body, chain, api_key=api_key, http_timeout=http_timeout
-            )
-        except (OpenRouterError, OpenRouterRequestError, ModelChainError) as error:
-            return _error_response(error)
-        return httpx.Response(200, json=data)
+        return await _post_with_chain(body, chain, http_timeout=http_timeout)
     async with httpx.AsyncClient() as client:
         resp: httpx.Response | None = None
         connection_error: httpx.RequestError | None = None
