@@ -80,3 +80,47 @@ def test_native_contents_line_reads_from_its_own_side(tmp_path) -> None:
     nodes = read_native_page(page, 1, 72, AssetManager(tmp_path), "p1")
 
     assert {n.align for n in nodes} == {"left"}
+
+
+@pytest.mark.unit
+def test_contents_lines_are_never_merged_into_one_paragraph() -> None:
+    from apps.ocr.document_intelligence.structure.paragraph_merge import (
+        merge_paragraphs,
+    )
+
+    lines = [
+        ASTNode(
+            type=LayoutType.paragraph,
+            text=f"Section {i}" + "." * 60 + str(10 + i),
+            bbox=(72, 100 + 20 * i, 523, 114 + 20 * i),
+        )
+        for i in range(5)
+    ]
+    page = PageAST(
+        page_number=1, nodes=lines, page_width=595, page_height=842, page_dpi=72
+    )
+    merged = merge_paragraphs(DocumentAST(pages=[page]))
+    assert len(merged.pages[0].nodes) == 5
+
+
+@pytest.mark.unit
+def test_a_merged_paragraph_keeps_the_source_layout_and_style() -> None:
+    from apps.ocr.document_intelligence.structure.paragraph_merge import _merge_nodes
+
+    a = ASTNode(
+        type=LayoutType.paragraph,
+        text="first half",
+        bbox=(72, 100, 523, 114),
+        font="B Zar",
+        font_size=12,
+        align="justify",
+        line_pitch_pt=16,
+    )
+    b = ASTNode(type=LayoutType.paragraph, text="second half", bbox=(72, 116, 523, 130))
+    merged = _merge_nodes(a, b)
+    assert (merged.font, merged.font_size, merged.align, merged.line_pitch_pt) == (
+        "B Zar",
+        12,
+        "justify",
+        16,
+    )
