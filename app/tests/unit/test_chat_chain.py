@@ -205,7 +205,9 @@ async def test_stream_walks_the_list(routes) -> None:
         chunks = [c async for c in or_client.stream_chat_completion_bytes(_body())]
 
     assert router.models == [first, second]
-    assert "درود" in b"".join(chunks).decode()
+    first_event = b"".join(chunks).decode().split("\n\n")[0]
+    data = json.loads(first_event.removeprefix("data: "))
+    assert data["choices"][0]["delta"]["content"] == "درود"
 
 
 @pytest.mark.unit
