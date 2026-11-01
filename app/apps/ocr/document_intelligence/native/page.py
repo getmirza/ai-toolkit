@@ -683,7 +683,12 @@ def _add_paragraph_layout(blocks: list[Block], page_width: float, rtl: bool) -> 
     area = (min(b.bbox[0] for b in body), max(b.bbox[2] for b in body))
     tolerance = max(3.0, 0.015 * page_width)
     for block in body:
-        block.node.align = _alignment(block, area, tolerance, rtl)
+        if _LEADER.search(block.node.text):
+            # A contents line: the renderer makes its dots one tab to the far
+            # edge, so it starts on its own reading side.
+            block.node.align = "right" if is_rtl_line(block.node.text) else "left"
+        else:
+            block.node.align = _alignment(block, area, tolerance, rtl)
         block.node.line_pitch_pt = _line_pitch(block.lines)
 
 

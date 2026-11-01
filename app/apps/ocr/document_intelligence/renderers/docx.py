@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import logging
+import re
 import statistics
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
 import docx
 from docx.document import Document
 from docx.enum.section import WD_SECTION
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.enum.text import (
+    WD_ALIGN_PARAGRAPH,
+    WD_LINE_SPACING,
+    WD_TAB_ALIGNMENT,
+    WD_TAB_LEADER,
+)
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
@@ -677,11 +684,66 @@ def _render_page(
         if node.font or node.font_size or node.bold or node.color:
             _apply_source_style(added, node)
         is_body = node.type not in (LayoutType.header, LayoutType.footer)
-        if not (laid_out and is_body and node.bbox != (0.0, 0.0, 0.0, 0.0)):
-            continue
-        if node.align:
-            _apply_source_layout(added, node, page, frame, prev_bottom)
-        prev_bottom = node.bbox[3] * k
+        if laid_out and is_body and node.bbox != (0.0, 0.0, 0.0, 0.0):
+            if node.align:
+                _apply_source_layout(added, node, page, frame, prev_bottom)
+            prev_bottom = node.bbox[3] * k
+        for element in added:
+            if element.tag == qn("w:p"):
+                _leader_dots_to_tab(element, content_width_in)
+
+
+# A contents line: a title, a row of dots, a page number at the end.
+_LEADER_LINE = re.compile(r"^(?P<title>.*?\S)\s*[.…·_]{4,}\s*(?P<page>[\w\-–/]{1,12})\s*$")
+
+
+def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
+    """
+    Turn a contents line's typed dots into one tab with a dot leader.
+
+    A typed row of dots never matches the line's width in Word: it wraps and
+    pushes the page number onto a line of its own (manual-toc lost 17 words
+    that way). Word's own contents uses a tab stop at the far edge whose
+    leader draws the dots; this does the same. The tab stop is at the end of
+    the line, inside the paragraph's own end indent.
+    """
+    paragraph = DocxParagraph(element, None)
+    match = _LEADER_LINE.match(paragraph.text)
+    runs = element.findall(qn("w:r"))
+    if match is None or not runs or element.find(qn("w:hyperlink")) is not None:
+        return
+    rpr = runs[0].find(qn("w:rPr"))
+    for run in runs:
+        element.remove(run)
+    for piece in (match["title"], "\t", match["page"]):
+        run = OxmlElement("w:r")
+        if rpr is not None:
+            run.append(deepcopy(rpr))
+        if piece == "\t":
+            run.append(OxmlElement("w:tab"))
+        else:
+            text = OxmlElement("w:t")
+            text.set(qn("xml:space"), "preserve")
+            text.text = piece
+            run.append(text)
+        element.append(run)
+    end_indent = _end_indent_pt(element)
+    position = Pt(max(36.0, content_width_in * 72 - end_indent))
+    paragraph.paragraph_format.tab_stops.add_tab_stop(
+        position, WD_TAB_ALIGNMENT.END, WD_TAB_LEADER.DOTS
+    )
+
+
+def _end_indent_pt(element: OxmlNode) -> float:
+    """The paragraph's indent on its end side (right for LTR, left for RTL)."""
+    p_pr = element.pPr
+    ind = p_pr.find(qn("w:ind")) if p_pr is not None else None
+    if ind is None:
+        return 0.0
+    # Logical end first, then the physical side that is the end.
+    sides = ("w:end", "w:left") if _paragraph_is_rtl(element) else ("w:end", "w:right")
+    value = next((ind.get(qn(s)) for s in sides if ind.get(qn(s))), "0")
+    return int(value) / 20
 
 
 def _apply_source_layout(

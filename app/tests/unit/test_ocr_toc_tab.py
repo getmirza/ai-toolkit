@@ -1,0 +1,78 @@
+"""
+Table of contents: one tab with a dot leader, never a row of typed dots.
+
+A typed row of dots is longer or shorter than the line in Word, wraps, and
+pushes the page number (and part of the title) onto a line of its own. The
+owner (2026-11-01): it shows, so make it a tab like Word's own contents.
+"""
+
+from io import BytesIO
+
+import pytest
+from docx import Document as WordDocument
+from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
+from docx.oxml.ns import qn
+
+from apps.ocr.document_intelligence.ast import ASTNode, DocumentAST, PageAST
+from apps.ocr.document_intelligence.layout import LayoutType
+from apps.ocr.document_intelligence.renderers.docx import render_docx
+
+
+def _paragraph(text: str, **layout: object):
+    node = ASTNode(type=LayoutType.paragraph, text=text, bbox=(72, 100, 523, 115), **layout)
+    page = PageAST(
+        page_number=1, nodes=[node], page_width=595, page_height=842, page_dpi=72
+    )
+    doc = WordDocument(BytesIO(render_docx(DocumentAST(pages=[page])).getvalue()))
+    return next(p for p in doc.paragraphs if p.text.strip())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("text", "title", "number"),
+    [
+        ("Introduction" + "." * 60 + "12", "Introduction", "12"),
+        ("3-14 پنل راهبری" + "." * 80 + "91", "3-14 پنل راهبری", "91"),
+    ],
+)
+def test_dots_become_one_tab_with_a_dot_leader(text: str, title: str, number: str) -> None:
+    p = _paragraph(text)
+
+    assert "....." not in p.text
+    assert p.text == f"{title}\t{number}"
+    assert len(p._element.findall(f".//{qn('w:tab')}")) >= 1
+    (stop,) = p.paragraph_format.tab_stops
+    assert stop.alignment == WD_TAB_ALIGNMENT.END
+    assert stop.leader == WD_TAB_LEADER.DOTS
+
+
+@pytest.mark.unit
+def test_the_tab_stop_sits_at_the_end_of_the_line() -> None:
+    p = _paragraph("Introduction" + "." * 60 + "12")
+    (stop,) = p.paragraph_format.tab_stops
+    section = p.part.document.sections[0]
+    width = section.page_width - section.left_margin - section.right_margin
+    assert abs(stop.position - width) < 914400 * 0.05  # within 0.05 inch
+
+
+@pytest.mark.unit
+def test_dots_inside_a_sentence_are_left_alone() -> None:
+    p = _paragraph("Wait..... and then it went on for a while.")
+    assert p.text == "Wait..... and then it went on for a while."
+    assert not list(p.paragraph_format.tab_stops)
+
+
+@pytest.mark.unit
+def test_native_contents_line_reads_from_its_own_side(tmp_path) -> None:
+    import pymupdf
+
+    from apps.ocr.document_intelligence.assets import AssetManager
+    from apps.ocr.document_intelligence.native.page import read_native_page
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 120), "Introduction" + "." * 70 + "12", fontsize=11)
+    page.insert_text((90, 140), "Scope" + "." * 70 + "13", fontsize=11)
+    nodes = read_native_page(page, 1, 72, AssetManager(tmp_path), "p1")
+
+    assert {n.align for n in nodes} == {"left"}
