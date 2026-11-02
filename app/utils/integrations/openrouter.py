@@ -707,6 +707,10 @@ class ModelChain:
     # Overall deadline of one call through the chain, all attempts included;
     # None means Settings.llm_chain_deadline_s (interactive calls).
     deadline_s: float | None = None
+    # A list that stands in for a model that already failed: its first entry
+    # is a replacement nobody asked for, so it moves on for any request
+    # error, like every later entry (no bad-request stop).
+    replaces_failed: bool = False
 
     @property
     def budget_s(self) -> float:
@@ -827,7 +831,9 @@ def _fallback_chain(body: dict, *, api_key: str | None) -> ModelChain | None:
     models = tuple(model for model in chain.models if model != failed)
     if not models:
         return None
-    return ModelChain(models, name=f"{AUTO_CHAT_MODEL}-fallback")
+    return ModelChain(
+        models, name=f"{AUTO_CHAT_MODEL}-fallback", replaces_failed=True
+    )
 
 
 async def _complete_fallback_chain(
@@ -843,7 +849,9 @@ async def _complete_fallback_chain(
         data = await _complete_with_chain(
             body, chain, api_key=None, http_timeout=http_timeout
         )
-    except (OpenRouterError, OpenRouterRequestError, ModelChainError):
+    except (OpenRouterError, OpenRouterRequestError, ValueError):
+        # ValueError: a reply body that is not JSON, or a malformed list
+        # (ModelChainError). The caller gets the named model's own error.
         _report_fallback_exhausted(body)
         return None
     _report_fallback_served(body, {"model": chain.current}, chain.start + 1)
@@ -862,12 +870,16 @@ async def _stream_fallback_chain[T](
     """Stream a failed named-model call from ``chain``, else raise the first error."""
     _report_fallback_started(body, failure, [{"model": m} for m in chain.models])
     started = False
+    pairs = usage_seen = False
     items = _stream_with_model_chain(
         open_stream, body, chain, api_key=None, http_timeout=http_timeout
     )
     try:
         async for item in items:
             started = started or _opens_reply(item)
+            if isinstance(item, tuple) and len(item) == 2:
+                pairs = True
+                usage_seen = usage_seen or isinstance(item[1], dict)
             yield item
     except (OpenRouterError, OpenRouterRequestError, ModelChainError):
         if started:
@@ -877,6 +889,11 @@ async def _stream_fallback_chain[T](
     finally:
         await items.aclose()
     _report_fallback_served(body, {"model": chain.current}, chain.start + 1)
+    if pairs and not usage_seen:
+        # A (delta, usage) stream without a usage chunk still names the list
+        # entry that served, so billing does not price it as the named model
+        # (a free entry bills 0); see stream_chat_deltas_with_usage.
+        yield cast("T", ("", {"model": chain.current, CHAIN_MODEL_KEY: chain.current}))
 
 
 def _has_image(body: dict) -> bool:
@@ -1735,7 +1752,7 @@ async def _complete_with_chain(
             report.failed(model, error, failure)
             if first_error is None:
                 first_error = error
-                if failure is None:
+                if failure is None and not chain.replaces_failed:
                     report.log(None)
                     raise
             rest = candidates[step + 1 :]
@@ -2140,7 +2157,9 @@ async def _stream_with_model_chain[T](
         except (OpenRouterError, OpenRouterRequestError) as error:
             failure = None if started else _attempt_failure(error, route)
             report.failed(model, error, failure)
-            if started or (first_error is None and failure is None):
+            if started or (
+                first_error is None and failure is None and not chain.replaces_failed
+            ):
                 report.log(None)
                 raise
             first_error = first_error or error

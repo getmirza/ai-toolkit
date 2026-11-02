@@ -445,3 +445,104 @@ async def test_named_image_request_keeps_the_old_fallback(routes) -> None:
 
     assert resp.status_code == 200
     assert router.models == [NAMED, "mirza-chat"]
+
+
+# --- review fixes: the list stands in for a model that already failed -----------
+
+BAD_REQUEST = (
+    400,
+    {"error": {"message": "context too long", "type": "invalid_request_error"}},
+)
+
+
+@pytest.mark.unit
+async def test_a_bad_request_on_the_first_list_model_moves_on(routes) -> None:
+    # The first list entry is a replacement nobody asked for: a 400 from it
+    # must not end the fallback (the older chain moved on too).
+    first, second = _models(CHAT)[:2]
+    router = Router({NAMED: RATE_LIMITED, first: BAD_REQUEST, second: _ok(second)})
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED, first, second]
+    assert data[or_client.CHAIN_MODEL_KEY] == second
+
+
+@pytest.mark.unit
+async def test_stream_bad_request_on_the_first_list_model_moves_on(routes) -> None:
+    first, second = _models(CHAT)[:2]
+    router = Router(
+        {NAMED: GATEWAY_502, first: BAD_REQUEST, second: _sse(second, "درود")}
+    )
+    with _serve(router):
+        deltas = [d async for d in or_client.stream_chat_deltas(_body(model=NAMED))]
+
+    assert router.models == [NAMED, first, second]
+    assert "".join(deltas) == "درود"
+
+
+@pytest.mark.unit
+async def test_a_direct_mirza_chat_bad_request_still_stops(routes) -> None:
+    # A request for the list itself keeps the bad-request stop.
+    first = _models(CHAT)[0]
+    router = Router({first: BAD_REQUEST})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError):
+        await or_client.complete_chat_json(_body())
+
+    assert router.models == [first]
+
+
+def _sse_without_usage(model: str, text: str):
+    def reply(_request: httpx.Request) -> httpx.Response:
+        events = [
+            {"id": "gen", "model": model, "choices": [{"delta": {"content": text}}]},
+            {"id": "gen", "model": model, "choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ]
+        payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+        return httpx.Response(
+            200,
+            content=(payload + "data: [DONE]\n\n").encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    return reply
+
+
+@pytest.mark.unit
+async def test_fallback_stream_without_usage_names_the_list_entry(routes) -> None:
+    free = "auto/best-free"
+    models = _models(CHAT)
+    replies: dict[str, object] = dict.fromkeys(
+        models[: models.index(free)], GATEWAY_502
+    )
+    replies[NAMED] = RATE_LIMITED
+    replies[free] = _sse_without_usage("openai/gpt-oss-120b", "درود")
+    router = Router(replies)
+    with _serve(router):
+        pairs = [
+            p
+            async for p in or_client.stream_chat_deltas_with_usage(_body(model=NAMED))
+        ]
+
+    usages = [u for _, u in pairs if u is not None]
+    assert usages, "the serving entry must be named even without a usage chunk"
+    assert or_client.billed_model(usages[-1]) == free
+
+
+@pytest.mark.unit
+async def test_non_json_reply_in_the_list_returns_the_named_models_error(
+    routes,
+) -> None:
+    first = _models(CHAT)[0]
+
+    def not_json(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>oops</html>")
+
+    replies: dict[str, object] = dict.fromkeys(_models(CHAT), GATEWAY_502)
+    replies[NAMED] = RATE_LIMITED
+    replies[first] = not_json
+    router = Router(replies)
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError) as caught:
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert caught.value.status_code == 429
