@@ -88,9 +88,7 @@ def test_expected_script_needs_agreement():
 
 
 async def _run(payload: list) -> MagicMock:
-    task = MagicMock(
-        uid="t1", user_id="u1", workspace_id="w", video_id="jLR477cM4ig"
-    )
+    task = MagicMock(uid="t1", user_id="u1", workspace_id="w", video_id="jLR477cM4ig")
     task.update_and_emit = AsyncMock()
     response = MagicMock()
     response.json.return_value = payload
@@ -101,9 +99,7 @@ async def _run(payload: list) -> MagicMock:
     with (
         patch.object(ys.Settings, "youtube_transcript_api_key", "k"),
         patch("apps.youtube.services.finance.estimate_youtube_cost", return_value=1.0),
-        patch(
-            "apps.youtube.services.finance.check_quota", AsyncMock(return_value=10)
-        ),
+        patch("apps.youtube.services.finance.check_quota", AsyncMock(return_value=10)),
         patch(
             "apps.youtube.services.finance.meter_cost", AsyncMock(return_value=usage)
         ),
