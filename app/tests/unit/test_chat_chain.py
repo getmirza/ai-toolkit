@@ -321,3 +321,233 @@ async def test_a_request_with_an_image_keeps_the_router_combo(routes) -> None:
 
     assert resp.status_code == 200
     assert router.models == ["mirza-chat"]
+
+
+# --- a named model that fails falls back to the same list ------------------------
+# Owner, 2026-11-01: the general chain (what serves a chosen model that
+# failed) is the cheap group's order too, not the old router combo.
+
+NAMED = "cc/claude-sonnet-5-5"
+
+
+@pytest.mark.unit
+async def test_named_model_failure_walks_the_list(routes) -> None:
+    first, second = _models(CHAT)[:2]
+    router = Router({NAMED: RATE_LIMITED, first: GATEWAY_502, second: _ok(second)})
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED, first, second]
+    assert data[or_client.CHAIN_MODEL_KEY] == second
+    assert "mirza-chat" not in router.models
+
+
+@pytest.mark.unit
+async def test_the_failed_model_is_not_tried_again(routes) -> None:
+    models = _models(CHAT)
+    named, first, third = models[1], models[0], models[2]
+    router = Router({named: RATE_LIMITED, first: RATE_LIMITED, third: _ok(third)})
+    with _serve(router):
+        await or_client.complete_chat_json(_body(model=named))
+
+    assert router.models == [named, first, third]
+
+
+@pytest.mark.unit
+async def test_proxy_named_failure_walks_the_list(routes) -> None:
+    first = _models(CHAT)[0]
+    router = Router({NAMED: GATEWAY_502, first: _ok(first)})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body(model=NAMED))
+
+    assert resp.status_code == 200
+    assert router.models == [NAMED, first]
+
+
+@pytest.mark.unit
+async def test_proxy_returns_the_named_models_error_when_the_list_fails(
+    routes,
+) -> None:
+    router = Router({NAMED: RATE_LIMITED, **dict.fromkeys(_models(CHAT), GATEWAY_502)})
+    with _serve(router):
+        resp = await or_client.post_chat_completion_unchecked(_body(model=NAMED))
+
+    assert resp.status_code == 429
+    assert router.models[0] == NAMED
+    routes.critical.assert_called_once()  # fallback_failed alert
+
+
+@pytest.mark.unit
+async def test_json_raises_the_named_models_error_when_the_list_fails(
+    routes,
+) -> None:
+    router = Router({NAMED: RATE_LIMITED, **dict.fromkeys(_models(CHAT), GATEWAY_502)})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError) as caught:
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert caught.value.status_code == 429
+
+
+@pytest.mark.unit
+async def test_stream_named_failure_walks_the_list(routes) -> None:
+    first = _models(CHAT)[0]
+    router = Router({NAMED: GATEWAY_502, first: _sse(first, "درود")})
+    with _serve(router):
+        deltas = [d async for d in or_client.stream_chat_deltas(_body(model=NAMED))]
+
+    assert router.models == [NAMED, first]
+    assert "".join(deltas) == "درود"
+
+
+@pytest.mark.unit
+async def test_credits_alert_still_fires_on_the_new_fallback(routes) -> None:
+    first = _models(CHAT)[0]
+    out_of_credits = (402, {"error": {"message": "Insufficient credits"}})
+    router = Router({NAMED: out_of_credits, first: _ok(first)})
+    with _serve(router):
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert routes.critical.call_args.args[0].startswith("platform_credits.exhausted")
+
+
+@pytest.mark.unit
+async def test_bad_request_on_the_named_model_does_not_fall_back(routes) -> None:
+    bad = (400, {"error": {"message": "Invalid body", "type": "invalid_request_error"}})
+    router = Router({NAMED: bad})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError):
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED]
+
+
+@pytest.mark.unit
+async def test_named_image_request_keeps_the_old_fallback(routes) -> None:
+    router = Router({NAMED: GATEWAY_502, "mirza-chat": _ok("mirza-chat")})
+    body = _body(
+        model=NAMED,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,x"},
+                    },
+                ],
+            }
+        ],
+    )
+    with (
+        _serve(router),
+        patch.object(Settings, "llm_combo_first_steps", {}),
+    ):
+        resp = await or_client.post_chat_completion_unchecked(body)
+
+    assert resp.status_code == 200
+    assert router.models == [NAMED, "mirza-chat"]
+
+
+# --- review fixes: the list stands in for a model that already failed -----------
+
+BAD_REQUEST = (
+    400,
+    {"error": {"message": "context too long", "type": "invalid_request_error"}},
+)
+
+
+@pytest.mark.unit
+async def test_a_bad_request_on_the_first_list_model_moves_on(routes) -> None:
+    # The first list entry is a replacement nobody asked for: a 400 from it
+    # must not end the fallback (the older chain moved on too).
+    first, second = _models(CHAT)[:2]
+    router = Router({NAMED: RATE_LIMITED, first: BAD_REQUEST, second: _ok(second)})
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert router.models == [NAMED, first, second]
+    assert data[or_client.CHAIN_MODEL_KEY] == second
+
+
+@pytest.mark.unit
+async def test_stream_bad_request_on_the_first_list_model_moves_on(routes) -> None:
+    first, second = _models(CHAT)[:2]
+    router = Router({
+        NAMED: GATEWAY_502,
+        first: BAD_REQUEST,
+        second: _sse(second, "درود"),
+    })
+    with _serve(router):
+        deltas = [d async for d in or_client.stream_chat_deltas(_body(model=NAMED))]
+
+    assert router.models == [NAMED, first, second]
+    assert "".join(deltas) == "درود"
+
+
+@pytest.mark.unit
+async def test_a_direct_mirza_chat_bad_request_still_stops(routes) -> None:
+    # A request for the list itself keeps the bad-request stop.
+    first = _models(CHAT)[0]
+    router = Router({first: BAD_REQUEST})
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError):
+        await or_client.complete_chat_json(_body())
+
+    assert router.models == [first]
+
+
+def _sse_without_usage(model: str, text: str):
+    def reply(_request: httpx.Request) -> httpx.Response:
+        events = [
+            {"id": "gen", "model": model, "choices": [{"delta": {"content": text}}]},
+            {
+                "id": "gen",
+                "model": model,
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+            },
+        ]
+        payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+        return httpx.Response(
+            200,
+            content=(payload + "data: [DONE]\n\n").encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    return reply
+
+
+@pytest.mark.unit
+async def test_fallback_stream_without_usage_names_the_list_entry(routes) -> None:
+    free = "auto/best-free"
+    models = _models(CHAT)
+    replies: dict[str, object] = dict.fromkeys(
+        models[: models.index(free)], GATEWAY_502
+    )
+    replies[NAMED] = RATE_LIMITED
+    replies[free] = _sse_without_usage("openai/gpt-oss-120b", "درود")
+    router = Router(replies)
+    with _serve(router):
+        pairs = [
+            p async for p in or_client.stream_chat_deltas_with_usage(_body(model=NAMED))
+        ]
+
+    usages = [u for _, u in pairs if u is not None]
+    assert usages, "the serving entry must be named even without a usage chunk"
+    assert or_client.billed_model(usages[-1]) == free
+
+
+@pytest.mark.unit
+async def test_non_json_reply_in_the_list_returns_the_named_models_error(
+    routes,
+) -> None:
+    first = _models(CHAT)[0]
+
+    def not_json(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>oops</html>")
+
+    replies: dict[str, object] = dict.fromkeys(_models(CHAT), GATEWAY_502)
+    replies[NAMED] = RATE_LIMITED
+    replies[first] = not_json
+    router = Router(replies)
+    with _serve(router), pytest.raises(or_client.OpenRouterRequestError) as caught:
+        await or_client.complete_chat_json(_body(model=NAMED))
+
+    assert caught.value.status_code == 429
