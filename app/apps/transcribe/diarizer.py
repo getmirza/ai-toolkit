@@ -40,6 +40,15 @@ UNAVAILABLE = "diarizer_unavailable"
 # is lost, ``turns_for`` simply runs the diarizer again.
 _running: dict[str, asyncio.Task[list[Turn] | None]] = {}
 
+# Files sent to the sidecar and not answered yet, by task uid: their audio
+# seconds. The sidecar works on one file at a time, so a new file also waits
+# for all of these. On 2026-11-01 three long files came together and the
+# third lost its speakers: it finished 2 s after a limit that ignored the line.
+_in_line: dict[str, float] = {}
+
+# The time limit each run got, by task uid, so ``turns_for`` waits as long.
+_limits: dict[str, float] = {}
+
 
 def enabled() -> bool:
     """Return True when the sidecar is configured."""
@@ -56,6 +65,20 @@ def wait_seconds(audio_seconds: float) -> float:
     return (
         Settings.diarizer_wait_base_seconds
         + Settings.diarizer_wait_per_audio_second * max(audio_seconds, 0.0)
+    )
+
+
+def _audio_seconds(task: TranscribeTask) -> float:
+    """Return the audio length, counting an unknown length as an hour."""
+    return task.audio_duration or 3600
+
+
+def _limit_for(task: TranscribeTask) -> float:
+    """Return the task's own limit plus the time the files in line may take."""
+    ahead = sum(s for uid, s in _in_line.items() if uid != task.uid)
+    return (
+        wait_seconds(_audio_seconds(task))
+        + Settings.diarizer_wait_per_audio_second * ahead
     )
 
 
@@ -94,6 +117,18 @@ async def _diarize_task(
     return await diarize(audio, limit_seconds=limit_seconds)
 
 
+def _launch(
+    task: TranscribeTask, audio: bytes | None
+) -> asyncio.Task[list[Turn] | None]:
+    """Send ``task`` to the sidecar in the background, behind the files in line."""
+    limit = _limit_for(task)
+    _in_line[task.uid] = _audio_seconds(task)
+    _limits[task.uid] = limit
+    job = asyncio.create_task(_diarize_task(task, limit, audio))
+    job.add_done_callback(lambda _: _in_line.pop(task.uid, None))
+    return job
+
+
 def start(task: TranscribeTask, audio: bytes | None = None) -> None:
     """
     Begin diarizing ``task`` in the background, if it is wanted.
@@ -114,8 +149,7 @@ def start(task: TranscribeTask, audio: bytes | None = None) -> None:
 def _start(task: TranscribeTask, audio: bytes | None) -> None:
     if not wanted(task.audio_duration) or task.uid in _running:
         return
-    timeout = wait_seconds(task.audio_duration or 3600)
-    job = asyncio.create_task(_diarize_task(task, timeout, audio))
+    job = _launch(task, audio)
     _running[task.uid] = job
     # Forget the run an hour after it ends if no result ever came to collect it
     # (the transcription failed): the dict must not grow forever.
@@ -132,28 +166,30 @@ _FORGET_AFTER_SECONDS = 3600
 def _forget(uid: str, job: asyncio.Task[list[Turn] | None]) -> None:
     if _running.get(uid) is job:
         del _running[uid]
+        _limits.pop(uid, None)
 
 
 async def turns_for(task: TranscribeTask) -> list[Turn] | None:
     """
-    Speaker turns for a finished Soniox transcription, or None.
+    Speaker turns for a finished transcription, or None.
 
     Waits for the early run when there is one; otherwise runs now. Either way
-    it waits at most ``wait_seconds`` for the audio's length.
+    it waits as long as the run's limit: the audio's own ``wait_seconds`` plus
+    the time the files ahead of it in the sidecar's line may take.
     """
     if not wanted(task.audio_duration):
         _running.pop(task.uid, None)
+        _limits.pop(task.uid, None)
         return None
-    timeout = wait_seconds(task.audio_duration)
     job = _running.pop(task.uid, None)
+    if job is None:
+        job = _launch(task, None)
+    timeout = _limits.pop(task.uid, None) or _limit_for(task)
     try:
-        if job is not None:
-            return await asyncio.wait_for(asyncio.shield(job), timeout)
-        return await asyncio.wait_for(_diarize_task(task, timeout), timeout)
+        return await asyncio.wait_for(asyncio.shield(job), timeout)
     except TimeoutError:
         logger.warning("diarizer.timeout task=%s after_s=%.0f", task.uid, timeout)
-        if job is not None:
-            job.cancel()
+        job.cancel()
         return None
 
 
@@ -163,6 +199,7 @@ def finished_turns(task: TranscribeTask) -> list[Turn] | None:
     if job is None or not job.done() or job.cancelled():
         return None
     _running.pop(task.uid, None)
+    _limits.pop(task.uid, None)
     return job.result()
 
 

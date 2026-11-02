@@ -28,6 +28,8 @@ def _tok(text: str, start: int, end: int, speaker: str | None = "1"):
 def diarizer_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(diarizer.Settings, "diarizer_base_url", "http://diar")
     diarizer._running.clear()
+    diarizer._in_line.clear()
+    diarizer._limits.clear()
 
 
 class TestApplyTurns:
@@ -162,6 +164,39 @@ class TestTurnsFor:
 
         with patch.object(diarizer, "diarize", slow):
             assert await diarizer.turns_for(_task()) is None
+
+    async def test_a_file_waiting_behind_another_still_gets_its_speakers(
+        self, diarizer_on: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 2026-11-01: three long files came together; the sidecar does one at
+        # a time, so the third finished 2 s after its own time limit and its
+        # speakers were thrown away. Time in line must count too.
+        monkeypatch.setattr(diarizer.Settings, "diarizer_wait_base_seconds", 0.3)
+        monkeypatch.setattr(diarizer.Settings, "diarizer_wait_per_audio_second", 0.002)
+        one_at_a_time = asyncio.Lock()
+
+        async def sidecar(_: bytes, *, limit_seconds: float) -> list[Turn] | None:
+            async def work() -> list[Turn]:
+                async with one_at_a_time:
+                    await asyncio.sleep(0.6)  # each file: 0.6 s of work
+                return TWO_SPEAKERS
+
+            try:
+                return await asyncio.wait_for(work(), limit_seconds)
+            except TimeoutError:
+                return None
+
+        first, second = _task(300), _task(300)  # own limit 0.3 + 0.6 = 0.9 s
+        second.uid = "t2"
+        with patch.object(diarizer, "diarize", sidecar):
+            diarizer.start(first)
+            diarizer.start(second)  # done at 1.2 s, after 0.6 s in line
+            got = await asyncio.gather(
+                diarizer.turns_for(first), diarizer.turns_for(second)
+            )
+
+        assert got == [TWO_SPEAKERS, TWO_SPEAKERS]
+        assert not diarizer._in_line  # nobody is left in line
 
     async def test_short_audio_is_not_diarized(self, diarizer_on: None) -> None:
         with patch.object(diarizer, "diarize", AsyncMock()) as call:
