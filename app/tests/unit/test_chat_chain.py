@@ -471,9 +471,11 @@ async def test_a_bad_request_on_the_first_list_model_moves_on(routes) -> None:
 @pytest.mark.unit
 async def test_stream_bad_request_on_the_first_list_model_moves_on(routes) -> None:
     first, second = _models(CHAT)[:2]
-    router = Router(
-        {NAMED: GATEWAY_502, first: BAD_REQUEST, second: _sse(second, "درود")}
-    )
+    router = Router({
+        NAMED: GATEWAY_502,
+        first: BAD_REQUEST,
+        second: _sse(second, "درود"),
+    })
     with _serve(router):
         deltas = [d async for d in or_client.stream_chat_deltas(_body(model=NAMED))]
 
@@ -496,7 +498,11 @@ def _sse_without_usage(model: str, text: str):
     def reply(_request: httpx.Request) -> httpx.Response:
         events = [
             {"id": "gen", "model": model, "choices": [{"delta": {"content": text}}]},
-            {"id": "gen", "model": model, "choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {
+                "id": "gen",
+                "model": model,
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+            },
         ]
         payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
         return httpx.Response(
@@ -520,8 +526,7 @@ async def test_fallback_stream_without_usage_names_the_list_entry(routes) -> Non
     router = Router(replies)
     with _serve(router):
         pairs = [
-            p
-            async for p in or_client.stream_chat_deltas_with_usage(_body(model=NAMED))
+            p async for p in or_client.stream_chat_deltas_with_usage(_body(model=NAMED))
         ]
 
     usages = [u for _, u in pairs if u is not None]

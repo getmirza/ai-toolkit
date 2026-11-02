@@ -831,9 +831,7 @@ def _fallback_chain(body: dict, *, api_key: str | None) -> ModelChain | None:
     models = tuple(model for model in chain.models if model != failed)
     if not models:
         return None
-    return ModelChain(
-        models, name=f"{AUTO_CHAT_MODEL}-fallback", replaces_failed=True
-    )
+    return ModelChain(models, name=f"{AUTO_CHAT_MODEL}-fallback", replaces_failed=True)
 
 
 async def _complete_fallback_chain(
