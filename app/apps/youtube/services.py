@@ -11,6 +11,7 @@ from server.config import Settings
 from utils.billing import finance
 
 from .models import YoutubeTranscriptTask
+from .tracks import LANGUAGE_MISMATCH, select_track, track_language
 from .video_id import parse_youtube_video_id
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,20 @@ def _video_title(item: dict) -> str | None:
         (str(value).strip() for value in candidates if str(value or "").strip()),
         None,
     )
+
+
+def _video_description(item: dict) -> str | None:
+    """Read the public description from the microformat block."""
+    micro = item.get("microformat")
+    if not isinstance(micro, dict):
+        return None
+    renderer = micro.get("playerMicroformatRenderer")
+    if not isinstance(renderer, dict):
+        return None
+    description = renderer.get("description")
+    if isinstance(description, dict):
+        description = description.get("simpleText")
+    return str(description or "").strip() or None
 
 
 def _numeric_seconds(value: object) -> float:
@@ -182,9 +197,28 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
         )
         return task
 
-    text_parts = [
-        item.get("text", "") for track in tracks for item in track.get("transcript", [])
-    ]
+    title = _video_title(video_data) or await _youtube_oembed_title(task.video_id)
+    choice = select_track(
+        tracks, title=title, description=_video_description(video_data)
+    )
+    if choice.track is None:
+        logger.warning(
+            "YouTube transcript rejected video=%s reason=%s languages=%s",
+            task.video_id,
+            choice.error,
+            [track_language(t) for t in tracks if isinstance(t, dict)],
+        )
+        await task.update_and_emit(
+            task_status=TaskStatusEnum.error,
+            result=(
+                LANGUAGE_MISMATCH
+                if choice.error == LANGUAGE_MISMATCH
+                else f"No transcript found for video ID: {task.video_id}"
+            ),
+        )
+        return task
+    chosen = [choice.track]
+    text_parts = [item.get("text", "") for item in choice.track.get("transcript", [])]
 
     usage = None
     try:
@@ -206,10 +240,11 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
         "provider": "youtube-transcript.io",
         "video_id": task.video_id,
     }
-    title = _video_title(video_data) or await _youtube_oembed_title(task.video_id)
     if title:
         provider_meta["title"] = title
-    duration = video_duration_seconds(video_data, tracks)
+    if choice.language:
+        provider_meta["transcript_language"] = choice.language
+    duration = video_duration_seconds(video_data, chosen)
     if duration > 0:
         # Same key mirza-bot auto-structure reads for voice/YouTube جزوه.
         provider_meta["usage"] = {"audio_duration_seconds": duration}
@@ -217,7 +252,7 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     await task.update_and_emit(
         task_status=TaskStatusEnum.completed,
         result=" ".join(text_parts),
-        subtitle_cues=to_stored(cues_from_youtube_tracks(tracks)) or None,
+        subtitle_cues=to_stored(cues_from_youtube_tracks(chosen)) or None,
         provider_meta=provider_meta,
         usage_amount=float(usage.amount) if usage else amount,
         usage_id=usage.uid if usage else None,
