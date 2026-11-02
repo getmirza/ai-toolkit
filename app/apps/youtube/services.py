@@ -168,6 +168,25 @@ async def _fetch_transcripts(video_id: str, api_key: str) -> tuple[Any, str | No
         return None, f"Request failed: {e}"
 
 
+async def _meter_usage(task: YoutubeTranscriptTask, amount: float) -> Any:
+    """Charge the task; a billing failure is logged and never blocks delivery."""
+    try:
+        return await finance.meter_cost(
+            task.user_id,
+            amount,
+            meta_data={
+                "service": "youtube",
+                "provider": "youtube-transcript.io",
+                "video_id": task.video_id,
+                "task_uid": task.uid,
+            },
+            workspace_id=task.workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter youtube usage for task %s", task.uid)
+        return None
+
+
 async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     """Fetch transcript from youtube-transcript.io and save the result."""
     api_key = Settings.youtube_transcript_api_key
@@ -222,21 +241,7 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     chosen = [choice.track]
     text_parts = [item.get("text", "") for item in choice.track.get("transcript", [])]
 
-    usage = None
-    try:
-        usage = await finance.meter_cost(
-            task.user_id,
-            amount,
-            meta_data={
-                "service": "youtube",
-                "provider": "youtube-transcript.io",
-                "video_id": task.video_id,
-                "task_uid": task.uid,
-            },
-            workspace_id=task.workspace_id,
-        )
-    except Exception:
-        logger.exception("Failed to meter youtube usage for task %s", task.uid)
+    usage = await _meter_usage(task, amount)
 
     provider_meta: dict[str, Any] = {
         "provider": "youtube-transcript.io",
