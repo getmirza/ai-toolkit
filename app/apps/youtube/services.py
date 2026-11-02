@@ -169,7 +169,9 @@ async def _fetch_transcripts(video_id: str, api_key: str) -> tuple[Any, str | No
         return None, f"Request failed: {e}"
 
 
-async def _meter_usage(task: YoutubeTranscriptTask, amount: float) -> UsageSchema | None:
+async def _meter_usage(
+    task: YoutubeTranscriptTask, amount: float
+) -> UsageSchema | None:
     """Charge the task; a billing failure is logged and never blocks delivery."""
     try:
         return await finance.meter_cost(
