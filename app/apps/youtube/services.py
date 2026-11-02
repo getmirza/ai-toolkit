@@ -9,6 +9,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from apps.transcribe.subtitles import cues_from_youtube_tracks, to_stored
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.saas import UsageSchema
 
 from .models import YoutubeTranscriptTask
 from .tracks import LANGUAGE_MISMATCH, select_track, track_language
@@ -168,7 +169,7 @@ async def _fetch_transcripts(video_id: str, api_key: str) -> tuple[Any, str | No
         return None, f"Request failed: {e}"
 
 
-async def _meter_usage(task: YoutubeTranscriptTask, amount: float) -> Any:
+async def _meter_usage(task: YoutubeTranscriptTask, amount: float) -> UsageSchema | None:
     """Charge the task; a billing failure is logged and never blocks delivery."""
     try:
         return await finance.meter_cost(
