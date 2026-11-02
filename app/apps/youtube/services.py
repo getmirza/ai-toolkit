@@ -128,6 +128,24 @@ async def _youtube_oembed_title(video_id: str) -> str | None:
         return None
 
 
+async def _reject_tracks(
+    task: YoutubeTranscriptTask, error: str | None, tracks: list[Any]
+) -> None:
+    """Fail the task with a code the bot can turn into a clear message."""
+    logger.warning(
+        "YouTube transcript rejected video=%s reason=%s languages=%s",
+        task.video_id,
+        error,
+        [track_language(t) for t in tracks if isinstance(t, dict)],
+    )
+    result = (
+        LANGUAGE_MISMATCH
+        if error == LANGUAGE_MISMATCH
+        else f"No transcript found for video ID: {task.video_id}"
+    )
+    await task.update_and_emit(task_status=TaskStatusEnum.error, result=result)
+
+
 async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     """Fetch transcript from youtube-transcript.io and save the result."""
     api_key = Settings.youtube_transcript_api_key
@@ -202,20 +220,7 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
         tracks, title=title, description=_video_description(video_data)
     )
     if choice.track is None:
-        logger.warning(
-            "YouTube transcript rejected video=%s reason=%s languages=%s",
-            task.video_id,
-            choice.error,
-            [track_language(t) for t in tracks if isinstance(t, dict)],
-        )
-        await task.update_and_emit(
-            task_status=TaskStatusEnum.error,
-            result=(
-                LANGUAGE_MISMATCH
-                if choice.error == LANGUAGE_MISMATCH
-                else f"No transcript found for video ID: {task.video_id}"
-            ),
-        )
+        await _reject_tracks(task, choice.error, tracks)
         return task
     chosen = [choice.track]
     text_parts = [item.get("text", "") for item in choice.track.get("transcript", [])]
