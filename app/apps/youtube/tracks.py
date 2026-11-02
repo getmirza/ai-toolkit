@@ -1,4 +1,5 @@
-"""Pick the one transcript track that matches the video's spoken language.
+"""
+Pick the one transcript track that matches the video's spoken language.
 
 youtube-transcript.io can return tracks that are machine translations of the
 real speech (for example only an English track for a Persian video). The

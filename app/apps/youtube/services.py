@@ -146,6 +146,28 @@ async def _reject_tracks(
     await task.update_and_emit(task_status=TaskStatusEnum.error, result=result)
 
 
+async def _fetch_transcripts(video_id: str, api_key: str) -> tuple[Any, str | None]:
+    """Call the provider; return (payload, None) or (None, failure text)."""
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                "https://www.youtube-transcript.io/api/transcripts",
+                headers={
+                    "Authorization": f"Basic {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"ids": [video_id]},
+            )
+            response.raise_for_status()
+            return response.json(), None
+    except httpx.HTTPStatusError as e:
+        return None, (
+            f"YouTube Transcript API error: {e.response.status_code} {e.response.text}"
+        )
+    except httpx.RequestError as e:
+        return None, f"Request failed: {e}"
+
+
 async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     """Fetch transcript from youtube-transcript.io and save the result."""
     api_key = Settings.youtube_transcript_api_key
@@ -169,34 +191,9 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
 
     task.video_id = parse_youtube_video_id(task.video_id)
 
-    auth_header = f"Basic {api_key}"
-
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                "https://www.youtube-transcript.io/api/transcripts",
-                headers={
-                    "Authorization": auth_header,
-                    "Content-Type": "application/json",
-                },
-                json={"ids": [task.video_id]},
-            )
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPStatusError as e:
-        await task.update_and_emit(
-            task_status=TaskStatusEnum.error,
-            result=(
-                f"YouTube Transcript API error:"
-                f" {e.response.status_code} {e.response.text}"
-            ),
-        )
-        return task
-    except httpx.RequestError as e:
-        await task.update_and_emit(
-            task_status=TaskStatusEnum.error,
-            result=f"Request failed: {e}",
-        )
+    data, failure = await _fetch_transcripts(task.video_id, api_key)
+    if failure is not None:
+        await task.update_and_emit(task_status=TaskStatusEnum.error, result=failure)
         return task
 
     if not isinstance(data, list) or not data:
