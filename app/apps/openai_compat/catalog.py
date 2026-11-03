@@ -10,7 +10,9 @@ from urllib.parse import quote
 
 import httpx
 
+from apps.transcribe import model_names
 from server.config import Settings
+from utils.billing import finance
 
 from . import gemini_live
 
@@ -235,6 +237,54 @@ def _model(
         "websocket_path": "/openai/v1/ws" if websocket_modes else None,
         "realtime_protocols": realtime_protocols,
     }
+
+
+_ECONOMY_DESCRIPTION: Final = (
+    "Economy transcription at one tenth of the standard price, Persian and "
+    "English. Other languages are written on the standard tier at the standard "
+    "price."
+)
+
+
+def _mirza_models() -> list[Model]:
+    """Mirza's own transcription names; the provider behind each can change."""
+    tiers = (
+        (
+            model_names.MIRZA_STT,
+            model_names.STANDARD_PROVIDER,
+            bool(Settings.soniox_api_key),
+            "Standard transcription, all languages.",
+            None,
+        ),
+        (
+            model_names.MIRZA_STT_ECONOMY,
+            model_names.ECONOMY_PROVIDER,
+            bool(Settings.free_stt_base_url),
+            _ECONOMY_DESCRIPTION,
+            ["fa", "en"],
+        ),
+    )
+    models: list[Model] = []
+    for name, provider, available, description, languages in tiers:
+        if not available:
+            continue
+        model = _model("mirza", "stt", "transcription")
+        model["id"] = name
+        model["name"] = name
+        model["description"] = description
+        model["pricing"] = {
+            "unit": "minute",
+            "per_minute": finance.estimate_transcribe_cost(
+                minutes=1, provider=provider
+            ),
+            "currency": "coins",
+        }
+        if languages:
+            model["supported_languages"] = languages
+        # No realtime/websocket: the task API (/api/ai/v1/transcribes) is the
+        # place for the batch lane; this name serves the sync endpoint.
+        models.append(model)
+    return models
 
 
 def _apply_source_metadata(model: Model, source: dict[str, object]) -> Model:
@@ -720,6 +770,8 @@ async def list_models() -> dict[str, object]:
                 model["supports_streaming"] = False
                 model["language_mode"] = "hint"
             models[str(model["id"])] = model
+    for model in _mirza_models():
+        models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
         models.setdefault(model_id, _chat_model(model_id))
     default = Settings.default_model

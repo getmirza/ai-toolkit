@@ -100,6 +100,13 @@ async def estimate_now(
 
 async def attach(task: object, *, now: datetime | None = None) -> None:
     """Set the estimate fields on a new task; never fails task creation."""
+    if getattr(task, "lane", "fast") == "batch":
+        # No time promise: a batch task starts when capacity is free.
+        task.estimated_seconds = None
+        task.estimated_range_seconds = None
+        task.estimated_completion_at = None
+        task.estimate_basis = "batch_lane"
+        return
     duration = getattr(task, "audio_duration", 0)
     if (
         not isinstance(duration, int | float)
