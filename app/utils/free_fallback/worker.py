@@ -27,7 +27,7 @@ from utils.redis_client import get_redis
 from utils.tracing import trace_scope
 
 from . import queue
-from .policy import Capability, max_workers
+from .policy import Capability, max_workers, queued_stt_slots
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +51,21 @@ class FreeFallbackWorker:
     """Consume the free queue with a fixed number of concurrent slots."""
 
     def __init__(
-        self, *, slots: int, poll_interval: float = 1.0, error_backoff: float = 5.0
+        self,
+        *,
+        slots: int,
+        stt_slots: int | None = None,
+        poll_interval: float = 1.0,
+        error_backoff: float = 5.0,
     ) -> None:
-        """Create a worker with ``slots`` concurrent jobs."""
+        """
+        Create a worker with ``slots`` concurrent jobs.
+
+        ``stt_slots`` further caps speech jobs, so part of the local speech
+        engine stays free for fast work; None means no extra cap.
+        """
         self._slots = asyncio.Semaphore(slots)
+        self._stt_slots = asyncio.Semaphore(stt_slots) if stt_slots else None
         self._poll_interval = poll_interval
         self._error_backoff = error_backoff
         self._running: set[asyncio.Task[None]] = set()
@@ -76,7 +87,7 @@ class FreeFallbackWorker:
             waited,
         )
         try:
-            await resolve_handler(job.capability)(job.task_uid)
+            await self._run_handler(job)
         except asyncio.CancelledError:
             logger.warning(
                 "free_fallback.job_interrupted capability=%s task=%s scope=%s "
@@ -102,6 +113,15 @@ class FreeFallbackWorker:
             job.scope,
             time.monotonic() - started,
         )
+
+    async def _run_handler(self, job: queue.FreeFallbackJob) -> None:
+        """Run the job's handler; speech jobs also wait for a speech slot."""
+        handler = resolve_handler(job.capability)
+        if job.capability == Capability.stt and self._stt_slots is not None:
+            async with self._stt_slots:
+                await handler(job.task_uid)
+            return
+        await handler(job.task_uid)
 
     def submit_local(self, job: queue.FreeFallbackJob) -> None:
         """Run a job in-process when Redis is unavailable (same slot limit)."""
@@ -176,7 +196,14 @@ def get_worker() -> FreeFallbackWorker:
     """Return the process-wide worker, creating it on first use."""
     global _worker
     if _worker is None:
-        _worker = FreeFallbackWorker(slots=max_workers())
+        _worker = FreeFallbackWorker(slots=max_workers(), stt_slots=queued_stt_slots())
+        logger.info(
+            "free_fallback.worker_slots total=%s stt=%s capacity=%s reserved=%s",
+            max_workers(),
+            queued_stt_slots(),
+            Settings.local_stt_capacity,
+            Settings.local_stt_reserved_fast,
+        )
     return _worker
 
 
