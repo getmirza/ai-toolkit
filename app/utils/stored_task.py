@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-from utils import task_metrics
+from utils import task_metrics, webhook_outbox
 from utils.tracing import stamp_meta
 
 
@@ -166,6 +166,12 @@ class StoredTaskMixin(BaseModel):
         if timed:
             task_metrics.record_webhook(
                 task_instance, time.monotonic() - start, errors_before
+            )
+            # A failed final webhook to a customer is re-sent later.
+            await webhook_outbox.after_final_emit(
+                task_instance,
+                failed=task_metrics.webhook_errors(task_instance) > errors_before,
+                extra=kwargs,
             )
 
     async def save_status(self, status: TaskStatusEnum, **kwargs: object) -> None:
