@@ -142,7 +142,9 @@ async def retry_as_bytes(task: TranscribeTask, failed_job: TranscriptionJob) -> 
             logger.info("soniox_bytes_retry skipped task=%s: already tried", task.uid)
             return False
     except Exception:
-        logger.warning("soniox_bytes_retry claim failed task=%s", task.uid, exc_info=True)
+        logger.warning(
+            "soniox_bytes_retry claim failed task=%s", task.uid, exc_info=True
+        )
         return False
 
     from . import services

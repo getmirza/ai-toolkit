@@ -92,7 +92,7 @@ class LazySonioxClient:
     async def delete_file_async(self, file_id: str) -> None:
         """Delete an uploaded file from Soniox storage (the SDK has no call)."""
         # Uploads stay in Soniox storage until deleted.
-        async with self._client()._get_async_client() as client:  # noqa: SLF001
+        async with self._client()._get_async_client() as client:
             response = await client.delete(f"/v1/files/{file_id}")
         if response.status_code not in {200, 204, 404}:
             response.raise_for_status()

@@ -27,7 +27,9 @@ TIMEOUT = (
 
 @pytest.fixture(autouse=True)
 def media_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(services.Settings, "media_base_url", "http://media:8000/api/media/v1/")
+    monkeypatch.setattr(
+        services.Settings, "media_base_url", "http://media:8000/api/media/v1/"
+    )
     monkeypatch.setattr(services.Settings, "root_url", "mirza.uln.me")
 
 
@@ -42,7 +44,9 @@ async def _task(db: None, file_url: str = PUBLIC, **extra: object) -> Transcribe
     return task
 
 
-def _job(job_id: str, status: TranscriptionJobStatus, error: str | None = None) -> MagicMock:
+def _job(
+    job_id: str, status: TranscriptionJobStatus, error: str | None = None
+) -> MagicMock:
     job = MagicMock()
     job.id = job_id
     job.status = status
@@ -53,10 +57,12 @@ def _job(job_id: str, status: TranscriptionJobStatus, error: str | None = None) 
 
 
 def _soniox(*jobs: MagicMock) -> MagicMock:
-    """A Soniox client whose jobs are looked up by id; uploads start job-2."""
+    """Build a Soniox client that looks jobs up by id; an upload starts job-2."""
     by_id = {job.id: job for job in jobs}
     client = MagicMock()
-    client.get_transcription_job_async = AsyncMock(side_effect=lambda job_id: by_id[job_id])
+    client.get_transcription_job_async = AsyncMock(
+        side_effect=lambda job_id: by_id[job_id]
+    )
     uploaded = _job("job-2", TranscriptionJobStatus.QUEUED)
     uploaded.file_id = "file-2"
     client.transcribe_file_async = AsyncMock(return_value=uploaded)
@@ -98,7 +104,9 @@ async def test_download_failure_is_retried_once_as_bytes(db: None) -> None:
     client = _soniox(_job("job-1", TranscriptionJobStatus.ERROR, TIMEOUT))
     storage = AsyncMock(return_value=b"M4A" * 10)
     with _patched(client, storage):
-        out = await services.process_error_webhook(task, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
 
     # Read through internal Media by uid, never the public URL.
     storage.assert_awaited_once_with("media:01a19fb9-13d1")
@@ -145,7 +153,9 @@ async def test_late_error_about_the_replaced_job_is_ignored(db: None) -> None:
             task, TranscriptionWebhook(id="job-1", status=TranscriptionJobStatus.ERROR)
         )
         # And an error webhook without a job id while job-2 still runs.
-        out = await services.process_error_webhook(out, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            out, "Transcription job status is error"
+        )
 
     assert out.task_status == TaskStatusEnum.processing
     client.transcribe_file_async.assert_awaited_once()
@@ -162,13 +172,16 @@ async def test_retry_success_is_billed_once_and_the_copy_deleted(db: None) -> No
     with (
         _patched(client, storage),
         patch.object(services.finance, "meter_cost", meter),
-        patch.object(services, "maybe_structure_long_transcript", AsyncMock(return_value=None)),
+        patch.object(
+            services, "maybe_structure_long_transcript", AsyncMock(return_value=None)
+        ),
         patch.object(services.diarizer, "follow_up"),
     ):
         await services.process_error_webhook(task, "Transcription job status is error")
         task = await TranscribeTask.find_one({"uid": task.uid})
         out = await services.process_transcription_webhook(
-            task, TranscriptionWebhook(id="job-2", status=TranscriptionJobStatus.COMPLETED)
+            task,
+            TranscriptionWebhook(id="job-2", status=TranscriptionJobStatus.COMPLETED),
         )
         # A duplicate result webhook bills nothing more.
         await services.process_transcription_webhook(
@@ -192,7 +205,9 @@ async def test_retry_job_failing_too_saves_the_error(db: None) -> None:
     with _patched(client, storage):
         await services.process_error_webhook(task, "Transcription job status is error")
         task = await TranscribeTask.find_one({"uid": task.uid})
-        out = await services.process_error_webhook(task, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
 
     assert out.task_status == TaskStatusEnum.error
     assert out.failure_code == "soniox_job_failed"
@@ -205,7 +220,9 @@ async def test_third_party_url_is_not_fetched_by_us(db: None) -> None:
     client = _soniox(_job("job-1", TranscriptionJobStatus.ERROR, TIMEOUT))
     storage = AsyncMock()
     with _patched(client, storage):
-        out = await services.process_error_webhook(task, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
 
     storage.assert_not_awaited()
     client.transcribe_file_async.assert_not_awaited()
@@ -218,7 +235,9 @@ async def test_other_soniox_errors_are_not_retried(db: None) -> None:
     client = _soniox(_job("job-1", TranscriptionJobStatus.ERROR, "Audio is corrupted"))
     storage = AsyncMock()
     with _patched(client, storage):
-        out = await services.process_error_webhook(task, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
 
     storage.assert_not_awaited()
     assert out.task_status == TaskStatusEnum.error
@@ -231,7 +250,9 @@ async def test_failed_upload_keeps_todays_error(db: None) -> None:
     client.transcribe_file_async = AsyncMock(side_effect=RuntimeError("upload broke"))
     storage = AsyncMock(return_value=b"M4A")
     with _patched(client, storage):
-        out = await services.process_error_webhook(task, "Transcription job status is error")
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
 
     assert out.task_status == TaskStatusEnum.error
     assert out.failure_code == "soniox_file_download_failed"
@@ -246,7 +267,9 @@ async def test_error_held_while_the_hedge_runs_is_not_retried_yet(db: None) -> N
     hedge.running.add(task.uid)
     try:
         with _patched(client, storage):
-            await services.process_error_webhook(task, "Transcription job status is error")
+            await services.process_error_webhook(
+                task, "Transcription job status is error"
+            )
     finally:
         hedge.running.discard(task.uid)
     storage.assert_not_awaited()

@@ -1,4 +1,5 @@
-"""Finish transcription jobs whose Soniox webhook never arrived.
+"""
+Finish transcription jobs whose Soniox webhook never arrived.
 
 Source: 2026-10 task data. Completion depended only on Soniox calling our public
 webhook; when that call failed (ConnectTimeout, SSO 5xx surfaced as 401) the task
