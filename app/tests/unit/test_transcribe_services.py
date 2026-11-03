@@ -1733,3 +1733,45 @@ class TestSubmitBytesRetry:
             await services.submit_bytes(task, BytesIO(b"data"))
 
         assert client.transcribe_file_async.await_count == 3
+
+
+@pytest.mark.unit
+class TestLargeDownloadIsReducedToAudio:
+    """A 1.37 GB Drive video must not be uploaded whole (2026-11-03)."""
+
+    async def test_large_gdrive_download_uploads_extracted_mp3(self) -> None:
+        from apps.transcribe import services
+
+        task = MagicMock(uid="t", file_url="https://drive.google.com/uc?id=abc")
+        task.file_content = AsyncMock(return_value=BytesIO(b"v" * 10))
+        small_audio = BytesIO(b"mp3")
+        with (
+            patch.object(services, "get_soniox_client"),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.audio_extract, "needs_extraction", return_value=True),
+            patch.object(
+                services.audio_extract,
+                "extract_speech_audio",
+                new_callable=AsyncMock,
+                return_value=small_audio,
+            ) as extract,
+            patch.object(
+                services, "submit_bytes", new_callable=AsyncMock
+            ) as submit,
+            patch.object(services, "is_gdrive_url", return_value=True),
+        ):
+            submit.return_value = MagicMock(id="job", status="queued")
+            try:
+                await services._process_single_job(task, sync=False)
+            except Exception:  # noqa: BLE001 - only the upload hand-off matters
+                pass
+
+        extract.assert_awaited_once()
+        assert submit.await_args.args[1] is small_audio
+        assert submit.await_args.kwargs == {"sniff_type": False, "suffix": ".mp3"}
+
+    def test_threshold(self) -> None:
+        from apps.transcribe import audio_extract
+
+        assert not audio_extract.needs_extraction(50 * 1024 * 1024)
+        assert audio_extract.needs_extraction(1_367_083_931)
