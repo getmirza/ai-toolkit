@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from utils.downloaders import download_bytes
 from utils.free_fallback.policy import FreeFallbackFieldsMixin
+from utils.inline_source import InlineSourceGuardMixin, is_media_reference
 from utils.integrations.media import (
     download_by_storage_uri,
     internal_media_file_uid,
@@ -52,6 +53,11 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
                 self._file_content.seek(0)
                 return self._file_content
             self._file_content.seek(0)
+            return self._file_content
+
+        if is_media_reference(self.file_url):
+            audio = await download_by_storage_uri(self.file_url)
+            self._file_content = BytesIO(audio)
             return self._file_content
 
         file_uid = internal_media_file_uid(self.file_url)
@@ -153,7 +159,11 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
 
 
 class TranscribeTaskSchema(
-    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+    InlineSourceGuardMixin,
+    FreeFallbackFieldsMixin,
+    StoredTaskMixin,
+    WorkspaceScopedSchema,
+    BaseEntitySchema,
 ):
     """Complete transcription task schema including result and chunk metadata."""
 
@@ -211,6 +221,11 @@ class TranscribeTaskSchema(
                 self._file_content.seek(0)
                 return self._file_content
             self._file_content.seek(0)
+            return self._file_content
+
+        if is_media_reference(self.file_url):
+            audio = await download_by_storage_uri(self.file_url)
+            self._file_content = BytesIO(audio)
             return self._file_content
 
         file_uid = internal_media_file_uid(self.file_url)
