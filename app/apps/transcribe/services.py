@@ -29,6 +29,7 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
+from utils.inline_source import is_media_reference
 from utils.integrations.media import (
     internal_media_url,
     provider_safe_url,
@@ -528,13 +529,15 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
     soniox = get_soniox_client()
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
     is_gdrive = is_gdrive_url(task.file_url)
-    if task.file_url.startswith("data:") or is_gdrive:
+    is_stored = is_media_reference(task.file_url)
+    if task.file_url.startswith("data:") or is_gdrive or is_stored:
         # Soniox fetches file_url itself in the URL branch below; it has no
         # way to get past Drive's "too large to scan" HTML interstitial the
         # way download_bytes() does, so gdrive links must be downloaded here
         # and handed to Soniox as bytes instead of as a URL for it to fetch.
         file_content = await task.file_content()
-        job = await submit_bytes(task, file_content, sniff_type=is_gdrive)
+        sniff_type = is_gdrive or is_stored
+        job = await submit_bytes(task, file_content, sniff_type=sniff_type)
     else:
         # Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
         # (X/Instagram audio re-hosted on Media). Only the configured internal

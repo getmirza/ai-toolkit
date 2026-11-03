@@ -16,11 +16,15 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
 
     # create_and_start_task passes ``blocking=True`` only to models that opt in.
     accepts_blocking_hint: ClassVar[bool] = True
+    # Base64 / data-URL input is moved to Media on create (utils/inline_source.py).
+    offload_inline_source: ClassVar[bool] = True
 
     @property
     def webhook_exclude_fields(self) -> set[str]:
         """Keep subtitle and segment data out of the webhook payload (it is large)."""
-        return {"subtitle_cues", "subtitle_exports", "segments"}
+        return {"subtitle_cues", "subtitle_exports", "segments"} | (
+            self.inline_source_exclude()
+        )
 
     async def start_processing(self, **kwargs: object) -> None:
         """Queue the task for submission, or start it now when the queue is off."""
