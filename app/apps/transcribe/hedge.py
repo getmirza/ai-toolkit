@@ -27,6 +27,7 @@ from utils import conditions
 from utils.billing import finance
 from utils.tracing import trace_scope
 
+from . import batch_price
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -44,10 +45,15 @@ def _status(task: TranscribeTask) -> str:
 
 
 def wanted(task: TranscribeTask) -> bool:
-    """Tell whether to hedge: a short standard-tier voice, hedge and Shenava on."""
+    """
+    Tell whether to hedge: a short standard-tier voice, hedge and Shenava on.
+
+    Never for the batch lane: it is in no hurry (see batch_price.py).
+    """
     seconds = task.audio_duration
     return bool(
         Settings.transcribe_hedge_after_seconds > 0
+        and not batch_price.is_batch(task)
         and Settings.free_stt_base_url
         and task.provider == SONIOX
         and 0 < seconds <= Settings.transcribe_hedge_max_audio_seconds
