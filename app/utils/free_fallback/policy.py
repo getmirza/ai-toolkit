@@ -76,6 +76,17 @@ def max_workers() -> int:
     return min(MAX_WORKERS_CEILING, max(1, Settings.free_fallback_max_workers))
 
 
+def queued_stt_slots() -> int:
+    """
+    Return how many queued speech jobs may run at once.
+
+    The local engine's capacity minus the part kept free for fast work, so a
+    busy queue never makes a paying or standard-tier request wait. At least 1,
+    so the queue always moves.
+    """
+    return max(1, Settings.local_stt_capacity - Settings.local_stt_reserved_fast)
+
+
 def admission_scope(*, workspace_id: str | None, user_id: str) -> str:
     """
     Return the fair-use scope of a task: its workspace, else its user.
