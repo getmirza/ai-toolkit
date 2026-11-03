@@ -38,8 +38,8 @@ from utils.integrations.media import (
 )
 from utils.secret_scrub import redact_url
 
+from . import batch_price, diarizer, download_retry, eta, speakers
 from . import chunker_ffmpeg as chunker
-from . import diarizer, download_retry, eta, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -423,9 +423,12 @@ async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
-    estimated_cost = finance.estimate_transcribe_cost(
-        minutes=estimated_minutes,
-        provider=provider,
+    estimated_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=estimated_minutes,
+            provider=provider,
+        ),
     )
     quota = await finance.check_quota(
         task.user_id,
@@ -672,7 +675,9 @@ async def _process_chunked_transcribe(
     await task.save()
 
     combined_text = _combine_chunk_texts(ordered_results)
-    total_cost = sum(result.transcription_cost for result in ordered_results)
+    total_cost = batch_price.transcription_cost(
+        task, sum(result.transcription_cost for result in ordered_results)
+    )
     usage = None
     try:
         usage = await finance.meter_cost(
@@ -683,6 +688,7 @@ async def _process_chunked_transcribe(
                 "provider": _task_provider(task),
                 "chunks": len(ordered_results),
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )
@@ -1102,9 +1108,12 @@ async def process_transcription_webhook(
     # the task and nothing has been billed yet (no double charge on retry).
     result = await soniox.get_transcription_result_async(task.transcription_job_id)
 
-    transcription_cost = finance.estimate_transcribe_cost(
-        minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
-        provider=task.provider,
+    transcription_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
+            provider=task.provider,
+        ),
     )
     total_cost = transcription_cost + translation_cost
     # The transcription already happened (Soniox was already paid) by the
@@ -1123,6 +1132,7 @@ async def process_transcription_webhook(
                 "job_id": task.transcription_job_id,
                 "audio_duration_ms": job_result.audio_duration_ms,
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )

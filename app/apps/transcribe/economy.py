@@ -20,7 +20,7 @@ from server.config import Settings
 from utils import conditions, task_metrics
 from utils.billing import finance
 
-from . import diarizer, services
+from . import batch_price, diarizer, services
 from .free_engine import (
     NoClearSpeechError,
     UnsupportedLanguageError,
@@ -81,8 +81,11 @@ async def process_economy(
         duration = float(task.audio_duration or 0)
     if duration > 0:
         task.audio_duration_seconds = duration
-    cost = finance.estimate_transcribe_cost(
-        minutes=duration / 60, provider=services.ECONOMY_PROVIDER
+    cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=duration / 60, provider=services.ECONOMY_PROVIDER
+        ),
     )
     usage = None
     try:
@@ -96,6 +99,7 @@ async def process_economy(
                 "language": result.language,
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )
