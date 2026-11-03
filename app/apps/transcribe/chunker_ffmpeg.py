@@ -17,6 +17,9 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from utils.inline_source import is_media_reference
+from utils.integrations.media import download_by_storage_uri
+
 from .speakers import Segment
 from .subtitles import StoredCue
 
@@ -130,6 +133,11 @@ async def _download_audio(file_url: str, destination: Path) -> None:
         except binascii.Error as exc:
             error = InvalidAudioPayloadError("Invalid base64 audio payload")
             raise error from exc
+        await asyncio.to_thread(destination.write_bytes, payload)
+        return
+
+    if is_media_reference(file_url):
+        payload = await download_by_storage_uri(file_url)
         await asyncio.to_thread(destination.write_bytes, payload)
         return
 
