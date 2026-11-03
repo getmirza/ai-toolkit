@@ -39,7 +39,7 @@ from utils.integrations.media import (
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
-from . import diarizer, eta, speakers
+from . import diarizer, download_retry, eta, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -89,6 +89,14 @@ class LazySonioxClient:
     ) -> TranscriptionJob:
         """Proxy transcribe file calls to a lazily-created client."""
         return await self._client().transcribe_file_async(file_path, config, **kwargs)
+
+    async def delete_file_async(self, file_id: str) -> None:
+        """Delete an uploaded file from Soniox storage (the SDK has no call)."""
+        # Uploads stay in Soniox storage until deleted.
+        async with self._client()._get_async_client() as client:
+            response = await client.delete(f"/v1/files/{file_id}")
+        if response.status_code not in {200, 204, 404}:
+            response.raise_for_status()
 
     async def get_transcription_job_async(
         self,
@@ -502,6 +510,21 @@ async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> Transcri
     return await _process_single_job(task, sync=sync)
 
 
+async def submit_bytes(
+    task: TranscribeTask, file_content: BytesIO, *, sniff_type: bool = False
+) -> TranscriptionJob:
+    """Upload the audio itself to Soniox and start a job (webhook on)."""
+    config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
+    suffix = chunker._guess_extension(task.file_url)
+    if sniff_type:
+        mime_type = check_file_type(file_content)
+        suffix = mimetypes.guess_extension(mime_type) or suffix
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
+        tmp_file.write(file_content.getvalue())
+        tmp_file.flush()
+        return await get_soniox_client().transcribe_file_async(tmp_file.name, config)
+
+
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
     soniox = get_soniox_client()
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
@@ -513,14 +536,8 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         # way download_bytes() does, so gdrive links must be downloaded here
         # and handed to Soniox as bytes instead of as a URL for it to fetch.
         file_content = await task.file_content()
-        suffix = chunker._guess_extension(task.file_url)
-        if is_gdrive or is_stored:
-            mime_type = check_file_type(file_content)
-            suffix = mimetypes.guess_extension(mime_type) or suffix
-        with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
-            tmp_file.write(file_content.getvalue())
-            tmp_file.flush()
-            job = await soniox.transcribe_file_async(tmp_file.name, config)
+        sniff_type = is_gdrive or is_stored
+        job = await submit_bytes(task, file_content, sniff_type=sniff_type)
     else:
         # Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
         # (X/Instagram audio re-hosted on Media). Only the configured internal
@@ -1061,6 +1078,10 @@ async def process_transcription_webhook(
         # webhooks after completion, which re-billed or flipped results to error.
         logging.info("Ignoring webhook for completed task %s", task.uid)
         return task
+    if data.id and data.id == download_retry.replaced_job(task):
+        # The job that could not download the file; its bytes retry runs on.
+        logging.info("Ignoring webhook for replaced job %s (%s)", data.id, task.uid)
+        return task
     if not task.transcription_job_id or task.transcription_job_id != data.id:
         return await process_error_webhook(task, "Transcription job ID does not match")
     if data.status != TranscriptionJobStatus.COMPLETED:
@@ -1130,6 +1151,7 @@ async def process_transcription_webhook(
         speaker_info=speaker_info,
     )
     diarizer.follow_up(saved, finish_speakers)
+    await download_retry.delete_uploaded_copy(saved)
     return saved
 
 
@@ -1160,15 +1182,25 @@ async def process_error_webhook(
         )
     soniox = get_soniox_client()
     job = await soniox.get_transcription_job_async(task.transcription_job_id)
+    if download_retry.replaced_job(task) and job.status in {
+        TranscriptionJobStatus.QUEUED,
+        TranscriptionJobStatus.PROCESSING,
+    }:
+        # A late error about the replaced job; the bytes retry is still running.
+        logging.info("Soniox error ignored: bytes retry runs task %s", task.uid)
+        return task
+    if await download_retry.retry_as_bytes(task, job):
+        return task
 
+    await download_retry.delete_uploaded_copy(task)
     return await save_error(
         task,
         message or "transcription_provider_failed",
         error_message=job.error_message,
         failure_stage="provider_download_or_transcription",
         failure_code=(
-            "soniox_file_download_failed"
-            if "download failed" in (job.error_message or "").lower()
+            download_retry.DOWNLOAD_FAILED
+            if download_retry.is_download_failure(job.error_message)
             else "soniox_job_failed"
         ),
     )
