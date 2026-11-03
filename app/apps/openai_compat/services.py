@@ -13,11 +13,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.language.chat import free_engine
+from apps.openai_compat import web_search as search_tool
 from server.config import Settings
 from utils.billing import finance
 from utils.free_fallback import FREE_FALLBACK_NOTICE, FREE_FALLBACK_TIER
 from utils.integrations.openrouter import (
     OpenRouterError,
+    billed_model,
     extract_provider_meta,
     post_chat_completion_unchecked,
     stream_chat_completion_bytes,
@@ -118,7 +120,8 @@ async def meter_chat_usage(
     )
     usage_raw = meta.get("usage")
     amount = finance.estimate_text_cost(
-        model=str(meta.get("model") or model),
+        # The list entry that served (the router may report another name).
+        model=billed_model(meta, model),
         usage=usage_raw if isinstance(usage_raw, dict) else usage,
         raw_cost=raw_cost,
     )
@@ -225,23 +228,8 @@ async def _grace_chat_response(
     )
 
 
-async def handle_non_stream_chat(
-    body: dict,
-    *,
-    user_id: str,
-    model: str,
-    service: str = "openai_compat",
-    workspace_id: str | None = None,
-    allow_free_fallback: bool = True,
-) -> JSONResponse:
-    """Non-streaming completion with quota check + metering."""
-    estimated = estimate_chat_cost(body)
-    if allow_free_fallback and await free_engine.should_fallback(
-        user_id, estimated, workspace_id=workspace_id
-    ):
-        return await _grace_chat_response(body, stream=False)
-    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
-
+async def _post_chat(body: dict) -> dict:
+    """Call the model router; turn an upstream error into an OpenAI error."""
     resp = await post_chat_completion_unchecked(body)
     if resp.status_code >= 400:
         try:
@@ -263,12 +251,14 @@ async def handle_non_stream_chat(
                 "The conversation or document exceeds the model context limit.",
             )
         raise openai_error(resp.status_code, "upstream_error", str(detail))
+    return resp.json()
 
-    data = resp.json()
-    choice = data.get("choices", [{}])[0]
+
+async def _meter_reply(
+    data: dict, *, user_id: str, model: str, service: str, workspace_id: str | None
+) -> None:
+    """Charge one model reply; a metering failure never fails the answer."""
     usage = data.get("usage", {})
-    resp_id = openai_chat_id()
-
     try:
         provider_meta = extract_provider_meta(data, provider="openrouter")
         await meter_chat_usage(
@@ -282,29 +272,81 @@ async def handle_non_stream_chat(
     except Exception:
         logger.exception("Failed to meter openai_compat non-stream usage")
 
-    return JSONResponse(
-        content={
-            "id": resp_id,
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": data.get("model", model),
-            "choices": [
-                {
-                    "index": choice.get("index", 0),
-                    "message": {
-                        "role": "assistant",
-                        "content": choice.get("message", {}).get("content", ""),
-                    },
-                    "finish_reason": choice.get("finish_reason", "stop"),
-                }
-            ],
-            "usage": {
-                "prompt_tokens": usage.get("prompt_tokens", 0),
-                "completion_tokens": usage.get("completion_tokens", 0),
-                "total_tokens": usage.get("total_tokens", 0),
-            },
-        }
-    )
+
+async def handle_non_stream_chat(
+    body: dict,
+    *,
+    user_id: str,
+    model: str,
+    service: str = "openai_compat",
+    workspace_id: str | None = None,
+    allow_free_fallback: bool = True,
+    web_search: bool = False,
+) -> JSONResponse:
+    """
+    Non-streaming completion with quota check + metering.
+
+    With ``web_search`` the model knows today's date and may search the web
+    (see ``apps.openai_compat.web_search``); every model call is charged,
+    the searches are not.
+    """
+    estimated = estimate_chat_cost(body)
+    if allow_free_fallback and await free_engine.should_fallback(
+        user_id, estimated, workspace_id=workspace_id
+    ):
+        return await _grace_chat_response(body, stream=False)
+    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
+
+    meter = {
+        "user_id": user_id,
+        "model": model,
+        "service": service,
+        "workspace_id": workspace_id,
+    }
+    if web_search:
+        body = search_tool.with_search(body)
+    data = await _post_chat(body)
+    await _meter_reply(data, **meter)
+
+    records: list[search_tool.SearchRecord] = []
+    # Bounded: each round adds a search, and after MAX_SEARCHES the last
+    # round asks for the answer without tools.
+    for _ in range(search_tool.MAX_SEARCHES + 1):
+        if not web_search or not search_tool.search_calls(data):
+            break
+        if len(records) >= search_tool.MAX_SEARCHES:
+            body = search_tool.final_body(body, records)
+        else:
+            body = await search_tool.answer_search_calls(body, data, records)
+        data = await _post_chat(body)
+        await _meter_reply(data, **meter)
+
+    choice = data.get("choices", [{}])[0]
+    usage = data.get("usage", {})
+    content: dict = {
+        "id": openai_chat_id(),
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": data.get("model", model),
+        "choices": [
+            {
+                "index": choice.get("index", 0),
+                "message": {
+                    "role": "assistant",
+                    "content": (choice.get("message") or {}).get("content") or "",
+                },
+                "finish_reason": choice.get("finish_reason", "stop"),
+            }
+        ],
+        "usage": {
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+        },
+    }
+    if web_search:
+        content["web_searches"] = [r.summary() for r in records]
+    return JSONResponse(content=content)
 
 
 def _sse_data_payload(line: str) -> str | None:

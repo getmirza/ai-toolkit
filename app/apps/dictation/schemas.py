@@ -3,7 +3,7 @@
 from typing import Literal
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
@@ -65,14 +65,81 @@ class CleanupResponse(BaseModel):
     raw_text: str
 
 
+MAX_PROCESS_NOTES_CHARS = 8000
+
+
 class MeetingProcessRequest(BaseModel):
     """Process raw text into meeting minutes, study notes, or summary."""
 
     text: str = Field(..., min_length=1)
-    template: Literal["minutes", "pamphlet", "summary"] = Field(
+    template: Literal[
+        "minutes",
+        "pamphlet",
+        "summary",
+        "meeting_minutes",
+        "framework",
+        "translate",
+    ] = Field(
         default="minutes",
-        description="Target structure: 'minutes' (صورت‌جلسه), 'pamphlet' (جزوه درسی), 'summary' (خلاصه مدیریتی)",
+        description=(
+            "Target structure: 'minutes' or 'meeting_minutes' (صورت‌جلسه), "
+            "'pamphlet' or 'framework' (جزوه), 'summary' (خلاصه), "
+            "'translate' (ترجمه, needs `language`). The second names are "
+            "the core skill ids (mirza-core skills.yaml)."
+        ),
     )
+    language: str | None = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Output language. Empty or 'auto' (the default) means the text's "
+            "own language; a value such as 'English' or 'fa' asks for that one. "
+            "For 'translate' it is the target language and is required."
+        ),
+    )
+    notes: str | None = Field(
+        default=None,
+        max_length=MAX_PROCESS_NOTES_CHARS,
+        description=(
+            "The user's own marks and notes from the recording, one per line "
+            "with its time ('12:30 — budget'). Minutes, booklet and summary "
+            "give these points weight; a translation ignores them."
+        ),
+    )
+
+    not_before_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "«Make again»: a result of the same request made before this time "
+            "(milliseconds since 1970) is not handed back; a new one is made. "
+            "Asking again with the same value reuses that new one."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _translate_names_a_language(self) -> "MeetingProcessRequest":
+        """Require a target for a translation; 'auto' would mean the same language."""
+        target = (self.language or "").strip().lower()
+        if self.template == "translate" and target in {"", "auto", "source"}:
+            msg = "translate needs a target language"
+            raise ValueError(msg)
+        return self
+
+
+MAX_TITLE_INPUT_CHARS = 3000
+
+
+class TitleRequest(BaseModel):
+    """Text of a file that needs a topical title."""
+
+    text: str = Field(..., min_length=1)
+
+
+class TitleResponse(BaseModel):
+    """A short title in the text's language, or none when it could not be made."""
+
+    title: str | None = None
 
 
 class MeetingProcessResponse(BaseModel):

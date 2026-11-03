@@ -552,6 +552,44 @@ def test_streams_ask_for_usage_where_supported(provider: str, asks_usage: bool) 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider", "kept"), [("openai", True), ("gemini", False), ("groq", False)]
+)
+def test_reasoning_effort_reaches_only_openai(provider: str, kept: bool) -> None:
+    body = {"messages": [], "reasoning_effort": "none"}
+    sent = direct.adapt_request(provider, "gpt-6-luna", body, stream=False)
+    assert ("reasoning_effort" in sent) is kept
+    assert body["reasoning_effort"] == "none"  # the shared chain body is untouched
+
+
+@pytest.mark.unit
+def test_openai_reasoning_model_with_tools_turns_reasoning_off() -> None:
+    # Live 2026-11-01: gpt-6-luna on /v1/chat/completions answered 400
+    # "Function tools with reasoning_effort are not supported ... set
+    # reasoning_effort to 'none'" for a chat with the web_search tool.
+    tools = [{"type": "function", "function": {"name": "web_search"}}]
+    sent = direct.adapt_request(
+        "openai", "gpt-6-luna", {"messages": [], "tools": tools}, stream=False
+    )
+    assert sent["reasoning_effort"] == "none"
+    kept = direct.adapt_request(
+        "openai",
+        "gpt-6-luna",
+        {"messages": [], "tools": tools, "reasoning_effort": "low"},
+        stream=False,
+    )
+    assert kept["reasoning_effort"] == "low"  # a caller's own choice is kept
+    plain = direct.adapt_request("openai", "gpt-6-luna", {"messages": []}, stream=False)
+    assert "reasoning_effort" not in plain
+    other = direct.adapt_request("groq", "gpt-oss", {"tools": tools}, stream=False)
+    assert "reasoning_effort" not in other
+    # GPT-5 and the o-series answer 400 to "none".
+    for model in ("gpt-5-mini", "o4-mini"):
+        sent = direct.adapt_request("openai", model, {"tools": tools}, stream=False)
+        assert "reasoning_effort" not in sent
+
+
+@pytest.mark.unit
 def test_openai_default_temperature_is_kept() -> None:
     sent = direct.adapt_request(
         "openai", "gpt-6.1-sol", {"temperature": 1, "max_tokens": 5000}, stream=False

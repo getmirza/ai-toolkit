@@ -27,6 +27,7 @@ from utils import conditions
 from utils.billing import finance
 from utils.tracing import trace_scope
 
+from . import batch_price
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -44,10 +45,15 @@ def _status(task: TranscribeTask) -> str:
 
 
 def wanted(task: TranscribeTask) -> bool:
-    """Tell whether to hedge: a short standard-tier voice, hedge and Shenava on."""
+    """
+    Tell whether to hedge: a short standard-tier voice, hedge and Shenava on.
+
+    Never for the batch lane: it is in no hurry (see batch_price.py).
+    """
     seconds = task.audio_duration
     return bool(
         Settings.transcribe_hedge_after_seconds > 0
+        and not batch_price.is_batch(task)
         and Settings.free_stt_base_url
         and task.provider == SONIOX
         and 0 < seconds <= Settings.transcribe_hedge_max_audio_seconds
@@ -145,7 +151,11 @@ async def _race(task: TranscribeTask) -> None:
     engine = get_engine()
     async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
         audio = await task.file_content()
-        text, duration = await engine.transcribe_with_duration(audio.getvalue())
+        # Hedged clips are short (TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS), so they
+        # get sentence times but no diarizer run: all speaker 1.
+        # Another language (422) or too little text raises: Soniox keeps going.
+        result = await engine.transcribe_result(audio.getvalue())
+    text, duration, words = result.text, result.duration, result.words
     if not await claim(task.uid, SHENAVA):
         _event(task, "skip", "soniox finished first")
         return
@@ -163,7 +173,7 @@ async def _race(task: TranscribeTask) -> None:
             meta_data={
                 "service": "transcribe",
                 "provider": SHENAVA,
-                "model": engine.model,
+                "model": result.model,
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
                 "hedged_soniox_job": task.transcription_job_id,
@@ -172,13 +182,16 @@ async def _race(task: TranscribeTask) -> None:
         )
     except Exception as exc:
         finance.log_metering_failure(task.uid, exc, kind="hedge")
-    task.model = engine.model
+    task.model = result.model
     task.meta_data = {**(task.meta_data or {}), "served_by": SHENAVA, "hedged": True}
     await services.save_result(
         task,
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
+        speaker_info=services.sidecar_speaker_info(
+            words, None, audio_seconds=duration, engine=SHENAVA
+        ),
     )
     await conditions.get_conditions().release_condition(task.uid)
     logger.warning("stt_hedge won task=%s", task.uid)

@@ -22,6 +22,11 @@ This works as raw zip/XML post-processing on an already-rendered .docx,
 rather than through python-docx's object model, because python-docx has
 no API for adding arbitrary new package parts (font binaries) or
 relationships.
+
+The XML is edited with lxml, which keeps each part's namespace prefixes as
+written. xml.etree rewrote them ("<ns0:Types xmlns:ns0=...>"), which is
+valid XML but LibreOffice refused to open such a package at all ("source
+file could not be loaded"), so every rendered DOCX was unreadable there.
 """
 
 from __future__ import annotations
@@ -32,12 +37,10 @@ import uuid
 import zipfile
 from io import BytesIO
 from pathlib import Path
-from xml.etree.ElementTree import (  # ruff: ignore[suspicious-xml-etree-import]
-    Element,
-    SubElement,
-    fromstring,
-    tostring,
-)
+
+from lxml.etree import SubElement, _Element, fromstring, tostring
+
+Element = _Element  # annotations only; new elements are made inside the tree
 
 logger = logging.getLogger(__name__)
 
@@ -95,9 +98,9 @@ def _q(ns: str, tag: str) -> str:
 
 def _load_or_create_rels(in_zip: zipfile.ZipFile, rels_path: str) -> Element:
     if rels_path in in_zip.namelist():
-        return fromstring(in_zip.read(rels_path))  # ruff: ignore[suspicious-xml-element-tree-usage]
-    root = Element(_q(_PKG_RELS_NS, "Relationships"))
-    return root
+        return fromstring(in_zip.read(rels_path))
+    # A new rels part: declare its namespace as the default, as Word does.
+    return fromstring(f'<Relationships xmlns="{_PKG_RELS_NS}"/>'.encode())
 
 
 def _next_rel_id(rels: Element) -> str:
@@ -148,8 +151,10 @@ def _enable_embed_true_type_fonts(settings: Element) -> None:
     """Set <w:embedTrueTypeFonts w:val="1"/>, right after <w:zoom/> per schema."""
     if settings.find(_q(_W_NS, "embedTrueTypeFonts")) is not None:
         return
-    el = Element(_q(_W_NS, "embedTrueTypeFonts"))
+    # Made inside the tree so it reuses the part's own "w" prefix.
+    el = SubElement(settings, _q(_W_NS, "embedTrueTypeFonts"))
     el.set(_q(_W_NS, "val"), "1")
+    settings.remove(el)
     zoom = settings.find(_q(_W_NS, "zoom"))
     if zoom is not None:
         children = list(settings)
@@ -169,9 +174,9 @@ def embed_fonts(docx_bytes: bytes, fonts: dict[str, FontStyles]) -> bytes:
     """
     in_zip = zipfile.ZipFile(BytesIO(docx_bytes))
 
-    content_types = fromstring(in_zip.read("[Content_Types].xml"))  # ruff: ignore[suspicious-xml-element-tree-usage]
-    font_table = fromstring(in_zip.read("word/fontTable.xml"))  # ruff: ignore[suspicious-xml-element-tree-usage]
-    settings = fromstring(in_zip.read("word/settings.xml"))  # ruff: ignore[suspicious-xml-element-tree-usage]
+    content_types = fromstring(in_zip.read("[Content_Types].xml"))
+    font_table = fromstring(in_zip.read("word/fontTable.xml"))
+    settings = fromstring(in_zip.read("word/settings.xml"))
     rels_path = "word/_rels/fontTable.xml.rels"
     rels = _load_or_create_rels(in_zip, rels_path)
 
@@ -205,7 +210,7 @@ def embed_fonts(docx_bytes: bytes, fonts: dict[str, FontStyles]) -> bytes:
         _reorder_embed_children(font_el)
 
     def _serialize(el: Element) -> bytes:
-        return tostring(el, xml_declaration=True, encoding="UTF-8")
+        return tostring(el, xml_declaration=True, encoding="UTF-8", standalone=True)
 
     replacements = {
         "[Content_Types].xml": content_types,

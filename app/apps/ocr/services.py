@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from io import BytesIO
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
@@ -28,6 +28,9 @@ from .ocr_services import prepare_pages, process_pages_batch
 from .paddle_ocr_services import process_pages_with_paddle
 from .refine import refine_ocr_markdown, resolve_ocr_refine
 from .schemas import OcrEngineType
+
+if TYPE_CHECKING:
+    from .document_intelligence.tall_pages import TallSplit
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +184,9 @@ _PROGRESS_REPORT_EVERY_PAGES = 10
 _ASSET_UPLOAD_MAX_CONCURRENT = 10
 
 
-def _make_progress_reporter(task: OcrTask) -> Callable[[int, int], Awaitable[None]]:
+def _make_progress_reporter(
+    task: OcrTask, source_pages: int | None = None
+) -> Callable[[int, int], Awaitable[None]]:
     """
     Build a per-page progress callback for a long-running OCR task.
 
@@ -190,9 +195,19 @@ def _make_progress_reporter(task: OcrTask) -> Callable[[int, int], Awaitable[Non
     the task's webhook without touching ``task_status`` -- the caller (e.g.
     mirza-bot) can then edit its "processing..." message to show progress.
     A failure to report must never abort the document.
+
+    With ``source_pages`` (a PDF whose tall pages were cut), progress is told
+    in the pages the user sent, not in the pieces read.
     """
+    last_reported = -1
 
     async def _report(completed: int, total: int) -> None:
+        nonlocal last_reported
+        if source_pages and total:
+            completed, total = completed * source_pages // total, source_pages
+            if completed == last_reported:
+                return
+        last_reported = completed
         if completed % _PROGRESS_REPORT_EVERY_PAGES != 0 and completed != total:
             return
         progress = int(completed / total * 100) if total else 0
@@ -711,6 +726,145 @@ async def _refine_document_intelligence_markdown(
     return refined, meta, True
 
 
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_FAILED_PAGES_FA = "> ⚠️ این صفحه‌ها خوانده نشدند و هزینه‌ای برایشان کم نشد: {pages}\n\n"  # ruff: ignore[ambiguous-unicode-character-string]
+_FAILED_PAGES_EN = "> ⚠️ These pages could not be read and were not charged: {pages}\n\n"
+
+
+def _failed_pages(result: object) -> list[int]:
+    """Return the numbers of the pages the pipeline could not read."""
+    pages = getattr(getattr(result, "stats", None), "pages", None) or []
+    return [p.page_number for p in pages if p.failed]
+
+
+def _failed_pages_notice(pages: list[int], task: OcrTask, total: int) -> str:
+    """Build the visible first line naming unread pages ("" when none)."""
+    if not pages:
+        return ""
+    logger.warning(
+        "ocr.pages_failed task_uid=%s failed=%s of %d pages; charged for %d",
+        task.uid,
+        pages,
+        total,
+        total - len(pages),
+    )
+    listed = ", ".join(str(p) for p in pages)
+    locale = str((task.meta_data or {}).get("locale") or "fa").lower()
+    if locale.startswith("fa"):
+        return _FAILED_PAGES_FA.format(pages=listed.translate(_FA_DIGITS))
+    return _FAILED_PAGES_EN.format(pages=listed)
+
+
+async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask:
+    """
+    End a task most of whose pages failed: an error, and nothing charged.
+
+    2026-10-29: 104 of 117 pages came back empty and the task was marked
+    completed and charged for all 117. The user can retry an error.
+    """
+    logger.error(
+        "ocr.pages_failed task_uid=%s failed=%d of %d pages; not charged",
+        task.uid,
+        failed,
+        total,
+    )
+    return await save_error(task, f"OCR failed for {failed} of {total} pages")
+
+
+def _failed_source_pages(result: object, tall: "TallSplit | None") -> list[int]:
+    """Return the unread pages, numbered as the user sent them (not in pieces)."""
+    failed = _failed_pages(result)
+    if tall is None:
+        return failed
+    return sorted({tall.source_of(number) for number in failed})
+
+
+def _pick_pipeline[P](
+    pipeline_cls: Callable[..., P], *, tall: "TallSplit | None", native: bool
+) -> P:
+    """Return the pipeline for this file: comic strips, Word-made PDFs, or the rest."""
+    if tall is not None:
+        # Strips cut into normal pages: each piece read as panels and bubbles.
+        return pipeline_cls(mode="comic")
+    if native:
+        # Formulas are the only part read by a model: the model OCR uses today.
+        return pipeline_cls(
+            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
+        )
+    return pipeline_cls()
+
+
+def _split_tall_pages(file_content: BytesIO, file_type: str) -> "TallSplit | None":
+    """
+    Cut the PDF's very tall pages (comic strips) into normal pages, or None.
+
+    None for every other file, and when cutting fails: the file is then
+    read as it is, as before.
+    """
+    if file_type != "application/pdf":
+        return None
+    from .document_intelligence.tall_pages import split_tall_pages
+
+    try:
+        split = split_tall_pages(file_content.getvalue())
+    except Exception:
+        logger.exception("ocr.tall_pages split failed; reading the pages as they are")
+        return None
+    if split is not None:
+        logger.info(
+            "ocr.tall_pages cut %d source pages into %d pages",
+            max(split.source_pages),
+            len(split.source_pages),
+        )
+    return split
+
+
+def _use_native(file_content: BytesIO, file_type: str) -> bool:
+    """
+    Tell whether to rebuild this file from its own contents (native mode).
+
+    Only a PDF whose every page holds real text: a scan or a photo, or a PDF
+    with any scanned page, goes the usual element way, unchanged.
+    """
+    if not Settings.ocr_native or file_type != "application/pdf":
+        return False
+    from .document_intelligence.native.page import is_word_made_pdf
+
+    position = file_content.tell()
+    try:
+        return is_word_made_pdf(file_content.getvalue())
+    finally:
+        file_content.seek(position)
+
+
+async def _upload_native_docx(task: OcrTask, docx_bytes: bytes | None) -> str | None:
+    """
+    Upload native mode's own Word file and return its link.
+
+    That file keeps what the Markdown cannot carry: the source fonts and
+    sizes, the real header and footer with page numbers, right-to-left
+    tables. None on failure, so the usual converted file is used instead.
+    """
+    if not docx_bytes:
+        return None
+    try:
+        from utils.integrations.media import upload_file
+
+        return await upload_file(
+            BytesIO(docx_bytes),
+            user_id=task.user_id,
+            workspace_id=task.workspace_id,
+            filename="document.docx",
+            content_type=(
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ),
+        )
+    except Exception:
+        logger.exception("Native DOCX upload failed for task %s", task.uid)
+        return None
+
+
 async def _process_with_document_intelligence(
     task: OcrTask,
     file_content: BytesIO,
@@ -744,12 +898,16 @@ async def _process_with_document_intelligence(
         return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
-    di_pipeline = DocumentIntelligencePipeline()
+    tall = _split_tall_pages(file_content, file_type)
+    native = tall is None and _use_native(file_content, file_type)
+    di_pipeline = _pick_pipeline(DocumentIntelligencePipeline, tall=tall, native=native)
     try:
         result = await di_pipeline.process(
-            file_content,
+            BytesIO(tall.pdf_bytes) if tall else file_content,
             filename,
-            on_page_done=_make_progress_reporter(task),
+            on_page_done=_make_progress_reporter(
+                task, source_pages=page_count if tall else None
+            ),
             task_uid=task.uid,
         )
     except Exception as exc:
@@ -759,7 +917,12 @@ async def _process_with_document_intelligence(
         return await save_error(task, f"Document Intelligence pipeline failed: {exc}")
     di_pipeline.cleanup()
 
-    raw = result.markdown
+    failed_pages = _failed_source_pages(result, tall)
+    delivered_pages = page_count - len(failed_pages)
+    if len(failed_pages) * 2 > page_count:
+        shutil.rmtree(result.output_dir, ignore_errors=True)
+        return await _save_mostly_failed(task, len(failed_pages), page_count)
+    raw = _failed_pages_notice(failed_pages, task, page_count) + result.markdown
     refined, refine_meta, refine_enabled = await _refine_document_intelligence_markdown(
         task, raw
     )
@@ -809,26 +972,37 @@ async def _process_with_document_intelligence(
         if refined_with_urls != raw_with_urls
         else raw_artifact_id
     )
-    docx_url = await _docx_url_via_converter(
+    docx_url = (
+        await _upload_native_docx(task, result.docx_bytes) if native else None
+    ) or await _docx_url_via_converter(
         artifact_id=raw_artifact_id,
         user_id=task.user_id,
         tenant_id=task.tenant_id,
         workspace_id=task.workspace_id,
     )
 
-    amount = finance.estimate_ocr_cost(pages=page_count, engine=engine.value)
+    # Only pages the user actually received are charged.
+    amount = finance.estimate_ocr_cost(pages=delivered_pages, engine=engine.value)
     usage = await _meter_usage(
         task,
         amount,
-        meta_data={"service": "ocr", "engine": engine.value, "pages": page_count},
+        meta_data={
+            "service": "ocr",
+            "engine": engine.value,
+            "pages": delivered_pages,
+            "pages_total": page_count,
+            "failed_pages": failed_pages,
+        },
     )
 
     provider_meta = {
         "provider": "ocr",
         "engine": engine.value,
         "pipeline": "document_intelligence_v1",
-        "model": Settings.ocr_vlm_model,
-        "usage": {"pages": page_count},
+        "mode": di_pipeline.mode,
+        "model": di_pipeline.model_label,
+        "usage": {"pages": delivered_pages},
+        "failed_pages": failed_pages,
         "stats": summarize_stats(
             result.stats,
             include_elements=Settings.ocr_di_output_debug,

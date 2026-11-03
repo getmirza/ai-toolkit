@@ -25,6 +25,7 @@ from ..ast import ASTNode, DocumentAST, PageAST
 from ..layout import LayoutType
 
 _SENTENCE_END_RE = re.compile(r"[.!؟?][\"'”’)\]]*\s*$")  # ruff: ignore[ambiguous-unicode-character-string]
+_LEADER_RE = re.compile(r"[.…·_]{5,}")
 _LIST_MARKER_RE = re.compile(r"^\s*([-•●▪]|\d+[.)]|[۰-۹]+[.)])\s+")  # ruff: ignore[ambiguous-unicode-character-string]
 
 # How close two blocks' left edges must be (relative to page width) to
@@ -82,6 +83,10 @@ def _should_merge(prev: ASTNode, nxt: ASTNode, page_width: float) -> bool:
         return False
     if _LIST_MARKER_RE.match(nxt.text.strip()):
         return False
+    if _LEADER_RE.search(prev.text) or _LEADER_RE.search(nxt.text):
+        # Contents lines (title ..... page) are one line each: merged, a whole
+        # contents page became one 2,239-character paragraph (manual-toc).
+        return False
 
     empty_bbox = (0.0, 0.0, 0.0, 0.0)
     if prev.bbox == empty_bbox or nxt.bbox == empty_bbox:
@@ -120,4 +125,12 @@ def _merge_nodes(prev: ASTNode, nxt: ASTNode) -> ASTNode:
         confidence=min(prev.confidence, nxt.confidence),
         bbox=merged_bbox,
         page_number=prev.page_number,
+        # The source's style and layout (a Word-made PDF) belong to the
+        # paragraph, not to one of its halves.
+        font=prev.font,
+        font_size=prev.font_size,
+        bold=prev.bold,
+        color=prev.color,
+        align=prev.align,
+        line_pitch_pt=prev.line_pitch_pt,
     )

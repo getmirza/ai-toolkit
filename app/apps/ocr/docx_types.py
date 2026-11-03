@@ -14,6 +14,7 @@ from typing import Protocol
 from docx.section import Section as DocxSection
 from docx.section import _BaseHeaderFooter as HeaderFooterPart
 from docx.styles.style import ParagraphStyle as DocxStyle
+from docx.table import Table as DocxTable
 from docx.table import _Row as DocxTableRow
 from docx.text.paragraph import Paragraph as DocxParagraph
 from docx.text.run import Run as DocxRun
@@ -53,6 +54,7 @@ __all__ = [
     "DocxRun",
     "DocxSection",
     "DocxStyle",
+    "DocxTable",
     "DocxTableRow",
     "HeaderFooterPart",
     "OxmlNode",

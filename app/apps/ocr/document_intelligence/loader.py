@@ -205,16 +205,37 @@ def _render_pdf_page(pdf_bytes: bytes, index: int, scale: float) -> Image.Image:
     return pil if pil.mode == "RGB" else pil.convert("RGB")
 
 
+# Largest image one PDF page may render to (about 120 MB as RGB). An A4
+# page at 300 DPI is 8.7 M pixels, so normal pages never reach it. A manhwa
+# PDF with 780x15000 pt pages rendered to 600 MB per page at 300 DPI and the
+# kernel killed ai-toolkit eight times in ten minutes (2026-10-31).
+MAX_PAGE_PIXELS = 40_000_000
+
+
+def page_dpi_for(width_pt: float, height_pt: float, dpi: int) -> int:
+    """Return ``dpi``, lowered only as far as needed to stay under MAX_PAGE_PIXELS."""
+    area_in2 = (width_pt / 72.0) * (height_pt / 72.0)
+    if area_in2 <= 0 or area_in2 * dpi * dpi <= MAX_PAGE_PIXELS:
+        return dpi
+    return max(1, int((MAX_PAGE_PIXELS / area_in2) ** 0.5))
+
+
 def _render_pdf(pdf_bytes: bytes, dpi: int) -> list[Page]:
     """List PDF pages with their size; images are rendered on demand."""
     import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(pdf_bytes)
-    scale = float(dpi) / 72.0
     pages: list[Page] = []
     try:
         for i in range(len(doc)):
             width_pt, height_pt = doc[i].get_size()
+            page_dpi = page_dpi_for(width_pt, height_pt, dpi)
+            if page_dpi < dpi:
+                logger.info(
+                    "Page %d is %dx%d pt; rendering at %d DPI instead of %d",
+                    i + 1, round(width_pt), round(height_pt), page_dpi, dpi,
+                )  # fmt: skip
+            scale = page_dpi / 72.0
             pages.append(
                 Page(
                     id=f"p{i + 1:04d}",
@@ -222,7 +243,7 @@ def _render_pdf(pdf_bytes: bytes, dpi: int) -> list[Page]:
                     image=None,
                     width=round(width_pt * scale),
                     height=round(height_pt * scale),
-                    dpi=dpi,
+                    dpi=page_dpi,
                     render=functools.partial(_render_pdf_page, pdf_bytes, i, scale),
                 )
             )

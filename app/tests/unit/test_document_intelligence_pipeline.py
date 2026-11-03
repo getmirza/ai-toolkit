@@ -301,7 +301,8 @@ class TestPageFaultIsolation:
             pipeline.cleanup()
 
         log_exception.assert_not_called()
-        log_warning.assert_called_once()
+        # Once in the concurrent pass and once in the second pass.
+        assert log_warning.call_count == 2
         assert log_warning.call_args.args == (
             "Page %d failed after retries; skipping it, continuing",
             1,
@@ -744,8 +745,9 @@ class TestPageConcurrency:
 
         assert "cached page one text" in result.markdown
         # Page 1 came from the checkpoint and must not be reprocessed; pages
-        # 2-4 (including the failing page 3) run concurrently.
-        assert sorted(process_page_calls) == [2, 3, 4]
+        # 2-4 (including the failing page 3) run concurrently, and page 3 is
+        # tried once more in the second pass.
+        assert sorted(process_page_calls) == [2, 3, 3, 4]
         failed = [p.page_number for p in result.stats.pages if p.failed]
         assert failed == [3]
         succeeded = {p.page_number for p in result.stats.pages if not p.failed}

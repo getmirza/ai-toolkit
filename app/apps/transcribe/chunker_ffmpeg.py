@@ -17,6 +17,10 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from utils.inline_source import is_media_reference
+from utils.integrations.media import download_by_storage_uri
+
+from .speakers import Segment
 from .subtitles import StoredCue
 
 logger = logging.getLogger(__name__)
@@ -83,6 +87,9 @@ class ChunkTranscriptionResult(BaseModel):
     transcription_cost: float = Field(default=0)
     # Subtitle cues already shifted to the chunk's place in the whole file.
     cues: list[StoredCue] = Field(default_factory=list)
+    # Speaker segments, shifted the same way. Speaker numbers are only
+    # meaningful inside one chunk.
+    segments: list[Segment] = Field(default_factory=list)
 
 
 async def create_chunk_plan(
@@ -126,6 +133,11 @@ async def _download_audio(file_url: str, destination: Path) -> None:
         except binascii.Error as exc:
             error = InvalidAudioPayloadError("Invalid base64 audio payload")
             raise error from exc
+        await asyncio.to_thread(destination.write_bytes, payload)
+        return
+
+    if is_media_reference(file_url):
+        payload = await download_by_storage_uri(file_url)
         await asyncio.to_thread(destination.write_bytes, payload)
         return
 

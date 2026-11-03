@@ -104,6 +104,10 @@ class Settings(config.Settings):
     soniox_ws_url: str = os.getenv(
         "SONIOX_WS_URL", "wss://stt-rt.soniox.com/transcribe-websocket"
     )
+    # File (async) model. "stt-async-preview" was retired by Soniox and points
+    # to an older model; v5 is current and was tested on Persian meetings
+    # (docs/DIARIZATION_RESEARCH_2026-10.md). Set the env var to roll back.
+    soniox_async_model: str = os.getenv("SONIOX_ASYNC_MODEL", "stt-async-v5")
     soniox_rt_model: str = os.getenv("SONIOX_RT_MODEL", "stt-rt-v5")
     soniox_rt_language_hints: ClassVar[list[str]] = json.loads(
         os.getenv("SONIOX_RT_LANGUAGE_HINTS", '["fa", "en"]')
@@ -188,6 +192,26 @@ class Settings(config.Settings):
     ocr_di_output_debug: bool = (
         os.getenv("OCR_DI_OUTPUT_DEBUG", "false").lower() == "true"
     )
+    # "element" (default): layout detection, then one VLM call per element.
+    # "page": one VLM call per page through OCR_PAGE_MODELS, no layout model
+    # (apps/ocr/document_intelligence/page_reader.py). Rollback: unset.
+    ocr_di_mode: str = os.getenv("OCR_DI_MODE", "element").strip().lower()
+    # Page-mode model chain, primary first; entries as in per-prompt chains
+    # (docs/per-prompt-model-chains.md), direct: entries skip Omniroute.
+    ocr_page_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "OCR_PAGE_MODELS",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,mirza-chat",
+        ).split(",")
+        if model.strip()
+    ]
+    ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
+    # A PDF whose every page holds real text (made by Word or LibreOffice) is
+    # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
+    # and the real fonts (document_intelligence/native). Owner, 2026-10-30.
+    # Rollback: OCR_NATIVE=false (every PDF goes the element way again).
+    ocr_native: bool = os.getenv("OCR_NATIVE", "true").lower() == "true"
 
     # Free / grace tier fallback (docs/free-fallback.md, SPEC_FREE_FALLBACK).
     # Off by default; rollback = unset FREE_FALLBACK_ENABLED. A capability
@@ -200,6 +224,11 @@ class Settings(config.Settings):
     )
     # Free jobs (TTS/STT/OCR) share this many server-wide slots; clamped to 1..5.
     free_fallback_max_workers: int = int(os.getenv("FREE_FALLBACK_MAX_WORKERS", "5"))
+    # Local speech engine (stt-shenava): jobs it runs at once (its STT_WORKERS),
+    # and how many of them queued jobs must leave free for fast work (paid
+    # economy, the standard-tier backup). See policy.queued_stt_slots.
+    local_stt_capacity: int = int(os.getenv("LOCAL_STT_CAPACITY", "3"))
+    local_stt_reserved_fast: int = int(os.getenv("LOCAL_STT_RESERVED_FAST", "1"))
     # Warning thresholds (log only, never reject): shared queue depth, and
     # tasks of one workspace (or user) waiting behind its active task.
     free_fallback_queue_depth_warn: int = int(
@@ -267,8 +296,17 @@ class Settings(config.Settings):
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
     free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
-    free_stt_model: str = os.getenv(
-        "FREE_STT_MODEL", "shenava-koochik-v1.0"
+    free_stt_model: str = os.getenv("FREE_STT_MODEL", "shenava-koochik-v1.0")
+    # Our own speaker diarization sidecar (stt-diarizer, Nemotron-3). Unset
+    # means speakers come from Soniox as before (apps/transcribe/diarizer.py).
+    diarizer_base_url: str | None = os.getenv("DIARIZER_BASE_URL")
+    # How long a finished transcription may wait for its speakers, as fixed
+    # seconds plus seconds per second of audio; past that, Soniox's are used.
+    diarizer_wait_base_seconds: float = float(
+        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "60")
+    )
+    diarizer_wait_per_audio_second: float = float(
+        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.1")
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
@@ -317,6 +355,13 @@ class Settings(config.Settings):
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
+    # Batch lane: runs only while the fast lane is empty, on at most this many
+    # slots (so interactive work always finds a free one); a batch job older
+    # than the max wait competes as a fast job.
+    transcribe_batch_slots: int = int(os.getenv("TRANSCRIBE_BATCH_SLOTS", 1))
+    transcribe_batch_max_wait_seconds: int = int(
+        os.getenv("TRANSCRIBE_BATCH_MAX_WAIT_SECONDS", 24 * 3600)
+    )
     # Settle tasks whose Soniox webhook never arrived by polling the job instead.
     transcribe_reconcile_enabled: bool = (
         os.getenv("TRANSCRIBE_RECONCILE_ENABLED", "1") == "1"
@@ -329,6 +374,11 @@ class Settings(config.Settings):
     )
     transcribe_reconcile_max_age_seconds: int = int(
         os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
+    )
+    # Re-send failed customer webhooks of finished tasks (utils/webhook_outbox.py).
+    webhook_retry_enabled: bool = os.getenv("WEBHOOK_RETRY_ENABLED", "1") == "1"
+    webhook_retry_interval_seconds: float = float(
+        os.getenv("WEBHOOK_RETRY_INTERVAL_SECONDS", 30)
     )
 
     @classmethod

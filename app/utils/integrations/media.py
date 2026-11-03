@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import BytesIO
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -148,6 +148,19 @@ def public_media_url(url: str | None) -> str | None:
     return public + url[len(internal) :]
 
 
+def provider_safe_url(url: str) -> str:
+    """
+    Percent-encode characters a provider rejects in a URL (spaces, non-ASCII).
+
+    Source: 2026-10-30 logs, Soniox 400 ``string_pattern_mismatch`` on
+    ``body.payload.audio_url`` for Media links built from a file name with
+    spaces (``.../f/<uid>/ضبط 2026-10-30 13.12.ogg``). Characters that are
+    already URL syntax, and existing ``%XX`` escapes, are kept as they are, so
+    an already-encoded URL comes back unchanged.
+    """
+    return quote(url.strip(), safe=":/?#[]@!$&'()*+,;=%~")
+
+
 def is_media_file_url(url: str | None) -> bool:
     """Return whether ``url`` is a file on one of our own Media hosts."""
     if not url:
@@ -194,6 +207,26 @@ def internal_media_url(url: str | None) -> str | None:
         return None
     rewritten = f"{internal}/f/{suffix}"
     return f"{rewritten}?{parts.query}" if parts.query else rewritten
+
+
+def internal_media_file_uid(url: str | None) -> str | None:
+    """
+    Return the file uid of ``url`` when it points at the internal Media base.
+
+    Such files are read through Media (signed URL), not the public downloader:
+    a bot upload carries the internal ``http://media:8000`` address, which the
+    SSRF guard rightly refuses (2026-10-31: the diarizer got no audio). Public
+    Media URLs keep using the downloader, whose 404 retries cover a fresh
+    upload for longer.
+    """
+    internal = (Settings.media_base_url or "").rstrip("/")
+    if not internal or not url or not url.startswith(internal + "/"):
+        return None
+    if internal_media_url(url) is None:
+        return None
+    suffix = urlsplit(url).path.split(MEDIA_FILE_PATH_MARKER, 1)[1]
+    uid = unquote(suffix.split("/", 1)[0])
+    return uid or None
 
 
 def parse_media_uid(storage_uri: str) -> str:

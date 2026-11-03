@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 from fastapi_mongo_base.models import BaseEntity
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from pydantic import BaseModel
 from pymongo import ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
@@ -36,6 +37,15 @@ if TYPE_CHECKING:
     type ExtractionTask = OcrTask | TranscribeTask | WebpageTask | YoutubeTranscriptTask
 
 logger = logging.getLogger(__name__)
+
+
+def _ocr_refine_models() -> tuple[str, ...]:
+    """Return the OCR refine model list, so changing it changes the cache key."""
+    from apps.ocr.refine import refine_model_chain
+
+    return refine_model_chain().models
+
+
 REVISION = 1
 WAIT_LIMIT = timedelta(hours=2)
 FREE_FALLBACK_FIELDS = (
@@ -44,6 +54,9 @@ FREE_FALLBACK_FIELDS = (
     "fallback_state",
     "fallback_notice",
 )
+# Speaker data of a transcription (apps/transcribe/speakers.py). A reused
+# result must come with the same speakers as the original, or none.
+SPEAKER_FIELDS = ("segments", "speakers", "diarization")
 KINDS = {
     "TranscribeTask": "file_url",
     "OcrTask": "file_url",
@@ -151,6 +164,8 @@ async def cache_key(task: ExtractionTask) -> str | None:
     }
     if type(task).__name__ == "TranscribeTask":
         options.update({
+            # A fixed label, not the model in use: a Soniox model upgrade must
+            # keep returning saved results for repeated files (no second charge).
             "soniox_model": "stt-async-preview",
             "language_hints": ("fa", "en"),
             "language_identification": True,
@@ -163,13 +178,19 @@ async def cache_key(task: ExtractionTask) -> str | None:
             "chunk_format": Settings.transcribe_chunk_format,
             "chunking_fallback_single": Settings.transcribe_chunking_fallback_single,
         })
+        if options.get("provider") == "shenava":
+            # Economy results from before the language check (0.1.115) may be
+            # Persian-model text for English audio: never reuse them. Only
+            # economy keys change; Soniox results keep their keys.
+            options["economy_engine"] = 2
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
         options.update({
             "ocr_engine": ocr.ocr_engine or Settings.ocr_engine,
             "ocr_refine": ocr.ocr_refine or ("on" if Settings.ocr_refine else "off"),
             "vlm_model": Settings.ocr_vlm_model,
-            "refine_model": Settings.ocr_refine_model,
+            # The refine models live in ocr_refine.yaml, not in Settings.
+            "refine_models": list(_ocr_refine_models()),
             "refine_briefing_max_chars": Settings.ocr_refine_briefing_max_chars,
             "refine_chunk_max_chars": Settings.ocr_refine_chunk_max_chars,
             "fast_lang_engine": Settings.ocr_fast_lang_engine,
@@ -202,6 +223,11 @@ def _lifetime(task: ExtractionTask) -> timedelta:
     )
 
 
+def _hedged(source: ExtractionTask) -> bool:
+    """Tell whether the hedge's backup engine produced this result."""
+    return bool((getattr(source, "meta_data", None) or {}).get("hedged"))
+
+
 def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.is_deleted:
         return False
@@ -210,6 +236,10 @@ def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.task_status == TaskStatusEnum.completed and getattr(
         source, "is_free_fallback", False
     ):
+        return False
+    # Same for a standard request that the Soniox hedge served from Shenava
+    # (apps/transcribe/hedge.py): later requests get a fresh Soniox run.
+    if source.task_status == TaskStatusEnum.completed and _hedged(source):
         return False
     age = now - _utc(source.created_at)
     if source.task_status == TaskStatusEnum.completed:
@@ -262,6 +292,13 @@ async def _legacy_source(
         .to_list()
     )
     for candidate in candidates:
+        # A row that already went through the cache keeps the key it was made
+        # with. Recomputing it would use today's settings and wrongly match a
+        # result made with older ones (e.g. another Soniox model); the caller
+        # then rejects that row by its stored key and asks again, forever.
+        stored_key = getattr(candidate, "content_cache_key", None)
+        if stored_key is not None and stored_key != key:
+            continue
         if await cache_key(candidate) == key and _usable(candidate, now):
             return candidate
     return None
@@ -386,12 +423,25 @@ async def resolve_follower(
         "updated_at": now,
     }
     if success:
+        fields.update({
+            name: _plain(getattr(source, name, None))
+            for name in SPEAKER_FIELDS
+            if hasattr(source, name)
+        })
         # A waiter that shared a free-tier run keeps its notice and top-up hint.
         fields.update({
             name: getattr(source, name)
             for name in FREE_FALLBACK_FIELDS
             if hasattr(source, name)
         })
+        if _hedged(source):
+            # A waiter that shared a hedged run gets the backup-engine note too
+            # (the bot shows it when meta_data says hedged/served_by).
+            fields["meta_data"] = {
+                **(task.meta_data or {}),
+                "hedged": True,
+                "served_by": (source.meta_data or {}).get("served_by"),
+            }
     doc = (
         await type(task)
         .get_pymongo_collection()
@@ -417,6 +467,15 @@ async def resolve_follower(
     EVENTS.inc(outcome=outcome)
     logger.info("content_cache.settled task=%s outcome=%s", task.uid, outcome)
     return True
+
+
+def _plain(value: object) -> object:
+    """Pydantic models (or lists of them) as plain dicts, ready for Mongo $set."""
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    return value
 
 
 def _models() -> tuple[type[ExtractionTask], ...]:

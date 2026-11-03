@@ -198,6 +198,10 @@ def platform_fallback():
         patch.object(or_client.Settings, "openai_base_url", "https://gw/v1"),
         patch.object(or_client.Settings, "openrouter_api_key", "or-key"),
         patch.object(or_client.Settings, "openrouter_base_url", "https://or/v1"),
+        # The older platform chain, kept for images, caller keys and an
+        # unreadable list; otherwise the automatic chat list serves
+        # (tests/unit/test_chat_chain.py).
+        patch.object(or_client, "auto_chat_chain", return_value=None),
     ):
         yield
 
