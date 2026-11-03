@@ -24,6 +24,7 @@ from apps.texttospeech.audio_format import (
     encode_tts_audio,
     is_gemini_tts_model,
 )
+from apps.transcribe import free_engine, model_names
 from apps.transcribe import services as transcribe_services
 from server.config import Settings
 from utils.billing import finance
@@ -32,6 +33,8 @@ from . import catalog as catalog_api
 from . import gemini_live
 
 logger = logging.getLogger(__name__)
+
+STANDARD_MODEL = "soniox/stt-async-v5"
 
 _OPENAI_VOICE_ALIASES = {
     "alloy": "Zephyr",
@@ -509,17 +512,24 @@ async def create_transcription(
         raise openai_error(400, "invalid_request_error", "file is required")
     if response_format not in {"json", "text", "verbose_json"}:
         raise openai_error(400, "invalid_request_error", "Unsupported response_format")
-    requested_model = model or "soniox/stt-async-v5"
+    requested_model, mirza_name = _split_mirza_name(model)
     provider, source_model = _provider_model(requested_model)
-    _provider_credential(provider, "transcription")
-    available = await catalog_api.list_models()
-    if not _has_capability(available, requested_model, "transcription"):
-        raise openai_error(
-            400, "invalid_request_error", "Unknown or unavailable transcription model"
-        )
+    await _require_transcription_model(provider, requested_model, mirza_name)
 
     duration_seconds = await _probe_audio_duration(content, filename)
     estimated_minutes = max(duration_seconds / 60.0, 1.0 / 60.0)
+    served = await _serve_economy(
+        mirza_name,
+        content,
+        filename=filename,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        duration_seconds=duration_seconds,
+        language=language,
+        response_format=response_format,
+    )
+    if served is not None:
+        return served
     estimated = finance.estimate_transcribe_cost(
         minutes=estimated_minutes, provider=provider, model=source_model
     )
@@ -571,7 +581,9 @@ async def create_transcription(
             )
         except Exception:
             logger.exception("Failed to meter openai_compat transcription usage")
-        return _transcription_response(text, response_format, language, actual_duration)
+        return _transcription_response(
+            text, response_format, language, actual_duration, mirza_name
+        )
 
     suffix = Path(filename).suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
@@ -611,6 +623,7 @@ async def create_transcription(
                     "service": "openai_compat_transcriptions",
                     "provider": provider,
                     "model": source_model,
+                    "mirza_model": mirza_name,
                     "minutes": minutes,
                 },
                 workspace_id=workspace_id,
@@ -620,7 +633,9 @@ async def create_transcription(
 
         duration_seconds = duration_ms / 1000 if duration_ms else duration_seconds
 
-    return _transcription_response(text, response_format, language, duration_seconds)
+    return _transcription_response(
+        text, response_format, language, duration_seconds, mirza_name
+    )
 
 
 async def _probe_audio_duration(content: bytes, filename: str) -> float:
@@ -672,8 +687,11 @@ def _transcription_response(
     response_format: str,
     language: str | None,
     duration_seconds: float | None = None,
+    model_name: str | None = None,
 ) -> dict:
+    """Build the response; ``model`` appears only when a Mirza name was asked for."""
     fmt = (response_format or "json").lower()
+    named = {"model": model_name} if model_name else {}
     if fmt == "text":
         return {"text": text}
     if fmt == "verbose_json":
@@ -682,8 +700,127 @@ def _transcription_response(
             "language": language,
             "duration": duration_seconds,
             "text": text,
+            **named,
         }
-    return {"text": text}
+    return {"text": text, **named}
+
+
+def _split_mirza_name(model: str | None) -> tuple[str, str | None]:
+    """
+    Return ``(provider/model id, mirza name)`` for the ``model`` field.
+
+    A Mirza name is served on Soniox (standard) or the local engine (economy);
+    the response reports the name, not the provider.
+    """
+    requested = model or STANDARD_MODEL
+    if not model_names.is_name(requested):
+        return requested, None
+    return STANDARD_MODEL, requested.strip().lower()
+
+
+async def _require_transcription_model(
+    provider: str, requested_model: str, mirza_name: str | None
+) -> None:
+    """Check the credential and the catalog (the economy name has its own engine)."""
+    if mirza_name == model_names.MIRZA_STT_ECONOMY:
+        return
+    _provider_credential(provider, "transcription")
+    available = await catalog_api.list_models()
+    if not _has_capability(available, requested_model, "transcription"):
+        raise openai_error(
+            400, "invalid_request_error", "Unknown or unavailable transcription model"
+        )
+
+
+async def _serve_economy(
+    mirza_name: str | None, content: bytes, **kwargs: object
+) -> dict | None:
+    """
+    Serve ``mirza-stt-economy`` on the local engine; None to use the standard path.
+
+    None also covers audio in another language: the caller then serves it on
+    the standard tier at the standard price (``apps/transcribe/economy.py``).
+    """
+    if mirza_name != model_names.MIRZA_STT_ECONOMY:
+        return None
+    served = await _transcribe_economy(content, **kwargs)
+    if served is None:
+        _provider_credential(model_names.STANDARD_PROVIDER, "transcription")
+    return served
+
+
+async def _transcribe_economy(
+    content: bytes,
+    *,
+    filename: str,
+    user_id: str,
+    workspace_id: str | None,
+    duration_seconds: float,
+    language: str | None,
+    response_format: str,
+) -> dict | None:
+    """
+    Serve ``mirza-stt-economy`` on the local engine and meter it at the economy price.
+
+    Returns None when the engine hears another language than Persian or English:
+    the caller then serves it on the standard tier at the standard price (the
+    same rule as ``apps/transcribe/economy.py``). Billing happens only after a
+    transcript exists.
+    """
+    if not Settings.free_stt_base_url:
+        raise openai_error(
+            503,
+            "service_unavailable",
+            "mirza-stt-economy is not available right now; use mirza-stt",
+        )
+    economy = model_names.ECONOMY_PROVIDER
+    estimated = finance.estimate_transcribe_cost(
+        minutes=max(duration_seconds / 60.0, 1.0 / 60.0), provider=economy
+    )
+    await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
+    try:
+        result = await free_engine.get_engine().transcribe_result(
+            content, filename=filename
+        )
+    except free_engine.UnsupportedLanguageError:
+        return None
+    except free_engine.NoClearSpeechError as exc:
+        raise openai_error(
+            422, "invalid_request_error", "No clear speech was found in this audio"
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise openai_error(504, "timeout", "Transcription timed out") from exc
+    except Exception as exc:
+        logger.exception("openai_compat economy transcription failed")
+        raise openai_error(
+            502, "upstream_error", "Transcription engine request failed"
+        ) from exc
+
+    duration = result.duration if result.duration > 0 else duration_seconds
+    minutes = max(duration / 60.0, 1.0 / 60.0)
+    try:
+        await finance.meter_cost(
+            user_id,
+            finance.estimate_transcribe_cost(minutes=minutes, provider=economy),
+            meta_data={
+                "service": "openai_compat_transcriptions",
+                "provider": economy,
+                "model": result.model,
+                "mirza_model": model_names.MIRZA_STT_ECONOMY,
+                "minutes": minutes,
+                "language": result.language,
+            },
+            workspace_id=workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter openai_compat transcription usage")
+    return _transcription_response(
+        result.text,
+        response_format,
+        language or result.language,
+        duration,
+        model_names.MIRZA_STT_ECONOMY,
+    )
 
 
 def _provider_model(model: str) -> tuple[str, str]:

@@ -355,6 +355,13 @@ class Settings(config.Settings):
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
+    # Batch lane: runs only while the fast lane is empty, on at most this many
+    # slots (so interactive work always finds a free one); a batch job older
+    # than the max wait competes as a fast job.
+    transcribe_batch_slots: int = int(os.getenv("TRANSCRIBE_BATCH_SLOTS", 1))
+    transcribe_batch_max_wait_seconds: int = int(
+        os.getenv("TRANSCRIBE_BATCH_MAX_WAIT_SECONDS", 24 * 3600)
+    )
     # Settle tasks whose Soniox webhook never arrived by polling the job instead.
     transcribe_reconcile_enabled: bool = (
         os.getenv("TRANSCRIBE_RECONCILE_ENABLED", "1") == "1"
