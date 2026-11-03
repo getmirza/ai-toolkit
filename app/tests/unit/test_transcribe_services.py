@@ -967,6 +967,11 @@ class TestTranscriptionErrorHandling:
                 return_value="video/mp4",
             ),
             patch(
+                "apps.transcribe.services.audio_extract.extract_speech_audio",
+                new_callable=AsyncMock,
+                return_value=BytesIO(b"speech-only-audio"),
+            ) as mock_extract,
+            patch(
                 "apps.transcribe.services.soniox.transcribe_file_async",
                 new_callable=AsyncMock,
                 return_value=mock_job,
@@ -978,9 +983,11 @@ class TestTranscriptionErrorHandling:
         ):
             result = await _process_single_job(task, sync=False)
 
+        # The video itself is never uploaded: only its extracted audio is.
+        mock_extract.assert_awaited_once()
         mock_transcribe_file.assert_awaited_once()
         mock_transcribe_url.assert_not_awaited()
-        assert mock_transcribe_file.await_args.args[0].endswith(".mp4")
+        assert mock_transcribe_file.await_args.args[0].endswith(".mp3")
         assert result.transcription_job_id == "job_123"
 
     @pytest.mark.parametrize(
