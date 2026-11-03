@@ -363,6 +363,11 @@ class Settings(config.Settings):
     transcribe_reconcile_max_age_seconds: int = int(
         os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
     )
+    # Re-send failed customer webhooks of finished tasks (utils/webhook_outbox.py).
+    webhook_retry_enabled: bool = os.getenv("WEBHOOK_RETRY_ENABLED", "1") == "1"
+    webhook_retry_interval_seconds: float = float(
+        os.getenv("WEBHOOK_RETRY_INTERVAL_SECONDS", 30)
+    )
 
     @classmethod
     def get_log_config(
