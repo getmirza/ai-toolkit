@@ -1,5 +1,6 @@
 """Unit tests for transcription services."""
 
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -966,6 +967,11 @@ class TestTranscriptionErrorHandling:
                 return_value="video/mp4",
             ),
             patch(
+                "apps.transcribe.services.audio_extract.extract_speech_audio",
+                new_callable=AsyncMock,
+                return_value=BytesIO(b"speech-only-audio"),
+            ) as mock_extract,
+            patch(
                 "apps.transcribe.services.soniox.transcribe_file_async",
                 new_callable=AsyncMock,
                 return_value=mock_job,
@@ -977,9 +983,11 @@ class TestTranscriptionErrorHandling:
         ):
             result = await _process_single_job(task, sync=False)
 
+        # The video itself is never uploaded: only its extracted audio is.
+        mock_extract.assert_awaited_once()
         mock_transcribe_file.assert_awaited_once()
         mock_transcribe_url.assert_not_awaited()
-        assert mock_transcribe_file.await_args.args[0].endswith(".mp4")
+        assert mock_transcribe_file.await_args.args[0].endswith(".mp3")
         assert result.transcription_job_id == "job_123"
 
     @pytest.mark.parametrize(
@@ -1688,3 +1696,91 @@ class TestWebhookIdempotency:
         mock_meter.assert_not_awaited()
         mock_get_job.assert_not_awaited()
         task.update_and_emit.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestSubmitBytesRetry:
+    """Soniox upload survives a dropped connection (2026-11-03 ReadError)."""
+
+    async def test_retries_dropped_upload_then_succeeds(self) -> None:
+        import httpx
+
+        from apps.transcribe import services
+
+        job = MagicMock()
+        client = MagicMock()
+        client.transcribe_file_async = AsyncMock(
+            side_effect=[httpx.ReadError("cut"), httpx.ReadError("cut"), job]
+        )
+        task = MagicMock(file_url="https://example.com/a.mp4")
+        with (
+            patch.object(services, "get_soniox_client", return_value=client),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            result = await services.submit_bytes(task, BytesIO(b"data"))
+
+        assert result is job
+        assert client.transcribe_file_async.await_count == 3
+
+    async def test_gives_up_after_bounded_attempts(self) -> None:
+        import httpx
+
+        from apps.transcribe import services
+
+        client = MagicMock()
+        client.transcribe_file_async = AsyncMock(side_effect=httpx.ReadError("cut"))
+        task = MagicMock(file_url="https://example.com/a.mp4")
+        with (
+            patch.object(services, "get_soniox_client", return_value=client),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.asyncio, "sleep", new_callable=AsyncMock),
+            pytest.raises(httpx.ReadError),
+        ):
+            await services.submit_bytes(task, BytesIO(b"data"))
+
+        assert client.transcribe_file_async.await_count == 3
+
+
+@pytest.mark.unit
+class TestLargeDownloadIsReducedToAudio:
+    """A 1.37 GB Drive video must not be uploaded whole (2026-11-03)."""
+
+    async def test_large_gdrive_download_uploads_extracted_mp3(self) -> None:
+        from apps.transcribe import services
+
+        task = MagicMock(uid="t", file_url="https://drive.google.com/uc?id=abc")
+        task.file_content = AsyncMock(return_value=BytesIO(b"v" * 10))
+        small_audio = BytesIO(b"mp3")
+        with (
+            patch.object(services, "get_soniox_client"),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.audio_extract, "needs_extraction", return_value=True),
+            patch.object(
+                services.audio_extract,
+                "extract_speech_audio",
+                new_callable=AsyncMock,
+                return_value=small_audio,
+            ) as extract,
+            patch.object(
+                services, "submit_bytes", new_callable=AsyncMock
+            ) as submit,
+            patch.object(services, "is_gdrive_url", return_value=True),
+        ):
+            submit.return_value = MagicMock(id="job", status="queued")
+            try:
+                await services._process_single_job(task, sync=False)
+            except Exception:  # noqa: BLE001 - only the upload hand-off matters
+                pass
+
+        extract.assert_awaited_once()
+        assert submit.await_args.args[1] is small_audio
+        assert submit.await_args.kwargs == {"sniff_type": False, "suffix": ".mp3"}
+
+    def test_threshold(self) -> None:
+        from apps.transcribe import audio_extract
+
+        assert not audio_extract.needs_extraction(50 * 1024 * 1024)
+        assert audio_extract.needs_extraction(1024, "video/mp4")  # any video
+        assert not audio_extract.needs_extraction(1024, "audio/mpeg")
+        assert audio_extract.needs_extraction(1_367_083_931)
