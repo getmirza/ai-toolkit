@@ -224,6 +224,11 @@ class Settings(config.Settings):
     )
     # Free jobs (TTS/STT/OCR) share this many server-wide slots; clamped to 1..5.
     free_fallback_max_workers: int = int(os.getenv("FREE_FALLBACK_MAX_WORKERS", "5"))
+    # Local speech engine (stt-shenava): jobs it runs at once (its STT_WORKERS),
+    # and how many of them queued jobs must leave free for fast work (paid
+    # economy, the standard-tier backup). See policy.queued_stt_slots.
+    local_stt_capacity: int = int(os.getenv("LOCAL_STT_CAPACITY", "3"))
+    local_stt_reserved_fast: int = int(os.getenv("LOCAL_STT_RESERVED_FAST", "1"))
     # Warning thresholds (log only, never reject): shared queue depth, and
     # tasks of one workspace (or user) waiting behind its active task.
     free_fallback_queue_depth_warn: int = int(
