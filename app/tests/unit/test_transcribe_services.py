@@ -1774,4 +1774,6 @@ class TestLargeDownloadIsReducedToAudio:
         from apps.transcribe import audio_extract
 
         assert not audio_extract.needs_extraction(50 * 1024 * 1024)
+        assert audio_extract.needs_extraction(1024, "video/mp4")  # any video
+        assert not audio_extract.needs_extraction(1024, "audio/mpeg")
         assert audio_extract.needs_extraction(1_367_083_931)

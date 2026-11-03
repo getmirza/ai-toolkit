@@ -566,7 +566,9 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         file_content = await task.file_content()
         sniff_type = is_gdrive or is_stored
         suffix = None
-        if audio_extract.needs_extraction(file_content.getbuffer().nbytes):
+        if audio_extract.needs_extraction(
+            file_content.getbuffer().nbytes, check_file_type(file_content)
+        ):
             file_content = await audio_extract.extract_speech_audio(file_content)
             sniff_type, suffix = False, ".mp3"
         job = await submit_bytes(

@@ -24,9 +24,13 @@ class AudioExtractError(RuntimeError):
 logger = logging.getLogger(__name__)
 
 
-def needs_extraction(size_bytes: int) -> bool:
-    """Return whether a download is too big to upload to Soniox as is."""
-    return size_bytes > LARGE_UPLOAD_BYTES
+def needs_extraction(size_bytes: int, mime_type: str = "") -> bool:
+    """Return whether a download must be reduced to audio before upload.
+
+    Videos always go as audio only: the picture is useless for speech and makes
+    the upload huge. Any other file that is simply too big is reduced as well.
+    """
+    return mime_type.startswith("video/") or size_bytes > LARGE_UPLOAD_BYTES
 
 
 async def extract_speech_audio(source: BytesIO) -> BytesIO:
