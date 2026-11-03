@@ -22,7 +22,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import diarizer, services
+from . import diarizer, download_retry, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,9 @@ async def reconcile_task(
         )
         return "completed"
     if job.status == TranscriptionJobStatus.ERROR:
+        if await download_retry.retry_as_bytes(task, job):
+            return "pending"
+        await download_retry.delete_uploaded_copy(task)
         await services.save_error(
             task, "transcription_job_failed", error_message=job.error_message
         )
