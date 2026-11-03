@@ -1688,3 +1688,47 @@ class TestWebhookIdempotency:
         mock_meter.assert_not_awaited()
         mock_get_job.assert_not_awaited()
         task.update_and_emit.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestSubmitBytesRetry:
+    """Soniox upload survives a dropped connection (2026-11-03 ReadError)."""
+
+    async def test_retries_dropped_upload_then_succeeds(self) -> None:
+        import httpx
+
+        from apps.transcribe import services
+
+        job = MagicMock()
+        client = MagicMock()
+        client.transcribe_file_async = AsyncMock(
+            side_effect=[httpx.ReadError("cut"), httpx.ReadError("cut"), job]
+        )
+        task = MagicMock(file_url="https://example.com/a.mp4")
+        with (
+            patch.object(services, "get_soniox_client", return_value=client),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            result = await services.submit_bytes(task, BytesIO(b"data"))
+
+        assert result is job
+        assert client.transcribe_file_async.await_count == 3
+
+    async def test_gives_up_after_bounded_attempts(self) -> None:
+        import httpx
+
+        from apps.transcribe import services
+
+        client = MagicMock()
+        client.transcribe_file_async = AsyncMock(side_effect=httpx.ReadError("cut"))
+        task = MagicMock(file_url="https://example.com/a.mp4")
+        with (
+            patch.object(services, "get_soniox_client", return_value=client),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.asyncio, "sleep", new_callable=AsyncMock),
+            pytest.raises(httpx.ReadError),
+        ):
+            await services.submit_bytes(task, BytesIO(b"data"))
+
+        assert client.transcribe_file_async.await_count == 3

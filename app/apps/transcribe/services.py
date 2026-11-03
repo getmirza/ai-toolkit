@@ -513,6 +513,10 @@ async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> Transcri
     return await _process_single_job(task, sync=sync)
 
 
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DELAY_S = 3.0
+
+
 async def submit_bytes(
     task: TranscribeTask, file_content: BytesIO, *, sniff_type: bool = False
 ) -> TranscriptionJob:
@@ -525,7 +529,24 @@ async def submit_bytes(
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
         tmp_file.write(file_content.getvalue())
         tmp_file.flush()
-        return await get_soniox_client().transcribe_file_async(tmp_file.name, config)
+        # A dropped connection mid-upload is transient (2026-11-03 ReadError on
+        # a Drive video); retry the same file a bounded number of times.
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                return await get_soniox_client().transcribe_file_async(
+                    tmp_file.name, config
+                )
+            except httpx.TransportError:
+                if attempt == UPLOAD_ATTEMPTS:
+                    raise
+                logging.warning(
+                    "Soniox upload dropped task=%s attempt=%d/%d",
+                    task.uid,
+                    attempt,
+                    UPLOAD_ATTEMPTS,
+                )
+                await asyncio.sleep(UPLOAD_RETRY_DELAY_S * attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
