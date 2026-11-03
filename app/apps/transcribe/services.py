@@ -39,7 +39,7 @@ from utils.integrations.media import (
 from utils.secret_scrub import redact_url
 
 from . import chunker_ffmpeg as chunker
-from . import diarizer, download_retry, eta, speakers
+from . import diarizer, download_retry, eta, soniox_files, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -513,7 +513,12 @@ async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> Transcri
 async def submit_bytes(
     task: TranscribeTask, file_content: BytesIO, *, sniff_type: bool = False
 ) -> TranscriptionJob:
-    """Upload the audio itself to Soniox and start a job (webhook on)."""
+    """
+    Upload the audio itself to Soniox and start a job (webhook on).
+
+    The uploaded file is noted on the task (the caller saves it) so it can be
+    deleted once the task is settled.
+    """
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
     suffix = chunker._guess_extension(task.file_url)
     if sniff_type:
@@ -522,7 +527,9 @@ async def submit_bytes(
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
         tmp_file.write(file_content.getvalue())
         tmp_file.flush()
-        return await get_soniox_client().transcribe_file_async(tmp_file.name, config)
+        job = await get_soniox_client().transcribe_file_async(tmp_file.name, config)
+    soniox_files.remember(task, getattr(job, "file_id", None))
+    return job
 
 
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
@@ -882,14 +889,18 @@ async def _transcribe_chunks(
                 str(audio_chunk.file_path),
                 _build_transcription_config(task, chunk_id=audio_chunk.chunk_id),
             )
-            job_result = await _wait_for_job_completion(job.id)
-            if job_result.status != TranscriptionJobStatus.COMPLETED:
-                error = TranscriptionJobError(
-                    f"Chunk {audio_chunk.chunk_id} "
-                    f"failed with status {job_result.status}"
-                )
-                raise error
-            transcript = await soniox.get_transcription_result_async(job.id)
+            try:
+                job_result = await _wait_for_job_completion(job.id)
+                if job_result.status != TranscriptionJobStatus.COMPLETED:
+                    error = TranscriptionJobError(
+                        f"Chunk {audio_chunk.chunk_id} "
+                        f"failed with status {job_result.status}"
+                    )
+                    raise error
+                transcript = await soniox.get_transcription_result_async(job.id)
+            finally:
+                # The chunk's job is settled either way; its upload can go.
+                await soniox_files.delete_job_file(job)
             transcription_cost = math.ceil(
                 ((job_result.audio_duration_ms or audio_chunk.duration_ms) / 60000)
                 * Settings.minutes_price
@@ -1021,6 +1032,7 @@ async def save_error(
         task.failure_code,
         task.attempt_count or 1,
     )
+    await soniox_files.delete_for_task(task)
     return task
 
 
@@ -1063,6 +1075,8 @@ async def save_result(
     task.task_status = TaskStatusEnum.completed
     await task.update_and_emit(task_report="Task processed successfully")
     eta.log_accuracy(task)
+    # The result is stored: the audio we uploaded to Soniox is not needed.
+    await soniox_files.delete_for_task(task)
     return task
 
 
@@ -1077,6 +1091,9 @@ async def process_transcription_webhook(
         # Source: 2026-10 task logs. Soniox retries / stale jobs delivered
         # webhooks after completion, which re-billed or flipped results to error.
         logging.info("Ignoring webhook for completed task %s", task.uid)
+        # E.g. Shenava won the hedge: the Soniox job is over now, so its
+        # upload can go.
+        await soniox_files.delete_for_task(task)
         return task
     if data.id and data.id == download_retry.replaced_job(task):
         # The job that could not download the file; its bytes retry runs on.
@@ -1151,7 +1168,6 @@ async def process_transcription_webhook(
         speaker_info=speaker_info,
     )
     diarizer.follow_up(saved, finish_speakers)
-    await download_retry.delete_uploaded_copy(saved)
     return saved
 
 
@@ -1173,6 +1189,7 @@ async def process_error_webhook(
         return task
     if task.completion_claim == hedge.SHENAVA:
         logging.info("Soniox error ignored: hedge delivered task %s", task.uid)
+        await soniox_files.delete_for_task(task)
         return task
     if not task.transcription_job_id:
         return await save_error(
@@ -1192,7 +1209,6 @@ async def process_error_webhook(
     if await download_retry.retry_as_bytes(task, job):
         return task
 
-    await download_retry.delete_uploaded_copy(task)
     return await save_error(
         task,
         message or "transcription_provider_failed",
