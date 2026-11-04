@@ -1302,3 +1302,54 @@ def test_raw_audio_bytes_per_second() -> None:
     assert realtime.raw_audio_bytes_per_second("webm", 48000, 1) is None
     assert realtime.raw_audio_bytes_per_second("pcm_s16le", None, 1) is None
     assert realtime.raw_audio_bytes_per_second("pcm_s16le", 16000, 0) is None
+
+
+def timed_soniox_script() -> Callable[[FakeProviderWs, object], None]:
+    """Soniox that answers the end of stream with two timed words."""
+
+    def script(ws: FakeProviderWs, data: object) -> None:
+        if data == "":
+            ws.reply({
+                "tokens": [
+                    {"text": " سلام", "is_final": True, "start_ms": 0, "end_ms": 400},
+                    {"text": " خوبی", "is_final": True, "start_ms": 500, "end_ms": 900},
+                ],
+                "final_audio_proc_ms": 1000,
+                "total_audio_proc_ms": 1000,
+            })
+            ws.reply({"finished": True, "final_audio_proc_ms": 1000})
+
+    return script
+
+
+@pytest.mark.unit
+class TestLiveSpeakers:
+    @pytest.mark.asyncio
+    async def test_a_saved_soniox_session_gets_its_word_times(
+        self, bridge, monkeypatch
+    ) -> None:
+        start = MagicMock()
+        monkeypatch.setattr(realtime.live_speakers, "start", start)
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(timed_soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+
+        await run(client)
+
+        start.assert_called_once()
+        words = start.call_args.args[1]
+        assert [(w.text, w.start_ms, w.end_ms) for w in words] == [
+            (" سلام", 0, 400),
+            (" خوبی", 500, 900),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_saved_audio_no_speakers(self, bridge, monkeypatch) -> None:
+        start = MagicMock()
+        monkeypatch.setattr(realtime.live_speakers, "start", start)
+        bridge.persist.return_value = (SimpleNamespace(uid="t-3"), None, None)
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(timed_soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+
+        await run(client)
+
+        start.assert_not_called()
