@@ -28,7 +28,7 @@ ENGINE = "soniox-rt"
 
 
 def timed_words(tokens: Sequence[dict[str, Any]], offset_ms: float) -> list[Any]:
-    """Final Soniox live tokens with times counted from the session start."""
+    """Return the final Soniox live words, timed from the session start."""
     words = []
     for token in tokens:
         start, end = token.get("start_ms"), token.get("end_ms")
