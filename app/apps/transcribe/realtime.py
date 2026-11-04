@@ -1583,8 +1583,12 @@ def _log_session_end(
     )
 
 
-async def _add_live_speakers(session: _Session, task: TranscribeTask) -> None:
+async def _add_live_speakers(
+    session: _Session, task: TranscribeTask | None, file_url: str | None, failed: bool
+) -> None:
     """Speakers for a saved session that Soniox served from start to end."""
+    if task is None or not file_url or failed:
+        return
     if set(session.providers_used) == {"soniox"} and session.timed_words:
         await live_speakers.add(task, session.timed_words, model=session.model)
 
@@ -1626,8 +1630,7 @@ async def _finish_session(
             "end_reason": session.end_reason,
         },
     )
-    if task is not None and file_url and not failed:
-        await _add_live_speakers(session, task)
+    await _add_live_speakers(session, task, file_url, failed)
     # Failed sessions were never billed; that stays so.
     if not failed:
         await meter_realtime_session(

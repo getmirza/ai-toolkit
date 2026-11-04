@@ -1336,6 +1336,7 @@ class TestLiveSpeakers:
         await run(client)
 
         add.assert_awaited_once()
+        assert add.await_args is not None
         words = add.await_args.args[1]
         assert [(w.text, w.start_ms, w.end_ms) for w in words] == [
             (" سلام", 0, 400),
