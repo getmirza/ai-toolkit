@@ -427,12 +427,12 @@ class TestFollowUp:
         diarizer.follow_up(_task(), None)  # nothing to finish: no task
         assert not diarizer._follow_ups
 
-    async def test_pending_left_by_a_restart_is_settled_after_an_hour(
+    async def test_pending_left_by_a_restart_is_settled_after_two_hours(
         self, db: None
     ) -> None:
         soniox = await self._saved("pending", engine="soniox:stt-async-v5")
         shenava = await self._saved("pending")
-        later = datetime.now(UTC) + timedelta(hours=2)
+        later = datetime.now(UTC) + timedelta(hours=3)
 
         assert await diarizer.settle_abandoned() == 0  # still fresh
         assert await diarizer.settle_abandoned(later) >= 2

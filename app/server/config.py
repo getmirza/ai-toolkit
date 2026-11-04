@@ -300,13 +300,16 @@ class Settings(config.Settings):
     # Our own speaker diarization sidecar (stt-diarizer, Nemotron-3). Unset
     # means speakers come from Soniox as before (apps/transcribe/diarizer.py).
     diarizer_base_url: str | None = os.getenv("DIARIZER_BASE_URL")
-    # How long a finished transcription may wait for its speakers, as fixed
-    # seconds plus seconds per second of audio; past that, Soniox's are used.
+    # How long the background speaker job may take, as fixed seconds plus
+    # seconds per second of audio; past that, the first guess stays. The text
+    # never waits for it, so the limit is generous: it must cover waiting in
+    # the sidecar's one-at-a-time queue behind other long files (2026-11-01:
+    # four recordings lost their speakers at 60 s + 0.1 s/s).
     diarizer_wait_base_seconds: float = float(
-        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "60")
+        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "900")
     )
     diarizer_wait_per_audio_second: float = float(
-        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.1")
+        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.2")
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
