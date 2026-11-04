@@ -74,12 +74,18 @@ def _audio_seconds(task: TranscribeTask) -> float:
 
 
 def _limit_for(task: TranscribeTask) -> float:
-    """Return the task's own limit plus the time the files in line may take."""
+    """
+    Return the task's own limit plus the time the files in line may take.
+
+    Capped below ``ABANDONED_AFTER_SECONDS``, so a run always ends before its
+    "pending" row could be settled as abandoned.
+    """
     ahead = sum(s for uid, s in _in_line.items() if uid != task.uid)
-    return (
+    limit = (
         wait_seconds(_audio_seconds(task))
         + Settings.diarizer_wait_per_audio_second * ahead
     )
+    return min(limit, ABANDONED_AFTER_SECONDS - 600)
 
 
 async def diarize(audio: bytes, *, limit_seconds: float) -> list[Turn] | None:

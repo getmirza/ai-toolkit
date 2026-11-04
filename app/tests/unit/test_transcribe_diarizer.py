@@ -444,3 +444,14 @@ class TestFollowUp:
         assert by_soniox.diarization.status == "done"
         assert by_soniox.diarization.reason == "diarizer_unavailable"
         assert by_shenava.diarization.status == "failed"
+
+
+def test_a_long_queue_never_outlasts_the_abandon_window(
+    diarizer_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two 5-hour files ahead of another 5-hour file (review of PR #89).
+    monkeypatch.setattr(diarizer, "_in_line", {"a": 18_000.0, "b": 18_000.0})
+
+    limit = diarizer._limit_for(_task(18_000))
+
+    assert limit < diarizer.ABANDONED_AFTER_SECONDS

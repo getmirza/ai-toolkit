@@ -1328,16 +1328,15 @@ class TestLiveSpeakers:
     async def test_a_saved_soniox_session_gets_its_word_times(
         self, bridge, monkeypatch
     ) -> None:
-        add = AsyncMock()
-        monkeypatch.setattr(realtime.live_speakers, "add", add)
+        start = MagicMock()
+        monkeypatch.setattr(realtime.live_speakers, "start", start)
         bridge.providers[SONIOX_URL].append(FakeProviderWs(timed_soniox_script()))
         client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
 
         await run(client)
 
-        add.assert_awaited_once()
-        assert add.await_args is not None
-        words = add.await_args.args[1]
+        start.assert_called_once()
+        words = start.call_args.args[1]
         assert [(w.text, w.start_ms, w.end_ms) for w in words] == [
             (" سلام", 0, 400),
             (" خوبی", 500, 900),
@@ -1345,12 +1344,12 @@ class TestLiveSpeakers:
 
     @pytest.mark.asyncio
     async def test_no_saved_audio_no_speakers(self, bridge, monkeypatch) -> None:
-        add = AsyncMock()
-        monkeypatch.setattr(realtime.live_speakers, "add", add)
+        start = MagicMock()
+        monkeypatch.setattr(realtime.live_speakers, "start", start)
         bridge.persist.return_value = (SimpleNamespace(uid="t-3"), None, None)
         bridge.providers[SONIOX_URL].append(FakeProviderWs(timed_soniox_script()))
         client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
 
         await run(client)
 
-        add.assert_not_awaited()
+        start.assert_not_called()

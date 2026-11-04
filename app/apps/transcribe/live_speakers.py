@@ -13,6 +13,7 @@ another provider do not line up with the saved audio in the same way.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from types import SimpleNamespace
@@ -22,6 +23,9 @@ from . import diarizer, speakers
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
+
+# Running background jobs, kept so they are not garbage-collected mid-way.
+_jobs: set[asyncio.Task[None]] = set()
 
 # Engine name of the first guess (times from Soniox live, no speakers).
 ENGINE = "soniox-rt"
@@ -97,3 +101,13 @@ async def add(task: TranscribeTask, words: Sequence[Any], *, model: str | None) 
         diarizer.follow_up(task, later)
     except Exception:
         logger.exception("live_speakers.failed task=%s", getattr(task, "uid", None))
+
+
+def start(task: TranscribeTask, words: Sequence[Any], *, model: str | None) -> None:
+    """Run ``add`` in the background, so the live session ends without waiting."""
+    try:
+        job = asyncio.create_task(add(task, list(words), model=model))
+        _jobs.add(job)
+        job.add_done_callback(_jobs.discard)
+    except Exception:
+        logger.exception("live_speakers.start_failed task=%s", task.uid)

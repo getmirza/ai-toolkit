@@ -120,3 +120,12 @@ async def test_a_save_failure_never_reaches_the_live_session(
     task.save.side_effect = RuntimeError("db down")
 
     await live_speakers.add(task, live_speakers.timed_words(TOKENS, 0), model="m")
+
+
+async def test_start_runs_add_in_the_background(diarizer_on: None) -> None:
+    task = AsyncMock(uid="t2", audio_duration=40.0)
+    with patch.object(live_speakers, "add", AsyncMock()) as add:
+        live_speakers.start(task, [], model="m")
+        await asyncio.gather(*live_speakers._jobs)
+
+    add.assert_awaited_once()
