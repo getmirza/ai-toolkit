@@ -158,6 +158,11 @@ class StoredTaskMixin(BaseModel):
         """Emit all registered signals for the task instance."""
         method = TaskMixin.__dict__["emit_signals"]
         timed = task_metrics.is_terminal(task_instance)
+        if timed:
+            # A failed task gives its coins back before the caller hears of it.
+            from utils.billing import refunds
+
+            await refunds.after_final(task_instance)
         errors_before = task_metrics.webhook_errors(task_instance)
         start = time.monotonic()
         await method.__func__(

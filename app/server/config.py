@@ -383,6 +383,13 @@ class Settings(config.Settings):
     webhook_retry_interval_seconds: float = float(
         os.getenv("WEBHOOK_RETRY_INTERVAL_SECONDS", 30)
     )
+    # Give the coins back when a task fails (utils/billing/refunds.py).
+    refund_failed_tasks_enabled: bool = (
+        os.getenv("REFUND_FAILED_TASKS_ENABLED", "1") == "1"
+    )
+    refund_sweep_interval_seconds: float = float(
+        os.getenv("REFUND_SWEEP_INTERVAL_SECONDS", 300)
+    )
 
     @classmethod
     def get_log_config(
