@@ -18,7 +18,9 @@ from PIL import Image
 from apps.ocr.document_intelligence.layout import LayoutElement, LayoutType
 from apps.ocr.document_intelligence.pipeline import (
     DocumentIntelligencePipeline,
+    PageStats,
     PipelineResult,
+    PipelineStats,
     summarize_stats,
 )
 from apps.ocr.document_intelligence.qa import run_docx_qa
@@ -753,3 +755,33 @@ class TestPageConcurrency:
         succeeded = {p.page_number for p in result.stats.pages if not p.failed}
         assert succeeded == {1, 2, 4}
         assert [p.page_number for p in result.stats.pages] == [1, 2, 3, 4]
+
+
+@pytest.mark.unit
+def test_stats_of_a_native_text_page_do_not_fail_the_task() -> None:
+    # 2026-11-04: a 2-page PDF with a text layer was read in full, then the
+    # task failed with KeyError 'confidence': native pages had no confidence.
+    stats = PipelineStats(
+        pages=[
+            PageStats(
+                page_number=1,
+                layout_time=0.0,
+                vlm_time=0.0,
+                elements=[{"id": "p1_native", "type": "native", "duration": 0.1}],
+            ),
+            PageStats(
+                page_number=2,
+                layout_time=0.1,
+                vlm_time=0.2,
+                elements=[
+                    {"id": "a", "confidence": 0.5},
+                    {"id": "b", "confidence": 1.0},
+                ],
+            ),
+        ]
+    )
+
+    summary = summarize_stats(stats)
+
+    assert [p["avg_confidence"] for p in summary["pages"]] == [None, 0.75]
+    assert [p["element_count"] for p in summary["pages"]] == [1, 2]

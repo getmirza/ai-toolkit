@@ -34,6 +34,7 @@ from utils.integrations import media
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
 
+from . import live_speakers
 from .circuit_breaker import PROVIDERS, BacklogMonitor, stt_circuit_breaker
 from .models import TranscribeTask
 from .speechmatics_rt import (
@@ -727,6 +728,8 @@ class _Session:
     bytes_per_second: float | None
     frame_bytes: int = 1
     final_text_parts: list[str] = field(default_factory=list)
+    # Final Soniox words with times from the session start (live_speakers).
+    timed_words: list[Any] = field(default_factory=list)
     progress: dict[str, Any] = field(
         default_factory=lambda: {"final": None, "total": None}
     )
@@ -981,6 +984,7 @@ async def _guarded_read_client(
 
 class _ProviderStream(Protocol):
     name: str
+    offset_ms: float  # where this stream's audio starts in the session
 
     def connect(self) -> ws_connect: ...
 
@@ -1211,6 +1215,12 @@ async def _read_provider(
             for message in messages:
                 if message["type"] == "final":
                     session.final_text_parts.append(str(message.get("text") or ""))
+                    if stream.name == "soniox" and session.save_audio:
+                        session.timed_words.extend(
+                            live_speakers.timed_words(
+                                message.get("tokens") or [], stream.offset_ms
+                            )
+                        )
                 await _send_client(session, message)
             if finished:
                 return
@@ -1573,6 +1583,16 @@ def _log_session_end(
     )
 
 
+def _add_live_speakers(
+    session: _Session, task: TranscribeTask | None, file_url: str | None, failed: bool
+) -> None:
+    """Speakers for a saved session that Soniox served from start to end."""
+    if task is None or not file_url or failed:
+        return
+    if set(session.providers_used) == {"soniox"} and session.timed_words:
+        live_speakers.start(task, session.timed_words, model=session.model)
+
+
 async def _finish_session(
     session: _Session,
     failure: RealtimeProviderError | None,
@@ -1610,6 +1630,7 @@ async def _finish_session(
             "end_reason": session.end_reason,
         },
     )
+    _add_live_speakers(session, task, file_url, failed)
     # Failed sessions were never billed; that stays so.
     if not failed:
         await meter_realtime_session(

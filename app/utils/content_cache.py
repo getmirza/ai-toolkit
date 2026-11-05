@@ -317,6 +317,7 @@ async def reuse_or_register(
     now = now or datetime.now(UTC)
     task.content_cache_key = key
     task.content_source = getattr(task, KINDS[type(task).__name__])
+    task.cache_refresh = refresh
     await task.save()
     registry = _registry(task)
     if refresh:

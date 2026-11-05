@@ -53,7 +53,6 @@ async def reconcile_task(
     if job.status == TranscriptionJobStatus.ERROR:
         if await download_retry.retry_as_bytes(task, job):
             return "pending"
-        await download_retry.delete_uploaded_copy(task)
         await services.save_error(
             task, "transcription_job_failed", error_message=job.error_message
         )

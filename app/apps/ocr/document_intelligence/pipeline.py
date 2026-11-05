@@ -233,7 +233,11 @@ def summarize_stats(stats: PipelineStats, include_elements: bool = False) -> dic
     pages_summary = []
     failed_pages: list[int] = []
     for p in stats.pages:
-        confidences = [e["confidence"] for e in p.elements]
+        # Not every element has a confidence (a native text page has none);
+        # a stats summary must never fail a task whose pages were all read.
+        confidences = [
+            e["confidence"] for e in p.elements if e.get("confidence") is not None
+        ]
         entry = {
             "page_number": p.page_number,
             "layout_time": round(p.layout_time, 3),
@@ -374,8 +378,8 @@ class DocumentIntelligencePipeline:
         the document, so exceptions from it are only logged.
 
         ``task_uid``, if given, checkpoints each page's AST to Redis as it
-        completes and reuses any checkpoint left by a previous, crashed run
-        of the same task instead of reprocessing that page -- see
+        completes and reuses any checkpoint left by an earlier run of the
+        same content (crashed or failed) instead of reprocessing that page -- see
         ``_page_to_checkpoint`` for what is (and isn't) preserved.
 
         Pages run with bounded concurrency (``self.max_concurrent_pages``):

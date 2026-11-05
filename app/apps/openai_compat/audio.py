@@ -26,6 +26,7 @@ from apps.texttospeech.audio_format import (
 )
 from apps.transcribe import free_engine, model_names
 from apps.transcribe import services as transcribe_services
+from apps.transcribe import soniox_files
 from server.config import Settings
 from utils.billing import finance
 
@@ -603,8 +604,12 @@ async def create_transcription(
         )
         soniox = transcribe_services.get_soniox_client()
         job = await soniox.transcribe_file_async(tmp.name, config)
-        job_result = await _poll_transcription(job.id)
-        result = await soniox.get_transcription_result_async(job.id)
+        try:
+            job_result = await _poll_transcription(job.id)
+            result = await soniox.get_transcription_result_async(job.id)
+        finally:
+            # Soniox keeps uploads until deleted; this one is used up.
+            await soniox_files.delete_job_file(job)
 
         text = getattr(result, "text", None) or ""
         if not text and hasattr(result, "tokens"):

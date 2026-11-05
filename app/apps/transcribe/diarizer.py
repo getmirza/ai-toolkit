@@ -61,7 +61,7 @@ def wanted(audio_seconds: float) -> bool:
 
 
 def wait_seconds(audio_seconds: float) -> float:
-    """How long a finished transcription may wait for its speakers."""
+    """How long the background speaker job for this audio may take."""
     return (
         Settings.diarizer_wait_base_seconds
         + Settings.diarizer_wait_per_audio_second * max(audio_seconds, 0.0)
@@ -74,12 +74,18 @@ def _audio_seconds(task: TranscribeTask) -> float:
 
 
 def _limit_for(task: TranscribeTask) -> float:
-    """Return the task's own limit plus the time the files in line may take."""
+    """
+    Return the task's own limit plus the time the files in line may take.
+
+    Capped below ``ABANDONED_AFTER_SECONDS``, so a run always ends before its
+    "pending" row could be settled as abandoned.
+    """
     ahead = sum(s for uid, s in _in_line.items() if uid != task.uid)
-    return (
+    limit = (
         wait_seconds(_audio_seconds(task))
         + Settings.diarizer_wait_per_audio_second * ahead
     )
+    return min(limit, ABANDONED_AFTER_SECONDS - 600)
 
 
 async def diarize(audio: bytes, *, limit_seconds: float) -> list[Turn] | None:
@@ -259,10 +265,10 @@ async def store(uid: str, info: SpeakerInfo) -> None:
     )
 
 
-# Longest a follow-up can run: the wait limit for a 5-hour file (Soniox's
-# maximum) is about 31 minutes. A row still "pending" after this lost its
-# follow-up, because the app restarted in between.
-ABANDONED_AFTER_SECONDS = 3600
+# Longer than any follow-up can run: the wait limit for a 5-hour file (Soniox's
+# maximum) is 900 s + 0.2 s/s = 75 minutes. A row still "pending" after this
+# lost its follow-up, because the app restarted in between.
+ABANDONED_AFTER_SECONDS = 2 * 3600
 
 
 async def settle_abandoned(now: datetime | None = None) -> int:

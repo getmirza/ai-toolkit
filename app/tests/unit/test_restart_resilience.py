@@ -63,6 +63,68 @@ async def test_ocr_resumes_at_most_twice_then_errors(db: None) -> None:
     assert stored.task_report == "interrupted_repeatedly"
 
 
+async def test_resent_task_starts_with_no_resumes(db: None) -> None:
+    """A resend copies the old meta_data; the new task still gets its restarts."""
+    from types import SimpleNamespace
+
+    from apps.ocr import services
+    from apps.ocr.schemas import OcrTaskSchemaCreate
+    from utils import content_cache, task_routes
+
+    # What the bot sent on 2026-10-31: the failed task's meta_data, counter included.
+    copied = {"chat_id": 7, "ocr_resumes": 2, "retry_of": "old", "task_attempt": 3}
+    data = OcrTaskSchemaCreate(file_url="https://media/f.pdf", meta_data=copied)
+    router = SimpleNamespace(
+        model=OcrTask, get_user=AsyncMock(return_value=SimpleNamespace())
+    )
+    with (
+        patch.object(task_routes.auth, "authorize_create_on_behalf", new=AsyncMock()),
+        patch.object(task_routes, "require_tenant_id", return_value="t1"),
+        patch.object(task_routes, "require_user_id", return_value="u1"),
+        patch.object(task_routes, "_fallback_denied_fields", return_value={}),
+        patch.object(
+            content_cache, "reuse_or_register", new=AsyncMock(return_value=False)
+        ),
+    ):
+        task = await task_routes.create_and_start_task(
+            router, SimpleNamespace(), data, SimpleNamespace(add_task=lambda *_: None)
+        )
+    stored = await OcrTask.find_one({"uid": task.uid})
+    assert "ocr_resumes" not in stored.meta_data
+    assert stored.meta_data["retry_of"] == "old"  # the rest of the routing stays
+    assert stored.meta_data["task_attempt"] == 3
+
+    stored.task_status = TaskStatusEnum.processing  # a deploy restarts mid-run
+    await stored.save()
+    ran: list[str] = []
+
+    async def fake_process(t: OcrTask) -> OcrTask:
+        ran.append(t.uid)
+        return t
+
+    with patch.object(services, "process_ocr", fake_process):
+        await services.resume_stuck_ocr_tasks()
+        for bg in list(services._background_tasks):
+            await bg
+    resumed = await OcrTask.find_one({"uid": task.uid})
+    assert ran == [task.uid]
+    assert resumed.meta_data["ocr_resumes"] == 1
+    assert resumed.task_report != "interrupted_repeatedly"
+
+
+def test_every_ocr_create_path_drops_a_copied_resume_count() -> None:
+    from apps.ocr.schemas import OcrTaskBase64Schema, OcrTaskSchemaCreate
+
+    copied = {"chat_id": 7, "ocr_resumes": 2}
+    by_url = OcrTaskSchemaCreate(file_url="https://media/f.pdf", meta_data=copied)
+    by_base64 = OcrTaskBase64Schema(
+        content_base64="aGk=", meta_data=copied
+    ).to_create_schema()
+    assert by_url.meta_data == {"chat_id": 7}
+    assert by_base64.meta_data == {"chat_id": 7}
+    assert copied == {"chat_id": 7, "ocr_resumes": 2}  # caller's dict untouched
+
+
 def _pdf(pages: int) -> bytes:
     import pymupdf
 

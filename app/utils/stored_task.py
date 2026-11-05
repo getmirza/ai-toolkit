@@ -66,6 +66,8 @@ class StoredTaskMixin(BaseModel):
     content_cache_key: str | None = None
     content_source: str | None = None
     cache_source_uid: str | None = None
+    # The client asked for a fresh run (refresh): reuse no earlier work.
+    cache_refresh: bool = False
 
     @property
     def webhook_exclude_fields(self) -> set[str] | None:
@@ -158,6 +160,11 @@ class StoredTaskMixin(BaseModel):
         """Emit all registered signals for the task instance."""
         method = TaskMixin.__dict__["emit_signals"]
         timed = task_metrics.is_terminal(task_instance)
+        if timed:
+            # A failed task gives its coins back before the caller hears of it.
+            from utils.billing import refunds
+
+            await refunds.after_final(task_instance)
         errors_before = task_metrics.webhook_errors(task_instance)
         start = time.monotonic()
         await method.__func__(
