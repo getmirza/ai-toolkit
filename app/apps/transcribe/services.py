@@ -38,8 +38,16 @@ from utils.integrations.media import (
 )
 from utils.secret_scrub import redact_url
 
+from . import (
+    audio_extract,
+    batch_price,
+    diarizer,
+    download_retry,
+    eta,
+    soniox_files,
+    speakers,
+)
 from . import chunker_ffmpeg as chunker
-from . import diarizer, download_retry, eta, soniox_files, speakers
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -423,9 +431,12 @@ async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
-    estimated_cost = finance.estimate_transcribe_cost(
-        minutes=estimated_minutes,
-        provider=provider,
+    estimated_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=estimated_minutes,
+            provider=provider,
+        ),
     )
     quota = await finance.check_quota(
         task.user_id,
@@ -510,8 +521,16 @@ async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> Transcri
     return await _process_single_job(task, sync=sync)
 
 
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DELAY_S = 3.0
+
+
 async def submit_bytes(
-    task: TranscribeTask, file_content: BytesIO, *, sniff_type: bool = False
+    task: TranscribeTask,
+    file_content: BytesIO,
+    *,
+    sniff_type: bool = False,
+    suffix: str | None = None,
 ) -> TranscriptionJob:
     """
     Upload the audio itself to Soniox and start a job (webhook on).
@@ -520,16 +539,35 @@ async def submit_bytes(
     deleted once the task is settled.
     """
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
-    suffix = chunker._guess_extension(task.file_url)
+    suffix = suffix or chunker._guess_extension(task.file_url)
     if sniff_type:
         mime_type = check_file_type(file_content)
         suffix = mimetypes.guess_extension(mime_type) or suffix
     with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
         tmp_file.write(file_content.getvalue())
         tmp_file.flush()
-        job = await get_soniox_client().transcribe_file_async(tmp_file.name, config)
-    soniox_files.remember(task, getattr(job, "file_id", None))
-    return job
+        # A dropped connection mid-upload is transient (2026-11-03 ReadError on
+        # a Drive video); retry the same file a bounded number of times.
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                job = await get_soniox_client().transcribe_file_async(
+                    tmp_file.name, config
+                )
+            except httpx.TransportError:
+                if attempt == UPLOAD_ATTEMPTS:
+                    raise
+                logging.warning(
+                    "Soniox upload dropped task=%s attempt=%d/%d",
+                    task.uid,
+                    attempt,
+                    UPLOAD_ATTEMPTS,
+                )
+                await asyncio.sleep(UPLOAD_RETRY_DELAY_S * attempt)
+            else:
+                # Note the uploaded file so it is deleted once the task settles.
+                soniox_files.remember(task, getattr(job, "file_id", None))
+                return job
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
@@ -544,7 +582,15 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
         # and handed to Soniox as bytes instead of as a URL for it to fetch.
         file_content = await task.file_content()
         sniff_type = is_gdrive or is_stored
-        job = await submit_bytes(task, file_content, sniff_type=sniff_type)
+        suffix = None
+        if audio_extract.needs_extraction(
+            file_content.getbuffer().nbytes, check_file_type(file_content)
+        ):
+            file_content = await audio_extract.extract_speech_audio(file_content)
+            sniff_type, suffix = False, ".mp3"
+        job = await submit_bytes(
+            task, file_content, sniff_type=sniff_type, suffix=suffix
+        )
     else:
         # Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
         # (X/Instagram audio re-hosted on Media). Only the configured internal
@@ -679,7 +725,9 @@ async def _process_chunked_transcribe(
     await task.save()
 
     combined_text = _combine_chunk_texts(ordered_results)
-    total_cost = sum(result.transcription_cost for result in ordered_results)
+    total_cost = batch_price.transcription_cost(
+        task, sum(result.transcription_cost for result in ordered_results)
+    )
     usage = None
     try:
         usage = await finance.meter_cost(
@@ -690,6 +738,7 @@ async def _process_chunked_transcribe(
                 "provider": _task_provider(task),
                 "chunks": len(ordered_results),
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )
@@ -1119,9 +1168,12 @@ async def process_transcription_webhook(
     # the task and nothing has been billed yet (no double charge on retry).
     result = await soniox.get_transcription_result_async(task.transcription_job_id)
 
-    transcription_cost = finance.estimate_transcribe_cost(
-        minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
-        provider=task.provider,
+    transcription_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
+            provider=task.provider,
+        ),
     )
     total_cost = transcription_cost + translation_cost
     # The transcription already happened (Soniox was already paid) by the
@@ -1140,6 +1192,7 @@ async def process_transcription_webhook(
                 "job_id": task.transcription_job_id,
                 "audio_duration_ms": job_result.audio_duration_ms,
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )

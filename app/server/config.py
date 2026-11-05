@@ -300,13 +300,16 @@ class Settings(config.Settings):
     # Our own speaker diarization sidecar (stt-diarizer, Nemotron-3). Unset
     # means speakers come from Soniox as before (apps/transcribe/diarizer.py).
     diarizer_base_url: str | None = os.getenv("DIARIZER_BASE_URL")
-    # How long a finished transcription may wait for its speakers, as fixed
-    # seconds plus seconds per second of audio; past that, Soniox's are used.
+    # How long the background speaker job may take, as fixed seconds plus
+    # seconds per second of audio; past that, the first guess stays. The text
+    # never waits for it, so the limit is generous: it must cover waiting in
+    # the sidecar's one-at-a-time queue behind other long files (2026-11-01:
+    # four recordings lost their speakers at 60 s + 0.1 s/s).
     diarizer_wait_base_seconds: float = float(
-        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "60")
+        os.getenv("DIARIZER_WAIT_BASE_SECONDS", "900")
     )
     diarizer_wait_per_audio_second: float = float(
-        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.1")
+        os.getenv("DIARIZER_WAIT_PER_AUDIO_SECOND", "0.2")
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
@@ -355,6 +358,13 @@ class Settings(config.Settings):
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
+    # Batch lane: runs only while the fast lane is empty, on at most this many
+    # slots (so interactive work always finds a free one); a batch job older
+    # than the max wait competes as a fast job.
+    transcribe_batch_slots: int = int(os.getenv("TRANSCRIBE_BATCH_SLOTS", 1))
+    transcribe_batch_max_wait_seconds: int = int(
+        os.getenv("TRANSCRIBE_BATCH_MAX_WAIT_SECONDS", 24 * 3600)
+    )
     # Settle tasks whose Soniox webhook never arrived by polling the job instead.
     transcribe_reconcile_enabled: bool = (
         os.getenv("TRANSCRIBE_RECONCILE_ENABLED", "1") == "1"
@@ -372,6 +382,13 @@ class Settings(config.Settings):
     webhook_retry_enabled: bool = os.getenv("WEBHOOK_RETRY_ENABLED", "1") == "1"
     webhook_retry_interval_seconds: float = float(
         os.getenv("WEBHOOK_RETRY_INTERVAL_SECONDS", 30)
+    )
+    # Give the coins back when a task fails (utils/billing/refunds.py).
+    refund_failed_tasks_enabled: bool = (
+        os.getenv("REFUND_FAILED_TASKS_ENABLED", "1") == "1"
+    )
+    refund_sweep_interval_seconds: float = float(
+        os.getenv("REFUND_SWEEP_INTERVAL_SECONDS", 300)
     )
 
     @classmethod

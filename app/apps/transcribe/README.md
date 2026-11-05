@@ -30,6 +30,79 @@ the bot submits the URL to Toolkit and never calls Cobalt or Media directly.
 - `POST /api/ai/v1/transcribes/upload/base64`
 - `GET /api/ai/v1/transcribes/{uid}/result`
 
+## Model names
+
+Clients choose a stable Mirza name, not a provider: providers change behind the
+scenes (Soniox is hedged by Shenava after 60 s), so a provider name could be
+untrue. The name is independent of the queue lane below.
+
+| Name | Tier | Languages | Price per minute (coins) |
+|------|------|-----------|--------------------------|
+| `mirza-stt` | standard (today Soniox) | all | `transcribe.providers.soniox` × markup (1.2) |
+| `mirza-stt-economy` | economy (today Shenava) | Persian, English | `transcribe.providers.shenava` × markup (0.12) |
+
+`mirza-stt-economy` writes other languages on the standard tier at the standard
+price (`economy.py`); the task then carries `meta_data.economy_language`.
+
+Where the name is accepted: the `model` field of the task create routes and of
+`POST /v1/audio/transcriptions`, and `GET /v1/models?capability=transcription`
+lists both with their price. Task responses report the name in `mirza_model`
+(`provider` and `model` stay as internal details). The old values keep working:
+`provider=soniox`, `provider=shenava`, and provider-style ids such as
+`soniox/stt-async-v5`. A name combined with a different `provider` is a 422.
+
+## Examples
+
+Base URL `https://getmirza.ir`, authentication with `x-api-key`. Set
+`KEY=<your key>` first.
+
+Synchronous, OpenAI style (the call waits for the transcript; the response
+adds `"model": "mirza-stt"` when the model was given by name):
+
+```bash
+curl -X POST https://getmirza.ir/v1/audio/transcriptions \
+  -H "x-api-key: $KEY" \
+  -F file=@a.mp3 -F model=mirza-stt -F language=fa
+```
+
+Task API: create, check, fetch the text. Use `model=mirza-stt-economy` (or the
+old `-F provider=shenava`) for the economy tier:
+
+```bash
+curl -X POST https://getmirza.ir/api/ai/v1/transcribes/upload/file \
+  -H "x-api-key: $KEY" -F file=@a.mp3 -F model=mirza-stt-economy
+
+curl https://getmirza.ir/api/ai/v1/transcribes/$UID -H "x-api-key: $KEY"
+curl https://getmirza.ir/api/ai/v1/transcribes/$UID/result -H "x-api-key: $KEY"
+```
+
+`?blocking=true` on the create routes only waits until the task was submitted
+to the queue; it does not wait for the transcript. Poll `GET .../{uid}` until
+`task_status` is `completed`, or set `webhook_url`.
+
+## Batch lane
+
+`lane` on the task create routes (`/transcribes`, `/upload/file`,
+`/upload/base64`): `fast` (default) or `batch`. A batch task is processed only
+while no fast task is waiting, on at most `TRANSCRIBE_BATCH_SLOTS` (1) slot, so
+interactive work is never delayed by it. It has no fixed start time: the create
+response carries no time estimate (`estimate_basis: "batch_lane"`) and says so in
+`lane_note`. A batch task waiting longer than `TRANSCRIBE_BATCH_MAX_WAIT_SECONDS`
+(86400, 24 h) competes as a fast task. Price tier and lane are separate
+choices (batch + economy, fast + standard, and so on); billing is unchanged.
+Without `TRANSCRIBE_QUEUE_ENABLED=1` there is no queue to wait in: the task runs
+like any other and `lane_note` says so.
+
+```bash
+curl -X POST https://getmirza.ir/api/ai/v1/transcribes/upload/file \
+  -H "x-api-key: $KEY" -F file=@a.mp3 -F model=mirza-stt-economy -F lane=batch
+```
+
+Support: the metric `mirza_toolkit_transcribe_queue_depth{lane="fast|batch"}`
+and the log line `transcribe_queue.job_started task=… lane=… waited_s=…
+queued_fast=… queued_batch=…` (also `batch_promoted` when the guard moves a
+job). The Telegram/Bale bots send no lane and stay fast.
+
 ## Speakers and segments
 
 A completed Soniox transcription also has who-said-what-when
@@ -136,7 +209,7 @@ environment variables read in `server/config.py`.
 
 | Feature | Variable (default) | Behavior |
 |---------|--------------------|----------|
-| Submission queue | `TRANSCRIBE_QUEUE_ENABLED` (0), `TRANSCRIBE_QUEUE_SLOTS` (4), `TRANSCRIBE_QUEUE_PER_SCOPE` (2) | Redis priority queue in front of submission: blocking requests and short audio first, aging prevents starvation, restart recovers in-flight jobs. Falls back to a bounded in-process run when Redis is unusable. |
+| Submission queue | `TRANSCRIBE_QUEUE_ENABLED` (0), `TRANSCRIBE_QUEUE_SLOTS` (4), `TRANSCRIBE_QUEUE_PER_SCOPE` (2) | Redis priority queue in front of submission: blocking requests and short audio first, aging prevents starvation, restart recovers in-flight jobs. A second `batch` lane runs only while the fast lane is empty (see Batch lane). Falls back to a bounded in-process run when Redis is unusable. |
 | Reconciler | `TRANSCRIBE_RECONCILE_ENABLED` (1), `_INTERVAL_SECONDS` (60), `_STALE_SECONDS` (180), `_MAX_AGE_SECONDS` (21600) | Settles `processing` tasks from the Soniox job state when the webhook never arrived. Webhooks for completed tasks are ignored (no re-billing). |
 | Time estimate | none | New tasks carry `estimated_seconds`, `estimated_range_seconds`, `estimated_completion_at`, `estimate_basis`. `GET /estimates/transcribe?audio_seconds=N[&source_url=...]` answers before a task exists. Constants in `eta.py` come from 391 completed tasks; each finished task logs `transcribe.eta_accuracy` for re-fitting. |
 | Auto جزوه | `TRANSCRIBE_AUTO_STRUCTURE_ENABLED` (0) | Off: users must receive the original transcript. The bot has its own switch `AUTO_STRUCTURE_ENABLED`. To return per user. |

@@ -10,7 +10,7 @@ from fastapi import Form
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from utils.downloaders import download_bytes
 from utils.free_fallback.policy import FreeFallbackFieldsMixin
@@ -18,6 +18,12 @@ from utils.inline_source import InlineSourceGuardMixin, is_media_reference
 from utils.integrations.media import download_by_storage_uri
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
+
+# Restarts a task survived by resuming (see services.resume_stuck_ocr_tasks).
+# The count belongs to the task that was interrupted: a client resending a
+# task copies its old meta_data, and a copied count would end the new task at
+# its first restart (2026-10-31: a resent manhwa PDF, interrupted_repeatedly).
+RESUME_COUNTER_KEY = "ocr_resumes"
 
 
 class OcrEngineType(StrEnum):
@@ -69,6 +75,14 @@ class OcrTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
             "(e.g. 'Amin is Amir everywhere'). Not a general caption prompt."
         ),
     )
+
+    @field_validator("meta_data")
+    @classmethod
+    def _starts_with_no_resumes(cls, meta: dict | None) -> dict | None:
+        """Start a new task at zero restarts, whatever the client copied."""
+        if not meta or RESUME_COUNTER_KEY not in meta:
+            return meta
+        return {k: v for k, v in meta.items() if k != RESUME_COUNTER_KEY}
 
     @property
     def is_pdf(self) -> bool:

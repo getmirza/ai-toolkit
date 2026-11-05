@@ -10,7 +10,7 @@ from fastapi import Form
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from utils.downloaders import download_bytes
 from utils.free_fallback.policy import FreeFallbackFieldsMixin
@@ -23,6 +23,8 @@ from utils.integrations.media import (
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
+from . import lane as lanes
+from . import model_names
 from .speakers import Diarization, Segment, SpeakerSummary
 from .subtitles import StoredCue
 
@@ -37,7 +39,24 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
         description="Known audio duration in seconds, if the client already has it.",
     )
     provider: str = "soniox"
+    # A provider-style id or a Mirza name (``mirza-stt``, ``mirza-stt-economy``).
     model: str | None = None
+    # ``batch`` runs only while no fast task waits (see lane.py).
+    lane: lanes.Lane = lanes.FAST
+    # Filled in on create: the stable public name and the batch start policy.
+    mirza_model: str | None = None
+    lane_note: str | None = None
+
+    @model_validator(mode="after")
+    def _apply_names_and_lane(self) -> "TranscribeTaskSchemaCreate":
+        """Resolve a Mirza model name to its provider and set the lane note."""
+        provider, model, name = model_names.resolve(self.provider, self.model)
+        if (provider, model, name) != (self.provider, self.model, self.mirza_model):
+            self.provider, self.model, self.mirza_model = provider, model, name
+        note = lanes.start_note(self.lane)
+        if note != self.lane_note:
+            self.lane_note = note
+        return self
 
     async def file_content(self) -> BytesIO:
         """Fetch and return audio file content from URL."""
@@ -92,6 +111,7 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
     audio_duration_seconds: float | None = Field(default=None, ge=0)
     provider: str = "soniox"
     model: str | None = None
+    lane: lanes.Lane = lanes.FAST
 
     @classmethod
     def as_form(
@@ -99,6 +119,7 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
         audio_duration_seconds: float | None = Form(None),
         provider: str = Form("soniox"),
         model: str | None = Form(None),
+        lane: str = Form(lanes.FAST),
         user_id: str | None = Form(None),
         webhook_url: str | None = Form(None),
         meta_data: str | None = Form(None),
@@ -118,10 +139,20 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
                 message={"en": "meta_data must be valid JSON."},
             ) from exc
 
+        parsed_lane = lanes.parse(lane)
+        if parsed_lane is None:
+            raise BaseHTTPException(
+                status_code=422,
+                error_code="invalid_lane",
+                detail="lane must be fast or batch.",
+                message={"en": "lane must be fast or batch."},
+            )
+
         return cls(
             audio_duration_seconds=audio_duration_seconds,
             provider=provider,
             model=model,
+            lane=parsed_lane,
             user_id=user_id,
             webhook_url=webhook_url,
             webhook_custom_headers=None,
@@ -137,6 +168,7 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
     audio_duration_seconds: float | None = Field(default=None, ge=0)
     provider: str = "soniox"
     model: str | None = None
+    lane: lanes.Lane = lanes.FAST
 
     def to_create_schema(self) -> TranscribeTaskSchemaCreate:
         """Transcribe create schema represented as a data URL."""
@@ -151,6 +183,7 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
             audio_duration_seconds=self.audio_duration_seconds,
             provider=self.provider,
             model=self.model,
+            lane=self.lane,
             user_id=self.user_id,
             webhook_url=self.webhook_url,
             webhook_custom_headers=self.webhook_custom_headers,
@@ -173,6 +206,12 @@ class TranscribeTaskSchema(
     audio_duration_seconds: float | None = None
     provider: str = "soniox"
     model: str | None = None
+    # The stable public name of the tier ("mirza-stt" / "mirza-stt-economy"),
+    # whichever provider ends up serving it; ``provider``/``model`` are internal.
+    mirza_model: str | None = None
+    # Queue lane ("fast" or "batch") and, for batch, when it starts.
+    lane: str = lanes.FAST
+    lane_note: str | None = None
     result: str | None = None
     usage_amount: float | None = None
     usage_id: str | None = None

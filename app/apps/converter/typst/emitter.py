@@ -32,6 +32,21 @@ def _typst_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+# Characters that start Typst syntax in markup: a reference (@), a label (<>),
+# code (#), math ($), raw text (`), a non-breaking space (~) or a content
+# block ([]). Plain text holding them, such as a "@channel" handle in a title,
+# must stay text: on 2026-11-04 one made Typst look for a missing label and
+# the PDF was never made. Markdown's _ and * emphasis is kept, but an
+# underscore inside a word (snake_case) is text, as in Markdown.
+_MARKUP_SPECIAL_RE = re.compile(r'([\\"#@<>$`~\[\]])')
+_IN_WORD_UNDERSCORE_RE = re.compile(r"(?<=\w)_(?=\w)")
+
+
+def _markup_text(value: str) -> str:
+    escaped = _MARKUP_SPECIAL_RE.sub(r"\\\1", value)
+    return _IN_WORD_UNDERSCORE_RE.sub(r"\\_", escaped)
+
+
 def _formula(value: str, *, raw: bool) -> str:
     if raw:
         return f'#text("{_typst_string(value)}")'
@@ -43,7 +58,7 @@ def _inline(value: str, *, raw_formulas: bool) -> str:
     output: list[str] = []
     for index, part in enumerate(parts):
         output.append(
-            _formula(part, raw=raw_formulas) if index % 2 else _typst_string(part)
+            _formula(part, raw=raw_formulas) if index % 2 else _markup_text(part)
         )
     return "".join(output)
 
@@ -102,7 +117,7 @@ def emit_markdown(  # ruff: ignore[complex-structure]
                     f'#align(center)[#image("{_typst_string(path.as_posix())}")]'
                 )
             if caption:
-                lines.append(f"_({_typst_string(caption)})_")
+                lines.append(f"_({_markup_text(caption)})_")
             i += 1
             continue
         if (

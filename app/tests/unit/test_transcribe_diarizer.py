@@ -427,12 +427,12 @@ class TestFollowUp:
         diarizer.follow_up(_task(), None)  # nothing to finish: no task
         assert not diarizer._follow_ups
 
-    async def test_pending_left_by_a_restart_is_settled_after_an_hour(
+    async def test_pending_left_by_a_restart_is_settled_after_two_hours(
         self, db: None
     ) -> None:
         soniox = await self._saved("pending", engine="soniox:stt-async-v5")
         shenava = await self._saved("pending")
-        later = datetime.now(UTC) + timedelta(hours=2)
+        later = datetime.now(UTC) + timedelta(hours=3)
 
         assert await diarizer.settle_abandoned() == 0  # still fresh
         assert await diarizer.settle_abandoned(later) >= 2
@@ -444,3 +444,14 @@ class TestFollowUp:
         assert by_soniox.diarization.status == "done"
         assert by_soniox.diarization.reason == "diarizer_unavailable"
         assert by_shenava.diarization.status == "failed"
+
+
+def test_a_long_queue_never_outlasts_the_abandon_window(
+    diarizer_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two 5-hour files ahead of another 5-hour file (review of PR #89).
+    monkeypatch.setattr(diarizer, "_in_line", {"a": 18_000.0, "b": 18_000.0})
+
+    limit = diarizer._limit_for(_task(18_000))
+
+    assert limit < diarizer.ABANDONED_AFTER_SECONDS

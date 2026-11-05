@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Protocol
 
 from utils.redis_client import get_redis
 
@@ -27,6 +28,72 @@ _TTL_SECONDS = 24 * 3600
 
 def _key(task_uid: str) -> str:
     return f"ocr:pages:{task_uid}"
+
+
+# How the pages were cut (engine mode, page count). Kept in the same hash;
+# not a page.
+_LAYOUT_FIELD = "_layout"
+
+
+def _content_id(content_key: str) -> str:
+    return f"content:{content_key}"
+
+
+class _Task(Protocol):
+    uid: str
+
+
+def _shared_key(task: _Task) -> str | None:
+    """Return the content key whose pages this task may share, if any."""
+    if getattr(task, "cache_refresh", False):
+        return None
+    return getattr(task, "content_cache_key", None)
+
+
+async def pages_id(task: _Task, layout: str) -> str:
+    """
+    Return the id a run saves its pages under.
+
+    Pages belong to the content (file hash, owner, options: the content cache
+    key), not to one task. A resend of a failed document picks up the pages
+    an earlier attempt paid for instead of paying the provider for them again
+    (2026-10-31: one manhwa PDF was started over seven times). A run asked to
+    start fresh (refresh), or a file with no content key, keeps its own pages.
+
+    ``layout`` says how the pages were cut. If it differs from the saved one
+    (e.g. a deploy changed how tall pages are split), the old pages do not
+    fit and are dropped.
+    """
+    key = _shared_key(task)
+    if not key:
+        return task.uid
+    run = _content_id(key)
+    redis = get_redis()
+    if redis is None:
+        return run
+    try:
+        if not await redis.exists(_key(run)) and await redis.exists(_key(task.uid)):
+            # A task resumed after this change keeps the pages it saved before.
+            await redis.rename(_key(task.uid), _key(run))
+        saved = await redis.hget(_key(run), _LAYOUT_FIELD)
+        if saved is not None and saved != layout:
+            logger.info("OCR pages of %s were cut differently; starting over", run)
+            await redis.delete(_key(run))
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.hset(_key(run), _LAYOUT_FIELD, layout)
+            pipe.expire(_key(run), _TTL_SECONDS)
+            await pipe.execute()
+    except Exception:
+        logger.exception("Failed to prepare saved pages for task %s", task.uid)
+    return run
+
+
+async def clear_finished(task: _Task) -> None:
+    """Drop the pages of a completed task; its result is now cached whole."""
+    await clear(task.uid)
+    key = _shared_key(task)
+    if key:
+        await clear(_content_id(key))
 
 
 async def save_page(task_uid: str, page_number: int, data: dict) -> None:
@@ -58,6 +125,8 @@ async def load_pages(task_uid: str) -> dict[int, dict]:
 
     pages: dict[int, dict] = {}
     for page_str, data_str in raw.items():
+        if page_str == _LAYOUT_FIELD:
+            continue
         try:
             pages[int(page_str)] = json.loads(data_str)
         except (ValueError, json.JSONDecodeError):
