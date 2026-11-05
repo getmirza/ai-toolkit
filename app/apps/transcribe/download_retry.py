@@ -16,7 +16,8 @@ Rules:
     webhook or the reconciler cannot send the file twice.
   * No double charge: the failed job transcribed nothing, and billing still
     happens once, when the result webhook claims the task.
-  * The copy uploaded to Soniox is deleted once its job is settled.
+  * The copy uploaded to Soniox is deleted once the task is settled
+    (``soniox_files``, which ``submit_bytes`` tells about the upload).
 """
 
 from __future__ import annotations
@@ -181,20 +182,3 @@ async def retry_as_bytes(task: TranscribeTask, failed_job: TranscriptionJob) -> 
     )
     _event(task, "ok", f"sent {size} bytes as job {job.id}")
     return True
-
-
-async def delete_uploaded_copy(task: TranscribeTask) -> None:
-    """Delete the file the retry uploaded to Soniox (best effort, never raises)."""
-    record = _record(task)
-    file_id = record.get("file_id")
-    if not file_id or record.get("file_deleted"):
-        return
-    from . import services
-
-    try:
-        await services.get_soniox_client().delete_file_async(str(file_id))
-        await _save_record(task, file_deleted=True)
-    except Exception:
-        logger.warning(
-            "soniox_bytes_retry could not delete file task=%s", task.uid, exc_info=True
-        )

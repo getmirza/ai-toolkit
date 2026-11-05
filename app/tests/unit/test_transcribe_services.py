@@ -1723,6 +1723,27 @@ class TestSubmitBytesRetry:
         assert result is job
         assert client.transcribe_file_async.await_count == 3
 
+    async def test_retried_upload_is_noted_once_for_cleanup(self) -> None:
+        import httpx
+
+        from apps.transcribe import services
+
+        job = MagicMock(file_id="file-1")
+        client = MagicMock()
+        client.transcribe_file_async = AsyncMock(
+            side_effect=[httpx.ReadError("cut"), job]
+        )
+        task = MagicMock(file_url="https://example.com/a.mp4")
+        with (
+            patch.object(services, "get_soniox_client", return_value=client),
+            patch.object(services, "_build_transcription_config"),
+            patch.object(services.asyncio, "sleep", new_callable=AsyncMock),
+            patch.object(services.soniox_files, "remember") as remember,
+        ):
+            await services.submit_bytes(task, BytesIO(b"data"))
+
+        remember.assert_called_once_with(task, "file-1")
+
     async def test_gives_up_after_bounded_attempts(self) -> None:
         import httpx
 
