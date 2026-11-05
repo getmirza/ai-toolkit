@@ -56,6 +56,7 @@ PRICES: dict[str, tuple[float, float]] = {
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-6.1-terra": (1.25, 10.0),
     "qwen3-vl-235b-a22b-instruct": (0.20, 0.80),
+    "claude-sonnet-4-6": (3.0, 15.0),
 }
 
 # The quality columns of the report, in order: (key, Persian label).
