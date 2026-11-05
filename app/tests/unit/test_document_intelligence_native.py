@@ -240,3 +240,54 @@ def test_persian_table_is_laid_out_right_to_left() -> None:
     assert tables[0]._tbl.tblPr.find(qn("w:bidiVisual")) is not None
     assert tables[1]._tbl.tblPr.find(qn("w:bidiVisual")) is None
     assert tables[0].cell(0, 0).text == "شاخص"  # first in reading order
+
+
+@pytest.mark.unit
+def test_printed_page_numbers_become_a_page_field() -> None:
+    from apps.ocr.document_intelligence.structure.header_footer import (
+        _marked_plan,
+        _Occurrence,
+    )
+
+    # Page 1 is a cover; page 2 prints "۱", page 3 prints "۲" ... (offset -1).
+    occurrences = [
+        _Occurrence(f"سند راهنمای کاربران  {printed}", page, 0.95, marked=True)
+        for page, printed in ((2, "۱"), (3, "۲"), (4, "۳"), (5, "۴"))
+    ]
+    plan = _marked_plan(occurrences)
+    assert plan is not None
+    assert plan.regions[0].has_page_field
+    assert "سند راهنمای کاربران" in plan.regions[0].plain_text
+
+
+@pytest.mark.unit
+def test_a_number_that_does_not_follow_the_page_stays_text() -> None:
+    from apps.ocr.document_intelligence.structure.header_footer import (
+        _marked_plan,
+        _Occurrence,
+    )
+
+    occurrences = [_Occurrence("نسخه ۳٫۱", page, 0.95, marked=True) for page in (1, 2, 3)]
+    plan = _marked_plan(occurrences)
+    assert plan is not None
+    assert not plan.regions[0].has_page_field
+
+
+def _pdf_pages(kinds: list[str]) -> bytes:
+    doc = pymupdf.open()
+    for kind in kinds:
+        page = doc.new_page(width=300, height=400)
+        if kind == "text":
+            page.insert_text((40, 80), "A page made by a word processor.", fontsize=11)
+        else:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+            page.insert_image(page.rect, pixmap=pix)
+    return doc.tobytes()
+
+
+@pytest.mark.unit
+def test_a_word_file_with_a_picture_cover_is_still_native() -> None:
+    from apps.ocr.document_intelligence.native.page import is_word_made_pdf
+
+    assert is_word_made_pdf(_pdf_pages(["scan"] + ["text"] * 5))
+    assert not is_word_made_pdf(_pdf_pages(["scan", "scan", "text"]))
