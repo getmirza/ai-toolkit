@@ -88,7 +88,7 @@ def judge_score(verdicts: list[dict]) -> float:
 
 
 def _cost_usd(record: dict) -> float:
-    """Return the run's cost; calls saved before their model had a price are priced now."""
+    """Return the run's cost; calls saved before a model had a price get one now."""
     if not record.get("unpriced_calls") or len(record["served_models"]) != 1:
         return record["cost_usd"]
     late = price_usd(
