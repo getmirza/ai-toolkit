@@ -29,7 +29,7 @@ import pymupdf
 from PIL import Image
 
 from apps.ocr.benchmarks.recon import evaluator, roundtrip, style_check
-from apps.ocr.benchmarks.recon.compare import _slug, run_one
+from apps.ocr.benchmarks.recon.compare import _slug, price_usd, run_one
 from apps.ocr.benchmarks.recon.pipelines import PRODUCTION
 
 logger = logging.getLogger("ocr.arena")
@@ -87,6 +87,18 @@ def judge_score(verdicts: list[dict]) -> float:
     return max(0.0, 10.0 - MAJOR_COST * major - MINOR_COST * minor)
 
 
+def _cost_usd(record: dict) -> float:
+    """The run's cost; calls saved before their model had a price are priced now."""
+    if not record.get("unpriced_calls") or len(record["served_models"]) != 1:
+        return record["cost_usd"]
+    late = price_usd(
+        record["served_models"][0],
+        record["prompt_tokens"],
+        record["completion_tokens"],
+    )
+    return late if late is not None else record["cost_usd"]
+
+
 def _judge(sources: list[Image.Image], rebuilt: list[Image.Image], cache: Path) -> list:
     if not cache.exists():
         verdicts = [
@@ -115,7 +127,7 @@ async def _entry(name: str, method: str, model: str, out: Path) -> dict:
         "error": record["error"]
         or (f"pages not read: {record['failed_pages']}" if record["failed_pages"] else None),
         "seconds": record["seconds"],
-        "coins": round(record["cost_usd"] * 100, 2),
+        "coins": round(_cost_usd(record) * 100, 2),
         "served_models": record["served_models"],
         "pages": [],
     }
