@@ -28,7 +28,7 @@ from .elements import ChatJsonClient, ElementProcessor
 
 logger = logging.getLogger(__name__)
 
-_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "page.prompt"
+_PROMPTS = Path(__file__).resolve().parent / "prompts"
 
 # A model can loop on a dot leader or one line (seen: 130 KB of dots for a
 # table of contents). A run of one character at least _LOOP_CHAR_RUN long is
@@ -51,8 +51,8 @@ def normalize_bullets(text: str) -> str:
 
 
 @cache
-def _prompt() -> str:
-    return _PROMPT_PATH.read_text().strip()
+def _prompt(name: str = "page") -> str:
+    return (_PROMPTS / f"{name}.prompt").read_text().strip()
 
 
 def collapse_repetition(text: str) -> str:
@@ -106,8 +106,10 @@ class PageReader:
         client: ChatJsonClient | None = None,
         max_side: int = 2000,
         max_tokens: int = 8192,
+        prompt: str = "page",
     ) -> None:
         """Keep the chain (primary first) and an optional client for tests."""
+        self.prompt = prompt  # prompts/<name>.prompt: "page", or "comic"
         self.models = tuple(models)
         self.client = client
         self.max_side = max_side
@@ -115,7 +117,7 @@ class PageReader:
 
     async def read(self, image: Image.Image) -> PageReading:
         """Return the page as Markdown; raise after retries are exhausted."""
-        reading = await self.ask(image, _prompt(), self.max_tokens)
+        reading = await self.ask(image, _prompt(self.prompt), self.max_tokens)
         text = reading.markdown
         collapsed = collapse_repetition(text)
         cleaned = normalize_bullets(collapsed)

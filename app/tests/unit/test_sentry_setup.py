@@ -176,8 +176,15 @@ class TestInitSentry:
         assert get_settings().sentry_dsn is None
 
     async def test_one_failure_is_one_scrubbed_exception_event(
-        self, sentry_reset: None, caplog: pytest.LogCaptureFixture
+        self,
+        sentry_reset: None,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # The stale-release check needs a known running version. A checkout
+        # whose venv does not install the package reports "unknown", which
+        # turns the check off; the production image always has the version.
+        monkeypatch.setattr(sentry_setup, "app_version", lambda: "0.1.999")
         transport = CaptureTransport()
         state = init_sentry(
             SETTINGS,

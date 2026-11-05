@@ -49,6 +49,9 @@ ProgressCallback = Callable[[int, int], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
+# Comic mode renders pieces near their source resolution (see __init__).
+COMIC_DPI = 96
+
 
 def _node_to_dict(node: ASTNode) -> dict:
     return {
@@ -74,6 +77,8 @@ def _node_to_dict(node: ASTNode) -> dict:
         "font_size": node.font_size,
         "bold": node.bold,
         "color": node.color,
+        "align": node.align,
+        "line_pitch_pt": node.line_pitch_pt,
     }
 
 
@@ -101,6 +106,8 @@ def _node_from_dict(data: dict) -> ASTNode:
         font_size=data.get("font_size", 0.0),
         bold=data.get("bold", False),
         color=data.get("color", ""),
+        align=data.get("align", ""),
+        line_pitch_pt=data.get("line_pitch_pt", 0.0),
     )
 
 
@@ -226,7 +233,11 @@ def summarize_stats(stats: PipelineStats, include_elements: bool = False) -> dic
     pages_summary = []
     failed_pages: list[int] = []
     for p in stats.pages:
-        confidences = [e["confidence"] for e in p.elements]
+        # Not every element has a confidence (a native text page has none);
+        # a stats summary must never fail a task whose pages were all read.
+        confidences = [
+            e["confidence"] for e in p.elements if e.get("confidence") is not None
+        ]
         entry = {
             "page_number": p.page_number,
             "layout_time": round(p.layout_time, 3),
@@ -276,11 +287,16 @@ class DocumentIntelligencePipeline:
                 page_models or Settings.ocr_page_models,
                 client=openrouter_client,
                 max_side=Settings.ocr_page_max_side,
+                # Comic mode is page mode with the panel-and-bubble prompt.
+                prompt="comic" if self.mode == "comic" else "page",
             )
-            if self.mode in ("page", "native")
+            if self.mode in ("page", "native", "comic")
             else None
         )
-        self.dpi = dpi or Settings.ocr_pipeline_dpi
+        # Comic pieces are pictures at screen resolution (a webtoon strip is
+        # 780 px wide); 300 DPI blew them up 4x into a 183 MB Word file.
+        default_dpi = COMIC_DPI if self.mode == "comic" else Settings.ocr_pipeline_dpi
+        self.dpi = dpi or default_dpi
         self.output_dir = (
             Path(output_dir)
             if output_dir
@@ -311,7 +327,9 @@ class DocumentIntelligencePipeline:
             vlm_model=vlm_model, openrouter_client=openrouter_client
         )
         self.reading_order = ReadingOrderResolver()
-        self.asset_manager = AssetManager(self.output_dir)
+        self.asset_manager = AssetManager(
+            self.output_dir, photo_jpeg=self.mode == "comic"
+        )
         self.max_concurrent_vlm = (
             max_concurrent_vlm
             if max_concurrent_vlm is not None
@@ -360,8 +378,8 @@ class DocumentIntelligencePipeline:
         the document, so exceptions from it are only logged.
 
         ``task_uid``, if given, checkpoints each page's AST to Redis as it
-        completes and reuses any checkpoint left by a previous, crashed run
-        of the same task instead of reprocessing that page -- see
+        completes and reuses any checkpoint left by an earlier run of the
+        same content (crashed or failed) instead of reprocessing that page -- see
         ``_page_to_checkpoint`` for what is (and isn't) preserved.
 
         Pages run with bounded concurrency (``self.max_concurrent_pages``):

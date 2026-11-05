@@ -6,6 +6,10 @@ inside the ai-toolkit process like the free-fallback worker. ``slots`` caps
 concurrent submissions on this server; ``per_scope`` stops one workspace (else
 user) from taking every slot. A slot is held only while the task is submitted;
 Soniox transcribes asynchronously and the webhook finishes the task.
+
+Batch-lane jobs (``lane.py``) are claimed only when the fast lane is empty, and
+at most ``batch_slots`` of them run at once, so a fast job that arrives always
+finds a free slot.
 """
 
 import asyncio
@@ -29,6 +33,7 @@ from utils.tracing import trace_scope
 
 from . import job_queue
 from .job_queue import TranscribeJob
+from .lane import BATCH, FAST
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,7 @@ class TranscribeQueueWorker:
         runner: Runner,
         slots: int,
         per_scope: int,
+        batch_slots: int = 1,
         poll_interval: float = 0.5,
         error_backoff: float = 5.0,
     ) -> None:
@@ -54,9 +60,11 @@ class TranscribeQueueWorker:
         self._slots_total = max(1, slots)
         self._slots = asyncio.Semaphore(self._slots_total)
         self._per_scope = max(1, per_scope)
+        self._batch_slots = max(1, min(batch_slots, self._slots_total))
         self._poll_interval = poll_interval
         self._error_backoff = error_backoff
         self._active: Counter[str] = Counter()
+        self._active_batch = 0
         self._running: set[asyncio.Task[None]] = set()
         self._submitted: dict[str, asyncio.Event] = {}
         self.avg_run_seconds: float | None = None
@@ -83,10 +91,11 @@ class TranscribeQueueWorker:
                 await self._runner(job.task_uid)
         except asyncio.CancelledError:
             logger.warning(
-                "transcribe_queue.job_interrupted task=%s scope=%s run_s=%.1f "
-                "reason=cancelled",
+                "transcribe_queue.job_interrupted task=%s scope=%s lane=%s "
+                "run_s=%.1f reason=cancelled",
                 job.task_uid,
                 job.scope,
+                job.lane,
                 time.monotonic() - started,
             )
             raise
@@ -100,9 +109,11 @@ class TranscribeQueueWorker:
             else previous * (1 - EWMA_WEIGHT) + elapsed * EWMA_WEIGHT
         )
         logger.info(
-            "transcribe_queue.job_finished task=%s scope=%s waited_s=%.1f run_s=%.1f",
+            "transcribe_queue.job_finished task=%s scope=%s lane=%s waited_s=%.1f "
+            "run_s=%.1f",
             job.task_uid,
             job.scope,
+            job.lane,
             (time.time() - job.enqueued_at.timestamp()) - elapsed,
             elapsed,
         )
@@ -112,6 +123,8 @@ class TranscribeQueueWorker:
             await self._execute(job)
         finally:
             self._active[job.scope] -= 1
+            if job.lane == BATCH:
+                self._active_batch -= 1
             self._slots.release()
             if event := self._submitted.pop(job.task_uid, None):
                 event.set()
@@ -139,7 +152,9 @@ class TranscribeQueueWorker:
                 return False
             eligible = self._eligible_while_draining
         try:
-            job = await job_queue.claim(redis, eligible)
+            job = await job_queue.claim(
+                redis, eligible, allow_batch=self._active_batch < self._batch_slots
+            )
         except Exception:
             self._slots.release()
             raise
@@ -147,8 +162,25 @@ class TranscribeQueueWorker:
             self._slots.release()
             return False
         self._active[job.scope] += 1
+        if job.lane == BATCH:
+            self._active_batch += 1
+        await self._log_started(redis, job)
         self._spawn(self._run_claimed(redis, job))
         return True
+
+    async def _log_started(self, redis: Redis, job: TranscribeJob) -> None:
+        """Log the claim with the lane and the wait, plus what is still queued."""
+        waiting = await job_queue.publish_depths(redis)
+        logger.info(
+            "transcribe_queue.job_started task=%s scope=%s lane=%s waited_s=%.1f "
+            "queued_fast=%s queued_batch=%s",
+            job.task_uid,
+            job.scope,
+            job.lane,
+            time.time() - job.enqueued_at.timestamp(),
+            waiting.get(FAST, "?"),
+            waiting.get(BATCH, "?"),
+        )
 
     async def run(self, redis: Redis) -> None:
         """Recover in-flight jobs, consume the queue until shutdown, then drain."""
@@ -232,18 +264,22 @@ def get_worker() -> TranscribeQueueWorker:
             runner=_run_task,
             slots=Settings.transcribe_queue_slots,
             per_scope=Settings.transcribe_queue_per_scope,
+            batch_slots=Settings.transcribe_batch_slots,
         )
     return _worker
 
 
 def make_job(task: object, *, blocking: bool) -> TranscribeJob:
-    """Build the queue entry for a task."""
+    """Build the queue entry for a task; a batch task is never blocking."""
+    lane = getattr(task, "lane", FAST)
+    lane = lane if lane == BATCH else FAST
     return TranscribeJob(
+        lane=lane,
         task_uid=task.uid,
         scope=admission_scope(
             workspace_id=getattr(task, "workspace_id", None), user_id=task.user_id
         ),
-        blocking=blocking,
+        blocking=blocking and lane == FAST,
         duration_s=float(getattr(task, "audio_duration", 0) or 0),
     )
 

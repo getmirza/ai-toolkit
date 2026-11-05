@@ -563,6 +563,33 @@ def test_reasoning_effort_reaches_only_openai(provider: str, kept: bool) -> None
 
 
 @pytest.mark.unit
+def test_openai_reasoning_model_with_tools_turns_reasoning_off() -> None:
+    # Live 2026-11-01: gpt-6-luna on /v1/chat/completions answered 400
+    # "Function tools with reasoning_effort are not supported ... set
+    # reasoning_effort to 'none'" for a chat with the web_search tool.
+    tools = [{"type": "function", "function": {"name": "web_search"}}]
+    sent = direct.adapt_request(
+        "openai", "gpt-6-luna", {"messages": [], "tools": tools}, stream=False
+    )
+    assert sent["reasoning_effort"] == "none"
+    kept = direct.adapt_request(
+        "openai",
+        "gpt-6-luna",
+        {"messages": [], "tools": tools, "reasoning_effort": "low"},
+        stream=False,
+    )
+    assert kept["reasoning_effort"] == "low"  # a caller's own choice is kept
+    plain = direct.adapt_request("openai", "gpt-6-luna", {"messages": []}, stream=False)
+    assert "reasoning_effort" not in plain
+    other = direct.adapt_request("groq", "gpt-oss", {"tools": tools}, stream=False)
+    assert "reasoning_effort" not in other
+    # GPT-5 and the o-series answer 400 to "none".
+    for model in ("gpt-5-mini", "o4-mini"):
+        sent = direct.adapt_request("openai", model, {"tools": tools}, stream=False)
+        assert "reasoning_effort" not in sent
+
+
+@pytest.mark.unit
 def test_openai_default_temperature_is_kept() -> None:
     sent = direct.adapt_request(
         "openai", "gpt-6.1-sol", {"temperature": 1, "max_tokens": 5000}, stream=False

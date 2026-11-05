@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -85,3 +86,52 @@ def test_markdown_pdf_strategy_routes_through_typst(tmp_path: Path) -> None:
 
     assert result == b"%PDF-typst"
     compile_pdf.assert_called_once()
+
+
+@pytest.mark.unit
+def test_plain_text_never_turns_into_typst_syntax() -> None:
+    # 2026-11-04: a translated title held a "@Manhwa_Weebs" handle; Typst read
+    # "@..." as a reference to a missing label and the PDF was never made.
+    source = emit_markdown(
+        "# ترجمه-[029] The Shepherd Wizard [@Manhwa_Weebs]\n\n"
+        "price $5 for #1 <draft> `x` a~b\n\n"
+        "| @a | b] |\n| --- | --- |\n| snake_case | c |\n"
+    )
+
+    assert r"\@Manhwa\_Weebs" in source
+    assert r"\$5" in source
+    assert r"\#1" in source
+    assert r"\<draft\>" in source
+    assert r"\`x\`" in source
+    assert r"a\~b" in source
+    assert r"[\@a]" in source
+    assert r"[b\]]" in source
+    assert r"snake\_case" in source
+
+
+@pytest.mark.unit
+def test_markdown_emphasis_and_formulas_still_work() -> None:
+    source = emit_markdown("an _italic_ word and *bold* with $ x^2 $\n")
+
+    assert "_italic_" in source
+    assert "*bold*" in source
+    assert "#mitex(" in source
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("typst") is None, reason="needs the typst binary")
+def test_a_title_with_a_handle_compiles_to_pdf(tmp_path: Path) -> None:
+    typ = tmp_path / "doc.typ"
+    out = tmp_path / "doc.pdf"
+    typ.write_text(
+        emit_markdown(
+            "# ترجمه-[029] [MW] The Shepherd Wizard [@Manhwa_Weebs]\n\n"
+            "price $5 for #1 <draft> a~b snake_case\n",
+            raw_formulas=True,
+        ),
+        encoding="utf-8",
+    )
+
+    compile_typst(typ, out, workdir=tmp_path)
+
+    assert out.read_bytes().startswith(b"%PDF")

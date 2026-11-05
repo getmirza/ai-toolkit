@@ -26,12 +26,14 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 import pymupdf
 from PIL import Image
 
 from ..assets import AssetManager
 from ..ast import ASTNode
+from ..contents_line import contents_line
 from ..layout import LayoutType
 from .formulas import FormulaRegion, find_formulas, formula_prompt
 from .text import (
@@ -312,7 +314,14 @@ def _classify(
         return ASTNode(type=LayoutType.paragraph, text=text, **style)
     if block.bbox[3] < page_height * MARGIN:
         return ASTNode(type=LayoutType.header, text=text, marked=True, **style)
-    if block.bbox[1] > page_height * (1 - MARGIN):
+    # A one-line block counts by its middle: a page number whose top pokes
+    # just above the line (sadad-table: 2.5 pt) is still the footer. A longer
+    # block keeps the top rule, so a body paragraph ending low on the page
+    # never becomes footer (a promoted footer is not drawn in the body).
+    top = block.bbox[1]
+    if len(block.lines) == 1:
+        top = (block.bbox[1] + block.bbox[3]) / 2
+    if top > page_height * (1 - MARGIN):
         text = _page_number_token(text, page_number)
         return ASTNode(type=LayoutType.footer, text=text, marked=True, **style)
     looks_like_heading = first.size >= HEADING_RATIO * body or (
@@ -621,6 +630,7 @@ def read_native_page(
         block.node = _classify(block, page.rect.height, body, top_size, page_number)
         if any(line.unreliable for line in block.lines):
             _read_from_picture(block, page, dpi, assets, f"{page_id}_text{id(block)}")
+    _add_paragraph_layout(text_blocks, page.rect.width, rtl)
     blocks: list[Block] = list(text_blocks)
     blocks.extend(
         Block(kind="table", bbox=tuple(t.bbox), node=_table_node(t, spans, rtl))
@@ -652,12 +662,114 @@ def read_native_page(
     return _merge_list_items(nodes)
 
 
+JUSTIFY_TOLERANCE_PT = 1.5
+
+
+def _add_paragraph_layout(blocks: list[Block], page_width: float, rtl: bool) -> None:
+    """
+    Give each paragraph node its alignment and line spacing, read from its lines.
+
+    The flowing Word file uses them (renderers/docx.py) so it lays out like
+    the source without text boxes. The body area is where the page's body
+    paragraphs reach, left and right; header and footer lines are left out.
+    """
+    body = [
+        b
+        for b in blocks
+        if b.node is not None
+        and b.node.type not in (LayoutType.header, LayoutType.footer)
+    ]
+    if not body:
+        return
+    area = (min(b.bbox[0] for b in body), max(b.bbox[2] for b in body))
+    tolerance = max(3.0, 0.015 * page_width)
+    for block in body:
+        if contents_line(block.node.text):
+            # A contents line: the renderer makes its dots one tab to the far
+            # edge, so it starts on its own reading side.
+            block.node.align = "right" if is_rtl_line(block.node.text) else "left"
+        else:
+            block.node.align = _alignment(block, area, tolerance, rtl)
+        block.node.line_pitch_pt = _line_pitch(block.lines)
+
+
+def _alignment(
+    block: Block, area: tuple[float, float], tolerance: float, rtl: bool
+) -> str:
+    """
+    Tell how a paragraph's lines sit: justify, center, right or left.
+
+    Several lines: by their edges. One line: by where it sits in the page's
+    body area.
+    """
+    if len(block.lines) > 1:
+        return _lines_alignment(block, tolerance, rtl)
+    x0, _, x1, _ = block.bbox
+    left, right = area
+    touches_left = abs(x0 - left) <= tolerance
+    touches_right = abs(x1 - right) <= tolerance
+    centred = abs((x0 + x1) / 2 - (left + right) / 2) <= tolerance
+    if touches_left and touches_right:
+        return "justify"
+    if centred and not (touches_left or touches_right):
+        return "center"
+    if touches_right != touches_left:
+        return "right" if touches_right else "left"
+    return "right" if rtl else "left"
+
+
+def _lines_alignment(block: Block, tolerance: float, rtl: bool) -> str:
+    """
+    Alignment of a paragraph of several lines, from where its lines start and end.
+
+    At least two lines before the last end exactly at both edges: justified
+    (ragged lines only roughly reach an edge, so that test is tighter). With
+    two lines the box is the wider line itself, which proves nothing, so a
+    two-line paragraph is judged by its edges and centres only.
+    """
+    lines = block.lines
+    x0, _, x1, _ = block.bbox
+    starts = [abs(ln.bbox[0] - x0) for ln in lines]
+    ends = [abs(ln.bbox[2] - x1) for ln in lines]
+    if (
+        len(lines) >= 3
+        and all(s <= JUSTIFY_TOLERANCE_PT for s in starts[:-1])
+        and all(e <= JUSTIFY_TOLERANCE_PT for e in ends[:-1])
+    ):
+        return "justify"
+    same_start = all(s <= tolerance for s in starts)
+    same_end = all(e <= tolerance for e in ends)
+    if same_end != same_start:
+        return "right" if same_end else "left"
+    centres = [(ln.bbox[0] + ln.bbox[2]) / 2 for ln in lines]
+    if max(centres) - min(centres) <= 2 * tolerance:
+        return "center"
+    return "right" if rtl else "left"
+
+
+def _line_pitch(lines: list[Line]) -> float:
+    """Distance from one line's top to the next, in points; one line: its height."""
+    tops = sorted(ln.bbox[1] for ln in lines)
+    steps = sorted(b - a for a, b in pairwise(tops) if b - a > 1)
+    if steps:
+        return round(steps[len(steps) // 2], 1)
+    _, y0, _, y1 = lines[0].bbox
+    return round(y1 - y0, 1)
+
+
 def _merge_list_items(nodes: list[ASTNode]) -> list[ASTNode]:
     """Consecutive one-item lists become one list."""
     out: list[ASTNode] = []
     for node in nodes:
         if node.type == LayoutType.list and out and out[-1].type == LayoutType.list:
             out[-1].children.extend(node.children)
+            a, b = out[-1].bbox, node.bbox
+            out[-1].bbox = (
+                min(a[0], b[0]),
+                min(a[1], b[1]),
+                max(a[2], b[2]),
+                max(a[3], b[3]),
+            )
         else:
             out.append(node)
     return out

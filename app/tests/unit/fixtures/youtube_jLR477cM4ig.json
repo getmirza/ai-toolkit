@@ -1,0 +1,55 @@
+{
+ "id": "jLR477cM4ig",
+ "title": "امیدوارم همه بانک ها از جمله ســ اه ورشکست بشند",
+ "languages": [
+  {
+   "label": "en",
+   "languageCode": "en"
+  }
+ ],
+ "microformat": {
+  "playerMicroformatRenderer": {
+   "lengthSeconds": "2498",
+   "description": {
+    "simpleText": "گفت و گوی محمد نگینی پور با آیت الله حائری شیرازی در خصوص اقتصاد اسلامی و بانکداری ربوی که در سال 96 ضبط و پخش شده است."
+   }
+  }
+ },
+ "tracks": [
+  {
+   "language": "en",
+   "transcript": [
+    {
+     "start": "0.1",
+     "dur": "3.706",
+     "text": "Sir, the IRGC itself has a bank,"
+    },
+    {
+     "start": "1.788",
+     "dur": "2.018",
+     "text": "\n"
+    },
+    {
+     "start": "1.798",
+     "dur": "2.16",
+     "text": "operating just like this current system"
+    },
+    {
+     "start": "3.796",
+     "dur": "0.162",
+     "text": "\n"
+    },
+    {
+     "start": "3.806",
+     "dur": "2.205",
+     "text": "."
+    },
+    {
+     "start": "3.948",
+     "dur": "2.063",
+     "text": "\n"
+    }
+   ]
+  }
+ ]
+}

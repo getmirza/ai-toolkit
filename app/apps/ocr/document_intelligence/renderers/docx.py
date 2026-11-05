@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import logging
+import statistics
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
 import docx
 from docx.document import Document
 from docx.enum.section import WD_SECTION
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import (
+    WD_ALIGN_PARAGRAPH,
+    WD_LINE_SPACING,
+    WD_TAB_ALIGNMENT,
+    WD_TAB_LEADER,
+)
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
@@ -26,6 +33,7 @@ from apps.ocr.docx_types import (
 )
 
 from ..ast import ASTNode, DocumentAST, PageAST
+from ..contents_line import contents_line
 from ..inline_markdown import parse_inline_segments
 from ..latex_omml import LatexConversionError, latex_to_omml
 from ..layout import LayoutType
@@ -150,8 +158,25 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
         for n in range(span.start_page_number, span.end_page_number + 1)
     }
     current_span = spans[0]
+    frame = _source_frame(ast)
+    laid_pages = {p.page_number for p in ast.pages if any(n.align for n in p.nodes)}
+    all_pages = [p.page_number for p in ast.pages]
+
+    def span_frame(span: SectionSpan) -> Frame | None:
+        # Source margins only for a section whose every page says its layout:
+        # a scanned page beside Word-made ones keeps the usual margins.
+        pages = [
+            n for n in all_pages if span.start_page_number <= n <= span.end_page_number
+        ]
+        return frame if pages and set(pages) <= laid_pages else None
+
+    section_frame = span_frame(current_span)
     content_width_in = _apply_section_size(
-        doc.sections[0], current_span, default_width_in, default_height_in
+        doc.sections[0],
+        current_span,
+        default_width_in,
+        default_height_in,
+        section_frame,
     )
 
     if ast.title:
@@ -175,8 +200,13 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
         if prev_page > 0 and page.page_number > prev_page:
             if page_span is not current_span:
                 new_section = doc.add_section(WD_SECTION.NEW_PAGE)
+                section_frame = span_frame(page_span)
                 content_width_in = _apply_section_size(
-                    new_section, page_span, default_width_in, default_height_in
+                    new_section,
+                    page_span,
+                    default_width_in,
+                    default_height_in,
+                    section_frame,
                 )
                 current_span = page_span
             else:
@@ -188,6 +218,7 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
             header_promoted=header_promoted,
             footer_promoted=footer_promoted,
             page_number_promoted=page_number_promoted,
+            frame=section_frame,
         )
         prev_page = page.page_number
 
@@ -488,27 +519,81 @@ def _apply_section_size(
     span: SectionSpan,
     default_width_in: float,
     default_height_in: float,
+    frame: Frame | None = None,
 ) -> float:
     """
     Apply a section's physical page size and return its usable content width.
 
     Falls back to the document default when the span's own size is
     unknown. The returned content width (in inches) is what the renderer
-    uses to size/align content against.
+    uses to size/align content against. ``frame``: the source's own page
+    margins (a Word-made PDF), used instead of the default ones.
     """
     width_in = span.page_width_in if span.page_width_in > 0 else default_width_in
     height_in = span.page_height_in if span.page_height_in > 0 else default_height_in
     margin_in = _resolve_margin(width_in)
+    left_in = top_in = right_in = bottom_in = margin_in
+    if frame is not None:
+        left_in, top_in, right_in, bottom_in = (v / 72 for v in frame)
     section.page_width = Inches(width_in)
     section.page_height = Inches(height_in)
-    section.top_margin = Inches(margin_in)
-    section.bottom_margin = Inches(margin_in)
-    section.left_margin = Inches(margin_in)
-    section.right_margin = Inches(margin_in)
+    section.top_margin = Inches(top_in)
+    section.bottom_margin = Inches(bottom_in)
+    section.left_margin = Inches(left_in)
+    section.right_margin = Inches(right_in)
     _insert_section_bidi(section._sectPr)
     _apply_column_count(section, span.column_count)
-    content_width_in = max(1.0, width_in - 2 * margin_in)
+    sides_in = 2 * margin_in if frame is None else left_in + right_in
+    content_width_in = max(1.0, width_in - sides_in)
     return content_width_in / max(1, span.column_count)
+
+
+# Page margins in points: left, top, right, bottom.
+Frame = tuple[float, float, float, float]
+# Margins read from the source are kept inside these bounds (points).
+MIN_SOURCE_MARGIN_PT = 18.0
+MIN_SOURCE_BOTTOM_PT = 28.0
+
+
+def _source_frame(ast: DocumentAST) -> Frame | None:
+    """
+    Return the source's page margins, when its paragraphs say their layout.
+
+    Per page, where the body (every node but header and footer) starts and
+    ends; the median over pages, so one short last page does not count.
+    The bottom margin is never more than the top one: Word sets text a
+    little larger than most PDFs, and a deep bottom margin would push the
+    last lines onto a new page.
+    """
+    edges: list[Frame] = []
+    for page in ast.pages:
+        body = [
+            n
+            for n in page.nodes
+            if n.type not in (LayoutType.header, LayoutType.footer)
+            and n.bbox != (0.0, 0.0, 0.0, 0.0)
+        ]
+        if not page.page_width or not any(n.align for n in body):
+            continue
+        k = 72 / (page.page_dpi or 300.0)
+        edges.append((
+            min(n.bbox[0] for n in body) * k,
+            min(n.bbox[1] for n in body) * k,
+            (page.page_width - max(n.bbox[2] for n in body)) * k,
+            (page.page_height - max(n.bbox[3] for n in body)) * k,
+        ))
+    if not edges:
+        return None
+    left, top, right, bottom = (
+        statistics.median(side) for side in zip(*edges, strict=True)
+    )
+    bottom = min(bottom, top)
+    return (
+        max(MIN_SOURCE_MARGIN_PT, left),
+        max(MIN_SOURCE_MARGIN_PT, top),
+        max(MIN_SOURCE_MARGIN_PT, right),
+        max(MIN_SOURCE_BOTTOM_PT, bottom),
+    )
 
 
 # CT_SectPrBase child elements that must come *after* <w:bidi/> per the
@@ -577,8 +662,13 @@ def _render_page(
     header_promoted: bool = True,
     footer_promoted: bool = True,
     page_number_promoted: bool = True,
+    frame: Frame | None = None,
 ) -> None:
     body = doc.element.body
+    laid_out = frame is not None and any(n.align for n in page.nodes)
+    k = 72 / (page.page_dpi or 300.0)
+    # Bottom of the last body element placed, in points from the page top.
+    prev_bottom = frame[1] if frame is not None else 0.0
     for node in page.nodes:
         before = list(body)
         _render_node(
@@ -590,9 +680,199 @@ def _render_page(
             footer_promoted,
             page_number_promoted,
         )
+        added = [element for element in body if element not in before]
         if node.font or node.font_size or node.bold or node.color:
-            added = [element for element in body if element not in before]
             _apply_source_style(added, node)
+        is_body = node.type not in (LayoutType.header, LayoutType.footer)
+        if laid_out and is_body and node.bbox != (0.0, 0.0, 0.0, 0.0):
+            if node.align:
+                _apply_source_layout(added, node, page, frame, prev_bottom)
+            prev_bottom = node.bbox[3] * k
+        if node.type != LayoutType.code:
+            for element in added:
+                if element.tag == qn("w:p"):
+                    _leader_dots_to_tab(element, content_width_in)
+
+
+_PLAIN_PARAGRAPH_CHILDREN = {qn("w:pPr"), qn("w:r"), qn("w:proofErr")}
+
+
+def _leader_dots_to_tab(element: OxmlNode, content_width_in: float) -> None:
+    """
+    Turn a contents line's typed dots into one tab with a dot leader.
+
+    A typed row of dots never matches the line's width in Word: it wraps and
+    pushes the page number onto a line of its own (manual-toc lost 17 words
+    that way). Word's own contents uses a tab stop at the far edge whose
+    leader draws the dots; this does the same. The tab stop is at the end of
+    the line, inside the paragraph's own end indent.
+    """
+    runs = _plain_runs(element)
+    if runs is None:
+        return
+    texts = ["".join(t.text or "" for t in run.findall(qn("w:t"))) for run in runs]
+    match = contents_line("".join(texts))
+    if match is None:
+        return
+    # The title's own runs stay as they are (bold, code, ...); the dots and
+    # the page number become a tab and the page in the last run's style.
+    page_rpr = runs[-1].find(qn("w:rPr"))
+    _keep_text_before(element, runs, texts, match.end("title"))
+    for piece in ("\t", match["page"]):
+        run = OxmlElement("w:r")
+        if page_rpr is not None:
+            run.append(deepcopy(page_rpr))
+        if piece == "\t":
+            run.append(OxmlElement("w:tab"))
+        else:
+            text_el = OxmlElement("w:t")
+            text_el.set(qn("xml:space"), "preserve")
+            text_el.text = piece
+            run.append(text_el)
+        element.append(run)
+    paragraph = DocxParagraph(element, None)
+    end_indent = _end_indent_pt(element)
+    position = Pt(max(36.0, content_width_in * 72 - end_indent))
+    paragraph.paragraph_format.tab_stops.add_tab_stop(
+        position, WD_TAB_ALIGNMENT.END, WD_TAB_LEADER.DOTS
+    )
+
+
+def _plain_runs(element: OxmlNode) -> list[OxmlNode] | None:
+    """
+    Return the paragraph's runs when it holds only plain text runs.
+
+    A formula, field, link or bookmark in the line would end up out of
+    order after the change, so such a line keeps its typed dots (None).
+    """
+    if any(child.tag not in _PLAIN_PARAGRAPH_CHILDREN for child in element):
+        return None
+    runs = element.findall(qn("w:r"))
+    plain = (qn("w:rPr"), qn("w:t"))
+    if not runs or any(c.tag not in plain for run in runs for c in run):
+        return None
+    return runs
+
+
+def _keep_text_before(
+    element: OxmlNode, runs: list[OxmlNode], texts: list[str], cut: int
+) -> None:
+    """Keep the runs' text up to character ``cut``; drop everything after it."""
+    start = 0
+    for run, text in zip(runs, texts, strict=True):
+        end = start + len(text)
+        if start >= cut:
+            element.remove(run)
+        elif end > cut:
+            pieces = run.findall(qn("w:t"))
+            pieces[0].text = text[: cut - start]
+            for extra in pieces[1:]:
+                run.remove(extra)
+        start = end
+
+
+def _end_indent_pt(element: OxmlNode) -> float:
+    """Return the paragraph's indent on its end side (right for LTR, left for RTL)."""
+    p_pr = element.pPr
+    ind = p_pr.find(qn("w:ind")) if p_pr is not None else None
+    if ind is None:
+        return 0.0
+    # Logical end first, then the physical side that is the end.
+    sides = ("w:end", "w:left") if _paragraph_is_rtl(element) else ("w:end", "w:right")
+    value = next((ind.get(qn(s)) for s in sides if ind.get(qn(s))), "0")
+    return int(value) / 20
+
+
+def _apply_source_layout(
+    elements: list[OxmlNode],
+    node: ASTNode,
+    page: PageAST,
+    frame: Frame,
+    prev_bottom: float,
+) -> None:
+    """
+    Lay a node's paragraphs out like the source: indents, alignment, spacing.
+
+    Real paragraphs only, never text boxes (the owner's rule for text
+    documents, 2026-11-01). The space before the first paragraph is the
+    source's gap to what came before it; lines are as far apart as in the
+    source; the indents are where the paragraph starts and ends inside the
+    page margins.
+    """
+    k = 72 / (page.page_dpi or 300.0)
+    x0, y0, x1, _ = (v * k for v in node.bbox)
+    left = x0 - frame[0]
+    right = page.page_width * k - frame[2] - x1
+    left, right = (v if v >= SOURCE_INDENT_MIN_PT else 0.0 for v in (left, right))
+    space_before = min(MAX_SOURCE_GAP_PT, max(0.0, y0 - prev_bottom))
+    paragraphs = [e for e in elements if e.tag == qn("w:p")]
+    for index, element in enumerate(paragraphs):
+        paragraph = DocxParagraph(element, None)
+        rtl = _paragraph_is_rtl(element)
+        fmt = paragraph.paragraph_format
+        fmt.space_before = Pt(space_before if index == 0 else 0)
+        fmt.space_after = Pt(0)
+        if node.line_pitch_pt:
+            # Exactly the source's spacing ("at least" let Persian fonts' tall
+            # natural lines push pages over: 3 of 9 real files spilled). Never
+            # tighter than MIN_LINE_PITCH_RATIO x the font size, so a substitute
+            # font's marks still have room.
+            pitch = max(node.line_pitch_pt, MIN_LINE_PITCH_RATIO * node.font_size)
+            fmt.line_spacing = Pt(pitch)
+            fmt.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+        _set_indents(element, left, right, rtl=rtl)
+        _set_alignment(paragraph, node.align, rtl=rtl)
+
+
+# Indents smaller than this (points) are rounding, not a real indent.
+SOURCE_INDENT_MIN_PT = 2.0
+# A larger gap is kept at this size: tables and pictures come out a little
+# taller in Word, and a big copied gap (a page number at the page foot)
+# would then push a lone line onto a new page.
+MAX_SOURCE_GAP_PT = 48.0
+MIN_LINE_PITCH_RATIO = 1.2
+
+
+def _paragraph_is_rtl(element: OxmlNode) -> bool:
+    bidi = element.find(f"{qn('w:pPr')}/{qn('w:bidi')}")
+    return bidi is not None and bidi.get(qn("w:val"), "1") not in ("0", "false")
+
+
+def _set_indents(element: OxmlNode, left: float, right: float, *, rtl: bool) -> None:
+    """
+    Set physical left/right indents.
+
+    A right-to-left paragraph gets them as logical start/end (start is the
+    right edge there), the same reason ``_use_logical_alignment`` gives for
+    alignment: Word does not reliably apply physical sides under bidi.
+    """
+    fmt = DocxParagraph(element, None).paragraph_format
+    fmt.left_indent = Pt(left)  # also puts <w:ind> at its schema place
+    fmt.right_indent = Pt(right)
+    if rtl:
+        ind = element.pPr.find(qn("w:ind"))
+        for side in ("w:left", "w:right"):
+            ind.attrib.pop(qn(side), None)
+        ind.set(qn("w:start"), str(round(right * 20)))
+        ind.set(qn("w:end"), str(round(left * 20)))
+
+
+_ALIGNMENT = {
+    "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+    "center": WD_ALIGN_PARAGRAPH.CENTER,
+    "left": WD_ALIGN_PARAGRAPH.LEFT,
+    "right": WD_ALIGN_PARAGRAPH.RIGHT,
+}
+
+
+def _set_alignment(paragraph: DocxParagraph, align: str, *, rtl: bool) -> None:
+    """Set the source's alignment; under bidi, right and left become start and end."""
+    if align not in _ALIGNMENT:
+        return
+    paragraph.alignment = _ALIGNMENT[align]
+    if rtl and align in ("right", "left"):
+        jc = paragraph._element.pPr.find(qn("w:jc"))
+        jc.set(qn("w:val"), "start" if align == "right" else "end")
 
 
 def _apply_source_style(elements: list[OxmlNode], node: ASTNode) -> None:
@@ -843,6 +1123,21 @@ def _add_heading(
     _apply_direction(p, p.text)
 
 
+def _add_text(paragraph: DocxParagraph, text: str, *, literal: bool) -> None:
+    """
+    Add a paragraph's text: as typed, or read as inline Markdown.
+
+    Text read straight from a Word-made PDF (``literal``: the node carries
+    the source's layout) is plain text, not Markdown: read as Markdown, a
+    form blank "________" lost half its underscores and a price "$12" began
+    a formula.
+    """
+    if literal:
+        paragraph.add_run(text)
+    else:
+        _add_inline_runs(paragraph, text)
+
+
 def _add_inline_runs(paragraph: DocxParagraph, text: str) -> None:
     """
     Add one styled run/hyperlink/inline-math object per inline-Markdown span.
@@ -907,7 +1202,7 @@ def _add_paragraph(
         run = p.add_run(text or "")
         run.italic = True
     else:
-        _add_inline_runs(p, text or "")
+        _add_text(p, text or "", literal=bool(node and node.align))
     p.alignment = (
         _resolve_alignment(node, page_width_px) if node else WD_ALIGN_PARAGRAPH.RIGHT
     )
@@ -918,7 +1213,7 @@ def _add_list(doc: Document, node: ASTNode) -> None:
     for child in node.children:
         style = "List Number" if getattr(child, "ordered", False) else "List Bullet"
         p = doc.add_paragraph(style=style)
-        _add_inline_runs(p, child.text or "")
+        _add_text(p, child.text or "", literal=bool(node.align))
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         _apply_direction(p, p.text)
 

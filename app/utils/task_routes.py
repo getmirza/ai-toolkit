@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from server.config import Settings
 from utils import auth
 from utils.auth import require_tenant_id, require_user_id
+from utils.inline_source import is_data_url, offload_data_url
 from utils.tracing import stamp_meta
 
 
@@ -122,6 +123,14 @@ async def create_and_start_task(
     meta_data = stamp_meta(item_data.get("meta_data"))
     meta_data.setdefault("client", auth.request_client(request, user))
     item_data["meta_data"] = meta_data
+    if getattr(router.model, "offload_inline_source", False) and is_data_url(
+        item_data.get("file_url")
+    ):
+        item_data["file_url"] = await offload_data_url(
+            item_data["file_url"],
+            user_id=owner_id,
+            workspace_id=getattr(data, "workspace_id", None),
+        )
     item = await router.model.create_item({
         **item_data,
         "tenant_id": tenant_id,
@@ -132,9 +141,7 @@ async def create_and_start_task(
     })
     from utils import content_cache
 
-    if await content_cache.reuse_or_register(
-        item, refresh=refresh
-    ):
+    if await content_cache.reuse_or_register(item, refresh=refresh):
         if blocking:
             await content_cache.resolve_follower(item)
         else:

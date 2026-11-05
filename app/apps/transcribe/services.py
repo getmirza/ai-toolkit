@@ -29,6 +29,7 @@ from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
+from utils.inline_source import is_media_reference
 from utils.integrations.media import (
     internal_media_url,
     provider_safe_url,
@@ -37,8 +38,8 @@ from utils.integrations.media import (
 )
 from utils.secret_scrub import redact_url
 
+from . import audio_extract, batch_price, diarizer, download_retry, eta, speakers
 from . import chunker_ffmpeg as chunker
-from . import eta
 from .auto_structure import maybe_structure_long_transcript
 from .models import TranscribeTask
 from .schemas import ChunkMetadata
@@ -88,6 +89,14 @@ class LazySonioxClient:
     ) -> TranscriptionJob:
         """Proxy transcribe file calls to a lazily-created client."""
         return await self._client().transcribe_file_async(file_path, config, **kwargs)
+
+    async def delete_file_async(self, file_id: str) -> None:
+        """Delete an uploaded file from Soniox storage (the SDK has no call)."""
+        # Uploads stay in Soniox storage until deleted.
+        async with self._client()._get_async_client() as client:
+            response = await client.delete(f"/v1/files/{file_id}")
+        if response.status_code not in {200, 204, 404}:
+            response.raise_for_status()
 
     async def get_transcription_job_async(
         self,
@@ -414,9 +423,12 @@ async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
-    estimated_cost = finance.estimate_transcribe_cost(
-        minutes=estimated_minutes,
-        provider=provider,
+    estimated_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=estimated_minutes,
+            provider=provider,
+        ),
     )
     quota = await finance.check_quota(
         task.user_id,
@@ -479,8 +491,13 @@ async def process_transcribe(
     if provider == ECONOMY_PROVIDER:
         from .economy import process_economy
 
-        return await process_economy(task)
+        return await process_economy(task, sync=sync)
 
+    return await run_on_soniox(task, sync=sync)
+
+
+async def run_on_soniox(task: TranscribeTask, *, sync: bool = False) -> TranscribeTask:
+    """Transcribe a prepared task (audio ready, quota checked) on Soniox."""
     task.processing_phase = "soniox_transcription"
     await task.update_and_emit(processing_phase=task.processing_phase)
     if Settings.transcribe_enable_chunking:
@@ -496,24 +513,67 @@ async def process_transcribe(
     return await _process_single_job(task, sync=sync)
 
 
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DELAY_S = 3.0
+
+
+async def submit_bytes(
+    task: TranscribeTask,
+    file_content: BytesIO,
+    *,
+    sniff_type: bool = False,
+    suffix: str | None = None,
+) -> TranscriptionJob:
+    """Upload the audio itself to Soniox and start a job (webhook on)."""
+    config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
+    suffix = suffix or chunker._guess_extension(task.file_url)
+    if sniff_type:
+        mime_type = check_file_type(file_content)
+        suffix = mimetypes.guess_extension(mime_type) or suffix
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
+        tmp_file.write(file_content.getvalue())
+        tmp_file.flush()
+        # A dropped connection mid-upload is transient (2026-11-03 ReadError on
+        # a Drive video); retry the same file a bounded number of times.
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                return await get_soniox_client().transcribe_file_async(
+                    tmp_file.name, config
+                )
+            except httpx.TransportError:
+                if attempt == UPLOAD_ATTEMPTS:
+                    raise
+                logging.warning(
+                    "Soniox upload dropped task=%s attempt=%d/%d",
+                    task.uid,
+                    attempt,
+                    UPLOAD_ATTEMPTS,
+                )
+                await asyncio.sleep(UPLOAD_RETRY_DELAY_S * attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 async def _process_single_job(task: TranscribeTask, *, sync: bool) -> TranscribeTask:
     soniox = get_soniox_client()
     config = _build_transcription_config(task, chunk_id=None, use_webhook=True)
     is_gdrive = is_gdrive_url(task.file_url)
-    if task.file_url.startswith("data:") or is_gdrive:
+    is_stored = is_media_reference(task.file_url)
+    if task.file_url.startswith("data:") or is_gdrive or is_stored:
         # Soniox fetches file_url itself in the URL branch below; it has no
         # way to get past Drive's "too large to scan" HTML interstitial the
         # way download_bytes() does, so gdrive links must be downloaded here
         # and handed to Soniox as bytes instead of as a URL for it to fetch.
         file_content = await task.file_content()
-        suffix = chunker._guess_extension(task.file_url)
-        if is_gdrive:
-            mime_type = check_file_type(file_content)
-            suffix = mimetypes.guess_extension(mime_type) or suffix
-        with tempfile.NamedTemporaryFile(suffix=suffix) as tmp_file:
-            tmp_file.write(file_content.getvalue())
-            tmp_file.flush()
-            job = await soniox.transcribe_file_async(tmp_file.name, config)
+        sniff_type = is_gdrive or is_stored
+        suffix = None
+        if audio_extract.needs_extraction(
+            file_content.getbuffer().nbytes, check_file_type(file_content)
+        ):
+            file_content = await audio_extract.extract_speech_audio(file_content)
+            sniff_type, suffix = False, ".mp3"
+        job = await submit_bytes(
+            task, file_content, sniff_type=sniff_type, suffix=suffix
+        )
     else:
         # Source: 2026-10-16 logs, Soniox 400 "Invalid url" for http://media:8000/...
         # (X/Instagram audio re-hosted on Media). Only the configured internal
@@ -548,6 +608,8 @@ async def _process_single_job(task: TranscribeTask, *, sync: bool) -> Transcribe
     task.task_status = TaskStatusEnum.processing
     task_metrics.mark_started(task, provider=_task_provider(task))
     await task.save()
+    # Our diarizer works while Soniox does, so speakers rarely add waiting.
+    diarizer.start(task)
     if not sync:
         from . import hedge
 
@@ -646,7 +708,9 @@ async def _process_chunked_transcribe(
     await task.save()
 
     combined_text = _combine_chunk_texts(ordered_results)
-    total_cost = sum(result.transcription_cost for result in ordered_results)
+    total_cost = batch_price.transcription_cost(
+        task, sum(result.transcription_cost for result in ordered_results)
+    )
     usage = None
     try:
         usage = await finance.meter_cost(
@@ -657,6 +721,7 @@ async def _process_chunked_transcribe(
                 "provider": _task_provider(task),
                 "chunks": len(ordered_results),
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )
@@ -669,6 +734,13 @@ async def _process_chunked_transcribe(
         float(usage.amount) if usage else total_cost,
         usage.uid if usage else None,
         cues=[cue for result in ordered_results for cue in from_stored(result.cues)],
+        # Each chunk numbers its speakers on its own, so "speaker 2" in one
+        # chunk is not "speaker 2" in the next: keep the times, drop speakers.
+        speaker_info=_safe_speaker_info(
+            [segment for result in ordered_results for segment in result.segments],
+            audio_seconds=task.audio_duration,
+            skip_reason="chunked",
+        ),
     )
 
 
@@ -679,6 +751,155 @@ def _safe_cues(transcript: object, offset_ms: int = 0) -> list[SubtitleCue]:
     except Exception:
         logging.exception("transcribe.subtitle_cues_failed")
         return []
+
+
+def _safe_segments(
+    transcript: object,
+    offset_ms: int = 0,
+    turns: Sequence[speakers.Turn] | None = None,
+) -> list[speakers.Segment]:
+    """Speaker segments from a Soniox result; a failure here never fails the task."""
+    try:
+        tokens = getattr(transcript, "tokens", None) or []
+        return speakers.segments_from_tokens(tokens, offset_ms, turns)
+    except Exception:
+        logging.exception("transcribe.speaker_segments_failed")
+        return []
+
+
+def _soniox_engine() -> str:
+    return f"soniox:{Settings.soniox_async_model}"
+
+
+def _safe_speaker_info(
+    segments: Sequence[speakers.Segment],
+    *,
+    audio_seconds: float,
+    engine: str | None = None,
+    skip_reason: str | None = None,
+    failed_reason: str | None = None,
+    note: str | None = None,
+    pending: bool = False,
+) -> speakers.SpeakerInfo | None:
+    """Speaker fields to save; a failure here never fails the task."""
+    try:
+        return speakers.build(
+            segments,
+            audio_seconds=audio_seconds,
+            engine=engine or _soniox_engine(),
+            skip_reason=skip_reason,
+            failed_reason=failed_reason,
+            note=note,
+            pending=pending,
+        )
+    except Exception:
+        logging.exception("transcribe.speaker_info_failed")
+        return None
+
+
+def _soniox_speaker_info(
+    task: TranscribeTask, transcript: object
+) -> tuple[speakers.SpeakerInfo | None, diarizer.Rebuild | None]:
+    """
+    Speakers to save with a finished Soniox text now, and how to finish later.
+
+    Our diarizer started together with the Soniox job. If it is done, its
+    speakers go out with the text. If not, the text goes out at once with
+    Soniox's labels marked "pending", and the returned rebuild swaps in our
+    speakers when they come (or keeps Soniox's, with a note, if they fail).
+    """
+    audio_seconds = task.audio_duration
+
+    def rebuild(turns: list[speakers.Turn] | None) -> speakers.SpeakerInfo | None:
+        if turns:
+            return _safe_speaker_info(
+                _safe_segments(transcript, turns=turns),
+                audio_seconds=audio_seconds,
+                engine=diarizer.ENGINE,
+            )
+        return _safe_speaker_info(
+            _safe_segments(transcript),
+            audio_seconds=audio_seconds,
+            note="diarizer_unavailable",
+        )
+
+    if not diarizer.wanted(audio_seconds):
+        return _safe_speaker_info(
+            _safe_segments(transcript), audio_seconds=audio_seconds
+        ), None
+    turns = diarizer.finished_turns(task)
+    if turns:
+        return rebuild(turns), None
+    pending = _safe_speaker_info(
+        _safe_segments(transcript), audio_seconds=audio_seconds, pending=True
+    )
+    return pending, rebuild
+
+
+def sidecar_speaker_info(
+    words: Sequence[dict] | None,
+    turns: Sequence[speakers.Turn] | None,
+    *,
+    audio_seconds: float,
+    engine: str,
+) -> speakers.SpeakerInfo | None:
+    """
+    Speakers for a Shenava transcription (economy, free tier, hedge).
+
+    Shenava gives word times but no speakers, so speakers come only from our
+    diarizer; without its turns a long audio is stored as "failed" (all
+    speaker 1, times kept). Never raises.
+    """
+    try:
+        timed = speakers.words_from_sidecar(words or [])
+        if turns:
+            timed = speakers.apply_turns(timed, turns)
+        segments = speakers.segments_from_words(timed)
+    except Exception:
+        logging.exception("transcribe.sidecar_segments_failed")
+        return None
+    return _safe_speaker_info(
+        segments,
+        audio_seconds=audio_seconds,
+        engine=diarizer.ENGINE if turns else engine,
+        failed_reason=None if turns else "diarizer_unavailable",
+    )
+
+
+def sidecar_speakers(
+    task: TranscribeTask,
+    words: Sequence[dict] | None,
+    *,
+    audio_seconds: float,
+    engine: str,
+) -> tuple[speakers.SpeakerInfo | None, diarizer.Rebuild | None]:
+    """
+    Speakers to save with a finished Shenava text now, and how to finish later.
+
+    Same rule as the Soniox path: our speakers if the diarizer is already
+    done; otherwise everyone is speaker 1, marked "pending", until it is.
+    """
+
+    def rebuild(turns: list[speakers.Turn] | None) -> speakers.SpeakerInfo | None:
+        return sidecar_speaker_info(
+            words, turns, audio_seconds=audio_seconds, engine=engine
+        )
+
+    if not diarizer.wanted(audio_seconds):
+        return rebuild(None), None
+    turns = diarizer.finished_turns(task)
+    if turns:
+        return rebuild(turns), None
+    try:
+        timed = speakers.words_from_sidecar(words or [])
+        segments = speakers.segments_from_words(timed)
+    except Exception:
+        logging.exception("transcribe.sidecar_segments_failed")
+        return None, rebuild
+    pending = _safe_speaker_info(
+        segments, audio_seconds=audio_seconds, engine=engine, pending=True
+    )
+    return pending, rebuild
 
 
 async def _transcribe_chunks(
@@ -721,6 +942,7 @@ async def _transcribe_chunks(
                 ),
                 transcription_cost=transcription_cost,
                 cues=to_stored(_safe_cues(transcript, audio_chunk.start_ms)),
+                segments=_safe_segments(transcript, audio_chunk.start_ms),
             )
 
     tasks = [asyncio.create_task(run_chunk(chunk)) for chunk in chunk_plan.chunks]
@@ -782,7 +1004,7 @@ def _build_transcription_config(
 
         webhook_url = append_webhook_auth(webhook_url, task.uid)
     return TranscriptionConfig(
-        model="stt-async-preview",
+        model=Settings.soniox_async_model,
         context=None,
         language_hints=[Language.PERSIAN, Language.ENGLISH],
         enable_language_identification=True,
@@ -848,6 +1070,7 @@ async def save_result(
     usage_id: str | None = None,
     *,
     cues: Sequence[SubtitleCue] | None = None,
+    speaker_info: speakers.SpeakerInfo | None = None,
 ) -> TranscribeTask:
     """Save successful result for a transcription task."""
     transcript = texttools.normalize_text(result)
@@ -856,6 +1079,11 @@ async def save_result(
     task.usage_id = usage_id
     if cues:
         task.subtitle_cues = to_stored(cues)
+    # Always written together with ``result`` so the two never disagree; an
+    # engine without word times (economy, X posts) leaves all three empty.
+    task.segments = speaker_info.segments if speaker_info else None
+    task.speakers = speaker_info.speakers if speaker_info else None
+    task.diarization = speaker_info.diarization if speaker_info else None
     provider_meta: dict[str, object] = {
         "provider": task.provider,
         "model": task.model,
@@ -889,6 +1117,10 @@ async def process_transcription_webhook(
         # webhooks after completion, which re-billed or flipped results to error.
         logging.info("Ignoring webhook for completed task %s", task.uid)
         return task
+    if data.id and data.id == download_retry.replaced_job(task):
+        # The job that could not download the file; its bytes retry runs on.
+        logging.info("Ignoring webhook for replaced job %s (%s)", data.id, task.uid)
+        return task
     if not task.transcription_job_id or task.transcription_job_id != data.id:
         return await process_error_webhook(task, "Transcription job ID does not match")
     if data.status != TranscriptionJobStatus.COMPLETED:
@@ -909,9 +1141,12 @@ async def process_transcription_webhook(
     # the task and nothing has been billed yet (no double charge on retry).
     result = await soniox.get_transcription_result_async(task.transcription_job_id)
 
-    transcription_cost = finance.estimate_transcribe_cost(
-        minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
-        provider=task.provider,
+    transcription_cost = batch_price.transcription_cost(
+        task,
+        finance.estimate_transcribe_cost(
+            minutes=(job_result.audio_duration_ms or 0) / 60 / 1000,
+            provider=task.provider,
+        ),
     )
     total_cost = transcription_cost + translation_cost
     # The transcription already happened (Soniox was already paid) by the
@@ -930,6 +1165,7 @@ async def process_transcription_webhook(
                 "job_id": task.transcription_job_id,
                 "audio_duration_ms": job_result.audio_duration_ms,
                 "task_uid": task.uid,
+                **batch_price.meter_meta(task),
             },
             workspace_id=task.workspace_id,
         )
@@ -947,14 +1183,19 @@ async def process_transcription_webhook(
     if isinstance(duration_ms, int | float) and duration_ms > 0:
         task.audio_duration_seconds = float(duration_ms) / 1000.0
 
+    speaker_info, finish_speakers = _soniox_speaker_info(task, result)
     await conditions.get_conditions().release_condition(task.uid)
-    return await save_result(
+    saved = await save_result(
         task,
         result.text,
         float(usage.amount) if usage else transcription_cost,
         usage.uid if usage else None,
         cues=_safe_cues(result),
+        speaker_info=speaker_info,
     )
+    diarizer.follow_up(saved, finish_speakers)
+    await download_retry.delete_uploaded_copy(saved)
+    return saved
 
 
 async def process_error_webhook(
@@ -984,15 +1225,25 @@ async def process_error_webhook(
         )
     soniox = get_soniox_client()
     job = await soniox.get_transcription_job_async(task.transcription_job_id)
+    if download_retry.replaced_job(task) and job.status in {
+        TranscriptionJobStatus.QUEUED,
+        TranscriptionJobStatus.PROCESSING,
+    }:
+        # A late error about the replaced job; the bytes retry is still running.
+        logging.info("Soniox error ignored: bytes retry runs task %s", task.uid)
+        return task
+    if await download_retry.retry_as_bytes(task, job):
+        return task
 
+    await download_retry.delete_uploaded_copy(task)
     return await save_error(
         task,
         message or "transcription_provider_failed",
         error_message=job.error_message,
         failure_stage="provider_download_or_transcription",
         failure_code=(
-            "soniox_file_download_failed"
-            if "download failed" in (job.error_message or "").lower()
+            download_retry.DOWNLOAD_FAILED
+            if download_retry.is_download_failure(job.error_message)
             else "soniox_job_failed"
         ),
     )

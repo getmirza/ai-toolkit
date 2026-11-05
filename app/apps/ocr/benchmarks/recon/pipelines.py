@@ -56,8 +56,15 @@ def _site_docx(markdown: str, output_dir: Path) -> bytes:
     return render_markdown_to_format(linked, target_format=ArtifactFormat.docx)
 
 
+PRODUCTION = "production"  # model name meaning: the chain production uses
+
+
 async def _run_pipeline(pdf: bytes, workdir: Path, **pipeline_args: object) -> Rebuild:
     """Run DocumentIntelligencePipeline once and collect all three Word files."""
+    if pipeline_args.get("page_models") == [PRODUCTION]:
+        del pipeline_args["page_models"]
+    if pipeline_args.get("vlm_model") == PRODUCTION:
+        del pipeline_args["vlm_model"]
     from apps.ocr.document_intelligence.pipeline import DocumentIntelligencePipeline
     from apps.ocr.document_intelligence.renderers.docx_absolute import (
         render_docx_absolute,
@@ -111,10 +118,20 @@ async def run_native(
     )
 
 
+async def run_comic(
+    pdf: bytes, model: str, client: ChatJsonClient, workdir: Path
+) -> Rebuild:
+    """Page mode with the comic prompt: panels placed, bubble text after each."""
+    return await _run_pipeline(
+        pdf, workdir, mode="comic", page_models=[model], openrouter_client=client
+    )
+
+
 PipelineFn = Callable[[bytes, str, ChatJsonClient, Path], Awaitable[Rebuild]]
 
 PIPELINES: dict[str, PipelineFn] = {
     "element": run_element,
     "page": run_page,
     "native": run_native,
+    "comic": run_comic,
 }

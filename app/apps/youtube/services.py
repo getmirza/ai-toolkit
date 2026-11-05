@@ -9,8 +9,10 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from apps.transcribe.subtitles import cues_from_youtube_tracks, to_stored
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.saas import UsageSchema
 
 from .models import YoutubeTranscriptTask
+from .tracks import LANGUAGE_MISMATCH, select_track, track_language
 from .video_id import parse_youtube_video_id
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,20 @@ def _video_title(item: dict) -> str | None:
         (str(value).strip() for value in candidates if str(value or "").strip()),
         None,
     )
+
+
+def _video_description(item: dict) -> str | None:
+    """Read the public description from the microformat block."""
+    micro = item.get("microformat")
+    if not isinstance(micro, dict):
+        return None
+    renderer = micro.get("playerMicroformatRenderer")
+    if not isinstance(renderer, dict):
+        return None
+    description = renderer.get("description")
+    if isinstance(description, dict):
+        description = description.get("simpleText")
+    return str(description or "").strip() or None
 
 
 def _numeric_seconds(value: object) -> float:
@@ -113,6 +129,67 @@ async def _youtube_oembed_title(video_id: str) -> str | None:
         return None
 
 
+async def _reject_tracks(
+    task: YoutubeTranscriptTask, error: str | None, tracks: list[Any]
+) -> None:
+    """Fail the task with a code the bot can turn into a clear message."""
+    logger.warning(
+        "YouTube transcript rejected video=%s reason=%s languages=%s",
+        task.video_id,
+        error,
+        [track_language(t) for t in tracks if isinstance(t, dict)],
+    )
+    result = (
+        LANGUAGE_MISMATCH
+        if error == LANGUAGE_MISMATCH
+        else f"No transcript found for video ID: {task.video_id}"
+    )
+    await task.update_and_emit(task_status=TaskStatusEnum.error, result=result)
+
+
+async def _fetch_transcripts(video_id: str, api_key: str) -> tuple[Any, str | None]:
+    """Call the provider; return (payload, None) or (None, failure text)."""
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                "https://www.youtube-transcript.io/api/transcripts",
+                headers={
+                    "Authorization": f"Basic {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"ids": [video_id]},
+            )
+            response.raise_for_status()
+            return response.json(), None
+    except httpx.HTTPStatusError as e:
+        return None, (
+            f"YouTube Transcript API error: {e.response.status_code} {e.response.text}"
+        )
+    except httpx.RequestError as e:
+        return None, f"Request failed: {e}"
+
+
+async def _meter_usage(
+    task: YoutubeTranscriptTask, amount: float
+) -> UsageSchema | None:
+    """Charge the task; a billing failure is logged and never blocks delivery."""
+    try:
+        return await finance.meter_cost(
+            task.user_id,
+            amount,
+            meta_data={
+                "service": "youtube",
+                "provider": "youtube-transcript.io",
+                "video_id": task.video_id,
+                "task_uid": task.uid,
+            },
+            workspace_id=task.workspace_id,
+        )
+    except Exception:
+        logger.exception("Failed to meter youtube usage for task %s", task.uid)
+        return None
+
+
 async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     """Fetch transcript from youtube-transcript.io and save the result."""
     api_key = Settings.youtube_transcript_api_key
@@ -136,34 +213,9 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
 
     task.video_id = parse_youtube_video_id(task.video_id)
 
-    auth_header = f"Basic {api_key}"
-
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                "https://www.youtube-transcript.io/api/transcripts",
-                headers={
-                    "Authorization": auth_header,
-                    "Content-Type": "application/json",
-                },
-                json={"ids": [task.video_id]},
-            )
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPStatusError as e:
-        await task.update_and_emit(
-            task_status=TaskStatusEnum.error,
-            result=(
-                f"YouTube Transcript API error:"
-                f" {e.response.status_code} {e.response.text}"
-            ),
-        )
-        return task
-    except httpx.RequestError as e:
-        await task.update_and_emit(
-            task_status=TaskStatusEnum.error,
-            result=f"Request failed: {e}",
-        )
+    data, failure = await _fetch_transcripts(task.video_id, api_key)
+    if failure is not None:
+        await task.update_and_emit(task_status=TaskStatusEnum.error, result=failure)
         return task
 
     if not isinstance(data, list) or not data:
@@ -182,34 +234,27 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
         )
         return task
 
-    text_parts = [
-        item.get("text", "") for track in tracks for item in track.get("transcript", [])
-    ]
+    title = _video_title(video_data) or await _youtube_oembed_title(task.video_id)
+    choice = select_track(
+        tracks, title=title, description=_video_description(video_data)
+    )
+    if choice.track is None:
+        await _reject_tracks(task, choice.error, tracks)
+        return task
+    chosen = [choice.track]
+    text_parts = [item.get("text", "") for item in choice.track.get("transcript", [])]
 
-    usage = None
-    try:
-        usage = await finance.meter_cost(
-            task.user_id,
-            amount,
-            meta_data={
-                "service": "youtube",
-                "provider": "youtube-transcript.io",
-                "video_id": task.video_id,
-                "task_uid": task.uid,
-            },
-            workspace_id=task.workspace_id,
-        )
-    except Exception:
-        logger.exception("Failed to meter youtube usage for task %s", task.uid)
+    usage = await _meter_usage(task, amount)
 
     provider_meta: dict[str, Any] = {
         "provider": "youtube-transcript.io",
         "video_id": task.video_id,
     }
-    title = _video_title(video_data) or await _youtube_oembed_title(task.video_id)
     if title:
         provider_meta["title"] = title
-    duration = video_duration_seconds(video_data, tracks)
+    if choice.language:
+        provider_meta["transcript_language"] = choice.language
+    duration = video_duration_seconds(video_data, chosen)
     if duration > 0:
         # Same key mirza-bot auto-structure reads for voice/YouTube جزوه.
         provider_meta["usage"] = {"audio_duration_seconds": duration}
@@ -217,7 +262,7 @@ async def process_youtube(task: YoutubeTranscriptTask) -> YoutubeTranscriptTask:
     await task.update_and_emit(
         task_status=TaskStatusEnum.completed,
         result=" ".join(text_parts),
-        subtitle_cues=to_stored(cues_from_youtube_tracks(tracks)) or None,
+        subtitle_cues=to_stored(cues_from_youtube_tracks(chosen)) or None,
         provider_meta=provider_meta,
         usage_amount=float(usage.amount) if usage else amount,
         usage_id=usage.uid if usage else None,

@@ -38,6 +38,10 @@ max_tokens: 8000
 # (topic/audience/tone) and term glossary; both are attached to every part.
 chunk_max_chars: 12000
 use_glossary: true
+# The output language is decided in code (engine/output_language.py), as in
+# summarize.yaml. Without it, the bot's `language: auto` reached the model as
+# the literal word "auto".
+output_language: source
 system: |
   You are an expert at turning raw source material (a transcript, an
   OCR'd document, a chapter) into a study booklet (جزوه) a student can
@@ -49,10 +53,8 @@ system: |
   - Every topic MUST have a meaningful, clear heading.
 
   CRITICAL LANGUAGE RULE (ZERO TOLERANCE FOR TRANSLATION):
-  - You MUST write the entire booklet in the EXACT same language as the source text.
-  - If the source is in English -> The entire output MUST be in English. NEVER translate to Persian.
-  - If the source is in Persian -> The entire output MUST be in Persian.
-  - DO NOT TRANSLATE.
+  - You MUST write the entire booklet in {{ language }}, headings included.
+  - DO NOT TRANSLATE the content into any other language.
 
   This is NOT a summary — it must stay comprehensive. Go through the
   ENTIRE content from start to end and cover every distinct topic,

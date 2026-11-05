@@ -7,6 +7,7 @@ import pytest
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from apps.transcribe import hedge, services
+from apps.transcribe.free_engine import SidecarResult, UnsupportedLanguageError
 from apps.transcribe.models import TranscribeTask
 
 
@@ -64,7 +65,9 @@ async def test_finished_task_cannot_be_claimed(db: None) -> None:
 
 def _engine(text: str = "سلام دنیا", duration: float = 23.5) -> MagicMock:
     engine = MagicMock(model="shenava-koochik-v1.0")
-    engine.transcribe_with_duration = AsyncMock(return_value=(text, duration))
+    engine.transcribe_result = AsyncMock(
+        return_value=SidecarResult(text, duration, [], "fa", "shenava-koochik-v1.0")
+    )
     return engine
 
 
@@ -129,7 +132,7 @@ async def test_soniox_error_waits_while_hedge_runs(db: None) -> None:
 async def test_failed_hedge_applies_the_held_soniox_error(db: None, hedge_on: None) -> None:
     task = await _task(db, meta_data={"held_soniox_error": "boom"})
     engine = _engine()
-    engine.transcribe_with_duration = AsyncMock(side_effect=RuntimeError)
+    engine.transcribe_result = AsyncMock(side_effect=RuntimeError)
     applied = AsyncMock()
     with (
         patch("apps.transcribe.free_engine.get_engine", return_value=engine),
@@ -138,3 +141,23 @@ async def test_failed_hedge_applies_the_held_soniox_error(db: None, hedge_on: No
     ):
         await hedge._hedge(task.uid)
     assert applied.await_args.args[1] == "boom"
+
+
+async def test_hedge_on_another_language_leaves_the_task_to_soniox(
+    db: None, hedge_on: None
+) -> None:
+    """Before 2026-10-31 the Persian model could win the race with nonsense."""
+    task = await _task(db)
+    engine = _engine()
+    engine.transcribe_result = AsyncMock(side_effect=UnsupportedLanguageError("ar"))
+    meter = AsyncMock()
+    with (
+        patch("apps.transcribe.free_engine.get_engine", return_value=engine),
+        patch.object(TranscribeTask, "file_content", AsyncMock(return_value=BytesIO(b"OGG"))),
+        patch.object(hedge.finance, "meter_cost", meter),
+    ):
+        await hedge._hedge(task.uid)
+    meter.assert_not_awaited()
+    stored = await TranscribeTask.find_one({"uid": task.uid})
+    assert stored.completion_claim != "shenava"
+    assert stored.task_status not in {TaskStatusEnum.completed, "completed"}

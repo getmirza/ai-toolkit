@@ -145,6 +145,9 @@ def direct_target(entry: str) -> DirectTarget | None:
 # ("Use 'max_completion_tokens' instead") and any temperature but the
 # default 1 (verified live against the OpenAI API, 2026-10-24).
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|gpt-6|o\d)")
+# Of those, only the GPT-6 family takes reasoning_effort "none"; GPT-5 and
+# the o-series answer 400 to it.
+_OPENAI_REASONING_OFF = re.compile(r"^gpt-6")
 # A reasoning model spends tokens thinking before it writes; a title's 80
 # would leave nothing for the answer.
 MIN_REASONING_COMPLETION_TOKENS: Final = 2048
@@ -158,7 +161,8 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
 
     - openai: ``max_tokens`` becomes ``max_completion_tokens``; reasoning
       models also drop a non-default temperature and get at least
-      MIN_REASONING_COMPLETION_TOKENS.
+      MIN_REASONING_COMPLETION_TOKENS; with tools they get
+      ``reasoning_effort: none`` unless the caller set one.
     - streams to openai/openrouter ask for usage (``stream_options``).
     - gemini, groq, openrouter, cerebras, mistral, deepseek: accepted as
       sent (OpenAI-compatible ``max_tokens``, ``temperature``,
@@ -175,6 +179,10 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
                 request.pop("temperature")
             if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
                 max_tokens = max(max_tokens, MIN_REASONING_COMPLETION_TOKENS)
+            if request.get("tools") and _OPENAI_REASONING_OFF.match(model):
+                # Chat completions refuse function tools with reasoning on
+                # (400, live 2026-11-01 with the web_search tool).
+                request.setdefault("reasoning_effort", "none")
         if max_tokens is not None:
             request.setdefault("max_completion_tokens", max_tokens)
     if stream and provider in _STREAM_USAGE_OPTION:

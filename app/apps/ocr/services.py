@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from io import BytesIO
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
@@ -27,7 +27,10 @@ from .no_ocr_services import process_direct_file
 from .ocr_services import prepare_pages, process_pages_batch
 from .paddle_ocr_services import process_pages_with_paddle
 from .refine import refine_ocr_markdown, resolve_ocr_refine
-from .schemas import OcrEngineType
+from .schemas import RESUME_COUNTER_KEY, OcrEngineType
+
+if TYPE_CHECKING:
+    from .document_intelligence.tall_pages import TallSplit
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +184,9 @@ _PROGRESS_REPORT_EVERY_PAGES = 10
 _ASSET_UPLOAD_MAX_CONCURRENT = 10
 
 
-def _make_progress_reporter(task: OcrTask) -> Callable[[int, int], Awaitable[None]]:
+def _make_progress_reporter(
+    task: OcrTask, source_pages: int | None = None
+) -> Callable[[int, int], Awaitable[None]]:
     """
     Build a per-page progress callback for a long-running OCR task.
 
@@ -190,9 +195,19 @@ def _make_progress_reporter(task: OcrTask) -> Callable[[int, int], Awaitable[Non
     the task's webhook without touching ``task_status`` -- the caller (e.g.
     mirza-bot) can then edit its "processing..." message to show progress.
     A failure to report must never abort the document.
+
+    With ``source_pages`` (a PDF whose tall pages were cut), progress is told
+    in the pages the user sent, not in the pieces read.
     """
+    last_reported = -1
 
     async def _report(completed: int, total: int) -> None:
+        nonlocal last_reported
+        if source_pages and total:
+            completed, total = completed * source_pages // total, source_pages
+            if completed == last_reported:
+                return
+        last_reported = completed
         if completed % _PROGRESS_REPORT_EVERY_PAGES != 0 and completed != total:
             return
         progress = int(completed / total * 100) if total else 0
@@ -458,7 +473,7 @@ async def resume_stuck_ocr_tasks() -> None:
     }).to_list()
     for task in stuck_tasks:
         meta = dict(task.meta_data or {})
-        resumes = int(meta.get("ocr_resumes") or 0)
+        resumes = int(meta.get(RESUME_COUNTER_KEY) or 0)
         if resumes >= MAX_OCR_RESUMES:
             # A task that was mid-flight at every crash may be the crash:
             # resuming it again would restart-loop the whole service
@@ -470,7 +485,7 @@ async def resume_stuck_ocr_tasks() -> None:
             )
             await save_error(task, "interrupted_repeatedly")
             continue
-        meta["ocr_resumes"] = resumes + 1
+        meta[RESUME_COUNTER_KEY] = resumes + 1
         task.meta_data = meta
         await task.save()
         logger.warning(
@@ -639,13 +654,14 @@ async def _process_with_pipeline(
     )
 
     on_page_done = _make_progress_reporter(task)
+    pages_id = await checkpoint_store.pages_id(task, f"pipeline:{page_count}")
     if file_type == "application/pdf":
         result = await pipeline.process_pdf(
-            file_content, on_page_done=on_page_done, task_uid=task.uid
+            file_content, on_page_done=on_page_done, task_uid=pages_id
         )
     else:
         result = await pipeline.process_image_bytes(
-            file_content, on_page_done=on_page_done, task_uid=task.uid
+            file_content, on_page_done=on_page_done, task_uid=pages_id
         )
 
     result = await _upload_pipeline_assets(
@@ -756,6 +772,54 @@ async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask
     return await save_error(task, f"OCR failed for {failed} of {total} pages")
 
 
+def _failed_source_pages(result: object, tall: "TallSplit | None") -> list[int]:
+    """Return the unread pages, numbered as the user sent them (not in pieces)."""
+    failed = _failed_pages(result)
+    if tall is None:
+        return failed
+    return sorted({tall.source_of(number) for number in failed})
+
+
+def _pick_pipeline[P](
+    pipeline_cls: Callable[..., P], *, tall: "TallSplit | None", native: bool
+) -> P:
+    """Return the pipeline for this file: comic strips, Word-made PDFs, or the rest."""
+    if tall is not None:
+        # Strips cut into normal pages: each piece read as panels and bubbles.
+        return pipeline_cls(mode="comic")
+    if native:
+        # Formulas are the only part read by a model: the model OCR uses today.
+        return pipeline_cls(
+            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
+        )
+    return pipeline_cls()
+
+
+def _split_tall_pages(file_content: BytesIO, file_type: str) -> "TallSplit | None":
+    """
+    Cut the PDF's very tall pages (comic strips) into normal pages, or None.
+
+    None for every other file, and when cutting fails: the file is then
+    read as it is, as before.
+    """
+    if file_type != "application/pdf":
+        return None
+    from .document_intelligence.tall_pages import split_tall_pages
+
+    try:
+        split = split_tall_pages(file_content.getvalue())
+    except Exception:
+        logger.exception("ocr.tall_pages split failed; reading the pages as they are")
+        return None
+    if split is not None:
+        logger.info(
+            "ocr.tall_pages cut %d source pages into %d pages",
+            max(split.source_pages),
+            len(split.source_pages),
+        )
+    return split
+
+
 def _use_native(file_content: BytesIO, file_type: str) -> bool:
     """
     Tell whether to rebuild this file from its own contents (native mode).
@@ -835,21 +899,21 @@ async def _process_with_document_intelligence(
         return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
-    native = _use_native(file_content, file_type)
-    di_pipeline = (
-        # Formulas are the only part read by a model: the model OCR uses today.
-        DocumentIntelligencePipeline(
-            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
-        )
-        if native
-        else DocumentIntelligencePipeline()
+    tall = _split_tall_pages(file_content, file_type)
+    native = tall is None and _use_native(file_content, file_type)
+    di_pipeline = _pick_pipeline(DocumentIntelligencePipeline, tall=tall, native=native)
+    cut_pages = len(tall.source_pages) if tall else page_count
+    pages_id = await checkpoint_store.pages_id(
+        task, f"di:{'native' if native else 'vlm'}:{cut_pages}"
     )
     try:
         result = await di_pipeline.process(
-            file_content,
+            BytesIO(tall.pdf_bytes) if tall else file_content,
             filename,
-            on_page_done=_make_progress_reporter(task),
-            task_uid=task.uid,
+            on_page_done=_make_progress_reporter(
+                task, source_pages=page_count if tall else None
+            ),
+            task_uid=pages_id,
         )
     except Exception as exc:
         di_pipeline.cleanup()
@@ -858,7 +922,7 @@ async def _process_with_document_intelligence(
         return await save_error(task, f"Document Intelligence pipeline failed: {exc}")
     di_pipeline.cleanup()
 
-    failed_pages = _failed_pages(result)
+    failed_pages = _failed_source_pages(result, tall)
     delivered_pages = page_count - len(failed_pages)
     if len(failed_pages) * 2 > page_count:
         shutil.rmtree(result.output_dir, ignore_errors=True)
@@ -985,6 +1049,7 @@ async def save_error(task: OcrTask, message: str) -> OcrTask:
     """Save error result for a task."""
     task.task_status = TaskStatusEnum.error
     await task.save_report(message)
+    # Pages saved under the content stay (a day): a resend continues from them.
     await checkpoint_store.clear(task.uid)
     return task
 
@@ -1003,5 +1068,5 @@ async def save_result(
     task.usage_id = usage_id
     task.provider_meta = provider_meta
     await task.save_report("Task processed successfully")
-    await checkpoint_store.clear(task.uid)
+    await checkpoint_store.clear_finished(task)
     return task

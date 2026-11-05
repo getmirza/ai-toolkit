@@ -1,4 +1,5 @@
-"""Finish transcription jobs whose Soniox webhook never arrived.
+"""
+Finish transcription jobs whose Soniox webhook never arrived.
 
 Source: 2026-10 task data. Completion depended only on Soniox calling our public
 webhook; when that call failed (ConnectTimeout, SSO 5xx surfaced as 401) the task
@@ -22,7 +23,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import services
+from . import diarizer, download_retry, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,9 @@ async def reconcile_task(
         )
         return "completed"
     if job.status == TranscriptionJobStatus.ERROR:
+        if await download_retry.retry_as_bytes(task, job):
+            return "pending"
+        await download_retry.delete_uploaded_copy(task)
         await services.save_error(
             task, "transcription_job_failed", error_message=job.error_message
         )
@@ -97,3 +101,8 @@ async def run_transcribe_reconciler() -> None:
             await reconcile_once()
         except Exception:
             logger.exception("Transcribe reconcile pass failed")
+        try:
+            if settled := await diarizer.settle_abandoned():
+                logger.warning("transcribe.speakers_settled count=%s", settled)
+        except Exception:
+            logger.exception("Transcribe speaker settle pass failed")
