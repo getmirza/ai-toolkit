@@ -27,7 +27,7 @@ from .no_ocr_services import process_direct_file
 from .ocr_services import prepare_pages, process_pages_batch
 from .paddle_ocr_services import process_pages_with_paddle
 from .refine import refine_ocr_markdown, resolve_ocr_refine
-from .schemas import OcrEngineType
+from .schemas import RESUME_COUNTER_KEY, OcrEngineType
 
 if TYPE_CHECKING:
     from .document_intelligence.tall_pages import TallSplit
@@ -473,7 +473,7 @@ async def resume_stuck_ocr_tasks() -> None:
     }).to_list()
     for task in stuck_tasks:
         meta = dict(task.meta_data or {})
-        resumes = int(meta.get("ocr_resumes") or 0)
+        resumes = int(meta.get(RESUME_COUNTER_KEY) or 0)
         if resumes >= MAX_OCR_RESUMES:
             # A task that was mid-flight at every crash may be the crash:
             # resuming it again would restart-loop the whole service
@@ -485,7 +485,7 @@ async def resume_stuck_ocr_tasks() -> None:
             )
             await save_error(task, "interrupted_repeatedly")
             continue
-        meta["ocr_resumes"] = resumes + 1
+        meta[RESUME_COUNTER_KEY] = resumes + 1
         task.meta_data = meta
         await task.save()
         logger.warning(
@@ -654,13 +654,14 @@ async def _process_with_pipeline(
     )
 
     on_page_done = _make_progress_reporter(task)
+    pages_id = await checkpoint_store.pages_id(task, f"pipeline:{page_count}")
     if file_type == "application/pdf":
         result = await pipeline.process_pdf(
-            file_content, on_page_done=on_page_done, task_uid=task.uid
+            file_content, on_page_done=on_page_done, task_uid=pages_id
         )
     else:
         result = await pipeline.process_image_bytes(
-            file_content, on_page_done=on_page_done, task_uid=task.uid
+            file_content, on_page_done=on_page_done, task_uid=pages_id
         )
 
     result = await _upload_pipeline_assets(
@@ -901,6 +902,10 @@ async def _process_with_document_intelligence(
     tall = _split_tall_pages(file_content, file_type)
     native = tall is None and _use_native(file_content, file_type)
     di_pipeline = _pick_pipeline(DocumentIntelligencePipeline, tall=tall, native=native)
+    cut_pages = len(tall.source_pages) if tall else page_count
+    pages_id = await checkpoint_store.pages_id(
+        task, f"di:{'native' if native else 'vlm'}:{cut_pages}"
+    )
     try:
         result = await di_pipeline.process(
             BytesIO(tall.pdf_bytes) if tall else file_content,
@@ -908,7 +913,7 @@ async def _process_with_document_intelligence(
             on_page_done=_make_progress_reporter(
                 task, source_pages=page_count if tall else None
             ),
-            task_uid=task.uid,
+            task_uid=pages_id,
         )
     except Exception as exc:
         di_pipeline.cleanup()
@@ -1044,6 +1049,7 @@ async def save_error(task: OcrTask, message: str) -> OcrTask:
     """Save error result for a task."""
     task.task_status = TaskStatusEnum.error
     await task.save_report(message)
+    # Pages saved under the content stay (a day): a resend continues from them.
     await checkpoint_store.clear(task.uid)
     return task
 
@@ -1062,5 +1068,5 @@ async def save_result(
     task.usage_id = usage_id
     task.provider_meta = provider_meta
     await task.save_report("Task processed successfully")
-    await checkpoint_store.clear(task.uid)
+    await checkpoint_store.clear_finished(task)
     return task
