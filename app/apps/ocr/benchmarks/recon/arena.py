@@ -52,11 +52,18 @@ FILES = {
 }
 # Methods: element = Paddle finds the parts, then one model call per part;
 # page = one model call per page; native = text read from the PDF itself.
-MODELS = [PRODUCTION, "antigravity/gemini-3.8-flash-low", "agy/gemini-3.1-pro-high"]
+MODELS = [
+    PRODUCTION,
+    "antigravity/gemini-3.8-flash-low",
+    "agy/gemini-3.8-flash-high",
+    "agy/claude-sonnet-4-6",
+]
 METHODS = {"element": MODELS, "page": MODELS, "native": [PRODUCTION]}
 JUDGE = "anthropic/claude-5-sonnet"
 PAGE_DPI = 110
-MAJOR_COST, MINOR_COST = 2.0, 0.5
+# Minor issues count, but past MAX_MINORS they no longer lower the score:
+# a long list of small notes must not sink a page with nothing major wrong.
+MAJOR_COST, MINOR_COST, MAX_MINORS = 2.0, 0.5, 6
 
 
 def _jpeg(image: Image.Image, path: Path) -> str:
@@ -73,10 +80,10 @@ def _pdf_pages(pdf: bytes, dpi: int = PAGE_DPI) -> list[Image.Image]:
 
 
 def judge_score(verdicts: list[dict]) -> float:
-    """10 minus 2 per major and 0.5 per minor difference, never below 0."""
+    """10 minus 2 per major and 0.5 per minor difference (up to 6), never below 0."""
     diffs = [d for v in verdicts for d in v.get("differences", [])]
     major = sum(1 for d in diffs if d.get("severity") == "major")
-    minor = len(diffs) - major
+    minor = min(MAX_MINORS, len(diffs) - major)
     return max(0.0, 10.0 - MAJOR_COST * major - MINOR_COST * minor)
 
 
@@ -104,7 +111,9 @@ async def _entry(name: str, method: str, model: str, out: Path) -> dict:
         "file": name,
         "method": method,
         "model": model,
-        "error": record["error"],
+        # A page the model never read is a failure, even when Word was built.
+        "error": record["error"]
+        or (f"pages not read: {record['failed_pages']}" if record["failed_pages"] else None),
         "seconds": record["seconds"],
         "coins": round(record["cost_usd"] * 100, 2),
         "served_models": record["served_models"],
