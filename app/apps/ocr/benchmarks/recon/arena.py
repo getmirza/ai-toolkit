@@ -88,7 +88,7 @@ def judge_score(verdicts: list[dict]) -> float:
 
 
 def _cost_usd(record: dict) -> float:
-    """The run's cost; calls saved before their model had a price are priced now."""
+    """Return the run's cost; calls saved before their model had a price are priced now."""
     if not record.get("unpriced_calls") or len(record["served_models"]) != 1:
         return record["cost_usd"]
     late = price_usd(
@@ -125,7 +125,11 @@ async def _entry(name: str, method: str, model: str, out: Path) -> dict:
         "model": model,
         # A page the model never read is a failure, even when Word was built.
         "error": record["error"]
-        or (f"pages not read: {record['failed_pages']}" if record["failed_pages"] else None),
+        or (
+            f"pages not read: {record['failed_pages']}"
+            if record["failed_pages"]
+            else None
+        ),
         "seconds": record["seconds"],
         "coins": round(_cost_usd(record) * 100, 2),
         "served_models": record["served_models"],
@@ -160,7 +164,8 @@ async def _entry(name: str, method: str, model: str, out: Path) -> dict:
     if has_text:
         score = roundtrip.roundtrip_score(source_pdf, rebuilt_pdf)
         entry["roundtrip"] = {
-            k: score.get(k) for k in ("penalty", "lost_words", "broken_paragraphs", "in_place")
+            k: score.get(k)
+            for k in ("penalty", "lost_words", "broken_paragraphs", "in_place")
         }
     return entry
 
@@ -197,9 +202,16 @@ async def main() -> None:
                 try:
                     entry = await _entry(name, method, model, args.out)
                 except Exception as exc:
-                    logger.exception("arena.failed file=%s method=%s model=%s", name, method, model)
-                    entry = {"file": name, "method": method, "model": model,
-                             "error": f"{type(exc).__name__}: {exc}"[:300], "pages": []}  # fmt: skip
+                    logger.exception(
+                        "arena.failed file=%s method=%s model=%s", name, method, model
+                    )
+                    entry = {
+                        "file": name,
+                        "method": method,
+                        "model": model,
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                        "pages": [],
+                    }
                 entries.append(entry)
                 logger.info(
                     "arena.done file=%s method=%s model=%s judge=%s error=%s",
