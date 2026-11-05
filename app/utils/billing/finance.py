@@ -366,6 +366,10 @@ async def meter_cost(
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
             else:
+                # Kept under its task, so a failed task gets it back.
+                from utils.billing import refunds
+
+                await refunds.remember_charge(usage, meta_data)
                 return usage
     return None
 
