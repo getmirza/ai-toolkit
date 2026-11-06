@@ -1233,3 +1233,29 @@ class TestMultiSection:
         assert len(doc.sections) == 2
         assert 'w:num="1"' in doc.sections[0]._sectPr.xml
         assert 'w:num="2"' in doc.sections[1]._sectPr.xml
+
+
+@pytest.mark.document_intelligence
+class TestControlCharactersDoNotBreakTheDocument:
+    """OCR text with NULL/control characters must still produce a .docx."""
+
+    def test_control_characters_are_dropped_not_fatal(self) -> None:
+        doc_ast = DocumentAST(
+            pages=[
+                PageAST(
+                    page_number=1,
+                    nodes=[
+                        ASTNode(type=LayoutType.paragraph, text="سلام\x00 دنیا\x0c!"),
+                        ASTNode(type=LayoutType.heading, text="عنوان\x01", level=1),
+                        ASTNode(
+                            type=LayoutType.table,
+                            rows=[["الف\x00", "ب"], ["ج", "د\x1f"]],
+                        ),
+                    ],
+                )
+            ]
+        )
+        text = "\n".join(p.text for p in _open(render_docx(doc_ast)).paragraphs)
+        assert "سلام دنیا!" in text
+        assert "عنوان" in text
+        assert "\x00" not in text

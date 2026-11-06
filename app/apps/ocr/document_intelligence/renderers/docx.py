@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import statistics
 from copy import deepcopy
 from io import BytesIO
@@ -130,6 +131,27 @@ def _is_rtl_paragraph(text: str) -> bool:
     return _rtl_ratio(text) >= RTL_RATIO_THRESHOLD
 
 
+# Characters XML 1.0 forbids (NULL and most control codes). OCR text can carry
+# them, and python-docx/lxml then refuse the whole document (2026-11-06,
+# "All strings must be XML compatible"): drop them before rendering.
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _xml_safe(value: str) -> str:
+    return _XML_ILLEGAL.sub("", value) if value else value
+
+
+def _scrub_node(node: ASTNode) -> None:
+    node.text = _xml_safe(node.text)
+    node.html = _xml_safe(node.html)
+    node.latex = _xml_safe(node.latex)
+    node.caption = _xml_safe(node.caption)
+    node.description = _xml_safe(node.description)
+    node.rows = [[_xml_safe(cell) for cell in row] for row in node.rows]
+    for child in node.children:
+        _scrub_node(child)
+
+
 def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
     """
     Render full DocumentAST to a .docx BytesIO buffer.
@@ -139,6 +161,9 @@ def render_docx(ast: DocumentAST, pdf_data: bytes | None = None) -> BytesIO:
     fixed Calibri/IRNazanin -- see ``detect_pdf_fonts`` in the legacy
     pipeline renderer, reused here rather than reimplemented.
     """
+    for page in ast.pages:
+        for node in page.nodes:
+            _scrub_node(node)
     font_cs, font_latin = _resolve_fonts(pdf_data)
     default_width_in, default_height_in = _resolve_page_size(ast)
 
