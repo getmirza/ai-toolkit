@@ -53,6 +53,16 @@ def test_space_from_gap_and_oversized_stored_space_dropped() -> None:
 
 
 @pytest.mark.unit
+def test_control_characters_from_a_broken_font_map_are_dropped() -> None:
+    # A Word-made PDF (AI-TOOLKIT-15) stored Calibri's space glyph as "\x03":
+    # a Word file cannot hold control characters, so building it failed.
+    blank = [_char("\x03", 10.0 + 2.1 * i, 12.1 + 2.1 * i) for i in range(10)]
+    assert line_text(blank, 9.3) == ""
+    word = [_char("a", 10.0, 14.0), _char("\x03", 14.0, 16.1), _char("b", 16.1, 20.0)]
+    assert line_text(word, 9.3) == "a b"  # its gap is still a space
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("visual", "logical"),
     [

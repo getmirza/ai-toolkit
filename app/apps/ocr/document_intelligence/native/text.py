@@ -256,6 +256,11 @@ def _kept(char: dict, size: float) -> bool:
     """Keep letters, and stored spaces whose box is at most 3/4 of a font size wide."""
     if _PRIVATE_USE.match(char["c"]):
         return False
+    # A broken font map can give a glyph a control character (Calibri's
+    # space read as "\x03"); a Word file cannot hold one, so building it
+    # failed. Real gaps still become spaces from the letters' positions.
+    if unicodedata.category(char["c"][:1]) == "Cc":
+        return False
     if char["c"].strip():
         return True
     x0, _, x1, _ = char["bbox"]
