@@ -25,6 +25,8 @@ METER_FAILURE_REASONS = (
     "http_4xx",
     "http_5xx",
     "transport",
+    "cancelled",
+    "invalid",
     "other",
 )
 METER_FAILURES = REGISTRY.register(
@@ -330,13 +332,23 @@ async def meter_cost(
         The created usage record schema.
     """
     if not Settings.finance_api_key:
+        _warn_billing_disabled()
         return None
-    async with get_ufaas_client() as ufaas_client:
-        if idempotency_key is None and meta_data:
-            service = meta_data.get("service")
-            task_uid = meta_data.get("task_uid")
-            if service and task_uid:
-                idempotency_key = f"ai-toolkit:{service}:{task_uid}"
+    if amount == 0:
+        return None  # free model or grace tier: nothing to bill
+    if idempotency_key is None and meta_data:
+        service = meta_data.get("service")
+        task_uid = meta_data.get("task_uid")
+        if service and task_uid:
+            idempotency_key = f"ai-toolkit:{service}:{task_uid}"
+    failure_context = {
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "amount": amount,
+        "meta_data": meta_data,
+        "idempotency_key": idempotency_key,
+    }
+    try:
         usage_schema = UsageCreateSchema(
             user_id=user_id,
             workspace_id=workspace_id,
@@ -346,6 +358,11 @@ async def meter_cost(
             meta_data=meta_data,
             idempotency_key=idempotency_key,
         )
+    except Exception as exc:
+        # A bad amount or user id means the usage can never be recorded.
+        _record_meter_failure(exc, reason="invalid", **failure_context)
+        raise
+    async with get_ufaas_client() as ufaas_client:
         attempts = 3 if idempotency_key else 1
         for attempt in range(attempts):
             try:
@@ -383,11 +400,16 @@ async def meter_cost(
                     exc.response.status_code >= 500
                 )
                 if attempt + 1 >= attempts or not retryable_status:
-                    _record_meter_failure(exc, usage_schema)
+                    _record_meter_failure(exc, **failure_context)
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
+            except asyncio.CancelledError as exc:
+                # Shutdown or a closed websocket mid-charge: saas may or may not
+                # have recorded it; the idempotency key makes a replay safe.
+                _record_meter_failure(exc, reason="cancelled", **failure_context)
+                raise
             except Exception as exc:
-                _record_meter_failure(exc, usage_schema)
+                _record_meter_failure(exc, **failure_context)
                 raise
             else:
                 # Kept under its task, so a failed task gets it back.
@@ -414,27 +436,52 @@ def _meter_failure_reason(exc: BaseException) -> tuple[str, int | None]:
     return ("http_5xx" if status >= 500 else "http_4xx"), status
 
 
-def _record_meter_failure(exc: BaseException, usage: UsageCreateSchema) -> None:
+_warned_once: set[str] = set()
+
+
+def _warn_billing_disabled() -> None:
+    """Without a finance key nothing is billed; say so once per process."""
+
+    if "billing_disabled" not in _warned_once:
+        _warned_once.add("billing_disabled")
+        logging.getLogger(__name__).warning(
+            "finance API key is not set: usages are not recorded",
+            extra={"event": "billing.disabled"},
+        )
+
+
+def _record_meter_failure(
+    exc: BaseException,
+    *,
+    user_id: str,
+    workspace_id: str | None,
+    amount: object,
+    meta_data: dict | None,
+    idempotency_key: str | None,
+    reason: str | None = None,
+) -> None:
     """
     Count and log a usage saas did not record.
 
     This is the one place all usages pass through. Call sites may swallow
     the error (the work is already done); this keeps every such case visible
-    to monitoring and support.
+    to monitoring and support. It never raises, so it cannot hide ``exc``.
     """
-    reason, status = _meter_failure_reason(exc)
+    status: int | None = None
+    if reason is None:
+        reason, status = _meter_failure_reason(exc)
     METER_FAILURES.inc(reason=reason)
-    meta = usage.meta_data or {}
+    meta = meta_data if isinstance(meta_data, dict) else {}
     fields = {
         "event": "billing.meter_failed",
         "reason": reason,
         "status_code": status,
         "service": meta.get("service"),
         "task_uid": meta.get("task_uid"),
-        "user_id": usage.user_id,
-        "workspace_id": usage.workspace_id,
-        "amount": str(usage.amount),
-        "idempotency_key": usage.idempotency_key,
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "amount": str(amount),
+        "idempotency_key": idempotency_key,
     }
     logging.getLogger(__name__).warning(
         "usage not recorded: reason=%s status=%s service=%s task_uid=%s "
@@ -443,15 +490,15 @@ def _record_meter_failure(exc: BaseException, usage: UsageCreateSchema) -> None:
         status,
         fields["service"],
         fields["task_uid"],
-        usage.user_id,
+        user_id,
         fields["amount"],
-        usage.idempotency_key,
+        idempotency_key,
         extra=fields,
     )
     _trace_event(
         "billing.meter",
         status="fail",
-        cost=float(usage.amount),
+        cost=_as_float(amount),
         refs=[f"task:{meta['task_uid']}"] if meta.get("task_uid") else [],
         detail=f"reason={reason} service={meta.get('service') or '-'}",
     )

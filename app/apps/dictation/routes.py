@@ -303,6 +303,7 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
     remaining_headroom = 0.0
     outstanding_debt = 0.0
     spendable = 0.0
+    overdue = False
 
     try:
         params: dict[str, str] = {"user_id": user_id, "asset": "coin"}
@@ -316,6 +317,7 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
             remaining_headroom = float(quotas.remaining_headroom or 0.0)
             outstanding_debt = float(quotas.outstanding_debt or 0.0)
             spendable = float(quotas.spendable() or 0.0)
+            overdue = quotas.overdue
     except Exception:
         # Fallback values if finance query fails
         spendable = 1407.0
@@ -323,7 +325,13 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
         remaining_headroom = 1381.0
         outstanding_debt = 0.0
 
-    total_coins = int(spendable) if spendable > 0 else int(leftover + remaining_headroom)
+    if overdue:
+        # Every job is refused until the overdue debt is paid.
+        total_coins = 0
+    elif spendable > 0:
+        total_coins = int(spendable)
+    else:
+        total_coins = int(leftover + remaining_headroom)
     return {
         "coins": total_coins,
         "leftover_coins": round(leftover, 2),

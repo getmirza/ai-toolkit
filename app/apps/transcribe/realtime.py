@@ -22,6 +22,7 @@ from typing import Any, Protocol
 import websockets
 from fastapi import WebSocket, WebSocketDisconnect
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from ufaas import exceptions
 from usso import UserData
 from usso.exceptions import USSOException
 from websockets.asyncio.client import ClientConnection
@@ -49,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 SONIOX_WS_CLOSE_UNAUTHORIZED = 4401
 SONIOX_WS_CLOSE_FORBIDDEN = 4403
+SONIOX_WS_CLOSE_PAYMENT_REQUIRED = 4402
 
 # Provider must deliver its end-of-transcript this long after end of stream,
 # plus the audio it still had to process then (capped at the extra below).
@@ -641,6 +643,22 @@ async def handle_realtime_session(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+
+    # The session is billed when it ends; refuse it up front when that bill
+    # could not be recorded (overdue debt, no coins or credit left).
+    try:
+        await finance.check_quota(
+            user.uid,
+            finance.estimate_transcribe_cost(minutes=1.0),
+            workspace_id=user.workspace_id,
+        )
+    except exceptions.InsufficientFundsError as exc:
+        await _send_json(
+            websocket,
+            {"type": "error", "error_code": "insufficient_quota", "detail": exc.detail},
+        )
+        await websocket.close(code=SONIOX_WS_CLOSE_PAYMENT_REQUIRED)
+        return
 
     try:
         await _run_bridge(websocket, user)

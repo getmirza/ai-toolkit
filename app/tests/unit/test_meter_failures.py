@@ -199,3 +199,88 @@ def test_usages_are_only_recorded_through_meter_cost() -> None:
         and re.search(r"""["'/]usages["'/?]""", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+
+
+# Review findings ----------------------------------------------------------
+
+
+@pytest.mark.unit
+async def test_a_charge_cancelled_mid_request_is_counted() -> None:
+    import asyncio
+
+    before = _failures("cancelled")
+    with (
+        saas(post=AsyncMock(side_effect=asyncio.CancelledError())),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await _meter()
+    assert _failures("cancelled") == before + 1
+
+
+@pytest.mark.unit
+async def test_an_unrecordable_usage_is_counted() -> None:
+    before = _failures("invalid")
+    with saas() as client, pytest.raises(Exception):  # noqa: B017
+        await finance.meter_cost("user-1", -3.0, meta_data={"service": "ocr"})
+    assert _failures("invalid") == before + 1
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_a_free_reply_is_not_sent_and_not_a_failure() -> None:
+    before = sum(_failures(r) for r in finance.METER_FAILURE_REASONS)
+    with saas() as client:
+        assert await finance.meter_cost("user-1", 0.0) is None
+    client.post.assert_not_awaited()
+    assert sum(_failures(r) for r in finance.METER_FAILURE_REASONS) == before
+
+
+@pytest.mark.unit
+async def test_live_transcription_is_refused_up_front_when_overdue() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from apps.transcribe import realtime
+
+    websocket = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.send_text = AsyncMock()
+    user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
+    bridge = AsyncMock()
+    get = AsyncMock(return_value=_quota_response(overdue=True))
+
+    with (
+        saas(get=get),
+        patch("apps.transcribe.realtime.authenticate_websocket", return_value=user),
+        patch.object(realtime.Settings, "soniox_api_key", "key"),
+        patch("apps.transcribe.realtime._run_bridge", bridge),
+    ):
+        await realtime.handle_realtime_session(websocket)
+
+    bridge.assert_not_awaited()
+    websocket.close.assert_awaited_once_with(code=4402)
+    assert "insufficient_quota" in websocket.send_text.await_args.args[0]
+
+
+@pytest.mark.unit
+async def test_wallet_shows_no_coins_while_overdue() -> None:
+    from types import SimpleNamespace
+
+    from apps.dictation import routes
+
+    get = AsyncMock(
+        return_value=_quota_response(
+            overdue=True, leftover="10", remaining_headroom="98", outstanding_debt="2"
+        )
+    )
+    user = SimpleNamespace(uid="u1", workspace_id=None)
+    with (
+        saas(get=get),
+        patch("apps.dictation.routes.require_user_id", return_value="u1"),
+    ):
+        wallet = await routes.get_wallet(user)
+
+    assert wallet["coins"] == 0
+    assert wallet["minutes_remaining"] == 0
+    assert wallet["debt_coins"] == 2
