@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.artifacts.routes import router as artifacts_router
+from apps.billing.routes import router as billing_router
 from apps.converter.errors import (
     RetryableConversionError,
     retryable_conversion_error_handler,
@@ -19,10 +20,10 @@ from apps.gistjudge.routes import router as gistjudge_router
 from apps.imagination.routes import router as imagination_router
 from apps.insights.routes import router as insights_router
 from apps.language.chat.routes import router as chat_router
-from apps.library.routes import router as library_router
 from apps.language.promptic.routes import router as promptic_router
 from apps.language.prompts.routes import router as prompts_router
 from apps.language.translate.routes import router as translate_router
+from apps.library.routes import router as library_router
 from apps.ocr.convert_routes import router as convert_router
 from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
@@ -112,6 +113,7 @@ server_router = APIRouter()
 for router in [
     artifacts_router,
     artifact_convert_router,
+    billing_router,
     conversions_router,
     audio_exports_router,
     subtitle_exports_router,
