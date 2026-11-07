@@ -13,6 +13,8 @@ from utils.task_routes import (
     create_and_start_task,
 )
 
+from apps.library import hooks as library_hooks
+
 from .models import OcrTask
 from .schemas import (
     OcrTaskBase64Schema,
@@ -86,7 +88,9 @@ class OCRRouter(AbstractTaskUSSORouter):
         item = await create_and_start_task(
             self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
-        return cast(OcrTask, item)
+        task = cast(OcrTask, item)
+        await library_hooks.attach_task("ocr", task)
+        return task
 
     async def get_result(self, request: Request, uid: str) -> Response:
         """Retrieve the result of a completed OCR task."""

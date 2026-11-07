@@ -82,6 +82,7 @@ class Source(TenantUserEntity):
                 ],
                 name="source_changes",
             ),
+            IndexModel([("task_refs.uid", ASCENDING)], name="source_task_uid"),
         ]
 
 

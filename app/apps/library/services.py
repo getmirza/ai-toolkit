@@ -168,13 +168,14 @@ async def _target_library(
     return library
 
 
-async def _record(
+async def record_event(
     source: Source,
     kind: EventType,
     *,
     trace_id: str | None,
     reason: str | None = None,
 ) -> None:
+    """Append one event to a source's story (no content)."""
     event = SourceEvent(
         tenant_id=source.tenant_id,
         user_id=source.user_id,
@@ -219,7 +220,7 @@ async def _create_source(
         return await upsert_by_ref(
             tenant_id, user_id, client_ref, data, trace_id=trace_id
         )
-    await _record(source, "created", trace_id=trace_id)
+    await record_event(source, "created", trace_id=trace_id)
     return source, True
 
 
@@ -254,9 +255,9 @@ async def _update_source(
     if changed:
         await existing.save()
     if brought_back:
-        await _record(existing, "recovered", trace_id=trace_id)
+        await record_event(existing, "recovered", trace_id=trace_id)
     if moved:
-        await _record(existing, "moved", trace_id=trace_id)
+        await record_event(existing, "moved", trace_id=trace_id)
     return existing
 
 
@@ -305,7 +306,7 @@ async def delete_source(
     source.is_deleted = True
     source.deleted_at = datetime.now(UTC)
     await source.save()
-    await _record(source, "deleted", trace_id=trace_id)
+    await record_event(source, "deleted", trace_id=trace_id)
 
 
 # ---- Changes feed ----------------------------------------------------------

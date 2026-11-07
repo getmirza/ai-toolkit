@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
+from apps.library import hooks as library_hooks
 from server.config import Settings
 from utils import free_fallback, texttools
 from utils.billing import finance
@@ -1051,6 +1052,7 @@ async def save_error(task: OcrTask, message: str) -> OcrTask:
     await task.save_report(message)
     # Pages saved under the content stay (a day): a resend continues from them.
     await checkpoint_store.clear(task.uid)
+    await library_hooks.settle_task("ocr", task, ok=False, reason=message)
     return task
 
 
@@ -1069,4 +1071,5 @@ async def save_result(
     task.provider_meta = provider_meta
     await task.save_report("Task processed successfully")
     await checkpoint_store.clear_finished(task)
+    await library_hooks.settle_task("ocr", task, ok=True)
     return task
