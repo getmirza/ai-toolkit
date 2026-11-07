@@ -11,9 +11,29 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from ufaas import exceptions
 
 from server.config import Settings
+from utils.prom import REGISTRY, Counter
 
 from .free_models import is_free_model
 from .saas import QuotaSchema, UsageCreateSchema, UsageSchema
+
+# Why a usage was not recorded. saas error codes are kept as they are; any
+# other refusal is grouped by its HTTP class.
+METER_FAILURE_REASONS = (
+    "overdue_debt",
+    "insufficient_credit",
+    "insufficient_enrollment",
+    "http_4xx",
+    "http_5xx",
+    "transport",
+    "other",
+)
+METER_FAILURES = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_billing_meter_failures_total",
+        "Usages saas did not record after all retries (work may be unbilled).",
+        {"reason": METER_FAILURE_REASONS},
+    )
+)
 
 # Empty string must become None — SaaS treats "" as a concrete variant and
 # breaks matching against universal (variant=null) enrollments / quotas.
@@ -363,8 +383,12 @@ async def meter_cost(
                     exc.response.status_code >= 500
                 )
                 if attempt + 1 >= attempts or not retryable_status:
+                    _record_meter_failure(exc, usage_schema)
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
+            except Exception as exc:
+                _record_meter_failure(exc, usage_schema)
+                raise
             else:
                 # Kept under its task, so a failed task gets it back.
                 from utils.billing import refunds
@@ -372,6 +396,63 @@ async def meter_cost(
                 await refunds.remember_charge(usage, meta_data)
                 return usage
     return None
+
+
+def _meter_failure_reason(exc: BaseException) -> tuple[str, int | None]:
+    if isinstance(exc, httpx.TransportError):
+        return "transport", None
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return "other", None
+    status = exc.response.status_code
+    try:
+        body = exc.response.json()
+    except ValueError:
+        body = None
+    error_code = body.get("error_code") if isinstance(body, dict) else None
+    if error_code in METER_FAILURE_REASONS:
+        return error_code, status
+    return ("http_5xx" if status >= 500 else "http_4xx"), status
+
+
+def _record_meter_failure(exc: BaseException, usage: UsageCreateSchema) -> None:
+    """
+    Count and log a usage saas did not record, at the one place all usages
+    pass through. Call sites may swallow the error (the work is already
+    done); this keeps every such case visible to monitoring and support.
+    """
+    reason, status = _meter_failure_reason(exc)
+    METER_FAILURES.inc(reason=reason)
+    meta = usage.meta_data or {}
+    fields = {
+        "event": "billing.meter_failed",
+        "reason": reason,
+        "status_code": status,
+        "service": meta.get("service"),
+        "task_uid": meta.get("task_uid"),
+        "user_id": usage.user_id,
+        "workspace_id": usage.workspace_id,
+        "amount": str(usage.amount),
+        "idempotency_key": usage.idempotency_key,
+    }
+    logging.getLogger(__name__).warning(
+        "usage not recorded: reason=%s status=%s service=%s task_uid=%s "
+        "user_id=%s amount=%s idempotency_key=%s",
+        reason,
+        status,
+        fields["service"],
+        fields["task_uid"],
+        usage.user_id,
+        fields["amount"],
+        usage.idempotency_key,
+        extra=fields,
+    )
+    _trace_event(
+        "billing.meter",
+        status="fail",
+        cost=float(usage.amount),
+        refs=[f"task:{meta['task_uid']}"] if meta.get("task_uid") else [],
+        detail=f"reason={reason} service={meta.get('service') or '-'}",
+    )
 
 
 async def get_quota(user_id: str, *, workspace_id: str | None = None) -> Decimal:

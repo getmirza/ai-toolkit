@@ -190,6 +190,10 @@ class QuotaSchema(BaseModel):
 
     def spendable(self) -> Decimal:
         """Amount allowed for preflight checks (prefers explicit `available`)."""
+        # saas refuses every usage while debt is overdue, so nothing is
+        # spendable; older saas still reported the leftover as available.
+        if self.overdue:
+            return Decimal(0)
         if self.available is not None:
             return self.available
         return self.quota
