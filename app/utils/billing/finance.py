@@ -416,9 +416,11 @@ def _meter_failure_reason(exc: BaseException) -> tuple[str, int | None]:
 
 def _record_meter_failure(exc: BaseException, usage: UsageCreateSchema) -> None:
     """
-    Count and log a usage saas did not record, at the one place all usages
-    pass through. Call sites may swallow the error (the work is already
-    done); this keeps every such case visible to monitoring and support.
+    Count and log a usage saas did not record.
+
+    This is the one place all usages pass through. Call sites may swallow
+    the error (the work is already done); this keeps every such case visible
+    to monitoring and support.
     """
     reason, status = _meter_failure_reason(exc)
     METER_FAILURES.inc(reason=reason)
