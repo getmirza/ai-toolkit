@@ -24,6 +24,7 @@ from soniox.types import (
     TranscriptionWebhook,
 )
 
+from apps.library import hooks as library_hooks
 from server.config import Settings
 from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
@@ -1082,6 +1083,9 @@ async def save_error(
         task.attempt_count or 1,
     )
     await soniox_files.delete_for_task(task)
+    await library_hooks.settle_task(
+        "transcribe", task, ok=False, reason=task.failure_code
+    )
     return task
 
 
@@ -1126,6 +1130,7 @@ async def save_result(
     eta.log_accuracy(task)
     # The result is stored: the audio we uploaded to Soniox is not needed.
     await soniox_files.delete_for_task(task)
+    await library_hooks.settle_task("transcribe", task, ok=True)
     return task
 
 

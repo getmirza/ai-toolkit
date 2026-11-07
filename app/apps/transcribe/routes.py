@@ -24,6 +24,8 @@ from utils.task_routes import (
 )
 from utils.tracing import adopt_trace_id
 
+from apps.library import hooks as library_hooks
+
 from . import eta, services
 from .models import TranscribeTask
 from .realtime import handle_realtime_session
@@ -136,6 +138,7 @@ class TranscribeRouter(AbstractTaskUSSORouter):
         # and also returned in this response.
         if not task.cache_source_uid:
             await eta.attach(task)
+        await library_hooks.attach_task("transcribe", task)
         return task
 
     async def get_result(self, request: Request, uid: str) -> Response:
