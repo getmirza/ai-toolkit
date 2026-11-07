@@ -220,7 +220,7 @@ async def test_a_charge_cancelled_mid_request_is_counted() -> None:
 @pytest.mark.unit
 async def test_an_unrecordable_usage_is_counted() -> None:
     before = _failures("invalid")
-    with saas() as client, pytest.raises(Exception):  # noqa: B017
+    with saas() as client, pytest.raises(Exception):  # ruff: ignore[assert-raises-exception]
         await finance.meter_cost("user-1", -3.0, meta_data={"service": "ocr"})
     assert _failures("invalid") == before + 1
     client.post.assert_not_awaited()

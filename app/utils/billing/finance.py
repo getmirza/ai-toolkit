@@ -308,6 +308,35 @@ async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
         yield client
 
 
+def _task_idempotency_key(meta_data: dict | None) -> str | None:
+    """``ai-toolkit:<service>:<task_uid>`` when the metadata names both."""
+    if not meta_data:
+        return None
+    service = meta_data.get("service")
+    task_uid = meta_data.get("task_uid")
+    if service and task_uid:
+        return f"ai-toolkit:{service}:{task_uid}"
+    return None
+
+
+def _usage_request(context: dict) -> UsageCreateSchema:
+    """Build the usage body; a bad amount or user id is a counted failure."""
+    try:
+        return UsageCreateSchema(
+            user_id=context["user_id"],
+            workspace_id=context["workspace_id"],
+            asset="coin",
+            amount=Decimal(str(context["amount"])),
+            variant=resource_variant,
+            meta_data=context["meta_data"],
+            idempotency_key=context["idempotency_key"],
+        )
+    except Exception as exc:
+        # Such a usage can never be recorded.
+        _record_meter_failure(exc, reason="invalid", **context)
+        raise
+
+
 async def meter_cost(
     user_id: str,
     amount: float,
@@ -336,11 +365,7 @@ async def meter_cost(
         return None
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
-    if idempotency_key is None and meta_data:
-        service = meta_data.get("service")
-        task_uid = meta_data.get("task_uid")
-        if service and task_uid:
-            idempotency_key = f"ai-toolkit:{service}:{task_uid}"
+    idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
     failure_context = {
         "user_id": user_id,
         "workspace_id": workspace_id,
@@ -348,20 +373,7 @@ async def meter_cost(
         "meta_data": meta_data,
         "idempotency_key": idempotency_key,
     }
-    try:
-        usage_schema = UsageCreateSchema(
-            user_id=user_id,
-            workspace_id=workspace_id,
-            asset="coin",
-            amount=Decimal(str(amount)),
-            variant=resource_variant,
-            meta_data=meta_data,
-            idempotency_key=idempotency_key,
-        )
-    except Exception as exc:
-        # A bad amount or user id means the usage can never be recorded.
-        _record_meter_failure(exc, reason="invalid", **failure_context)
-        raise
+    usage_schema = _usage_request(failure_context)
     async with get_ufaas_client() as ufaas_client:
         attempts = 3 if idempotency_key else 1
         for attempt in range(attempts):
