@@ -94,16 +94,21 @@ async def remember_charge(usage: object, meta_data: dict | None) -> None:
         )
 
 
-async def refund_task(task_uid: str, *, reason: str) -> int:
-    """Cancel every charge of ``task_uid`` not refunded yet; return how many."""
+async def refund_task(task_uid: str, *, reason: str, include_kept: bool = False) -> int:
+    """
+    Cancel every charge of ``task_uid`` not refunded yet; return how many.
+
+    ``include_kept`` also refunds charges the sweep kept because the task
+    finished: the bot asks for it when the finished result never reached the
+    user (``POST /billing/tasks/{uid}/refund``, owner decision 2026-11-07).
+    """
     from utils.billing import finance
 
     ledger = _ledger()
-    rows = await ledger.find({
-        "task_uid": task_uid,
-        "refunded_at": None,
-        "kept": {"$ne": True},
-    }).to_list(None)
+    query: dict[str, Any] = {"task_uid": task_uid, "refunded_at": None}
+    if not include_kept:
+        query["kept"] = {"$ne": True}
+    rows = await ledger.find(query).to_list(None)
     refunded = 0
     for row in rows:
         try:
@@ -160,7 +165,7 @@ def _task_models() -> list[Any]:
     ]
 
 
-async def _task_status(task_uid: str) -> str | None:
+async def task_status(task_uid: str) -> str | None:
     """Read a task's status from whichever task collection holds it."""
     for model in _task_models():
         row = await model.get_pymongo_collection().find_one(
@@ -191,7 +196,7 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
     )
     counts = {"refunded": 0, "kept": 0, "open": 0}
     for task_uid in sorted({row["task_uid"] for row in rows}):
-        status = await _task_status(task_uid)
+        status = await task_status(task_uid)
         if status == FAILED:
             counts["refunded"] += await refund_task(task_uid, reason="sweep")
         elif status in FINISHED:
