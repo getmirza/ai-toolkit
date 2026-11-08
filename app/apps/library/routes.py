@@ -11,7 +11,7 @@ from utils.auth import require_tenant_id, require_user_id
 from utils.tracing import get_trace_id
 from utils.usso import get_usso
 
-from . import services
+from . import services, text
 from .schemas import (
     CHANGES_DEFAULT_LIMIT,
     CHANGES_MAX_LIMIT,
@@ -22,6 +22,7 @@ from .schemas import (
     LibraryCreate,
     LibraryPatch,
     LibraryView,
+    SourceText,
     SourceUpsert,
     SourceView,
 )
@@ -110,6 +111,25 @@ async def read_source(source_id: str, user: UserData = Depends(auth)) -> SourceV
     tenant_id, user_id = _who(user)
     return services.source_view(
         await services.get_source(tenant_id, user_id, source_id)
+    )
+
+
+@router.get("/sources/{source_id}/text", response_model=SourceText)
+async def read_source_text(
+    source_id: str,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int | None, Query(ge=1)] = None,
+    user: UserData = Depends(auth),
+) -> SourceText:
+    """Read one page of the source's text from the job that made it."""
+    tenant_id, user_id = _who(user)
+    return await text.read_text(
+        tenant_id,
+        user_id,
+        source_id,
+        offset=offset,
+        limit=limit,
+        trace_id=get_trace_id(),
     )
 
 
