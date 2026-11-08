@@ -143,3 +143,54 @@ class EventView(BaseModel):
     reason: str | None
     at: datetime
     trace_id: str | None
+
+
+TextState = Literal["ready", "pending", "failed", "missing"]
+
+
+class SegmentView(BaseModel):
+    """One sentence of a recording: seconds from the start, who spoke."""
+
+    start: float
+    end: float
+    speaker: int
+    text: str
+
+
+class SpeakerView(BaseModel):
+    """How much one speaker talked."""
+
+    id: int
+    label: str
+    seconds: float
+
+
+JobKind = Literal["transcribe", "ocr"]
+
+
+class TextJob(BaseModel):
+    """The job the text was read from."""
+
+    kind: JobKind
+    uid: str
+
+
+class SourceText(BaseModel):
+    """One page of a source's text, or the reason there is none yet."""
+
+    id: str
+    kind: SourceKind
+    title: str
+    state: SourceState
+    duration_ms: int | None = None
+    language: str | None = None
+    text_state: TextState
+    failure_reason: str | None = None
+    job: TextJob | None = None
+    mode: Literal["segments", "text"] | None = None
+    segments: list[SegmentView] | None = None
+    speakers: list[SpeakerView] | None = None
+    text: str | None = None
+    total: int = 0
+    offset: int = 0
+    next_offset: int | None = None
