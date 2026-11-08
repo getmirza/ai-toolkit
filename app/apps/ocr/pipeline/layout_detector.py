@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -172,6 +173,35 @@ def deduplicate_by_iou(
 MODEL_V2 = "PP-DocLayoutV2"
 MODEL_V3 = "PP-DocLayoutV3"
 
+# Paddle layout models shared by every LayoutDetector in this process.
+# Each OCR task builds its own pipeline and detector; loading the models per
+# detector cost ~600 MB per task, and a 22-photo album (2026-11-08) pushed the
+# container past its memory limit, so the kernel killed it three times in a
+# row. Inference runs on the event loop thread, so one copy is enough; the
+# lock only guards the first load if a caller ever moves detect() to threads.
+_SHARED_MODELS: dict[str, PaddlePredictor] = {}
+_SHARED_MODELS_LOCK = threading.Lock()
+
+
+def _shared_model(model_name: str) -> PaddlePredictor:
+    """Return the process-wide layout model, loading it on first use."""
+    with _SHARED_MODELS_LOCK:
+        model = _SHARED_MODELS.get(model_name)
+        if model is None:
+            try:
+                from paddleocr import LayoutDetection
+            except ImportError as exc:
+                raise PaddleOcrMissingError from exc
+            model = cast(
+                PaddlePredictor,
+                LayoutDetection(
+                    model_name=model_name,
+                    engine_config={"enable_mkldnn": False, "cpu_threads": 2},
+                ),
+            )
+            _SHARED_MODELS[model_name] = model
+        return model
+
 
 class LayoutDetector:
     """
@@ -214,16 +244,8 @@ class LayoutDetector:
     ) -> list[LayoutBox]:
         model = getattr(self, cache_attr, None)
         if model is None:
-            try:
-                from paddleocr import LayoutDetection
-
-                model = LayoutDetection(
-                    model_name=model_name,
-                    engine_config={"enable_mkldnn": False, "cpu_threads": 2},
-                )
-                setattr(self, cache_attr, cast(PaddlePredictor, model))
-            except ImportError as exc:
-                raise PaddleOcrMissingError from exc
+            model = _shared_model(model_name)
+            setattr(self, cache_attr, model)
 
         import os
         import tempfile
