@@ -16,6 +16,7 @@ import asyncio
 import logging
 import tempfile
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -162,6 +163,23 @@ def _page_from_checkpoint(data: dict) -> tuple[PageAST, PageStats]:
         error=ps.get("error"),
     )
     return page_ast, page_stat
+
+
+# Layout models are shared by every task in the process (layout._SHARED_MODELS)
+# and are not safe to run from two threads at once, so every pipeline takes
+# turns on one lock. Kept per event loop because an asyncio.Lock belongs to
+# the loop it is used on (tests run each case on its own loop).
+_LAYOUT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _shared_layout_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _LAYOUT_LOCKS.get(loop)
+    if lock is None:
+        lock = _LAYOUT_LOCKS[loop] = asyncio.Lock()
+    return lock
 
 
 @dataclass
@@ -336,8 +354,8 @@ class DocumentIntelligencePipeline:
             else Settings.ocr_di_max_concurrent_vlm
         )
         # Bounds how many pages may be processed "in flight" concurrently.
-        # Layout detection itself stays serialized per document (see
-        # ``_detect_layout`` / ``_layout_lock`` below -- the underlying
+        # Layout detection itself takes turns across all documents (see
+        # ``_detect_layout`` / ``_shared_layout_lock`` below -- the underlying
         # PaddleX predictor is not safe for concurrent inference calls on one
         # shared instance), but this lets each page's downstream VLM/HTTP
         # element-extraction step overlap with other pages' layout detection
@@ -348,10 +366,6 @@ class DocumentIntelligencePipeline:
             if max_concurrent_pages is not None
             else Settings.ocr_di_max_concurrent_pages
         )
-        # Serializes calls into the shared LayoutDetector instance across
-        # concurrently-running pages of *this* document -- see
-        # ``_detect_layout`` for why that's necessary.
-        self._layout_lock = asyncio.Lock()
 
     async def process(
         self,
@@ -562,14 +576,14 @@ class DocumentIntelligencePipeline:
         ``self.batch_sampler.batch_size``) on every invocation, and
         ``LayoutDetector._get_model`` lazily populates a plain (unlocked)
         dict the first time each model is used. Neither is safe to call
-        concurrently from multiple threads/coroutines against the one
-        ``LayoutDetector`` instance this pipeline owns, so calls are
-        serialized with ``self._layout_lock`` -- moving the work to a
+        concurrently from multiple threads/coroutines, and the models are
+        shared by every pipeline in the process, so calls from all documents
+        take turns on ``_shared_layout_lock()`` -- moving the work to a
         thread (``asyncio.to_thread``) still keeps the event loop free for
         *other* pages' VLM/HTTP calls to overlap with whichever page
         currently holds the lock.
         """
-        async with self._layout_lock:
+        async with _shared_layout_lock():
             return await asyncio.to_thread(
                 self.layout_detector.detect, page.image, page
             )

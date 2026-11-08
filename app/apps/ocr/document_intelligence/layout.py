@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -136,6 +137,14 @@ LABEL_MAP: dict[str, LayoutType] = {
 
 MODEL_NAMES = ["PP-DocLayoutV2", "PP-DocLayoutV3"]
 CROP_PADDING_RATIO = 0.10  # fallback default; LayoutDetector reads Settings instead
+
+# Layout models are loaded once per process and shared by every LayoutDetector.
+# Each OCR task builds its own detector; when each detector loaded its own
+# models, a 22-photo album meant ~44 model copies and the container ran out of
+# memory (2026-11-08, AI-TOOLKIT-19). The models are not safe to run from two
+# threads at once, so callers take turns (see DocumentIntelligencePipeline).
+_SHARED_MODELS: dict[str, PaddlePredictor] = {}
+_SHARED_MODELS_LOCK = threading.Lock()
 
 
 def _intersection_area(
@@ -323,21 +332,28 @@ class LayoutDetector:
                     os.unlink(temp_path)
 
     def _get_model(self, model_name: str) -> PaddlePredictor:
-        """Lazy-init and cache layout models."""
+        """Return the process-wide copy of a layout model, loading it once."""
         if model_name in self._models:
             return self._models[model_name]
-        try:
-            from paddleocr import LayoutDetection
+        # Held while loading so two tasks starting together load one copy.
+        with _SHARED_MODELS_LOCK:
+            model = _SHARED_MODELS.get(model_name)
+            if model is None:
+                try:
+                    from paddleocr import LayoutDetection
 
-            model = LayoutDetection(
-                model_name=model_name,
-                engine_config={"enable_mkldnn": False, "cpu_threads": 2},
-            )
-        except ImportError as exc:
-            raise PaddleOcrMissingError from exc
-        else:
-            self._models[model_name] = cast(PaddlePredictor, model)
-            return self._models[model_name]
+                    model = cast(
+                        PaddlePredictor,
+                        LayoutDetection(
+                            model_name=model_name,
+                            engine_config={"enable_mkldnn": False, "cpu_threads": 2},
+                        ),
+                    )
+                except ImportError as exc:
+                    raise PaddleOcrMissingError from exc
+                _SHARED_MODELS[model_name] = model
+        self._models[model_name] = model
+        return model
 
     def _parse_output(
         self, result: object, page: Page, source: str
