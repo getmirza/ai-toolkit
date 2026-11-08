@@ -186,6 +186,9 @@ class Settings(config.Settings):
     # for details -- so this bounds how many pages may be "in flight" at once
     # (each still serializes on layout detection via a lock, but their VLM/HTTP
     # element-extraction step overlaps), not raw parallel inference.
+    # OCR files processed at the same time across the whole service; the rest
+    # wait in order. 2026-11-08: 25 files at once, then two restarts lost 22.
+    ocr_max_concurrent_tasks: int = int(os.getenv("OCR_MAX_CONCURRENT_TASKS", "5"))
     ocr_di_max_concurrent_pages: int = int(
         os.getenv("OCR_DI_MAX_CONCURRENT_PAGES", "4")
     )

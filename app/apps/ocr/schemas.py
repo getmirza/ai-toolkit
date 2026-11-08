@@ -24,6 +24,7 @@ from utils.workspace import WorkspaceScopedSchema
 # task copies its old meta_data, and a copied count would end the new task at
 # its first restart (2026-10-31: a resent manhwa PDF, interrupted_repeatedly).
 RESUME_COUNTER_KEY = "ocr_resumes"
+RUNNING_KEY = "ocr_slot_held"  # set once a task got a slot (not just queued)
 
 
 class OcrEngineType(StrEnum):
@@ -80,9 +81,11 @@ class OcrTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     @classmethod
     def _starts_with_no_resumes(cls, meta: dict | None) -> dict | None:
         """Start a new task at zero restarts, whatever the client copied."""
-        if not meta or RESUME_COUNTER_KEY not in meta:
+        if not meta or not ({RESUME_COUNTER_KEY, RUNNING_KEY} & meta.keys()):
             return meta
-        return {k: v for k, v in meta.items() if k != RESUME_COUNTER_KEY}
+        return {
+            k: v for k, v in meta.items() if k not in {RESUME_COUNTER_KEY, RUNNING_KEY}
+        }
 
     @property
     def is_pdf(self) -> bool:

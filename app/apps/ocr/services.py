@@ -28,7 +28,7 @@ from .no_ocr_services import process_direct_file
 from .ocr_services import prepare_pages, process_pages_batch
 from .paddle_ocr_services import process_pages_with_paddle
 from .refine import refine_ocr_markdown, resolve_ocr_refine
-from .schemas import RESUME_COUNTER_KEY, OcrEngineType
+from .schemas import RESUME_COUNTER_KEY, RUNNING_KEY, OcrEngineType
 
 if TYPE_CHECKING:
     from .document_intelligence.tall_pages import TallSplit
@@ -445,10 +445,44 @@ _background_tasks: set[asyncio.Task] = set()
 MAX_OCR_RESUMES = 2
 
 
+_slots: asyncio.Semaphore | None = None
+
+
+def _ocr_slots() -> asyncio.Semaphore:
+    """The service-wide cap on OCR files processed at once (first call builds it)."""
+    global _slots  # noqa: PLW0603
+    if _slots is None:
+        _slots = asyncio.Semaphore(max(1, Settings.ocr_max_concurrent_tasks))
+    return _slots
+
+
+async def process_ocr_limited(task: OcrTask) -> OcrTask:
+    """
+    Process ``task`` once one of the service's OCR slots is free.
+
+    Tasks beyond the cap wait in arrival order and are not yet "running": a
+    restart never counts against a task that only waited (see
+    ``resume_stuck_ocr_tasks``).
+    """
+    slots = _ocr_slots()
+    if slots.locked():
+        meta = dict(task.meta_data or {})
+        meta[RUNNING_KEY] = False  # waiting: a restart does not count against it
+        task.meta_data = meta
+        await task.save()
+    async with slots:
+        meta = dict(task.meta_data or {})
+        if meta.get(RUNNING_KEY) is not True:
+            meta[RUNNING_KEY] = True
+            task.meta_data = meta
+            await task.save()
+        return await process_ocr(task)
+
+
 async def _process_under_task_trace(task: OcrTask) -> None:
     """Resume a task under the trace it was created with (no request is active)."""
     with trace_scope((task.meta_data or {}).get("trace_id")):
-        await process_ocr(task)
+        await process_ocr_limited(task)
 
 
 async def resume_stuck_ocr_tasks() -> None:
@@ -474,8 +508,11 @@ async def resume_stuck_ocr_tasks() -> None:
     }).to_list()
     for task in stuck_tasks:
         meta = dict(task.meta_data or {})
+        # A task that only waited for a slot was never running: a restart is
+        # not its fault and does not count. Running ones are counted as before.
+        was_running = meta.get(RUNNING_KEY) is not False  # unknown (older task): assume running
         resumes = int(meta.get(RESUME_COUNTER_KEY) or 0)
-        if resumes >= MAX_OCR_RESUMES:
+        if was_running and resumes >= MAX_OCR_RESUMES:
             # A task that was mid-flight at every crash may be the crash:
             # resuming it again would restart-loop the whole service
             # (2026-10-29: a 117-page PDF, three restarts in a minute).
@@ -486,7 +523,8 @@ async def resume_stuck_ocr_tasks() -> None:
             )
             await save_error(task, "interrupted_repeatedly")
             continue
-        meta[RESUME_COUNTER_KEY] = resumes + 1
+        meta[RESUME_COUNTER_KEY] = resumes + (1 if was_running else 0)
+        meta.pop(RUNNING_KEY, None)  # runs again only after it gets a slot
         task.meta_data = meta
         await task.save()
         logger.warning(

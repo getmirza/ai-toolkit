@@ -594,7 +594,7 @@ class TestResumeStuckOcrTasks:
             ((stuck_b,),),
         ]
         # Each resume is counted, so a task that keeps crashing is ended.
-        assert stuck_a.meta_data == {"ocr_resumes": 1}
+        assert stuck_a.meta_data["ocr_resumes"] == 1
 
     async def test_no_stuck_tasks_schedules_nothing(self) -> None:
         from apps.ocr.services import resume_stuck_ocr_tasks
@@ -828,3 +828,72 @@ class TestDocumentIntelligenceAssetUploadConcurrency:
         # have made it into the url_map (per-asset failure isolation, now
         # under concurrency).
         assert len(url_map) == 2
+
+
+@pytest.mark.unit
+class TestOcrConcurrencyLimit:
+    """At most ``ocr_max_concurrent_tasks`` files run at once; the rest wait."""
+
+    async def test_never_more_than_the_cap_run_together(self) -> None:
+        import asyncio
+
+        from apps.ocr import services
+
+        running = peak = 0
+
+        async def fake_process(task: object) -> object:
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.02)
+            running -= 1
+            return task
+
+        tasks = [
+            SimpleNamespace(uid=str(i), meta_data=None, save=AsyncMock())
+            for i in range(12)
+        ]
+        with (
+            patch.object(services, "_slots", asyncio.Semaphore(5)),
+            patch.object(services, "process_ocr", fake_process),
+        ):
+            await asyncio.gather(*(services.process_ocr_limited(t) for t in tasks))
+
+        assert peak == 5
+        assert all(t.meta_data[services.RUNNING_KEY] is True for t in tasks)
+
+    async def test_a_waiting_task_is_not_blamed_for_restarts(self) -> None:
+        from apps.ocr import services
+
+        waiting = MagicMock(uid="w")
+        waiting.meta_data = {services.RUNNING_KEY: False, "ocr_resumes": 2}
+        waiting.save = AsyncMock()
+        find_result = MagicMock()
+        find_result.to_list = AsyncMock(return_value=[waiting])
+        with (
+            patch("apps.ocr.services.OcrTask.find", return_value=find_result),
+            patch.object(services, "process_ocr_limited", new_callable=AsyncMock),
+            patch.object(services, "save_error", new_callable=AsyncMock) as ended,
+        ):
+            await services.resume_stuck_ocr_tasks()
+            for t in list(services._background_tasks):
+                await t
+
+        ended.assert_not_awaited()  # resumed, not abandoned
+        assert waiting.meta_data["ocr_resumes"] == 2
+
+    async def test_a_running_task_still_ends_after_repeated_restarts(self) -> None:
+        from apps.ocr import services
+
+        running = MagicMock(uid="r")
+        running.meta_data = {services.RUNNING_KEY: True, "ocr_resumes": 2}
+        running.save = AsyncMock()
+        find_result = MagicMock()
+        find_result.to_list = AsyncMock(return_value=[running])
+        with (
+            patch("apps.ocr.services.OcrTask.find", return_value=find_result),
+            patch.object(services, "save_error", new_callable=AsyncMock) as ended,
+        ):
+            await services.resume_stuck_ocr_tasks()
+
+        ended.assert_awaited_once()

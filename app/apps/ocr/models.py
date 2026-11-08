@@ -18,4 +18,4 @@ class OcrTask(TenantUserEntity, OcrTaskSchema):
         from . import services
 
         await self.mark_processing()
-        await services.process_ocr(self)
+        await services.process_ocr_limited(self)
