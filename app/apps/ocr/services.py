@@ -464,13 +464,19 @@ async def process_ocr_limited(task: OcrTask) -> OcrTask:
     restart never counts against a task that only waited (see
     ``resume_stuck_ocr_tasks``).
     """
+    from utils import task_limits
+
     slots = _ocr_slots()
-    if slots.locked():
+    limit, _source = await task_limits.resolve_limit(task)
+    scope = task_limits.admission_scope(
+        workspace_id=getattr(task, "workspace_id", None), user_id=str(task.user_id)
+    )
+    if slots.locked() or task_limits.is_full(scope, limit):
         meta = dict(task.meta_data or {})
         meta[RUNNING_KEY] = False  # waiting: a restart does not count against it
         task.meta_data = meta
         await task.save()
-    async with slots:
+    async with task_limits.task_slot(task), slots:
         meta = dict(task.meta_data or {})
         if meta.get(RUNNING_KEY) is not True:
             meta[RUNNING_KEY] = True

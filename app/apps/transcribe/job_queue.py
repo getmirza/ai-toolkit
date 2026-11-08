@@ -87,6 +87,8 @@ class TranscribeJob(BaseModel):
     blocking: bool = False
     lane: str = FAST
     duration_s: float = 0.0
+    # Submissions of this scope allowed at once (per-user limit); None: worker default.
+    limit: int | None = None
     enqueued_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     trace_id: str | None = Field(default_factory=get_trace_id)
 

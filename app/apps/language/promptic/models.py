@@ -28,11 +28,14 @@ class PrompticTask(TenantUserEntity, PrompticSchema):
 
     async def start_processing(self, **_kwargs: object) -> None:
         """Start background processing of the prompt template."""
+        from utils.task_limits import task_slot
+
         from . import services
 
         await self.mark_processing()
-        await services.process_promptic(
-            self,
-            force_restart=bool(_kwargs.get("force_restart")),
-            sync=bool(_kwargs.get("sync")),
-        )
+        async with task_slot(self):
+            await services.process_promptic(
+                self,
+                force_restart=bool(_kwargs.get("force_restart")),
+                sync=bool(_kwargs.get("sync")),
+            )

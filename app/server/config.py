@@ -188,6 +188,10 @@ class Settings(config.Settings):
     # element-extraction step overlaps), not raw parallel inference.
     # OCR files processed at the same time across the whole service; the rest
     # wait in order. 2026-11-08: 25 files at once, then two restarts lost 22.
+    # Tasks one user (else workspace) runs at once; a package can set its own
+    # number (utils/task_limits.py). Free tier 1, paying user 3.
+    user_max_parallel_free: int = int(os.getenv("USER_MAX_PARALLEL_FREE", "1"))
+    user_max_parallel_paid: int = int(os.getenv("USER_MAX_PARALLEL_PAID", "3"))
     ocr_max_concurrent_tasks: int = int(os.getenv("OCR_MAX_CONCURRENT_TASKS", "5"))
     ocr_di_max_concurrent_pages: int = int(
         os.getenv("OCR_DI_MAX_CONCURRENT_PAGES", "4")

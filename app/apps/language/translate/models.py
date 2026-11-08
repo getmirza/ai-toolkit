@@ -11,7 +11,10 @@ class TranslateTask(TenantUserEntity, TranslateSchema):
 
     async def start_processing(self, **_kwargs: object) -> None:
         """Start processing the translation task asynchronously."""
+        from utils.task_limits import task_slot
+
         from . import services
 
         self.task_status = TaskStatusEnum.processing
-        await services.process_translate(self)
+        async with task_slot(self):
+            await services.process_translate(self)

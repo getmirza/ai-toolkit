@@ -11,8 +11,11 @@ class ConversionTask(TenantUserEntity, ConversionTaskSchema):
 
     async def start_processing(self, **_kwargs: object) -> None:
         """Run from-media conversion pipeline."""
+        from utils.task_limits import task_slot
+
         from . import task_services
 
         self.task_status = TaskStatusEnum.processing
         await self.save()
-        await task_services.process_conversion_from_media(self)
+        async with task_slot(self):
+            await task_services.process_conversion_from_media(self)

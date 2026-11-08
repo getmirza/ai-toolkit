@@ -75,7 +75,7 @@ class TranscribeQueueWorker:
         task.add_done_callback(self._running.discard)
 
     def _eligible(self, job: TranscribeJob) -> bool:
-        return self._active[job.scope] < self._per_scope
+        return self._active[job.scope] < (job.limit or self._per_scope)
 
     def estimate_wait_seconds(self, position: int) -> float | None:
         """Estimate the wait for a job at ``position`` from recent run times."""
@@ -269,7 +269,9 @@ def get_worker() -> TranscribeQueueWorker:
     return _worker
 
 
-def make_job(task: object, *, blocking: bool) -> TranscribeJob:
+def make_job(
+    task: object, *, blocking: bool, limit: int | None = None
+) -> TranscribeJob:
     """Build the queue entry for a task; a batch task is never blocking."""
     lane = getattr(task, "lane", FAST)
     lane = lane if lane == BATCH else FAST
@@ -281,6 +283,7 @@ def make_job(task: object, *, blocking: bool) -> TranscribeJob:
         ),
         blocking=blocking and lane == FAST,
         duration_s=float(getattr(task, "audio_duration", 0) or 0),
+        limit=limit,
     )
 
 

@@ -850,10 +850,17 @@ class TestOcrConcurrencyLimit:
             return task
 
         tasks = [
-            SimpleNamespace(uid=str(i), meta_data=None, save=AsyncMock())
+            SimpleNamespace(
+                uid=str(i),
+                user_id=f"u{i}",  # different users: only the service-wide cap applies
+                workspace_id=None,
+                meta_data=None,
+                save=AsyncMock(),
+            )
             for i in range(12)
         ]
         with (
+            patch("utils.task_limits.package_limit", AsyncMock(return_value=None)),
             patch.object(services, "_slots", asyncio.Semaphore(5)),
             patch.object(services, "process_ocr", fake_process),
         ):
@@ -897,3 +904,40 @@ class TestOcrConcurrencyLimit:
             await services.resume_stuck_ocr_tasks()
 
         ended.assert_awaited_once()
+
+
+    async def test_one_free_user_never_runs_more_than_one_file(self) -> None:
+        import asyncio
+
+        from apps.ocr import services
+
+        running = peak = 0
+
+        async def fake_process(task: object) -> object:
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.02)
+            running -= 1
+            return task
+
+        tasks = [
+            SimpleNamespace(
+                uid=str(i),
+                user_id="same",
+                workspace_id=None,
+                is_free_fallback=True,
+                meta_data=None,
+                save=AsyncMock(),
+            )
+            for i in range(6)
+        ]
+        with (
+            patch("utils.task_limits.package_limit", AsyncMock(return_value=None)),
+            patch.object(services, "_slots", asyncio.Semaphore(5)),
+            patch.object(services, "process_ocr", fake_process),
+        ):
+            await asyncio.gather(*(services.process_ocr_limited(t) for t in tasks))
+
+        assert peak == 1  # the free limit, though the service has 5 slots
+        assert all(t.meta_data[services.RUNNING_KEY] is True for t in tasks)

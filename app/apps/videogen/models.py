@@ -10,7 +10,10 @@ class VideoGenTask(TenantUserEntity, VideoGenTaskSchema):
 
     async def start_processing(self, **_kwargs: object) -> None:
         """Start processing the video generation task."""
+        from utils.task_limits import task_slot
+
         from . import services
 
         await self.mark_processing()
-        await services.process_video(self)
+        async with task_slot(self):
+            await services.process_video(self)

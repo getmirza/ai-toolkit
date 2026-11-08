@@ -42,7 +42,12 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
         worker = queue_worker.get_worker()
         # A batch task never holds its caller: it waits for free capacity.
         blocking = bool(kwargs.get("blocking")) and self.lane != "batch"
-        await worker.submit(queue_worker.make_job(self, blocking=blocking))
+        from utils.task_limits import resolve_limit
+
+        limit, _source = await resolve_limit(self)
+        await worker.submit(
+            queue_worker.make_job(self, blocking=blocking, limit=limit)
+        )
         if blocking:
             await worker.wait_submitted(self.uid)
 
