@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
+from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from usso import UserData
 
 from server.config import Settings
+from utils.downloaders import web as web_downloader
+from utils.downloaders.url_safety import UnsafeUrlError
 from utils.auth import (
     is_free_fallback_denied,
     require_user_id,
@@ -256,18 +262,164 @@ async def audio_speech(
     )
 
 
-@router.post("/audio/transcriptions", response_model=None)
+_TRANSCRIPTION_FORM_SCHEMA = {
+    "requestBody": {
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "file": {
+                            "type": "string",
+                            "format": "binary",
+                            "description": "The audio file, or its public link as text.",
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Public link to the audio, instead of file.",
+                        },
+                        "file_url": {"type": "string", "description": "Same as url."},
+                        "model": {"type": "string"},
+                        "language": {"type": "string"},
+                        "response_format": {"type": "string", "default": "json"},
+                    },
+                }
+            },
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": "string"},
+                        "file_url": {"type": "string"},
+                        "model": {"type": "string"},
+                        "language": {"type": "string"},
+                        "response_format": {"type": "string", "default": "json"},
+                    },
+                }
+            },
+        }
+    }
+}
+
+# A link is fetched into memory for the instant endpoint; longer audio belongs on
+# the background task API (/api/ai/v1/transcribes), which streams and chunks.
+_MAX_LINK_BYTES = 200 * 1024 * 1024
+
+
+def _link_filename(link: str) -> str:
+    """Last path segment of the link (ffprobe and providers use the suffix)."""
+    name = Path(urlparse(link).path).name
+    return name or "audio"
+
+
+async def _download_link(link: str) -> bytes:
+    """Fetch a public audio link with the shared SSRF-safe downloader."""
+    if not link.startswith(("http://", "https://")):
+        raise services.openai_error(
+            400, "invalid_request_error", "url must be an http(s) link", param="url"
+        )
+    try:
+        buffer = await web_downloader.download_bytes(link)
+    except UnsafeUrlError as exc:
+        raise services.openai_error(
+            400, "invalid_request_error", f"url is not allowed: {exc.detail}", param="url"
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            f"Could not download url: the server answered {exc.response.status_code}",
+            param="url",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            f"Could not download url: {type(exc).__name__}",
+            param="url",
+        ) from exc
+    content = buffer.getvalue()
+    if len(content) > _MAX_LINK_BYTES:
+        raise services.openai_error(
+            413,
+            "invalid_request_error",
+            "The file at url is too large for the instant endpoint; "
+            "use POST /api/ai/v1/transcribes with file_url",
+            param="url",
+        )
+    return content
+
+
+async def _transcription_input(request: Request) -> dict:
+    """
+    Read the request as an upload or a link.
+
+    Multipart/form: ``file`` (upload, or the link as text), ``url`` or ``file_url``.
+    JSON (not OpenAI, for clients without multipart): ``url`` or ``file_url``.
+    """
+    if request.headers.get("content-type", "").startswith("application/json"):
+        try:
+            raw = await request.json()
+        except ValueError as exc:
+            raise services.openai_error(400, "invalid_request_error", "Invalid JSON body") from exc
+        fields = raw if isinstance(raw, dict) else {}
+    else:
+        fields = dict((await request.form()).items())
+
+    upload = fields.get("file")
+    link = next(
+        (
+            value.strip()
+            for value in (fields.get("url"), fields.get("file_url"), upload)
+            if isinstance(value, str) and value.strip()
+        ),
+        None,
+    )
+    if isinstance(upload, StarletteUploadFile):
+        content = await upload.read()
+        filename = upload.filename or "audio.wav"
+    elif link:
+        content = await _download_link(link)
+        filename = _link_filename(link)
+    else:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "Send the audio as file (upload), or its public link as url",
+            param="file",
+        )
+    return {
+        "content": content,
+        "filename": filename,
+        "model": _optional_str(fields.get("model")),
+        "language": _optional_str(fields.get("language")),
+        "response_format": _optional_str(fields.get("response_format")) or "json",
+        "user_id": _optional_str(fields.get("user_id")),
+        "workspace_id": _optional_str(fields.get("workspace_id")),
+    }
+
+
+@router.post(
+    "/audio/transcriptions",
+    response_model=None,
+    openapi_extra=_TRANSCRIPTION_FORM_SCHEMA,
+)
 async def audio_transcriptions(
     request: Request,
     user: UserData = Depends(auth),
-    file: UploadFile = File(...),
-    model: str | None = Form(None),
-    language: str | None = Form(None),
-    response_format: str = Form("json"),
-    on_behalf_user_id: str | None = Form(None, alias="user_id"),
-    on_behalf_workspace_id: str | None = Form(None, alias="workspace_id"),
 ) -> dict | PlainTextResponse:
-    """OpenAI-compatible transcriptions backed by Soniox."""
+    """
+    OpenAI-compatible transcriptions backed by Soniox.
+
+    Besides an uploaded ``file``, a public link works too: ``url``/``file_url``
+    (form or JSON), or the link sent as the ``file`` field.
+    """
+    data = await _transcription_input(request)
+    content, filename = data["content"], data["filename"]
+    model, language = data["model"], data["language"]
+    response_format = data["response_format"]
+    on_behalf_user_id, on_behalf_workspace_id = data["user_id"], data["workspace_id"]
     user_id = require_user_id(user)
     workspace_raw = getattr(user, "workspace_id", None)
     workspace_id = workspace_raw if isinstance(workspace_raw, str) else None
@@ -279,8 +431,6 @@ async def audio_transcriptions(
         override_user_id=on_behalf_user_id,
         override_workspace_id=on_behalf_workspace_id,
     )
-    content = await file.read()
-    filename = file.filename or "audio.wav"
     result = await audio_api.create_transcription(
         content,
         filename=filename,
