@@ -14,13 +14,13 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from usso import UserData
 
 from server.config import Settings
-from utils.downloaders import web as web_downloader
-from utils.downloaders.url_safety import UnsafeUrlError
 from utils.auth import (
     is_free_fallback_denied,
     require_user_id,
     resolve_on_behalf_ids,
 )
+from utils.downloaders import web as web_downloader
+from utils.downloaders.url_safety import UnsafeUrlError
 from utils.usso import get_usso
 
 from . import audio as audio_api
@@ -272,7 +272,7 @@ _TRANSCRIPTION_FORM_SCHEMA = {
                         "file": {
                             "type": "string",
                             "format": "binary",
-                            "description": "The audio file, or its public link as text.",
+                            "description": "The audio, or its public link as text.",
                         },
                         "url": {
                             "type": "string",
@@ -323,7 +323,10 @@ async def _download_link(link: str) -> bytes:
         buffer = await web_downloader.download_bytes(link)
     except UnsafeUrlError as exc:
         raise services.openai_error(
-            400, "invalid_request_error", f"url is not allowed: {exc.detail}", param="url"
+            400,
+            "invalid_request_error",
+            f"url is not allowed: {exc.detail}",
+            param="url",
         ) from exc
     except httpx.HTTPStatusError as exc:
         raise services.openai_error(
@@ -362,7 +365,9 @@ async def _transcription_input(request: Request) -> dict:
         try:
             raw = await request.json()
         except ValueError as exc:
-            raise services.openai_error(400, "invalid_request_error", "Invalid JSON body") from exc
+            raise services.openai_error(
+                400, "invalid_request_error", "Invalid JSON body"
+            ) from exc
         fields = raw if isinstance(raw, dict) else {}
     else:
         fields = dict((await request.form()).items())

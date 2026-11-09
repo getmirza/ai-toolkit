@@ -1,4 +1,5 @@
-"""The instant transcription endpoint also takes a public link instead of an upload.
+"""
+The instant transcription endpoint also takes a public link instead of an upload.
 
 A customer sent the link three ways (``url`` form field, the link as the ``file``
 field, and a JSON body); all three got 422. Each must now download the link and
@@ -31,14 +32,19 @@ def client():
         patch.object(
             routes,
             "resolve_on_behalf_ids",
-            side_effect=lambda request, user_id, workspace_id, **_: (user_id, workspace_id),
+            side_effect=lambda request, user_id, workspace_id, **_: (
+                user_id,
+                workspace_id,
+            ),
         ),
     ):
         yield TestClient(app)
 
 
 def _post(client: TestClient, **kwargs):
-    return client.post("/openai/v1/audio/transcriptions", headers={"x-api-key": "k"}, **kwargs)
+    return client.post(
+        "/openai/v1/audio/transcriptions", headers={"x-api-key": "k"}, **kwargs
+    )
 
 
 @pytest.mark.unit
@@ -47,19 +53,35 @@ def _post(client: TestClient, **kwargs):
     [
         {"data": {"model": "m", "language": "fa", "url": LINK}},
         {"data": {"model": "m", "language": "fa", "file_url": LINK}},
-        {"files": {"model": (None, "m"), "language": (None, "fa"), "file": (None, LINK)}},
+        {
+            "files": {
+                "model": (None, "m"),
+                "language": (None, "fa"),
+                "file": (None, LINK),
+            }
+        },
         {"json": {"model": "m", "language": "fa", "url": LINK}},
         {"json": {"model": "m", "language": "fa", "file_url": LINK}},
     ],
-    ids=["form-url", "form-file_url", "file-field-is-link", "json-url", "json-file_url"],
+    ids=[
+        "form-url",
+        "form-file_url",
+        "file-field-is-link",
+        "json-url",
+        "json-file_url",
+    ],
 )
 def test_link_is_downloaded_and_transcribed(client, request_kwargs) -> None:
     with (
         patch.object(
-            routes.web_downloader, "download_bytes", AsyncMock(return_value=BytesIO(b"mp3"))
+            routes.web_downloader,
+            "download_bytes",
+            AsyncMock(return_value=BytesIO(b"mp3")),
         ) as download,
         patch.object(
-            routes.audio_api, "create_transcription", AsyncMock(return_value={"text": "سلام"})
+            routes.audio_api,
+            "create_transcription",
+            AsyncMock(return_value={"text": "سلام"}),
         ) as transcribe,
     ):
         response = _post(client, **request_kwargs)
@@ -78,10 +100,14 @@ def test_upload_still_works_and_does_not_download(client) -> None:
     with (
         patch.object(routes.web_downloader, "download_bytes", AsyncMock()) as download,
         patch.object(
-            routes.audio_api, "create_transcription", AsyncMock(return_value={"text": "ok"})
+            routes.audio_api,
+            "create_transcription",
+            AsyncMock(return_value={"text": "ok"}),
         ) as transcribe,
     ):
-        response = _post(client, data={"model": "m"}, files={"file": ("a.wav", b"wav", "audio/wav")})
+        response = _post(
+            client, data={"model": "m"}, files={"file": ("a.wav", b"wav", "audio/wav")}
+        )
 
     assert response.status_code == 200, response.text
     download.assert_not_awaited()
@@ -104,7 +130,9 @@ def test_unsafe_link_is_rejected_without_transcribing(client) -> None:
             "download_bytes",
             AsyncMock(side_effect=UnsafeUrlError("Unable to resolve host")),
         ),
-        patch.object(routes.audio_api, "create_transcription", AsyncMock()) as transcribe,
+        patch.object(
+            routes.audio_api, "create_transcription", AsyncMock()
+        ) as transcribe,
     ):
         response = _post(client, data={"url": "http://169.254.169.254/latest"})
 
@@ -122,7 +150,9 @@ def test_unreachable_link_is_a_400_that_names_the_problem(client) -> None:
             "download_bytes",
             AsyncMock(side_effect=httpx.ConnectTimeout("timed out")),
         ),
-        patch.object(routes.audio_api, "create_transcription", AsyncMock()) as transcribe,
+        patch.object(
+            routes.audio_api, "create_transcription", AsyncMock()
+        ) as transcribe,
     ):
         response = _post(client, data={"url": LINK})
 
