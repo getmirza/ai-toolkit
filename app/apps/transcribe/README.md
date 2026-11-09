@@ -65,6 +65,17 @@ curl -X POST https://getmirza.ir/v1/audio/transcriptions \
   -F file=@a.mp3 -F model=mirza-stt -F language=fa
 ```
 
+Audio that is already online: send `url` (a public http(s) link) instead of
+`file`. The server downloads it (SSRF-guarded) and answers the same way. Send
+exactly one of `file` or `url`; an unreachable link is a 400 with
+`error.param = "url"`. The request is still multipart form data, like OpenAI's.
+
+```bash
+curl -X POST https://getmirza.ir/v1/audio/transcriptions \
+  -H "x-api-key: $KEY" \
+  -F url=https://example.com/call.mp3 -F model=mirza-stt -F language=fa
+```
+
 Task API: create, check, fetch the text. Use `model=mirza-stt-economy` (or the
 old `-F provider=shenava`) for the economy tier:
 

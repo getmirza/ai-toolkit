@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 from usso import UserData
@@ -15,6 +18,7 @@ from utils.auth import (
     require_user_id,
     resolve_on_behalf_ids,
 )
+from utils.downloaders import UnsafeUrlError, download_bytes
 from utils.usso import get_usso
 
 from . import audio as audio_api
@@ -256,18 +260,65 @@ async def audio_speech(
     )
 
 
+async def _transcription_input(
+    file: UploadFile | None, url: str | None
+) -> tuple[bytes, str]:
+    """Return (audio bytes, filename) from exactly one of ``file`` or ``url``."""
+    if file is not None and url:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "Send either file or url, not both",
+            param="url",
+        )
+    if file is not None:
+        return await file.read(), file.filename or "audio.wav"
+    if not url:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "file is required (or send url: a public http(s) link to the audio)",
+            param="file",
+        )
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            "url must be a public http(s) link",
+            param="url",
+        )
+    try:
+        buffer = await download_bytes(url)
+    except (UnsafeUrlError, ValueError, httpx.HTTPError) as exc:
+        raise services.openai_error(
+            400,
+            "invalid_request_error",
+            f"Could not download url ({type(exc).__name__})",
+            param="url",
+        ) from exc
+    filename = PurePosixPath(parts.path).name or "audio"
+    return buffer.getvalue(), filename
+
+
 @router.post("/audio/transcriptions", response_model=None)
 async def audio_transcriptions(
     request: Request,
     user: UserData = Depends(auth),
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
     model: str | None = Form(None),
     language: str | None = Form(None),
     response_format: str = Form("json"),
     on_behalf_user_id: str | None = Form(None, alias="user_id"),
     on_behalf_workspace_id: str | None = Form(None, alias="workspace_id"),
+    url: str | None = Form(None),
 ) -> dict | PlainTextResponse:
-    """OpenAI-compatible transcriptions backed by Soniox."""
+    """
+    OpenAI-compatible transcriptions backed by Soniox.
+
+    Mirza extension: instead of uploading ``file``, a client may send ``url``,
+    a public http(s) link to the audio; the server downloads it (SSRF-guarded).
+    """
     user_id = require_user_id(user)
     workspace_raw = getattr(user, "workspace_id", None)
     workspace_id = workspace_raw if isinstance(workspace_raw, str) else None
@@ -279,8 +330,8 @@ async def audio_transcriptions(
         override_user_id=on_behalf_user_id,
         override_workspace_id=on_behalf_workspace_id,
     )
-    content = await file.read()
-    filename = file.filename or "audio.wav"
+    upload = file if hasattr(file, "read") else None
+    content, filename = await _transcription_input(upload, _optional_str(url))
     result = await audio_api.create_transcription(
         content,
         filename=filename,
