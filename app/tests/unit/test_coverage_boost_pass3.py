@@ -245,14 +245,19 @@ class TestPass3UtilsAndRoutes:
         with pytest.raises(BaseHTTPException):
             await oc.audio_speech(req, user)
 
-        upload = MagicMock()
-        upload.read = AsyncMock(return_value=b"wav")
-        upload.filename = "a.wav"
+        from io import BytesIO
+
+        from starlette.datastructures import FormData, UploadFile
+
+        upload = UploadFile(file=BytesIO(b"wav"), filename="a.wav")
+        req.headers = {"content-type": "multipart/form-data; boundary=x"}
+        req.form = AsyncMock(return_value=FormData([("file", upload)]))
         with patch(
             "apps.openai_compat.routes.audio_api.create_transcription",
             AsyncMock(return_value={"text": "hi"}),
-        ):
-            assert await oc.audio_transcriptions(req, user, upload) == {"text": "hi"}
+        ) as transcribe:
+            assert await oc.audio_transcriptions(req, user) == {"text": "hi"}
+        assert transcribe.await_args.args == (b"wav",)
 
     @pytest.mark.asyncio
     async def test_audio_transcription_and_elements(self, tmp_path: Path) -> None:
