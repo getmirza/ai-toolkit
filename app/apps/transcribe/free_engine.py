@@ -5,10 +5,19 @@ The sidecar (``stt-shenava`` in the root compose; Persian benchmark WER
 0.28, RTF 0.047 with 4 threads on the i5-13500) exposes an OpenAI-compatible
 ``POST /audio/transcriptions`` and owns decoding and long-audio chunking.
 Grace-tier output is not metered (zero cost).
+
+Several sidecar instances (``FREE_STT_BASE_URLS``) share the load: each job
+goes to the instance with the fewest jobs in flight from this process
+(ai-toolkit runs as one process). An instance that cannot be reached, or
+drops a job, is left out for ``UNAVAILABLE_SECONDS`` and the job is retried
+once on another instance. Owner decision, 2026-11-11: up to three instances,
+so a short file does not wait behind long ones (load test: a 3 min file took
+186 s behind three 60 min files on one instance, 10 s alone).
 """
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -30,6 +39,78 @@ PROVIDER = "shenava-koochik"
 # goes under 5 only for music or silence (3 of 360 recent tasks).
 MIN_WORDS_PER_MINUTE = 5.0
 MIN_SECONDS_FOR_SPEECH_CHECK = 30.0
+
+# How long an instance that failed at the network level is left out.
+UNAVAILABLE_SECONDS = 30.0
+# A connection that does not open in this time means the instance is gone.
+# Without it the whole job budget (900 s) would pass before the retry.
+CONNECT_TIMEOUT_SECONDS = 10.0
+# Errors that mean the instance is gone, not that the job is bad: retrying the
+# job elsewhere is safe (nothing is billed before a transcript exists). A read
+# timeout is not here: the job may still be running there.
+_INSTANCE_DOWN = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout)
+
+_in_flight: dict[str, int] = {}
+_down_until: dict[str, float] = {}
+
+
+def reset_pool() -> None:
+    """Forget all in-flight counts and unavailable marks (tests)."""
+    _in_flight.clear()
+    _down_until.clear()
+
+
+def in_flight() -> dict[str, int]:
+    """Return the jobs in flight per configured instance."""
+    return {url: _in_flight.get(url, 0) for url in _instance_urls()}
+
+
+def mark_unavailable(url: str) -> None:
+    """Leave ``url`` out of the rotation for ``UNAVAILABLE_SECONDS``."""
+    _down_until[url] = time.monotonic() + UNAVAILABLE_SECONDS
+
+
+def _instance_urls() -> list[str]:
+    """
+    Return the instance URLs; ``free_stt_base_url`` stays the switch.
+
+    The list is used only when it starts with that URL (config derives one
+    from the other), so code that sets ``free_stt_base_url`` alone, as tests
+    do, still gets exactly that one instance.
+    """
+    single = (Settings.free_stt_base_url or "").rstrip("/")
+    if not single:
+        return []
+    urls = list(Settings.free_stt_base_urls)
+    return urls if urls and urls[0] == single else [single]
+
+
+def _choose(urls: list[str], tried: list[str]) -> str | None:
+    """
+    Return the least busy untried instance (ties: first listed), else None.
+
+    Instances marked unavailable are skipped unless nothing else is left, so
+    a job is never refused only because every instance failed recently.
+    """
+    candidates = [url for url in urls if url not in tried]
+    if not candidates:
+        return None
+    now = time.monotonic()
+    usable = [url for url in candidates if _down_until.get(url, 0.0) <= now]
+    pool = usable or candidates
+    # Equal load: prefer the instance that failed longest ago (or never).
+    return min(
+        pool,
+        key=lambda url: (
+            _in_flight.get(url, 0),
+            _down_until.get(url, 0.0),
+            urls.index(url),
+        ),
+    )
+
+
+def _loads(urls: list[str]) -> str:
+    return ",".join(f"{url}={_in_flight.get(url, 0)}" for url in urls)
 
 
 class UnsupportedLanguageError(RuntimeError):
@@ -73,10 +154,13 @@ def check_enough_speech(text: str, duration: float) -> None:
 class SidecarAsrEngine:
     """HTTP client for the local OpenAI-compatible ASR sidecar."""
 
-    def __init__(self, base_url: str, *, model: str) -> None:
-        """Bind the engine to a sidecar base URL and model id."""
+    def __init__(
+        self, base_url: str, *, model: str, base_urls: list[str] | None = None
+    ) -> None:
+        """Bind the engine to sidecar instance URLs (first: ``base_url``)."""
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.base_urls = [url.rstrip("/") for url in base_urls or [self.base_url]]
 
     async def transcribe(self, audio: bytes, *, filename: str = "audio") -> str:
         """Return the transcript text for ``audio``."""
@@ -110,12 +194,63 @@ class SidecarAsrEngine:
 
         Raises UnsupportedLanguageError when the audio is in another
         language, and NoClearSpeechError when the text is far too short.
+        The job goes to the least busy instance; if that instance is gone,
+        it is retried once on another one.
         """
-        async with httpx.AsyncClient(
-            timeout=Settings.free_fallback_job_timeout_seconds
-        ) as client:
+        tried: list[str] = []
+        while True:
+            # Never None: base_urls is not empty and a retry is only made
+            # when another instance is left.
+            url = _choose(self.base_urls, tried) or self.base_urls[0]
+            tried.append(url)
+            try:
+                return await self._run_on(url, audio, filename)
+            except _INSTANCE_DOWN as exc:
+                mark_unavailable(url)
+                retry = len(tried) < 2 and _choose(self.base_urls, tried) is not None
+                logger.warning(
+                    "stt_engine.instance_skipped instance=%s error=%s retry=%s "
+                    "in_flight=%s",
+                    url, type(exc).__name__, retry, _loads(self.base_urls),
+                )  # fmt: skip
+                if not retry:
+                    raise
+
+    async def _run_on(self, url: str, audio: bytes, filename: str) -> SidecarResult:
+        """Transcribe on one instance, counting the job while it runs."""
+        _in_flight[url] = _in_flight.get(url, 0) + 1
+        started = time.monotonic()
+        outcome = "error"
+        audio_seconds = 0.0
+        try:
+            result = await self._post(url, audio, filename)
+        except UnsupportedLanguageError as exc:
+            outcome, audio_seconds = "unsupported_language", exc.seconds
+            raise
+        except NoClearSpeechError:
+            outcome = "no_clear_speech"
+            raise
+        else:
+            outcome, audio_seconds = "ok", result.duration
+            return result
+        finally:
+            _in_flight[url] -= 1
+            # Wait for a slot inside the instance is part of run_s: the
+            # sidecar does not report it separately.
+            logger.info(
+                "stt_engine.job instance=%s outcome=%s audio_s=%.1f run_s=%.1f "
+                "in_flight=%s",
+                url, outcome, audio_seconds, time.monotonic() - started,
+                _loads(self.base_urls),
+            )  # fmt: skip
+
+    async def _post(self, url: str, audio: bytes, filename: str) -> SidecarResult:
+        timeout = httpx.Timeout(
+            Settings.free_fallback_job_timeout_seconds, connect=CONNECT_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
-                f"{self.base_url}/audio/transcriptions",
+                f"{url}/audio/transcriptions",
                 data={
                     "model": self.model,
                     "language": "auto",
@@ -163,10 +298,9 @@ def _unsupported_language(resp: httpx.Response) -> tuple[str, float] | None:
 
 
 def get_engine() -> SidecarAsrEngine:
-    """Build the engine from settings (policy guarantees the URL is set)."""
-    return SidecarAsrEngine(
-        Settings.free_stt_base_url or "", model=Settings.free_stt_model
-    )
+    """Build the engine over every configured instance (policy checks one is set)."""
+    urls = _instance_urls() or [""]
+    return SidecarAsrEngine(urls[0], model=Settings.free_stt_model, base_urls=urls)
 
 
 def failure_code(exc: BaseException) -> str | None:
