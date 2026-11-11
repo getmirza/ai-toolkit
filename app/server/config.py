@@ -22,6 +22,19 @@ def parse_model_pairs(raw: str) -> dict[str, str]:
     return pairs
 
 
+def parse_url_list(raw: str | None, single: str | None) -> list[str]:
+    """
+    Return the comma-separated URLs in ``raw``, else ``[single]``, else [].
+
+    Trailing slashes and blank entries are dropped.
+    """
+    urls = [url.strip().rstrip("/") for url in (raw or "").split(",")]
+    urls = [url for url in urls if url]
+    if not urls and single and single.strip():
+        urls = [single.strip().rstrip("/")]
+    return urls
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     """Server config settings."""
@@ -302,7 +315,16 @@ class Settings(config.Settings):
     free_tts_base_url: str | None = os.getenv("FREE_TTS_BASE_URL")
     free_tts_model: str = os.getenv("FREE_TTS_MODEL", "gooya-piper")
     free_tts_voice: str = os.getenv("FREE_TTS_VOICE", "gooya")
-    free_stt_base_url: str | None = os.getenv("FREE_STT_BASE_URL")
+    # Local speech engine instances (stt-shenava, stt-shenava-2, ...): each job
+    # goes to the least busy one (apps/transcribe/free_engine.py). Without
+    # FREE_STT_BASE_URLS the single FREE_STT_BASE_URL is the only instance.
+    # free_stt_base_url stays the "is it configured" switch: the first URL.
+    free_stt_base_urls: ClassVar[list[str]] = parse_url_list(
+        os.getenv("FREE_STT_BASE_URLS"), os.getenv("FREE_STT_BASE_URL")
+    )
+    free_stt_base_url: str | None = (
+        free_stt_base_urls[0] if free_stt_base_urls else None
+    )
     free_stt_model: str = os.getenv("FREE_STT_MODEL", "shenava-koochik-v1.0")
     # Our own speaker diarization sidecar (stt-diarizer, Nemotron-3). Unset
     # means speakers come from Soniox as before (apps/transcribe/diarizer.py).
