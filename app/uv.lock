@@ -26,7 +26,7 @@ resolution-markers = [
 
 [[package]]
 name = "ai-tools"
-version = "0.1.130"
+version = "0.1.141"
 source = { virtual = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -102,7 +102,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.5.0" },
     { name = "soniox-sdk", specifier = ">=0.1.6" },
     { name = "ufaas", specifier = ">=0.5.3" },
-    { name = "usso", specifier = ">=0.31.9" },
+    { name = "usso", specifier = ">=0.33.6" },
     { name = "uvicorn", specifier = ">=0.51.0" },
     { name = "weasyprint", specifier = ">=67.0" },
     { name = "websockets", specifier = ">=16.0" },
@@ -4213,7 +4213,7 @@ wheels = [
 
 [[package]]
 name = "usso"
-version = "0.31.9"
+version = "0.33.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiocache" },
@@ -4225,14 +4225,14 @@ dependencies = [
     { name = "singleton-package" },
     { name = "usso-jwt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/da/c9/ff296e5db1c7336e25d1f1bdb69d438d4fe0a5669b543cef557b485b133c/usso-0.31.9.tar.gz", hash = "sha256:4c07cb76ba2086347fb6b63340cd8c6da2b184be1cce604984cb2884e3cb5a7c", size = 41119, upload-time = "2026-07-31T16:47:51.167Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/60/d8/c78f6c144f528e02a87ba7bfa6bc3f1b2e66c739662ad72491d3806d910f/usso-0.33.6.tar.gz", hash = "sha256:277e8bf5a302562866038718594c0559b5927343bb634cf436e0adcc962c4134", size = 204991, upload-time = "2026-11-11T19:59:27.996Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/a1/6434c81fa7e784c29869c759afdf0ffb490e8d59f51e515a02b61bfe6028/usso-0.31.9-py3-none-any.whl", hash = "sha256:d12491493b7cad25e9bf1c762bd890cd7d7280d8acbb8276f36663ed076a2e26", size = 43604, upload-time = "2026-07-31T16:47:49.902Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/10/8fbfb6efde8c8d604729832eee746900f28a49072d4ff7eb38dbd02c6422/usso-0.33.6-py3-none-any.whl", hash = "sha256:d52b61068e343bae81e40ab4bc4a987d155e0854f1ec8aaca946ccbdc81e7a83", size = 77456, upload-time = "2026-11-11T19:59:26.387Z" },
 ]
 
 [[package]]
 name = "usso-jwt"
-version = "0.2.10"
+version = "0.2.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cachetools" },
@@ -4241,9 +4241,9 @@ dependencies = [
     { name = "json-advanced" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/bf/7ca60eb00141066200920c2d84f57e76e1cfaed8ae4ddce27a2f3bb6a04b/usso_jwt-0.2.10.tar.gz", hash = "sha256:8ca7803550dd549cf66b1190f1192571a2404e57825382eeff5c465802a65209", size = 17030, upload-time = "2025-10-18T14:11:09.344Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3a/c1/63c3545d266050b9dc7dd3e5caf76aa7400810449a01422c80b438384a67/usso_jwt-0.2.19.tar.gz", hash = "sha256:908ca43143dfc27141daac49fc087cc44ee6f47f656d7e3ef383ad6682d12431", size = 29301, upload-time = "2026-10-24T12:55:27.373Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6e/6f/4c6fed0f11b798f6eddcc39cb61324a9147cd8377d58e55eb1e28527e8bd/usso_jwt-0.2.10-py3-none-any.whl", hash = "sha256:434c2059ed5bdcb0f88a758ff6ba38a58574101dd0ad6b2de1c97dfb76433b8c", size = 19761, upload-time = "2025-10-18T14:11:08.024Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/b5/d5d830e102c1b052d25d9eed099687193c4db26fb8ecc3fae4a8950e12ce/usso_jwt-0.2.19-py3-none-any.whl", hash = "sha256:0b32dcef615a5a2213f441f535e5092f5296488cb785af2c9b0d03287ecab6a5", size = 27572, upload-time = "2026-10-24T12:55:26.29Z" },
 ]
 
 [[package]]
