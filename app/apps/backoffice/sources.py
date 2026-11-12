@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -64,6 +65,21 @@ def collection(name: str) -> AsyncCollection[dict[str, Any]]:
     """Return a raw async collection by name, bypassing Beanie query helpers."""
     database = TranscribeTask.get_pymongo_collection().database
     return cast(AsyncCollection[dict[str, Any]], database[name])
+
+
+async def aggregate(
+    coll: AsyncCollection[dict[str, Any]], pipeline: list[dict[str, Any]], length: int
+) -> list[dict[str, Any]]:
+    """
+    Run an aggregation and return its rows.
+
+    PyMongo's async ``aggregate`` is a coroutine that returns a cursor; some
+    drivers and fakes return the cursor directly. Accept both.
+    """
+    cursor = coll.aggregate(pipeline)
+    if inspect.isawaitable(cursor):
+        cursor = await cursor
+    return await cursor.to_list(length=length)
 
 
 def channel_of(meta: dict[str, Any] | None) -> str | None:
