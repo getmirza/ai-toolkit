@@ -122,6 +122,26 @@ class TestDiarizeCall:
 
         assert await diarizer.diarize(b"OGG", limit_seconds=5) is None
 
+    async def test_rejected_audio_is_a_warning_not_an_error(
+        self,
+        diarizer_on: None,
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        """A 400 means this file cannot be read (empty or undecodable)."""
+        httpx_mock.add_response(
+            url="http://diar/diarize", status_code=400, json={"detail": "empty file"}
+        )
+
+        with (
+            patch.object(diarizer.logger, "warning") as warning,
+            patch.object(diarizer.logger, "exception") as exception,
+        ):
+            assert await diarizer.diarize(b"OGG", limit_seconds=5) is None
+
+        exception.assert_not_called()
+        warning.assert_called_once()
+        assert "empty file" in warning.call_args.args[1]
+
     def test_off_without_a_url_and_for_short_audio(self, diarizer_on: None) -> None:
         assert diarizer.wanted(600)
         assert diarizer.wanted(0)  # unknown length: try

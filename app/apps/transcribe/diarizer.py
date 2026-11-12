@@ -106,6 +106,14 @@ async def diarize(audio: bytes, *, limit_seconds: float) -> list[Turn] | None:
             )
             for turn in body.get("turns") or []
         ]
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 400:
+            # The sidecar cannot read this file (empty or undecodable): a fact
+            # about the audio, not a fault. The task goes on without speakers.
+            logger.warning("diarizer.rejected_audio detail=%s", exc.response.text[:200])
+        else:
+            logger.exception("diarizer.failed")
+        return None
     except Exception:
         logger.exception("diarizer.failed")
         return None
