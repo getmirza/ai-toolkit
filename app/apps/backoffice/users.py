@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -13,6 +12,7 @@ from typing import Any, Literal
 from server.config import Settings
 from utils.billing import finance
 
+from . import saas
 from .sources import CHANNELS, SOURCES, channel_of, collection, utc
 from .tasks import TaskFilter, list_tasks
 
@@ -21,7 +21,8 @@ UserSort = Literal["coins_used", "task_count", "last_active"]
 FINANCE_TTL_SECONDS = 60.0
 FINANCE_CONCURRENCY = 8
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_finance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_coins_cache: dict[str, tuple[float, float]] = {}
+_balance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 @dataclass
@@ -116,47 +117,7 @@ async def _activity(user_id: str | None) -> dict[str, Activity]:
     return totals
 
 
-def _chunks(items: list[str], size: int) -> list[list[str]]:
-    return [items[i : i + size] for i in range(0, len(items), size)]
-
-
-async def coins_by_user(since: datetime) -> dict[str, float]:
-    """
-    Coins charged to each user since ``since``, from the refund ledger.
-
-    The ledger (task_charges) has no user id, so each charge is joined to its
-    task. Refunded charges do not count. Charges made before the ledger
-    existed are not counted.
-    """
-    charges = (
-        await collection("task_charges")
-        .find(
-            {"created_at": {"$gte": since}, "refunded_at": None},
-            {"_id": 0, "task_uid": 1, "amount": 1},
-        )
-        .to_list(length=50_000)
-    )
-    by_task: dict[str, float] = defaultdict(float)
-    for charge in charges:
-        by_task[charge["task_uid"]] += float(charge.get("amount") or 0)
-    owners: dict[str, str] = {}
-    uids = list(by_task)
-    for source in SOURCES:
-        for chunk in _chunks(uids, 500):
-            docs = (
-                await collection(source.collection)
-                .find({"uid": {"$in": chunk}}, {"_id": 0, "uid": 1, "user_id": 1})
-                .to_list(length=500)
-            )
-            owners.update({d["uid"]: d["user_id"] for d in docs if d.get("user_id")})
-    coins: dict[str, float] = defaultdict(float)
-    for uid, amount in by_task.items():
-        if uid in owners:
-            coins[owners[uid]] += amount
-    return {user: round(total, 4) for user, total in coins.items()}
-
-
-def _row(user_id: str, activity: Activity, coins: dict[str, float]) -> dict[str, Any]:
+def _row(user_id: str, activity: Activity) -> dict[str, Any]:
     return {
         "user_id": user_id,
         "display_name": None,  # usso profile is not reachable from ai-toolkit
@@ -164,7 +125,9 @@ def _row(user_id: str, activity: Activity, coins: dict[str, float]) -> dict[str,
         "task_count": activity.task_count,
         "failed_count": activity.failed_count,
         "last_active": activity.last_active,
-        "coins_used": coins.get(user_id, 0.0),
+        "coins_used": None,
+        "finance": None,
+        "finance_error": None,
     }
 
 
@@ -176,37 +139,78 @@ def _matches(row: dict[str, Any], flt: UserFilter) -> bool:
     return not (flt.q and not row["user_id"].startswith(flt.q))
 
 
-async def _finance(user_id: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Balance from finance, cached briefly. Failures never raise."""
-    if not Settings.finance_api_key:
-        return None, "finance_not_configured"
-    now = time.monotonic()
-    hit = _finance_cache.get(user_id)
-    if hit is not None and hit[0] > now:
-        return hit[1], None
-    try:
-        quota = await finance.get_quota_snapshot(user_id)
-    except Exception as exc:
-        logger.warning("backoffice finance lookup failed error=%s", type(exc).__name__)
-        return None, f"finance_unavailable:{type(exc).__name__}"
-    value = {
+def _fresh[T](entry: tuple[float, T] | None) -> T | None:
+    """Return the cached value while its time has not run out, else None."""
+    if entry is not None and entry[0] > time.monotonic():
+        return entry[1]
+    return None
+
+
+def _store[T](cache: dict[str, tuple[float, T]], key: str, value: T) -> T:
+    if len(cache) > 5000:
+        cache.clear()
+    cache[key] = (time.monotonic() + FINANCE_TTL_SECONDS, value)
+    return value
+
+
+async def _coins(user_id: str, period_days: int, now: datetime) -> float:
+    """Net coins used in the period, from saas. Raises on saas failure."""
+    key = f"{user_id}:{period_days}"
+    cached = _fresh(_coins_cache.get(key))
+    if cached is not None:
+        return cached
+    spent = await saas.coins_used(
+        user_id, since=now - timedelta(days=period_days), until=now
+    )
+    return _store(_coins_cache, key, round(float(spent), 4))
+
+
+async def _balance(user_id: str) -> dict[str, Any]:
+    """Balance, overdue flag and purchases from saas. Raises on failure."""
+    cached = _fresh(_balance_cache.get(user_id))
+    if cached is not None:
+        return dict(cached)
+    quota = await finance.get_quota_snapshot(user_id)
+    value: dict[str, Any] = {
         "balance": float(quota.spendable()),
         "overdue": quota.overdue,
-        "purchased": None,  # no purchase endpoint in ai-toolkit's saas client yet
+        "purchased": await saas.purchases(user_id),
     }
-    if len(_finance_cache) > 5000:
-        _finance_cache.clear()
-    _finance_cache[user_id] = (now + FINANCE_TTL_SECONDS, value)
-    return value, None
+    return dict(_store(_balance_cache, user_id, value))
 
 
-async def _attach_finance(rows: list[dict[str, Any]]) -> None:
-    """Add finance and finance_error to each row, with bounded concurrency."""
+async def _enrich(
+    row: dict[str, Any], *, period_days: int, now: datetime, balance: bool
+) -> None:
+    """
+    Fill coins_used, and finance when ``balance`` is set, from saas.
+
+    Any saas failure leaves coins_used and finance null and sets finance_error
+    to the error type; the row is still returned.
+    """
+    if not Settings.finance_api_key:
+        row["finance_error"] = "finance_not_configured"
+        return
+    try:
+        row["coins_used"] = await _coins(row["user_id"], period_days, now)
+        if balance:
+            row["finance"] = await _balance(row["user_id"])
+    except Exception as exc:
+        logger.warning("backoffice saas lookup failed error=%s", type(exc).__name__)
+        row["coins_used"] = None
+        row["finance"] = None
+        row["finance_error"] = f"finance_unavailable:{type(exc).__name__}"
+
+
+async def _enrich_all(
+    rows: list[dict[str, Any]], *, period_days: int, now: datetime, balance: bool
+) -> None:
+    """Enrich rows with bounded concurrency (FINANCE_CONCURRENCY at a time)."""
     gate = asyncio.Semaphore(FINANCE_CONCURRENCY)
 
     async def one(row: dict[str, Any]) -> None:
         async with gate:
-            row["finance"], row["finance_error"] = await _finance(row["user_id"])
+            await _enrich(row, period_days=period_days, now=now, balance=balance)
 
     await asyncio.gather(*(one(row) for row in rows))
 
@@ -221,37 +225,40 @@ async def list_users(
     period_days: int,
     now: datetime,
 ) -> tuple[list[dict[str, Any]], int]:
-    """One page of users, with finance for the rows on that page only."""
+    """
+    One page of users.
+
+    Sorting by coins_used needs saas for every matching user (one usages list
+    each, cached 60 s). Other sorts touch only the page.
+    """
     activity = await _activity(None)
-    coins = await coins_by_user(now - timedelta(days=period_days))
     rows = [
         row
-        for row in (_row(uid, act, coins) for uid, act in activity.items())
+        for row in (_row(uid, act) for uid, act in activity.items())
         if _matches(row, flt)
     ]
-    rows.sort(key=lambda r: (r[sort], r["user_id"]), reverse=descending)
+    if sort == "coins_used":
+        await _enrich_all(rows, period_days=period_days, now=now, balance=False)
+    rows.sort(
+        key=lambda r: (r[sort] if r[sort] is not None else 0, r["user_id"]),
+        reverse=descending,
+    )
     page = rows[offset : offset + limit]
-    await _attach_finance(page)
+    await _enrich_all(page, period_days=period_days, now=now, balance=True)
     return page, len(rows)
 
 
 async def user_detail(
     user_id: str, *, period_days: int, now: datetime
 ) -> dict[str, Any] | None:
-    """One user: the list row, counts per task type, finance and 20 newest tasks."""
+    """One user: the list row, counts per task type, saas figures, 20 newest tasks."""
     activity = (await _activity(user_id)).get(user_id)
     if activity is None:
         return None
-    coins = await coins_by_user(now - timedelta(days=period_days))
-    finance_value, finance_error = await _finance(user_id)
+    row = _row(user_id, activity)
+    await _enrich(row, period_days=period_days, now=now, balance=True)
     recent, _more = await list_tasks(TaskFilter(user_id=user_id), before=None, limit=20)
-    return {
-        **_row(user_id, activity, coins),
-        "by_type": activity.by_type,
-        "finance": finance_value,
-        "finance_error": finance_error,
-        "recent_tasks": recent,
-    }
+    return {**row, "by_type": activity.by_type, "recent_tasks": recent}
 
 
 async def reveal_contact(user_id: str) -> dict[str, Any]:

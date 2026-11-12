@@ -87,7 +87,7 @@ class UserRow(BaseModel):
     task_count: int
     failed_count: int
     last_active: datetime
-    coins_used: float
+    coins_used: float | None
     finance: dict[str, Any] | None = None
     finance_error: str | None = None
 

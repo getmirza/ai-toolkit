@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 from usso import UserData
 
@@ -15,6 +16,7 @@ from apps.backoffice import access
 from apps.transcribe.models import TranscribeTask
 from server.server import app as fastapi_app
 
+SAAS_DOWN = "saas down"
 ADMIN_SCOPE = "admin:ai/*"
 READ_SCOPE = "read:ai/backoffice"
 UPDATE_SCOPE = "update:ai/backoffice"
@@ -128,3 +130,120 @@ async def cleanup() -> AsyncGenerator[None]:
     await db()["backoffice_task_notes"].delete_many({
         "admin_user_id": {"$regex": "^bo-"}
     })
+
+
+class FakeSaas:
+    """
+    saas API stand-in: /usages, /enrollments and /enrollments/quotas.
+
+    Lists filter and page like saas (offset, limit, total); ``fail`` makes every
+    call raise a transport error; ``calls`` records each request path.
+    """
+
+    def __init__(self) -> None:
+        self.usages: list[dict[str, Any]] = []
+        self.enrollments: list[dict[str, Any]] = []
+        self.quotas: dict[str, dict[str, Any]] = {}
+        self.fail = False
+        self.calls: list[str] = []
+        self.page_size = 100
+
+    def add_usage(
+        self,
+        user_id: str,
+        consumptions: list[tuple[float, str]],
+        *,
+        created: datetime | None = None,
+        asset: str = "coin",
+    ) -> None:
+        """One saas usage: consumptions are (amount, enrollment id) pairs."""
+        self.usages.append({
+            "user_id": user_id,
+            "asset": asset,
+            "created_at": created or hours_ago(2),
+            "consumptions": [
+                {"enrollment_id": eid, "amount": str(amount)}
+                for amount, eid in consumptions
+            ],
+        })
+
+    def add_enrollment(
+        self, user_id: str, acquisition_type: str, price: float = 0
+    ) -> None:
+        """One saas enrollment as the list endpoint returns it."""
+        self.enrollments.append({
+            "user_id": user_id,
+            "acquisition_type": acquisition_type,
+            "price": str(price),
+            "is_deleted": False,
+        })
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        """Answer one request the way the saas list endpoints do."""
+        if self.fail:
+            raise httpx.ConnectError(SAAS_DOWN)
+        path = request.url.path
+        self.calls.append(path)
+        params = request.url.params
+        if path.endswith("/enrollments/quotas"):
+            quota = self.quotas.get(params["user_id"], {"quota": "0"})
+            return httpx.Response(200, json={"asset": "coin", **quota})
+        if path.endswith("/usages"):
+            rows = [u for u in self.usages if _usage_matches(u, params)]
+            return _page(rows, params, self.page_size)
+        if path.endswith("/enrollments"):
+            rows = [
+                e for e in self.enrollments if e["user_id"] == params.get("user_id")
+            ]
+            return _page(rows, params, self.page_size)
+        return httpx.Response(404)
+
+
+def _usage_matches(usage: dict[str, Any], params: Any) -> bool:
+    if usage["user_id"] != params.get("user_id"):
+        return False
+    if usage["asset"] != params.get("asset"):
+        return False
+    created = usage["created_at"]
+    if created < datetime.fromisoformat(params["created_at_from"]):
+        return False
+    return created <= datetime.fromisoformat(params["created_at_to"])
+
+
+def _page(rows: list[dict[str, Any]], params: Any, cap: int) -> httpx.Response:
+    offset = int(params.get("offset", 0))
+    limit = min(int(params.get("limit", 10)), cap)
+    items = rows[offset : offset + limit]
+    body = {
+        "items": [
+            {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in r.items()}
+            for r in items
+        ],
+        "total": len(rows),
+        "offset": offset,
+        "limit": limit,
+    }
+    return httpx.Response(200, json=body)
+
+
+@pytest.fixture
+def saas(monkeypatch: pytest.MonkeyPatch) -> FakeSaas:
+    """Route every saas call of ai-toolkit to a FakeSaas, with a finance key set."""
+    from contextlib import asynccontextmanager
+
+    from server.config import Settings
+    from utils.billing import finance
+
+    fake = FakeSaas()
+
+    @asynccontextmanager
+    async def client():  # type: ignore[no-untyped-def]
+        async with httpx.AsyncClient(
+            base_url="https://saas.test/api/saas/v1/",
+            transport=httpx.MockTransport(fake.handler),
+        ) as ac:
+            yield ac
+
+    monkeypatch.setattr(finance, "get_ufaas_client", client)
+    monkeypatch.setattr(Settings, "finance_api_key", "test-finance-key")
+    yield fake

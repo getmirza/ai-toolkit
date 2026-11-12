@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from typing import Any
 
 import httpx
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -551,6 +552,37 @@ async def get_quota_snapshot(
         quotas_response = await ufaas_client.get("/enrollments/quotas", params=params)
         quotas_response.raise_for_status()
         return QuotaSchema.model_validate(quotas_response.json())
+
+
+SAAS_PAGE_SIZE = 100
+SAAS_MAX_PAGES = 100
+
+
+class SaasListIncompleteError(RuntimeError):
+    """A saas list is longer than the bound; a sum over it would be partial."""
+
+
+async def list_all_rows(path: str, params: dict[str, str]) -> list[dict[str, Any]]:
+    """
+    Every row of a saas list endpoint for one query, following ``offset``.
+
+    Raises SaasListIncompleteError past SAAS_MAX_PAGES pages, so a caller never
+    sums a partial list and reports it as complete.
+    """
+    rows: list[dict[str, Any]] = []
+    async with get_ufaas_client() as ufaas_client:
+        for _ in range(SAAS_MAX_PAGES):
+            response = await ufaas_client.get(
+                path,
+                params={**params, "offset": len(rows), "limit": SAAS_PAGE_SIZE},
+            )
+            response.raise_for_status()
+            body = response.json()
+            page = body.get("items") or []
+            rows.extend(page)
+            if not page or len(rows) >= int(body.get("total") or 0):
+                return rows
+    raise SaasListIncompleteError(path)
 
 
 async def cancel_usage(usage_id: str | None) -> None:

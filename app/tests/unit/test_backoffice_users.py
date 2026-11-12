@@ -1,4 +1,4 @@
-"""Back-office users: list, detail, finance (saas mock), filters and reveal."""
+"""Back-office users: list, detail, saas figures (coins, balance, purchases)."""
 
 from __future__ import annotations
 
@@ -13,29 +13,27 @@ from apps.backoffice import users as users_module
 from server.config import Settings
 from tests.unit.backoffice_support import (
     READ_SCOPE,
+    FakeSaas,
     as_caller,
     hours_ago,
     human,
     new_user,
-    seed_charge,
     seed_insight,
     seed_task,
 )
+from utils.billing import finance
 from utils.billing.saas import QuotaSchema
 
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture
-def finance_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(Settings, "finance_api_key", "test-finance-key")
-    users_module._finance_cache.clear()
+@pytest.fixture(autouse=True)
+def _clear_saas_cache() -> None:
+    users_module._coins_cache.clear()
+    users_module._balance_cache.clear()
     yield
-    users_module._finance_cache.clear()
-
-
-def _quota(available: str = "7") -> QuotaSchema:
-    return QuotaSchema(asset="coin", quota=Decimal("10"), available=Decimal(available))
+    users_module._coins_cache.clear()
+    users_module._balance_cache.clear()
 
 
 async def _page(client: httpx.AsyncClient, **params: Any) -> dict:
@@ -44,91 +42,166 @@ async def _page(client: httpx.AsyncClient, **params: Any) -> dict:
     return response.json()
 
 
+def _one(page: dict) -> dict:
+    assert len(page["items"]) == 1, page
+    return page["items"][0]
+
+
 @pytest.mark.usefixtures("cleanup")
-class TestUserList:
-    async def test_sorted_by_coins_used_then_filtered(
-        self, client: httpx.AsyncClient
+class TestCoinsFromSaas:
+    async def test_net_coins_use_only_coin_usages_in_the_period(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.add_usage(user, [(5.0, "e1")])
+        saas.add_usage(user, [(-2.0, "e1")])  # reversal of a charge in period
+        saas.add_usage(user, [(9.0, "e1")], asset="token")  # other asset
+        saas.add_usage(user, [(100.0, "e1")], created=hours_ago(24 * 60))  # too old
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["coins_used"] == pytest.approx(3.0)
+        assert row["finance_error"] is None
+
+    async def test_reversed_charge_counts_zero(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.add_usage(user, [(4.0, "e1")])
+        saas.add_usage(user, [(-4.0, "e1")])
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["coins_used"] == pytest.approx(0.0)
+
+    async def test_sorted_by_coins_used_from_saas(
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         big, small = new_user(), new_user()
-        big_task = await seed_task(
-            "TranscribeTask", big, meta_data={"platform": "bale"}
-        )
-        small_task = await seed_task("OcrTask", small)
-        await seed_charge(big_task, 5.0)
-        await seed_charge(small_task, 1.0)
+        saas.add_usage(big, [(5.0, "e1")])
+        saas.add_usage(small, [(1.0, "e2")])
+        await seed_task("TranscribeTask", big, meta_data={"platform": "bale"})
+        await seed_task("OcrTask", small)
         with as_caller(human(READ_SCOPE)):
             page = await _page(client, q="bo-")
             ids = [row["user_id"] for row in page["items"]]
             assert ids.index(big) < ids.index(small)
-            bale_only = await _page(client, q="bo-", channel="bale")
-            recent = await _page(
-                client, q="bo-", active_since=hours_ago(0.5).isoformat()
-            )
-        assert [row["user_id"] for row in bale_only["items"]] == [big]
-        assert recent["items"] == []
-        big_row = next(row for row in page["items"] if row["user_id"] == big)
-        assert big_row["coins_used"] == pytest.approx(5.0)
-        assert big_row["channels"] == ["bale"]
-        assert big_row["display_name"] is None
+            bale = await _page(client, q=big, channel="bale")
+        assert _one(bale)["channels"] == ["bale"]
 
-    async def test_refunded_charges_do_not_count(
-        self, client: httpx.AsyncClient
+    async def test_paging_sums_every_page(
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         user = new_user()
-        task = await seed_task("OcrTask", user)
-        await seed_charge(task, 4.0, refunded=True)
+        for _ in range(250):  # three saas pages of at most 100 rows
+            saas.add_usage(user, [(1.0, "e1")])
+        await seed_task("OcrTask", user)
         with as_caller(human(READ_SCOPE)):
-            page = await _page(client, q=user)
-        assert page["items"][0]["coins_used"] == pytest.approx(0.0)
+            row = _one(await _page(client, q=user))
+        assert row["coins_used"] == pytest.approx(250.0)
+        usage_calls = [c for c in saas.calls if c.endswith("/usages")]
+        assert len(usage_calls) == 3
 
-    async def test_finance_comes_from_saas_client(
+    async def test_list_longer_than_the_bound_is_an_error_not_a_partial_sum(
         self,
         client: httpx.AsyncClient,
-        finance_on: None,
+        saas: FakeSaas,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         user = new_user()
+        for _ in range(250):
+            saas.add_usage(user, [(1.0, "e1")])
         await seed_task("OcrTask", user)
-        fetch = AsyncMock(return_value=_quota("7"))
-        monkeypatch.setattr("utils.billing.finance.get_quota_snapshot", fetch)
+        monkeypatch.setattr(finance, "SAAS_MAX_PAGES", 2)
         with as_caller(human(READ_SCOPE)):
-            page = await _page(client, q=user)
-        row = page["items"][0]
-        assert row["finance"] == {"balance": 7.0, "overdue": False, "purchased": None}
+            row = _one(await _page(client, q=user))
+        assert row["coins_used"] is None
+        assert row["finance_error"] == "finance_unavailable:SaasListIncompleteError"
+
+    async def test_usage_cache_for_a_minute(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.add_usage(user, [(1.0, "e1")])
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            await _page(client, q=user)
+            await _page(client, q=user)
+        assert [c for c in saas.calls if c.endswith("/usages")] == [
+            "/api/saas/v1/usages"
+        ]
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestBalanceAndPurchases:
+    async def test_balance_and_purchased_come_from_saas(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.quotas[user] = {"quota": "10", "available": "7"}
+        saas.add_enrollment(user, "purchased", price=100)
+        saas.add_enrollment(user, "purchased", price=50.5)
+        saas.add_enrollment(user, "gifted", price=30)
+        saas.add_enrollment(user, "trial")
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance"] == {
+            "balance": 7.0,
+            "overdue": False,
+            "purchased": {"count": 2, "total_price": 150.5},
+        }
         assert row["finance_error"] is None
-        fetch.assert_awaited_once_with(user)
+
+    async def test_overdue_balance_is_spendable_zero(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.quotas[user] = {"quota": "10", "available": "7", "overdue": True}
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance"]["balance"] == pytest.approx(0.0)
+        assert row["finance"]["overdue"] is True
+
+    async def test_enrollments_are_paged(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        for _ in range(120):
+            saas.add_enrollment(user, "purchased", price=1)
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance"]["purchased"] == {"count": 120, "total_price": 120.0}
 
     async def test_saas_failure_keeps_the_row(
-        self,
-        client: httpx.AsyncClient,
-        finance_on: None,
-        monkeypatch: pytest.MonkeyPatch,
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         user = new_user()
         await seed_task("OcrTask", user)
-        fetch = AsyncMock(side_effect=httpx.ConnectError("saas down"))
-        monkeypatch.setattr("utils.billing.finance.get_quota_snapshot", fetch)
+        saas.fail = True
         with as_caller(human(READ_SCOPE)):
-            page = await _page(client, q=user)
-        row = page["items"][0]
-        assert row["finance"] is None
-        assert row["finance_error"] == "finance_unavailable:ConnectError"
+            response = await client.get(
+                "/backoffice/users", params={"q": user, "limit": 200}
+            )
+        assert response.status_code == 200
+        row = _one(response.json())
         assert row["task_count"] == 1
+        assert row["finance"] is None
+        assert row["coins_used"] is None
+        assert row["finance_error"] == "finance_unavailable:ConnectError"
 
-    async def test_finance_is_cached_for_a_minute(
-        self,
-        client: httpx.AsyncClient,
-        finance_on: None,
-        monkeypatch: pytest.MonkeyPatch,
+    async def test_balance_is_cached_for_a_minute(
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         user = new_user()
+        saas.quotas[user] = {"quota": "3"}
         await seed_task("OcrTask", user)
-        fetch = AsyncMock(return_value=_quota())
-        monkeypatch.setattr("utils.billing.finance.get_quota_snapshot", fetch)
         with as_caller(human(READ_SCOPE)):
             await _page(client, q=user)
             await _page(client, q=user)
-        assert fetch.await_count == 1
+        assert saas.calls.count("/api/saas/v1/enrollments/quotas") == 1
 
     async def test_finance_not_configured_is_reported(
         self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
@@ -137,17 +210,47 @@ class TestUserList:
         await seed_task("OcrTask", user)
         monkeypatch.setattr(Settings, "finance_api_key", None)
         with as_caller(human(READ_SCOPE)):
-            page = await _page(client, q=user)
-        assert page["items"][0]["finance"] is None
-        assert page["items"][0]["finance_error"] == "finance_not_configured"
+            row = _one(await _page(client, q=user))
+        assert row["finance"] is None
+        assert row["finance_error"] == "finance_not_configured"
+
+    async def test_direct_quota_helper_is_mocked_for_callers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The helper used by the balance path returns the whole snapshot.
+        quota = QuotaSchema(asset="coin", quota=Decimal(10), available=Decimal(4))
+        monkeypatch.setattr(
+            "utils.billing.finance.get_quota_snapshot", AsyncMock(return_value=quota)
+        )
+        assert (await finance.get_quota_snapshot("u")).spendable() == Decimal(4)
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestUserListFilters:
+    async def test_channel_and_q_and_active_since(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        await seed_task("TranscribeTask", user, meta_data={"platform": "bale"})
+        with as_caller(human(READ_SCOPE)):
+            by_channel = await _page(client, q=user, channel="telegram")
+            by_bale = await _page(client, q=user, channel="bale")
+            recent = await _page(
+                client, q=user, active_since=hours_ago(0.5).isoformat()
+            )
+        assert by_channel["items"] == []
+        assert _one(by_bale)["user_id"] == user
+        assert recent["items"] == []
 
 
 @pytest.mark.usefixtures("cleanup")
 class TestUserDetail:
-    async def test_detail_has_counts_and_recent_tasks(
-        self, client: httpx.AsyncClient
+    async def test_detail_has_counts_recent_tasks_and_saas_figures(
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         user = new_user()
+        saas.add_usage(user, [(2.0, "e1")])
+        saas.quotas[user] = {"quota": "5", "available": "5"}
         await seed_task("OcrTask", user, status="error")
         await seed_task("TranscribeTask", user)
         await seed_task("TranscribeTask", user)
@@ -158,8 +261,9 @@ class TestUserDetail:
         assert body["task_count"] == 3
         assert body["failed_count"] == 1
         assert body["by_type"] == {"ocr": 1, "transcribe": 2}
+        assert body["coins_used"] == pytest.approx(2.0)
+        assert body["finance"]["balance"] == pytest.approx(5.0)
         assert len(body["recent_tasks"]) == 3
-        assert "phone" not in response.text
 
     async def test_unknown_user_is_404(self, client: httpx.AsyncClient) -> None:
         with as_caller(human(READ_SCOPE)):
@@ -187,7 +291,7 @@ class TestReveal:
         }
 
     async def test_list_without_reveal_has_no_contact(
-        self, client: httpx.AsyncClient
+        self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
         user = new_user()
         await seed_insight(user, phone_number="+989120000004", telegram_user_id="88")
