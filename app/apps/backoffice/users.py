@@ -116,25 +116,21 @@ async def _activity(user_id: str | None) -> ActivityResult:
             "client": "$meta_data.client",
             "workspace": "$workspace_id",
         }
-        rows = (
-            await collection(source.collection)
-            .aggregate([
-                {"$match": {"is_deleted": {"$ne": True}, **match_user, **source.extra}},
-                {
-                    "$group": {
-                        "_id": group_key,
-                        "task_count": {"$sum": 1},
-                        "failed_count": {
-                            "$sum": {
-                                "$cond": [{"$eq": ["$task_status", "error"]}, 1, 0]
-                            },
-                        },
-                        "last_active": {"$max": "$created_at"},
-                    }
-                },
-            ])
-            .to_list(length=MAX_ACTIVITY_GROUPS + 1)
-        )
+        # PyMongo async: aggregate() is a coroutine that returns the cursor.
+        cursor = await collection(source.collection).aggregate([
+            {"$match": {"is_deleted": {"$ne": True}, **match_user, **source.extra}},
+            {
+                "$group": {
+                    "_id": group_key,
+                    "task_count": {"$sum": 1},
+                    "failed_count": {
+                        "$sum": {"$cond": [{"$eq": ["$task_status", "error"]}, 1, 0]},
+                    },
+                    "last_active": {"$max": "$created_at"},
+                }
+            },
+        ])
+        rows = await cursor.to_list(length=MAX_ACTIVITY_GROUPS + 1)
         truncated = truncated or len(rows) > MAX_ACTIVITY_GROUPS
         for row in rows[:MAX_ACTIVITY_GROUPS]:
             key_row = row["_id"]
@@ -155,20 +151,17 @@ async def _activity(user_id: str | None) -> ActivityResult:
             })
             if channel:
                 activity.channels.add(channel)
-    events = (
-        await collection("InsightEvent")
-        .aggregate([
-            {"$match": {"is_deleted": {"$ne": True}, **match_user}},
-            {
-                "$group": {
-                    "_id": "$user_id",
-                    "last_active": {"$max": "$occurred_at"},
-                    "channels": {"$addToSet": "$channel"},
-                }
-            },
-        ])
-        .to_list(length=MAX_ACTIVITY_GROUPS + 1)
-    )
+    cursor = await collection("InsightEvent").aggregate([
+        {"$match": {"is_deleted": {"$ne": True}, **match_user}},
+        {
+            "$group": {
+                "_id": "$user_id",
+                "last_active": {"$max": "$occurred_at"},
+                "channels": {"$addToSet": "$channel"},
+            }
+        },
+    ])
+    events = await cursor.to_list(length=MAX_ACTIVITY_GROUPS + 1)
     truncated = truncated or len(events) > MAX_ACTIVITY_GROUPS
     for row in events[:MAX_ACTIVITY_GROUPS]:
         activity = totals.setdefault(row["_id"], Activity())
