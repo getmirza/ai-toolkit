@@ -1,0 +1,134 @@
+"""Where back-office data lives: task collections, channels, costs, clipping."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, cast
+from urllib.parse import urlsplit
+
+from pymongo.asynchronous.collection import AsyncCollection
+
+from apps.transcribe.models import TranscribeTask
+
+TASK_TYPES = ("transcribe", "ocr", "promptic", "webpage", "youtube")
+# Longest text returned in one field (result, input, log message).
+TEXT_LIMIT = 20_000
+ERROR_LIMIT = 200
+_URL = re.compile(r"https?://\S+")
+
+
+@dataclass(frozen=True)
+class Source:
+    """One collection that holds tasks of one type."""
+
+    type: str
+    collection: str
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+# promptic rows (summarize, cleanup, structure, ...) sit in three collections:
+# the PrompticTask collection is empty in production; the older rows are in
+# the TenantUserEntity and UserOwnedEntity collections (checked 2026-11-12).
+SOURCES: tuple[Source, ...] = (
+    Source("transcribe", "TranscribeTask"),
+    Source("ocr", "OcrTask"),
+    Source("promptic", "promptic"),
+    Source("promptic", "TenantUserEntity", {"prompt_name": {"$exists": True}}),
+    Source("promptic", "UserOwnedEntity", {"prompt_name": {"$exists": True}}),
+    Source("webpage", "WebpageTask"),
+    Source("youtube", "YoutubeTranscriptTask"),
+)
+
+# Channel vocabulary. Platform wins (bot tasks carry it); otherwise the client
+# name from X-Mirza-Client (see utils/auth.py). ``keyboard`` and ``connector``
+# have no producer in ai-toolkit yet, so no row carries them.
+MESSENGERS = ("telegram", "bale")
+CLIENT_CHANNELS = {
+    "app": ("qalam",),
+    "extension": ("extension",),
+    # "user" = signed-in session with no client name: an approximation.
+    "web": ("web", "dashboard", "user"),
+    "api": ("service", "api_key"),
+}
+CHANNELS = (*MESSENGERS, *CLIENT_CHANNELS)
+
+
+def sources_for(task_type: str | None) -> list[Source]:
+    """Return the collections to read for one task type (all when None)."""
+    return [s for s in SOURCES if task_type is None or s.type == task_type]
+
+
+def collection(name: str) -> AsyncCollection[dict[str, Any]]:
+    """Return a raw async collection by name, bypassing Beanie query helpers."""
+    database = TranscribeTask.get_pymongo_collection().database
+    return cast(AsyncCollection[dict[str, Any]], database[name])
+
+
+def channel_of(meta: dict[str, Any] | None) -> str | None:
+    """Channel of a task from its ``meta_data`` (platform, then client)."""
+    meta = meta or {}
+    platform = meta.get("platform")
+    if platform in MESSENGERS:
+        return str(platform)
+    client = meta.get("client")
+    for channel, clients in CLIENT_CHANNELS.items():
+        if client in clients:
+            return channel
+    return None
+
+
+def channel_query(channel: str) -> dict[str, Any]:
+    """Mongo filter on ``meta_data`` that matches exactly ``channel_of``."""
+    if channel in MESSENGERS:
+        return {"meta_data.platform": channel}
+    return {
+        "meta_data.platform": {"$nin": list(MESSENGERS)},
+        "meta_data.client": {"$in": list(CLIENT_CHANNELS[channel])},
+    }
+
+
+def utc(value: object) -> datetime | None:
+    """Timezone-aware UTC datetime from a Mongo value or ISO text."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def clip(text: object, limit: int = TEXT_LIMIT) -> str | None:
+    """Text cut to ``limit`` characters; None for empty values."""
+    if text is None or text == "":
+        return None
+    return str(text)[:limit]
+
+
+def short_error(text: object) -> str | None:
+    """Error text for a list row: short, and URLs keep only host and path."""
+    if not text:
+        return None
+    cleaned = _URL.sub(lambda m: _url_without_query(m.group(0)), str(text))
+    return cleaned[:ERROR_LIMIT]
+
+
+def _url_without_query(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def public_url(url: object) -> str | None:
+    """Return a URL safe to show: no query string, and no inline data."""
+    if not url or not isinstance(url, str):
+        return None
+    if url.startswith("data:"):
+        return "(inline data, not shown)"
+    if url.startswith(("http://", "https://")):
+        return _url_without_query(url)
+    return url  # internal media references carry no credentials

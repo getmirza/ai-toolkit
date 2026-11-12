@@ -530,6 +530,18 @@ async def get_quota(user_id: str, *, workspace_id: str | None = None) -> Decimal
     """
     if not Settings.finance_api_key:
         return Decimal("inf")
+    quotas = await get_quota_snapshot(user_id, workspace_id=workspace_id)
+    return quotas.spendable()
+
+
+async def get_quota_snapshot(
+    user_id: str, *, workspace_id: str | None = None
+) -> QuotaSchema:
+    """
+    Return the full quota snapshot (balance, overdue) from the finance API.
+
+    Callers check ``Settings.finance_api_key`` first; this always calls finance.
+    """
     params: dict[str, str] = {"user_id": user_id, "asset": "coin"}
     if resource_variant:
         params["variant"] = resource_variant
@@ -538,8 +550,7 @@ async def get_quota(user_id: str, *, workspace_id: str | None = None) -> Decimal
     async with get_ufaas_client() as ufaas_client:
         quotas_response = await ufaas_client.get("/enrollments/quotas", params=params)
         quotas_response.raise_for_status()
-        quotas = QuotaSchema.model_validate(quotas_response.json())
-    return quotas.spendable()
+        return QuotaSchema.model_validate(quotas_response.json())
 
 
 async def cancel_usage(usage_id: str | None) -> None:

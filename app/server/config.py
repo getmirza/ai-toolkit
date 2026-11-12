@@ -61,6 +61,8 @@ class Settings(config.Settings):
 
     finance_api_key: str | None = os.getenv("FINANCE_API_KEY")
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
+    # Read-only directory of bench runs (hub benchmarks/); unset = no runs listed.
+    backoffice_bench_dir: str | None = os.getenv("BACKOFFICE_BENCH_DIR")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")
     media_base_url: str | None = os.getenv("MEDIA_BASE_URL")
     # Client-facing Media base; MEDIA_BASE_URL stays for server-to-server calls.
