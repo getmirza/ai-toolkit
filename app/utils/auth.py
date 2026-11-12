@@ -245,3 +245,8 @@ async def authorize_create_on_behalf(
     if not require_create_authorization and data.user_id == owner_id:
         return
     await router.authorize(action="create", user=user, filter_data=data.model_dump())
+
+
+def is_service_principal(user: object) -> bool:
+    """Return True for an API-key or agent principal (not a signed-in person)."""
+    return _is_service_principal(user)

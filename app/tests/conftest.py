@@ -18,7 +18,7 @@ from server.config import Settings
 from server.server import app as fastapi_app
 from utils import lifecycle
 
-pytest_plugins = ["tests.fixtures.file_fixtures"]
+pytest_plugins = ["tests.fixtures.file_fixtures", "tests.unit.backoffice_support"]
 
 # Tests must not hit the real finance API from a developer's local .env.
 Settings.finance_api_key = None

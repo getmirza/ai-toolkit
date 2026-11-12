@@ -1,0 +1,370 @@
+"""Back-office task list, task detail, summary and the mapping helpers."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from apps.backoffice import tasks
+from apps.backoffice.sources import (
+    channel_of,
+    channel_query,
+    clip,
+    public_url,
+    short_error,
+    utc,
+)
+from apps.backoffice.tasks import cost_of
+from tests.unit.backoffice_support import (
+    READ_SCOPE,
+    as_caller,
+    db,
+    hours_ago,
+    human,
+    new_user,
+    seed_charge,
+    seed_task,
+)
+
+pytestmark = pytest.mark.unit
+
+
+async def _uids(client: httpx.AsyncClient, **params: object) -> list[str]:
+    response = await client.get("/backoffice/tasks", params=params)
+    assert response.status_code == 200, response.text
+    return [row["uid"] for row in response.json()["items"]]
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestTaskList:
+    async def test_merges_types_newest_first(self, client: httpx.AsyncClient) -> None:
+        user = new_user()
+        transcribe = await seed_task("TranscribeTask", user, created=hours_ago(3))
+        ocr = await seed_task("OcrTask", user, created=hours_ago(2))
+        promptic = await seed_task(
+            "TenantUserEntity", user, created=hours_ago(1.5), prompt_name="summarize"
+        )
+        webpage = await seed_task("WebpageTask", user, created=hours_ago(0.5))
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"user_id": user})
+        rows = response.json()["items"]
+        assert [row["uid"] for row in rows] == [webpage, promptic, ocr, transcribe]
+        assert [row["type"] for row in rows] == [
+            "webpage",
+            "promptic",
+            "ocr",
+            "transcribe",
+        ]
+        assert rows[1]["prompt_name"] == "summarize"
+
+    async def test_filters_by_type_status_and_channel(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        await seed_task("OcrTask", user, status="error", task_report="boom")
+        await seed_task("OcrTask", user)
+        app_task = await seed_task("WebpageTask", user, meta_data={"client": "qalam"})
+        with as_caller(human(READ_SCOPE)):
+            by_type = await _uids(client, user_id=user, type="ocr")
+            by_status = await _uids(client, user_id=user, status="error")
+            by_channel = await _uids(client, user_id=user, channel="app")
+        assert len(by_type) == 2
+        assert len(by_status) == 1
+        assert by_channel == [app_task]
+
+    async def test_pages_with_cursor_without_gaps(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        made = [
+            await seed_task("TranscribeTask", user, created=hours_ago(i + 1))
+            for i in range(5)
+        ]
+        seen: list[str] = []
+        before = None
+        with as_caller(human(READ_SCOPE)):
+            for _ in range(5):
+                params = {"user_id": user, "limit": 2}
+                if before:
+                    params["before"] = before
+                response = await client.get("/backoffice/tasks", params=params)
+                body = response.json()
+                seen.extend(row["uid"] for row in body["items"])
+                before = body["next_before"]
+                if before is None:
+                    break
+        assert seen == made
+        assert before is None
+
+    async def test_since_and_until_bound_the_window(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        recent = await seed_task("OcrTask", user, created=hours_ago(1))
+        await seed_task("OcrTask", user, created=hours_ago(48))
+        with as_caller(human(READ_SCOPE)):
+            uids = await _uids(
+                client,
+                user_id=user,
+                since=hours_ago(24).isoformat(),
+            )
+        assert uids == [recent]
+
+    async def test_cost_is_kept_coins_and_refund_flag(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        task = await seed_task("TranscribeTask", user)
+        await seed_charge(task, 2.0)
+        await seed_charge(task, 1.5, refunded=True)
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"user_id": user})
+        row = response.json()["items"][0]
+        assert row["cost"] == pytest.approx(2.0)
+        assert row["refunded"] is True
+
+    async def test_error_text_is_short_and_loses_url_queries(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        await seed_task(
+            "WebpageTask",
+            user,
+            status="error",
+            task_report="fetch failed https://cdn.example.com/a.pdf?sig=SECRET",
+        )
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"user_id": user})
+        error = response.json()["items"][0]["error"]
+        assert "SECRET" not in error
+        assert "https://cdn.example.com/a.pdf" in error
+
+    async def test_until_bounds_the_window(self, client: httpx.AsyncClient) -> None:
+        user = new_user()
+        old = await seed_task("OcrTask", user, created=hours_ago(48))
+        await seed_task("OcrTask", user, created=hours_ago(1))
+        with as_caller(human(READ_SCOPE)):
+            uids = await _uids(client, user_id=user, until=hours_ago(24).isoformat())
+        assert uids == [old]
+
+    async def test_user_without_tasks_gets_an_empty_page(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get(
+                "/backoffice/tasks", params={"user_id": new_user()}
+            )
+        assert response.json() == {
+            "items": [],
+            "next_before": None,
+            "next_before_uid": None,
+        }
+
+    async def test_duration_comes_from_the_timeline(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        await seed_task(
+            "OcrTask",
+            user,
+            task_timeline={
+                "started_utc": "2026-11-12T10:00:00+00:00",
+                "terminal_utc": "2026-11-12T10:01:30+00:00",
+            },
+        )
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"user_id": user})
+        assert response.json()["items"][0]["duration_s"] == pytest.approx(90.0)
+
+    async def test_bad_type_is_422(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"type": "nope"})
+        assert response.status_code == 422
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestTaskDetail:
+    async def test_detail_clips_text_and_strips_signed_urls(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        trace = "0f0e0d0c-0b0a-4908-8706-050403020100"
+        uid = await seed_task(
+            "TenantUserEntity",
+            user,
+            prompt_name="cleanup",
+            input_variables={"content": "x" * 25_000, "language": "fa"},
+            result="y" * 25_000,
+            task_timeline={"trace_id": trace, "terminal_status": "completed"},
+            meta_data={"client": "qalam", "feedback": {"rating": "bad"}},
+            file_url="https://media.example.com/f.ogg?X-Sig=SECRET",
+        )
+        await db()["RequestEvent"].insert_one({
+            "trace_id": trace,
+            "service": "ai-toolkit",
+            "step": "cleanup.done",
+            "status": "ok",
+            "ts": hours_ago(1),
+            "refs": [f"task:{uid}"],
+        })
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get(f"/backoffice/tasks/promptic/{uid}")
+        body = response.json()
+        assert response.status_code == 200
+        assert body["result"]["truncated"] is True
+        assert body["result"]["length"] == 25_000
+        assert len(body["result"]["text"]) == 20_000
+        assert len(body["input"]["variables"]["content"]) == 20_000
+        assert "SECRET" not in response.text
+        assert body["input"]["file_url"] == "https://media.example.com/f.ogg"
+        assert body["feedback"] == {"rating": "bad"}
+        assert [e["step"] for e in body["trace_events"]] == ["cleanup.done"]
+
+    async def test_unknown_task_is_404(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks/webpage/missing")
+        assert response.status_code == 404
+
+    async def test_detail_never_returns_webhook_headers(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        uid = await seed_task(
+            "YoutubeTranscriptTask",
+            user,
+            webhook_url="https://hooks.example.com/x?token=SECRET",
+            webhook_custom_headers={"x-api-key": "SECRET"},
+        )
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get(f"/backoffice/tasks/youtube/{uid}")
+        assert "SECRET" not in response.text
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestSummary:
+    async def test_summary_counts_move_with_new_work(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with as_caller(human(READ_SCOPE)):
+            before = (await client.get("/backoffice/summary")).json()
+            user = new_user()
+            task = await seed_task("OcrTask", user, status="error")
+            await seed_charge(task, 3.0)
+            # Summary is cached for a minute: drop the cache to see the new work.
+            tasks._summary_cache.clear()
+            after = (await client.get("/backoffice/summary")).json()
+        assert after["users_total"] == before["users_total"] + 1
+        assert after["active_7d"] == before["active_7d"] + 1
+        assert after["failures_24h"] == before["failures_24h"] + 1
+        assert after["tasks"]["24h"]["ocr"]["error"] == (
+            before["tasks"]["24h"].get("ocr", {}).get("error", 0) + 1
+        )
+        assert after["cost"]["24h"] - before["cost"]["24h"] == pytest.approx(3.0)
+
+
+class TestMappingHelpers:
+    def test_utc_accepts_iso_text_and_rejects_junk(self) -> None:
+        assert utc("2026-11-12T10:00:00") is not None
+        assert utc("not a date") is None
+        assert utc(12) is None
+        assert utc(None) is None
+
+    def test_clip_limits_text(self) -> None:
+        assert clip("abcdef", 3) == "abc"
+        assert clip("") is None
+
+    @pytest.mark.parametrize(
+        ("meta", "channel"),
+        [
+            ({"platform": "telegram", "client": "bot"}, "telegram"),
+            ({"platform": "bale"}, "bale"),
+            ({"client": "qalam"}, "app"),
+            ({"client": "extension"}, "extension"),
+            ({"client": "dashboard"}, "web"),
+            ({"client": "api_key"}, "api"),
+            ({"client": "bot"}, None),
+            (None, None),
+        ],
+    )
+    def test_channel_of(self, meta: dict | None, channel: str | None) -> None:
+        assert channel_of(meta) == channel
+
+    def test_channel_query_matches_channel_of(self) -> None:
+        # The filter must select exactly the tasks that report that channel.
+        assert channel_query("telegram") == {"meta_data.platform": "telegram"}
+        app = channel_query("app")
+        assert app["meta_data.client"] == {"$in": ["qalam"]}
+
+    def test_cost_of_ignores_refunded_charges(self) -> None:
+        assert cost_of([
+            {"amount": 2.0, "refunded_at": None},
+            {"amount": 5.0, "refunded_at": hours_ago(1)},
+        ]) == (2.0, True)
+        assert cost_of([]) == (0.0, False)
+
+    def test_public_url_drops_query_and_inline_data(self) -> None:
+        assert public_url("https://a.example/x.pdf?sig=1") == "https://a.example/x.pdf"
+        assert public_url("media://f/abc") == "media://f/abc"
+        assert public_url("data:audio/ogg;base64,QUFB") == "(inline data, not shown)"
+        assert public_url("") is None
+
+    def test_short_error_is_capped(self) -> None:
+        assert short_error(None) is None
+        assert len(short_error("e" * 500) or "") == 200
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestCursorAndBounds:
+    async def test_cursor_keeps_rows_with_the_same_instant(self, client: httpx.AsyncClient) -> None:
+        user = new_user()
+        instant = hours_ago(2)
+        made = {
+            await seed_task("TranscribeTask", user, created=instant),
+            await seed_task("OcrTask", user, created=instant),
+            await seed_task("WebpageTask", user, created=instant),
+        }
+        seen: list[str] = []
+        before, before_uid = None, None
+        with as_caller(human(READ_SCOPE)):
+            for _ in range(5):
+                params: dict[str, object] = {"user_id": user, "limit": 1}
+                if before:
+                    params.update(before=before, before_uid=before_uid)
+                body = (await client.get("/backoffice/tasks", params=params)).json()
+                seen.extend(row["uid"] for row in body["items"])
+                before, before_uid = body["next_before"], body["next_before_uid"]
+                if before is None:
+                    break
+        assert set(seen) == made
+        assert len(seen) == 3
+
+    async def test_non_string_variables_are_serialized_and_clipped(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        uid = await seed_task(
+            "TenantUserEntity",
+            user,
+            prompt_name="structure",
+            input_variables={"terms": ["a", "b"], "count": 3, "blob": {"x": "y" * 30_000}},
+        )
+        with as_caller(human(READ_SCOPE)):
+            body = (await client.get(f"/backoffice/tasks/promptic/{uid}")).json()
+        variables = body["input"]["variables"]
+        assert variables["terms"] == '["a", "b"]'
+        assert variables["count"] == "3"
+        assert len(variables["blob"]) == 20_000
+
+    async def test_overlong_ids_are_422(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            user = await client.get(f"/backoffice/users/{'x' * 65}")
+            task = await client.get(f"/backoffice/tasks/ocr/{'x' * 65}")
+        assert user.status_code == 422
+        assert task.status_code == 422
+
+    async def test_summary_is_cached_for_a_minute(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            first = (await client.get("/backoffice/summary")).json()
+            await seed_task("OcrTask", new_user(), status="error")
+            second = (await client.get("/backoffice/summary")).json()
+        assert first["generated_at"] == second["generated_at"]
