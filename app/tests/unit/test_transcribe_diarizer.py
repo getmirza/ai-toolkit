@@ -1,6 +1,7 @@
 """Our own diarizer: turns from the sidecar, and words getting their speakers."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
@@ -121,6 +122,25 @@ class TestDiarizeCall:
         httpx_mock.add_response(url="http://diar/diarize", status_code=503)
 
         assert await diarizer.diarize(b"OGG", limit_seconds=5) is None
+
+    async def test_rejected_audio_is_a_warning_not_an_error(
+        self,
+        diarizer_on: None,
+        httpx_mock: HTTPXMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A 400 means this file cannot be read (empty or undecodable)."""
+        httpx_mock.add_response(
+            url="http://diar/diarize", status_code=400, json={"detail": "empty file"}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            assert await diarizer.diarize(b"OGG", limit_seconds=5) is None
+
+        records = [r for r in caplog.records if "diarizer" in r.getMessage()]
+        assert records
+        assert {r.levelno for r in records} == {logging.WARNING}
+        assert "empty file" in records[0].getMessage()
 
     def test_off_without_a_url_and_for_short_audio(self, diarizer_on: None) -> None:
         assert diarizer.wanted(600)
