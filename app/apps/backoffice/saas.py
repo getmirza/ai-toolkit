@@ -1,4 +1,11 @@
-"""saas figures for the back-office: coins used, purchases (read-only)."""
+"""
+saas figures for the back-office (read-only): coins, purchases, balance.
+
+Every read passes through ``_owned``. saas merges list filters with the
+caller's own scope (``kwargs | filters``), so a finance key without an
+unfiltered read scope could return another user's rows: such rows make the
+figure an error, never a number.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +13,29 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+import httpx
+
 from utils.billing import finance
+from utils.billing.saas import QuotaSchema
 
 
-async def coins_used(user_id: str, *, since: datetime, until: datetime) -> Decimal:
+class ScopeMismatchError(RuntimeError):
+    """saas returned a row of another user than the one asked for."""
+
+
+def _owned(rows: list[dict[str, Any]], user_id: str) -> list[dict[str, Any]]:
+    if any(row.get("user_id") != user_id for row in rows):
+        raise ScopeMismatchError
+    return rows
+
+
+async def coins_used(
+    user_id: str,
+    *,
+    since: datetime,
+    until: datetime,
+    client: httpx.AsyncClient | None = None,
+) -> Decimal:
     """
     Net coins a user spent in the window, from saas usages (GET /usages).
 
@@ -17,14 +43,18 @@ async def coins_used(user_id: str, *, since: datetime, until: datetime) -> Decim
     with negative consumptions, so summing consumptions nets reversals out:
     a reversed charge counts zero.
     """
-    usages = await finance.list_all_rows(
-        "/usages",
-        {
-            "user_id": user_id,
-            "asset": "coin",
-            "created_at_from": since.isoformat(),
-            "created_at_to": until.isoformat(),
-        },
+    usages = _owned(
+        await finance.list_all_rows(
+            "/usages",
+            {
+                "user_id": user_id,
+                "asset": "coin",
+                "created_at_from": since.isoformat(),
+                "created_at_to": until.isoformat(),
+            },
+            client=client,
+        ),
+        user_id,
     )
     return sum(
         (
@@ -36,7 +66,9 @@ async def coins_used(user_id: str, *, since: datetime, until: datetime) -> Decim
     )
 
 
-async def purchases(user_id: str) -> dict[str, Any]:
+async def purchases(
+    user_id: str, *, client: httpx.AsyncClient | None = None
+) -> dict[str, Any]:
     """
     Enrollments bought by a user (acquisition_type == purchased).
 
@@ -44,9 +76,24 @@ async def purchases(user_id: str) -> dict[str, Any]:
     count too. The list endpoint cannot filter by acquisition type, so the
     filter is applied here.
     """
-    enrollments = await finance.list_all_rows(
-        "/enrollments", {"user_id": user_id, "is_valid": "false"}
+    enrollments = _owned(
+        await finance.list_all_rows(
+            "/enrollments",
+            {"user_id": user_id, "is_valid": "false"},
+            client=client,
+        ),
+        user_id,
     )
     bought = [e for e in enrollments if e.get("acquisition_type") == "purchased"]
     total = sum((Decimal(str(e.get("price") or 0)) for e in bought), Decimal(0))
     return {"count": len(bought), "total_price": float(total)}
+
+
+async def balance(
+    user_id: str, *, client: httpx.AsyncClient | None = None
+) -> QuotaSchema:
+    """Return the user's quota snapshot (GET /enrollments/quotas), owner-checked."""
+    quota = await finance.get_quota_snapshot(user_id, client=client)
+    if quota.user_id is not None and quota.user_id != user_id:
+        raise ScopeMismatchError
+    return quota

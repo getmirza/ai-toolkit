@@ -38,18 +38,52 @@ def as_caller(user: UserData) -> Iterator[None]:
         fastapi_app.dependency_overrides.pop(access.auth, None)
 
 
+TENANT = "bo-tenant"
+
+
 def human(*scopes: str) -> UserData:
-    """Return a person signed in with a JWT, holding the given scopes."""
+    """Return a person signed in with a JWT access token, holding the scopes."""
     return UserData(
-        sub=f"bo-admin-{uuid4().hex[:6]}", tenant_id="t", scopes=list(scopes)
+        sub=f"bo-admin-{uuid4().hex[:6]}",
+        tenant_id=TENANT,
+        scopes=list(scopes),
+        token_type="access",
     )
 
 
 def api_key(*scopes: str) -> UserData:
-    """Return a service API key, as mirza-bot uses."""
+    """Return a service API key, as mirza-bot uses (verify response shape)."""
     return UserData(
-        sub="bo-mirza-bot", tenant_id="t", scopes=list(scopes), sub_type="api_key"
+        sub="bo-mirza-bot",
+        tenant_id=TENANT,
+        scopes=list(scopes),
+        sub_type="api_key",
+        amr=["api_key"],
     )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_back_office_caches() -> Iterator[None]:
+    """Every back-office cache starts empty, so a test sees its own data."""
+    from apps.backoffice import tasks, users
+
+    def clear() -> None:
+        users._activity_cache.clear()
+        users._coins_cache.clear()
+        users._balance_cache.clear()
+        tasks._summary_cache.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture(autouse=True)
+def _back_office_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the test back-office tenant; tests of the pin change it themselves."""
+    from server.config import Settings
+
+    monkeypatch.setattr(Settings, "backoffice_tenant_id", TENANT)
 
 
 def db() -> Any:
@@ -141,6 +175,10 @@ class FakeSaas:
     """
 
     def __init__(self) -> None:
+        self.clients_opened = 0
+        # When set, saas answers with rows of this user id (a finance key that
+        # lost its owner scope); the requested user is then the wrong one.
+        self.leak_user: str | None = None
         self.usages: list[dict[str, Any]] = []
         self.enrollments: list[dict[str, Any]] = []
         self.quotas: dict[str, dict[str, Any]] = {}
@@ -180,23 +218,33 @@ class FakeSaas:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         """Answer one request the way the saas list endpoints do."""
-        if self.fail:
-            raise httpx.ConnectError(SAAS_DOWN)
         path = request.url.path
         self.calls.append(path)
+        if self.fail:
+            raise httpx.ConnectError(SAAS_DOWN)
         params = request.url.params
         if path.endswith("/enrollments/quotas"):
             quota = self.quotas.get(params["user_id"], {"quota": "0"})
-            return httpx.Response(200, json={"asset": "coin", **quota})
+            owner = self.leak_user or params["user_id"]
+            return httpx.Response(
+                200, json={"asset": "coin", "user_id": owner, **quota}
+            )
         if path.endswith("/usages"):
             rows = [u for u in self.usages if _usage_matches(u, params)]
-            return _page(rows, params, self.page_size)
+            return _page(_leaked(rows, self.leak_user), params, self.page_size)
         if path.endswith("/enrollments"):
             rows = [
                 e for e in self.enrollments if e["user_id"] == params.get("user_id")
             ]
-            return _page(rows, params, self.page_size)
+            return _page(_leaked(rows, self.leak_user), params, self.page_size)
         return httpx.Response(404)
+
+
+def _leaked(rows: list[dict[str, Any]], leak_user: str | None) -> list[dict[str, Any]]:
+    """Rows as saas would return them when the key's own scope replaced the filter."""
+    if leak_user is None:
+        return rows
+    return [{**row, "user_id": leak_user} for row in rows]
 
 
 def _usage_matches(usage: dict[str, Any], params: Any) -> bool:
@@ -238,6 +286,7 @@ def saas(monkeypatch: pytest.MonkeyPatch) -> FakeSaas:
 
     @asynccontextmanager
     async def client():  # type: ignore[no-untyped-def]
+        fake.clients_opened += 1
         async with httpx.AsyncClient(
             base_url="https://saas.test/api/saas/v1/",
             transport=httpx.MockTransport(fake.handler),

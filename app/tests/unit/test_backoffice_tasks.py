@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from apps.backoffice import tasks
 from apps.backoffice.sources import (
     channel_of,
     channel_query,
@@ -153,7 +154,11 @@ class TestTaskList:
             response = await client.get(
                 "/backoffice/tasks", params={"user_id": new_user()}
             )
-        assert response.json() == {"items": [], "next_before": None}
+        assert response.json() == {
+            "items": [],
+            "next_before": None,
+            "next_before_uid": None,
+        }
 
     async def test_duration_comes_from_the_timeline(
         self, client: httpx.AsyncClient
@@ -245,6 +250,8 @@ class TestSummary:
             user = new_user()
             task = await seed_task("OcrTask", user, status="error")
             await seed_charge(task, 3.0)
+            # Summary is cached for a minute: drop the cache to see the new work.
+            tasks._summary_cache.clear()
             after = (await client.get("/backoffice/summary")).json()
         assert after["users_total"] == before["users_total"] + 1
         assert after["active_7d"] == before["active_7d"] + 1
@@ -304,3 +311,60 @@ class TestMappingHelpers:
     def test_short_error_is_capped(self) -> None:
         assert short_error(None) is None
         assert len(short_error("e" * 500) or "") == 200
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestCursorAndBounds:
+    async def test_cursor_keeps_rows_with_the_same_instant(self, client: httpx.AsyncClient) -> None:
+        user = new_user()
+        instant = hours_ago(2)
+        made = {
+            await seed_task("TranscribeTask", user, created=instant),
+            await seed_task("OcrTask", user, created=instant),
+            await seed_task("WebpageTask", user, created=instant),
+        }
+        seen: list[str] = []
+        before, before_uid = None, None
+        with as_caller(human(READ_SCOPE)):
+            for _ in range(5):
+                params: dict[str, object] = {"user_id": user, "limit": 1}
+                if before:
+                    params.update(before=before, before_uid=before_uid)
+                body = (await client.get("/backoffice/tasks", params=params)).json()
+                seen.extend(row["uid"] for row in body["items"])
+                before, before_uid = body["next_before"], body["next_before_uid"]
+                if before is None:
+                    break
+        assert set(seen) == made
+        assert len(seen) == 3
+
+    async def test_non_string_variables_are_serialized_and_clipped(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        uid = await seed_task(
+            "TenantUserEntity",
+            user,
+            prompt_name="structure",
+            input_variables={"terms": ["a", "b"], "count": 3, "blob": {"x": "y" * 30_000}},
+        )
+        with as_caller(human(READ_SCOPE)):
+            body = (await client.get(f"/backoffice/tasks/promptic/{uid}")).json()
+        variables = body["input"]["variables"]
+        assert variables["terms"] == '["a", "b"]'
+        assert variables["count"] == "3"
+        assert len(variables["blob"]) == 20_000
+
+    async def test_overlong_ids_are_422(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            user = await client.get(f"/backoffice/users/{'x' * 65}")
+            task = await client.get(f"/backoffice/tasks/ocr/{'x' * 65}")
+        assert user.status_code == 422
+        assert task.status_code == 422
+
+    async def test_summary_is_cached_for_a_minute(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            first = (await client.get("/backoffice/summary")).json()
+            await seed_task("OcrTask", new_user(), status="error")
+            second = (await client.get("/backoffice/summary")).json()
+        assert first["generated_at"] == second["generated_at"]

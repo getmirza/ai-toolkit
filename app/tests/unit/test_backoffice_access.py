@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from usso import UserData
 
 from apps.backoffice.models import BackofficeAudit
 from tests.unit.backoffice_support import (
     ADMIN_SCOPE,
     READ_SCOPE,
+    TENANT,
     UPDATE_SCOPE,
     api_key,
     as_caller,
@@ -244,3 +246,113 @@ class TestNotes:
         assert all(
             row["action"] == "reveal_contact" for row in response.json()["items"]
         )
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestKeyOnBearer:
+    """An API key sent as ``Authorization: Bearer`` (no x-api-key header)."""
+
+    @pytest.fixture
+    def key_on_bearer(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+        verify_response = {
+            "sub": "bo-mirza-bot",
+            "tenant_id": TENANT,
+            "scopes": [ADMIN_SCOPE],
+            "sub_type": "api_key",
+            "amr": ["api_key"],
+        }
+        monkeypatch.setattr(
+            "usso.auth.fetch_api_key_data",
+            lambda url, key: UserData(**verify_response),
+        )
+        return {"Authorization": "Bearer uak-not-a-jwt"}
+
+    async def test_bearer_key_cannot_reveal(
+        self, client: httpx.AsyncClient, key_on_bearer: dict[str, str]
+    ) -> None:
+        response = await client.post(
+            f"/backoffice/users/{new_user()}/reveal-contact", headers=key_on_bearer
+        )
+        assert response.status_code == 403
+        assert "human_required" in response.text
+
+    async def test_bearer_key_cannot_read_full_task(
+        self, client: httpx.AsyncClient, key_on_bearer: dict[str, str]
+    ) -> None:
+        uid = await seed_task("OcrTask", new_user())
+        response = await client.get(
+            f"/backoffice/tasks/ocr/{uid}", headers=key_on_bearer
+        )
+        assert response.status_code == 403
+        assert "human_required" in response.text
+
+    async def test_bearer_key_with_nested_sub_type_is_not_a_person(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Verify response where the marker sits only inside ``claims``.
+        nested = {
+            "sub": "bo-svc",
+            "tenant_id": TENANT,
+            "scopes": [ADMIN_SCOPE],
+            "claims": {"sub_type": "api_key"},
+        }
+        monkeypatch.setattr(
+            "usso.auth.fetch_api_key_data", lambda url, key: UserData(**nested)
+        )
+        response = await client.post(
+            f"/backoffice/users/{new_user()}/reveal-contact",
+            headers={"Authorization": "Bearer uak-nested"},
+        )
+        assert response.status_code == 403
+
+    async def test_bearer_key_marked_only_by_amr_is_not_a_person(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        amr_only = {
+            "sub": "bo-svc",
+            "tenant_id": TENANT,
+            "scopes": [ADMIN_SCOPE],
+            "amr": ["client_credentials"],
+        }
+        monkeypatch.setattr(
+            "usso.auth.fetch_api_key_data", lambda url, key: UserData(**amr_only)
+        )
+        response = await client.post(
+            f"/backoffice/users/{new_user()}/reveal-contact",
+            headers={"Authorization": "Bearer uak-amr"},
+        )
+        assert response.status_code == 403
+
+    async def test_a_person_with_a_jwt_is_still_allowed(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with as_caller(human(READ_SCOPE)):
+            response = await client.post(
+                f"/backoffice/users/{new_user()}/reveal-contact"
+            )
+        assert response.status_code == 200
+
+
+class TestTenantPin:
+    async def test_other_tenant_is_refused(self, client: httpx.AsyncClient) -> None:
+        other = UserData(
+            sub="bo-other",
+            tenant_id="someone-else",
+            scopes=[READ_SCOPE],
+            token_type="access",
+        )
+        with as_caller(other):
+            response = await client.get("/backoffice/summary")
+        assert response.status_code == 403
+        assert "backoffice_tenant_forbidden" in response.text
+
+    async def test_unset_tenant_fails_closed(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from server.config import Settings
+
+        monkeypatch.setattr(Settings, "backoffice_tenant_id", None)
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/summary")
+        assert response.status_code == 403
+        assert "backoffice_tenant_forbidden" in response.text

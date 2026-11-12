@@ -72,10 +72,11 @@ class TaskRow(BaseModel):
 
 
 class TaskPage(BaseModel):
-    """One page of tasks. ``next_before`` is the cursor for the next page."""
+    """One page of tasks. ``next_before`` + ``next_before_uid`` is the cursor."""
 
     items: list[TaskRow]
     next_before: datetime | None
+    next_before_uid: str | None = None
 
 
 class UserRow(BaseModel):
@@ -99,6 +100,9 @@ class UserPage(BaseModel):
     total: int
     limit: int
     offset: int
+    # True when a bound cut the data (see users.MAX_ACTIVITY_GROUPS and
+    # COINS_CANDIDATES): the page is correct for what was read, not complete.
+    truncated: bool = False
 
 
 class AuditRow(BaseModel):

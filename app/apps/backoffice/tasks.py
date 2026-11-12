@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .cache import TTLCache
 from .models import BackofficeTaskNote
 from .sources import (
     CHANNELS,
@@ -76,7 +78,19 @@ def _created(doc: dict[str, Any]) -> datetime:
     return utc(doc.get("created_at")) or _EPOCH
 
 
-def _query(source: Source, flt: TaskFilter, before: datetime | None) -> dict[str, Any]:
+def _variable_text(value: object) -> str | None:
+    """Return a template variable as text: strings clipped, others serialized."""
+    if isinstance(value, str):
+        return clip(value)
+    return clip(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _query(
+    source: Source,
+    flt: TaskFilter,
+    before: datetime | None,
+    before_uid: str | None,
+) -> dict[str, Any]:
     query: dict[str, Any] = {"is_deleted": {"$ne": True}, **source.extra}
     if flt.user_id:
         query["user_id"] = flt.user_id
@@ -89,7 +103,14 @@ def _query(source: Source, flt: TaskFilter, before: datetime | None) -> dict[str
         created["$gte"] = flt.since
     if flt.until:
         created["$lte"] = flt.until
-    if before:
+    if before and before_uid:
+        # Keyset cursor: rows at the same instant continue by uid, so none is
+        # skipped at a page boundary.
+        query["$or"] = [
+            {"created_at": {"$lt": before}},
+            {"created_at": before, "uid": {"$lt": before_uid}},
+        ]
+    elif before:
         created["$lt"] = before
     if created:
         query["created_at"] = created
@@ -176,26 +197,30 @@ async def load_charges(uids: list[str]) -> dict[str, list[dict[str, Any]]]:
 
 
 async def list_tasks(
-    flt: TaskFilter, *, before: datetime | None, limit: int
+    flt: TaskFilter,
+    *,
+    before: datetime | None,
+    before_uid: str | None = None,
+    limit: int,
 ) -> tuple[list[dict[str, Any]], bool]:
     """
-    Newest tasks across types, one page.
+    Newest tasks across types, one page, ordered by (created_at, uid) descending.
 
-    Each collection gives at most ``limit + 1`` rows (newest first), so the
-    merged top ``limit`` is exact without a full scan. Returns the rows and
-    whether older rows exist. The next page starts before the last row's time;
-    rows that share that exact time across collections can be skipped.
+    Each collection gives at most ``limit + 1`` rows in that order, so the
+    merged top ``limit`` is exact without a full scan. The next page starts
+    after the last row's (created_at, uid) pair: pass both back as ``before``
+    and ``before_uid``.
     """
     found: list[tuple[str, dict[str, Any]]] = []
     for source in sources_for(flt.task_type):
         cursor = (
             collection(source.collection)
-            .find(_query(source, flt, before), LIST_PROJECTION)
-            .sort("created_at", -1)
+            .find(_query(source, flt, before, before_uid), LIST_PROJECTION)
+            .sort([("created_at", -1), ("uid", -1)])
             .limit(limit + 1)
         )
         found.extend((source.type, doc) for doc in await cursor.to_list(limit + 1))
-    found.sort(key=lambda pair: _created(pair[1]), reverse=True)
+    found.sort(key=lambda pair: (_created(pair[1]), pair[1]["uid"]), reverse=True)
     page = found[:limit]
     charges = await load_charges([doc["uid"] for _, doc in page])
     rows = [_row(t, doc, charges[doc["uid"]]) for t, doc in page]
@@ -265,7 +290,7 @@ async def task_detail(task_type: str, uid: str) -> dict[str, Any] | None:
             "url": public_url(doc.get("url")),
             "video_id": doc.get("video_id"),
             "variables": {
-                k: clip(v) if isinstance(v, str) else v
+                k: _variable_text(v)
                 for k, v in (doc.get("input_variables") or {}).items()
             },
             "options": {"lane": doc.get("lane"), "prompt_name": doc.get("prompt_name")},
@@ -355,7 +380,17 @@ async def add_note(
     return _note_out(saved)
 
 
+_summary_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=1, ttl=60.0)
+
+
 async def summary(now: datetime) -> dict[str, Any]:
+    """Return the dashboard counts, computed at most once a minute."""
+    if (cached := _summary_cache.get("summary")) is not None:
+        return cached
+    return _summary_cache.set("summary", await _summary(now))
+
+
+async def _summary(now: datetime) -> dict[str, Any]:
     """Return counts for the dashboard header: users, activity, tasks, cost."""
     windows = {
         "24h": now - timedelta(hours=24),

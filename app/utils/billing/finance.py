@@ -535,8 +535,23 @@ async def get_quota(user_id: str, *, workspace_id: str | None = None) -> Decimal
     return quotas.spendable()
 
 
+@asynccontextmanager
+async def ufaas_session(
+    client: httpx.AsyncClient | None = None,
+) -> AsyncGenerator[httpx.AsyncClient]:
+    """Yield ``client`` when given (one client for many calls), else a new one."""
+    if client is not None:
+        yield client
+        return
+    async with get_ufaas_client() as ufaas_client:
+        yield ufaas_client
+
+
 async def get_quota_snapshot(
-    user_id: str, *, workspace_id: str | None = None
+    user_id: str,
+    *,
+    workspace_id: str | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> QuotaSchema:
     """
     Return the full quota snapshot (balance, overdue) from the finance API.
@@ -548,7 +563,7 @@ async def get_quota_snapshot(
         params["variant"] = resource_variant
     if workspace_id:
         params["workspace_id"] = workspace_id
-    async with get_ufaas_client() as ufaas_client:
+    async with ufaas_session(client) as ufaas_client:
         quotas_response = await ufaas_client.get("/enrollments/quotas", params=params)
         quotas_response.raise_for_status()
         return QuotaSchema.model_validate(quotas_response.json())
@@ -562,7 +577,9 @@ class SaasListIncompleteError(RuntimeError):
     """A saas list is longer than the bound; a sum over it would be partial."""
 
 
-async def list_all_rows(path: str, params: dict[str, str]) -> list[dict[str, Any]]:
+async def list_all_rows(
+    path: str, params: dict[str, str], *, client: httpx.AsyncClient | None = None
+) -> list[dict[str, Any]]:
     """
     Every row of a saas list endpoint for one query, following ``offset``.
 
@@ -570,7 +587,7 @@ async def list_all_rows(path: str, params: dict[str, str]) -> list[dict[str, Any
     sums a partial list and reports it as complete.
     """
     rows: list[dict[str, Any]] = []
-    async with get_ufaas_client() as ufaas_client:
+    async with ufaas_session(client) as ufaas_client:
         for _ in range(SAAS_MAX_PAGES):
             response = await ufaas_client.get(
                 path,

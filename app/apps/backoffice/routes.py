@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 
 from server.config import Settings
 
@@ -35,6 +36,7 @@ WRITE = require_backoffice("update")
 REVEAL = require_backoffice("read", human_only=True)
 FULL_CONTENT = require_backoffice("read", human_only=True)
 PeriodDays = Annotated[int, Query(ge=1, le=365)]
+IdPath = Annotated[str, Path(min_length=1, max_length=64)]
 Limit = Annotated[int, Query(ge=1, le=200)]
 
 
@@ -54,7 +56,7 @@ async def summary(admin: Admin = Depends(READ)) -> dict[str, Any]:
 @router.get("/users", response_model=UserPage)
 async def list_users(
     admin: Admin = Depends(READ),
-    sort: UserSort = "coins_used",
+    sort: UserSort = "last_active",
     order: Literal["asc", "desc"] = "desc",
     channel: Channel | None = None,
     active_since: datetime | None = None,
@@ -66,7 +68,7 @@ async def list_users(
     """Users sorted by coins used in the period (default), tasks or last activity."""
     with access_log("users.list", admin) as log:
         await record(admin, "list_users", "users")
-        rows, total = await users.list_users(
+        rows, total, truncated = await users.list_users(
             sort=sort,
             descending=order == "desc",
             limit=limit,
@@ -80,12 +82,14 @@ async def list_users(
             now=_now(),
         )
         log["rows"] = len(rows)
-    return UserPage(items=rows, total=total, limit=limit, offset=offset)
+    return UserPage(
+        items=rows, total=total, limit=limit, offset=offset, truncated=truncated
+    )
 
 
 @router.get("/users/{user_id}")
 async def get_user(
-    user_id: str,
+    user_id: IdPath,
     admin: Admin = Depends(READ),
     period_days: PeriodDays = 30,
 ) -> dict[str, Any]:
@@ -101,7 +105,7 @@ async def get_user(
 
 @router.post("/users/{user_id}/reveal-contact")
 async def reveal_contact(
-    user_id: str, response: Response, admin: Admin = Depends(REVEAL)
+    user_id: IdPath, response: Response, admin: Admin = Depends(REVEAL)
 ) -> dict[str, Any]:
     """Return Telegram id, Bale id and phone. The audit row is written first."""
     response.headers["Cache-Control"] = "no-store"
@@ -122,6 +126,9 @@ async def list_tasks(
     since: datetime | None = None,
     until: datetime | None = None,
     before: Annotated[datetime | None, Query(description="Cursor: next_before")] = None,
+    before_uid: Annotated[
+        str | None, Query(max_length=64, description="Cursor: next_before_uid")
+    ] = None,
     limit: Limit = 50,
 ) -> TaskPage:
     """List tasks of all types, newest first. Page with ``before``."""
@@ -135,15 +142,21 @@ async def list_tasks(
             since=utc(since),
             until=utc(until),
         )
-        rows, more = await tasks.list_tasks(flt, before=utc(before), limit=limit)
+        rows, more = await tasks.list_tasks(
+            flt, before=utc(before), before_uid=before_uid, limit=limit
+        )
         log["rows"] = len(rows)
-    next_before = rows[-1]["created_at"] if more and rows else None
-    return TaskPage(items=rows, next_before=next_before)
+    last = rows[-1] if more and rows else None
+    return TaskPage(
+        items=rows,
+        next_before=last["created_at"] if last else None,
+        next_before_uid=last["uid"] if last else None,
+    )
 
 
 @router.get("/tasks/{task_type}/{uid}")
 async def get_task(
-    task_type: TaskType, uid: str, admin: Admin = Depends(FULL_CONTENT)
+    task_type: TaskType, uid: IdPath, admin: Admin = Depends(FULL_CONTENT)
 ) -> dict[str, Any]:
     """Return the full task view: input, result, timeline, trace, cost, notes."""
     with access_log("tasks.detail", admin) as log:
@@ -161,7 +174,7 @@ async def get_task(
     response_model=NoteOut,
 )
 async def add_task_note(
-    task_type: TaskType, uid: str, data: NoteIn, admin: Admin = Depends(WRITE)
+    task_type: TaskType, uid: IdPath, data: NoteIn, admin: Admin = Depends(WRITE)
 ) -> dict[str, Any]:
     """Add a rating, note and tags to a task. Stored with the admin id and time."""
     with access_log("tasks.note", admin) as log:
@@ -222,7 +235,9 @@ async def list_audit(
 async def list_benchmarks(admin: Admin = Depends(READ)) -> dict[str, Any]:
     """Bench runs under BACKOFFICE_BENCH_DIR. ``configured`` is false when unset."""
     with access_log("benchmarks.list", admin) as log:
-        data = benchmarks.list_runs(Settings.backoffice_bench_dir)
+        data = await asyncio.to_thread(
+            benchmarks.list_runs, Settings.backoffice_bench_dir
+        )
         log["rows"] = len(data["items"])
     return data
 
@@ -233,7 +248,9 @@ async def get_benchmark(
 ) -> dict[str, Any]:
     """run.json, score rows and report of one bench run."""
     with access_log("benchmarks.detail", admin) as log:
-        data = benchmarks.read_run(Settings.backoffice_bench_dir, area, run_id)
+        data = await asyncio.to_thread(
+            benchmarks.read_run, Settings.backoffice_bench_dir, area, run_id
+        )
         if data is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "bench run not found")
         log["rows"] = len(data["scores"])

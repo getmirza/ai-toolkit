@@ -4,18 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import Depends, Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from usso import UserData, authorization
 
-from utils.auth import (
-    can_act_on_behalf,
-    is_service_principal,
-    is_service_request,
-    require_user_id,
-)
+from server.config import Settings
+from utils.auth import can_act_on_behalf, is_service_request, require_user_id
 from utils.usso import get_usso
 
 auth = get_usso(raise_exception=True)
@@ -25,6 +21,13 @@ auth = get_usso(raise_exception=True)
 # unknown action words to ``read``, so ``read:`` would then allow writes.
 BACKOFFICE_RESOURCE = "ai/backoffice"
 Action = Literal["read", "update"]
+# How a non-person principal shows itself: a claim ``sub_type`` (top level or
+# nested, as usso stores verify responses) or an ``amr`` method (saas
+# apps/usage/actor.py uses the same markers).
+NON_HUMAN_SUB_TYPES = frozenset({"api_key", "agent"})
+NON_HUMAN_METHODS = frozenset({"api_key", "client_credentials", "agent_jwt"})
+# The token type usso enforces for JWTs (not a secret).
+JWT_ACCESS_TYPE = "access"
 
 
 @dataclass(frozen=True)
@@ -44,9 +47,38 @@ def _forbidden(error_code: str, detail: str) -> BaseHTTPException:
     )
 
 
+def _claim(user: UserData, name: str) -> object | None:
+    """Read a claim at the top level or inside the nested ``claims`` object."""
+    claims: dict[str, Any] = user.claims or {}
+    value = claims.get(name)
+    nested = claims.get("claims")
+    if value is None and isinstance(nested, dict):
+        value = nested.get(name)
+    return value
+
+
 def is_human(request: Request, user: UserData) -> bool:
-    """Return True for a person signed in with a JWT, False for an API key or agent."""
-    return not is_service_request(request) and not is_service_principal(user)
+    """
+    Return True only for a person signed in with a JWT access token.
+
+    Positive signal first: usso enforces ``token_type == access`` on JWTs, and
+    an API-key verify response carries no such token type. Then refuse any key
+    marker, so a key sent as ``Authorization: Bearer`` (no x-api-key header)
+    is still not a person.
+    """
+    if is_service_request(request):
+        return False
+    if _claim(user, "sub_type") in NON_HUMAN_SUB_TYPES:
+        return False
+    if NON_HUMAN_METHODS & set(user.amr or []):
+        return False
+    return str(user.token_type or "") == JWT_ACCESS_TYPE
+
+
+def _tenant_pinned(user: UserData) -> bool:
+    """Return True only when the caller's tenant is the configured tenant."""
+    configured = Settings.backoffice_tenant_id
+    return bool(configured) and user.tenant_id == configured
 
 
 def require_backoffice(
@@ -55,13 +87,19 @@ def require_backoffice(
     """
     Build a dependency that admits back-office callers for ``action``.
 
-    Allowed: admin on the AI service (e.g. ``admin:ai/*``, which service
+    The caller's tenant must be BACKOFFICE_TENANT_ID (fail closed when unset).
+    Then allowed: admin on the AI service (e.g. ``admin:ai/*``, which service
     accounts hold), or a scope on ``ai/backoffice`` at ``action`` or higher.
-    ``human_only`` also refuses API keys, even admin ones (contact reveal).
+    ``human_only`` also refuses every API key and agent, even admin ones.
     Unauthenticated callers get 401 from usso before this runs.
     """
 
     def dependency(request: Request, user: UserData = Depends(auth)) -> Admin:
+        if not _tenant_pinned(user):
+            raise _forbidden(
+                "backoffice_tenant_forbidden",
+                "This account is outside the back-office tenant.",
+            )
         human = is_human(request, user)
         if human_only and not human:
             raise _forbidden(

@@ -1,28 +1,45 @@
-"""Back-office users: activity, coins and finance balance, contact reveal."""
+"""Back-office users: activity, saas figures (coins, balance, purchases), reveal."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+
+import httpx
 
 from server.config import Settings
 from utils.billing import finance
 
 from . import saas
+from .cache import TTLCache
+from .saas import ScopeMismatchError
 from .sources import CHANNELS, SOURCES, channel_of, collection, utc
 from .tasks import TaskFilter, list_tasks
 
 logger = logging.getLogger(__name__)
-UserSort = Literal["coins_used", "task_count", "last_active"]
-FINANCE_TTL_SECONDS = 60.0
+UserSort = Literal["last_active", "coins_used", "task_count"]
+SAAS_TTL_SECONDS = 60.0
+ACTIVITY_TTL_SECONDS = 60.0
 FINANCE_CONCURRENCY = 8
+# Saas lookups per request stop after this many failures (outage guard).
+SAAS_FAILURE_LIMIT = 3
+# Sorting by coins asks saas once per user: only the busiest users are candidates.
+COINS_CANDIDATES = 200
+# Per collection, the most aggregated (user, platform, client) groups read.
+MAX_ACTIVITY_GROUPS = 50_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_coins_cache: dict[str, tuple[float, float]] = {}
-_balance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+_activity_cache: TTLCache[str, ActivityResult] = TTLCache(
+    maxsize=64, ttl=ACTIVITY_TTL_SECONDS
+)
+_coins_cache: TTLCache[str, float] = TTLCache(maxsize=5000, ttl=SAAS_TTL_SECONDS)
+_balance_cache: TTLCache[str, dict[str, Any]] = TTLCache(
+    maxsize=5000, ttl=SAAS_TTL_SECONDS
+)
 
 
 @dataclass
@@ -37,6 +54,14 @@ class Activity:
 
 
 @dataclass(frozen=True)
+class ActivityResult:
+    """Per-user totals, and whether a collection was cut at MAX_ACTIVITY_GROUPS."""
+
+    totals: dict[str, Activity]
+    truncated: bool
+
+
+@dataclass(frozen=True)
 class UserFilter:
     """Optional filters of the user list."""
 
@@ -45,14 +70,39 @@ class UserFilter:
     q: str | None = None
 
 
+@dataclass
+class SaasBreaker:
+    """Counts saas failures for one request; past the limit, no more calls."""
+
+    failures: int = 0
+
+    def guard(self) -> None:
+        """Refuse the call when the failure limit is reached."""
+        if self.failures >= SAAS_FAILURE_LIMIT:
+            raise SaasSkippedError
+
+    def record_failure(self) -> None:
+        """Count one failed saas call."""
+        self.failures += 1
+
+
+class SaasSkippedError(RuntimeError):
+    """A saas call was not made because this request already failed too often."""
+
+
 def _bump(activity: Activity, last: datetime | None) -> None:
     if last is not None and last > activity.last_active:
         activity.last_active = last
 
 
-async def _activity(user_id: str | None) -> dict[str, Activity]:
-    """Per-user totals. One aggregation per collection; no per-user queries."""
+async def _activity(user_id: str | None) -> ActivityResult:
+    """Per-user totals, cached for a minute. Cut results are flagged, not hidden."""
+    key = user_id or "*"
+    cached = _activity_cache.get(key)
+    if cached is not None:
+        return cached
     totals: dict[str, Activity] = {}
+    truncated = False
     match_user = {"user_id": user_id} if user_id else {"user_id": {"$ne": None}}
     for source in SOURCES:
         # Grouped by user and by (platform, client): the channel is derived
@@ -79,11 +129,12 @@ async def _activity(user_id: str | None) -> dict[str, Activity]:
                     }
                 },
             ])
-            .to_list(length=100_000)
+            .to_list(length=MAX_ACTIVITY_GROUPS + 1)
         )
-        for row in rows:
-            key = row["_id"]
-            activity = totals.setdefault(key["user"], Activity())
+        truncated = truncated or len(rows) > MAX_ACTIVITY_GROUPS
+        for row in rows[:MAX_ACTIVITY_GROUPS]:
+            key_row = row["_id"]
+            activity = totals.setdefault(key_row["user"], Activity())
             activity.task_count += row["task_count"]
             activity.failed_count += row["failed_count"]
             activity.by_type[source.type] = (
@@ -91,8 +142,8 @@ async def _activity(user_id: str | None) -> dict[str, Activity]:
             )
             _bump(activity, utc(row["last_active"]))
             channel = channel_of({
-                "platform": key.get("platform"),
-                "client": key.get("client"),
+                "platform": key_row.get("platform"),
+                "client": key_row.get("client"),
             })
             if channel:
                 activity.channels.add(channel)
@@ -108,13 +159,14 @@ async def _activity(user_id: str | None) -> dict[str, Activity]:
                 }
             },
         ])
-        .to_list(length=100_000)
+        .to_list(length=MAX_ACTIVITY_GROUPS + 1)
     )
-    for row in events:
+    truncated = truncated or len(events) > MAX_ACTIVITY_GROUPS
+    for row in events[:MAX_ACTIVITY_GROUPS]:
         activity = totals.setdefault(row["_id"], Activity())
         _bump(activity, utc(row["last_active"]))
         activity.channels.update(c for c in row["channels"] if c in CHANNELS)
-    return totals
+    return _activity_cache.set(key, ActivityResult(totals, truncated))
 
 
 def _row(user_id: str, activity: Activity) -> dict[str, Any]:
@@ -139,78 +191,121 @@ def _matches(row: dict[str, Any], flt: UserFilter) -> bool:
     return not (flt.q and not row["user_id"].startswith(flt.q))
 
 
-def _fresh[T](entry: tuple[float, T] | None) -> T | None:
-    """Return the cached value while its time has not run out, else None."""
-    if entry is not None and entry[0] > time.monotonic():
-        return entry[1]
-    return None
+async def _saas_call[T](breaker: SaasBreaker, call: Callable[[], Awaitable[T]]) -> T:
+    """Run one saas call under the request's failure breaker."""
+    breaker.guard()
+    try:
+        return await call()
+    except ScopeMismatchError:
+        raise  # a data problem, not an outage: it does not trip the breaker
+    except Exception:
+        breaker.record_failure()
+        raise
 
 
-def _store[T](cache: dict[str, tuple[float, T]], key: str, value: T) -> T:
-    if len(cache) > 5000:
-        cache.clear()
-    cache[key] = (time.monotonic() + FINANCE_TTL_SECONDS, value)
-    return value
-
-
-async def _coins(user_id: str, period_days: int, now: datetime) -> float:
-    """Net coins used in the period, from saas. Raises on saas failure."""
+async def _coins(
+    user_id: str,
+    *,
+    period_days: int,
+    now: datetime,
+    client: httpx.AsyncClient,
+    breaker: SaasBreaker,
+) -> float:
     key = f"{user_id}:{period_days}"
-    cached = _fresh(_coins_cache.get(key))
-    if cached is not None:
+    if (cached := _coins_cache.get(key)) is not None:
         return cached
-    spent = await saas.coins_used(
-        user_id, since=now - timedelta(days=period_days), until=now
+    spent = await _saas_call(
+        breaker,
+        lambda: saas.coins_used(
+            user_id,
+            since=now - timedelta(days=period_days),
+            until=now,
+            client=client,
+        ),
     )
-    return _store(_coins_cache, key, round(float(spent), 4))
+    return _coins_cache.set(key, round(float(spent), 4))
 
 
-async def _balance(user_id: str) -> dict[str, Any]:
-    """Balance, overdue flag and purchases from saas. Raises on failure."""
-    cached = _fresh(_balance_cache.get(user_id))
-    if cached is not None:
+async def _balance(
+    user_id: str, *, client: httpx.AsyncClient, breaker: SaasBreaker
+) -> dict[str, Any]:
+    if (cached := _balance_cache.get(user_id)) is not None:
         return dict(cached)
-    quota = await finance.get_quota_snapshot(user_id)
+    quota = await _saas_call(breaker, lambda: saas.balance(user_id, client=client))
+    purchased = await _saas_call(
+        breaker, lambda: saas.purchases(user_id, client=client)
+    )
     value: dict[str, Any] = {
         "balance": float(quota.spendable()),
         "overdue": quota.overdue,
-        "purchased": await saas.purchases(user_id),
+        "purchased": purchased,
     }
-    return dict(_store(_balance_cache, user_id, value))
+    _balance_cache.set(user_id, value)
+    return dict(value)
 
 
 async def _enrich(
-    row: dict[str, Any], *, period_days: int, now: datetime, balance: bool
+    row: dict[str, Any],
+    *,
+    period_days: int,
+    now: datetime,
+    balance: bool,
+    client: httpx.AsyncClient,
+    breaker: SaasBreaker,
 ) -> None:
     """
     Fill coins_used, and finance when ``balance`` is set, from saas.
 
-    Any saas failure leaves coins_used and finance null and sets finance_error
-    to the error type; the row is still returned.
+    A failure of any saas call nulls coins_used and finance and sets
+    finance_error; the row is still returned. Error codes: scope_mismatch,
+    finance_skipped:saas_unavailable, finance_unavailable:<exception type>,
+    finance_not_configured.
     """
     if not Settings.finance_api_key:
         row["finance_error"] = "finance_not_configured"
         return
+    user_id = row["user_id"]
     try:
-        row["coins_used"] = await _coins(row["user_id"], period_days, now)
+        row["coins_used"] = await _coins(
+            user_id, period_days=period_days, now=now, client=client, breaker=breaker
+        )
         if balance:
-            row["finance"] = await _balance(row["user_id"])
+            row["finance"] = await _balance(user_id, client=client, breaker=breaker)
+    except ScopeMismatchError:
+        row["coins_used"], row["finance"] = None, None
+        row["finance_error"] = "scope_mismatch"
+        logger.warning("backoffice saas returned another user's rows")
+    except SaasSkippedError:
+        row["coins_used"], row["finance"] = None, None
+        row["finance_error"] = "finance_skipped:saas_unavailable"
     except Exception as exc:
         logger.warning("backoffice saas lookup failed error=%s", type(exc).__name__)
-        row["coins_used"] = None
-        row["finance"] = None
+        row["coins_used"], row["finance"] = None, None
         row["finance_error"] = f"finance_unavailable:{type(exc).__name__}"
 
 
 async def _enrich_all(
-    rows: list[dict[str, Any]], *, period_days: int, now: datetime, balance: bool
+    rows: list[dict[str, Any]],
+    *,
+    period_days: int,
+    now: datetime,
+    balance: bool,
+    client: httpx.AsyncClient,
+    breaker: SaasBreaker,
 ) -> None:
-    """Enrich rows with bounded concurrency (FINANCE_CONCURRENCY at a time)."""
+    """Enrich rows with bounded concurrency, on one shared client."""
     gate = asyncio.Semaphore(FINANCE_CONCURRENCY)
 
     async def one(row: dict[str, Any]) -> None:
         async with gate:
-            await _enrich(row, period_days=period_days, now=now, balance=balance)
+            await _enrich(
+                row,
+                period_days=period_days,
+                now=now,
+                balance=balance,
+                client=client,
+                breaker=breaker,
+            )
 
     await asyncio.gather(*(one(row) for row in rows))
 
@@ -224,39 +319,70 @@ async def list_users(
     flt: UserFilter,
     period_days: int,
     now: datetime,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, bool]:
     """
-    One page of users.
+    One page of users: (rows, total, truncated).
 
-    Sorting by coins_used needs saas for every matching user (one usages list
-    each, cached 60 s). Other sorts touch only the page.
+    saas is asked only for the page, except when sorting by coins_used: then
+    the COINS_CANDIDATES busiest users (by task_count) are asked once each, and
+    ``truncated`` is set when more users exist. One client and one failure
+    breaker serve the whole request.
     """
     activity = await _activity(None)
+    truncated = activity.truncated
     rows = [
         row
-        for row in (_row(uid, act) for uid, act in activity.items())
+        for row in (_row(uid, act) for uid, act in activity.totals.items())
         if _matches(row, flt)
     ]
-    if sort == "coins_used":
-        await _enrich_all(rows, period_days=period_days, now=now, balance=False)
-    rows.sort(
-        key=lambda r: (r[sort] if r[sort] is not None else 0, r["user_id"]),
-        reverse=descending,
-    )
-    page = rows[offset : offset + limit]
-    await _enrich_all(page, period_days=period_days, now=now, balance=True)
-    return page, len(rows)
+    breaker = SaasBreaker()
+    async with finance.ufaas_session() as client:
+        if sort == "coins_used":
+            rows.sort(key=lambda r: (-r["task_count"], r["user_id"]))
+            if len(rows) > COINS_CANDIDATES:
+                truncated = True
+                rows = rows[:COINS_CANDIDATES]
+            await _enrich_all(
+                rows,
+                period_days=period_days,
+                now=now,
+                balance=False,
+                client=client,
+                breaker=breaker,
+            )
+        rows.sort(
+            key=lambda r: (r[sort] if r[sort] is not None else 0, r["user_id"]),
+            reverse=descending,
+        )
+        page = rows[offset : offset + limit]
+        await _enrich_all(
+            page,
+            period_days=period_days,
+            now=now,
+            balance=True,
+            client=client,
+            breaker=breaker,
+        )
+    return page, len(rows), truncated
 
 
 async def user_detail(
     user_id: str, *, period_days: int, now: datetime
 ) -> dict[str, Any] | None:
     """One user: the list row, counts per task type, saas figures, 20 newest tasks."""
-    activity = (await _activity(user_id)).get(user_id)
+    activity = (await _activity(user_id)).totals.get(user_id)
     if activity is None:
         return None
     row = _row(user_id, activity)
-    await _enrich(row, period_days=period_days, now=now, balance=True)
+    async with finance.ufaas_session() as client:
+        await _enrich(
+            row,
+            period_days=period_days,
+            now=now,
+            balance=True,
+            client=client,
+            breaker=SaasBreaker(),
+        )
     recent, _more = await list_tasks(TaskFilter(user_id=user_id), before=None, limit=20)
     return {**row, "by_type": activity.by_type, "recent_tasks": recent}
 

@@ -27,15 +27,6 @@ from utils.billing.saas import QuotaSchema
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture(autouse=True)
-def _clear_saas_cache() -> None:
-    users_module._coins_cache.clear()
-    users_module._balance_cache.clear()
-    yield
-    users_module._coins_cache.clear()
-    users_module._balance_cache.clear()
-
-
 async def _page(client: httpx.AsyncClient, **params: Any) -> dict:
     response = await client.get("/backoffice/users", params={"limit": 200, **params})
     assert response.status_code == 200, response.text
@@ -299,3 +290,139 @@ class TestReveal:
             page = await _page(client, q=user)
         assert "+989120000004" not in str(page)
         assert "telegram_user_id" not in page["items"][0]
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestSaasBounds:
+    async def test_default_sort_is_last_active(self, client: httpx.AsyncClient, saas: FakeSaas) -> None:
+        old, recent = new_user(), new_user()
+        await seed_task("OcrTask", old, created=hours_ago(48))
+        await seed_task("OcrTask", recent, created=hours_ago(1))
+        with as_caller(human(READ_SCOPE)):
+            page = await _page(client, q="bo-")
+        ids = [row["user_id"] for row in page["items"]]
+        assert ids.index(recent) < ids.index(old)
+
+    async def test_saas_is_not_called_for_users_outside_the_page(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        users_seeded = [new_user() for _ in range(5)]
+        for user in users_seeded:
+            await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            await _page(client, q="bo-", limit=1)
+        assert len(saas.calls) <= 3  # one page row: coins, quota, enrollments
+
+    async def test_one_client_per_request(self, client: httpx.AsyncClient, saas: FakeSaas) -> None:
+        for _ in range(5):
+            await seed_task("OcrTask", new_user())
+        with as_caller(human(READ_SCOPE)):
+            await _page(client, q="bo-", sort="coins_used")
+        assert saas.clients_opened == 1
+
+    async def test_saas_failures_trip_a_breaker(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        users_seeded = [new_user() for _ in range(30)]
+        for user in users_seeded:
+            await seed_task("OcrTask", user)
+        saas.fail = True
+        with as_caller(human(READ_SCOPE)):
+            page = await _page(client, q="bo-", limit=200)
+        # Calls already in flight may finish; no new call starts after the limit.
+        assert len(saas.calls) <= users_module.FINANCE_CONCURRENCY
+        errors = {row["finance_error"] for row in page["items"] if row["user_id"] in users_seeded}
+        assert "finance_skipped:saas_unavailable" in errors
+        assert all(row["finance"] is None for row in page["items"] if row["user_id"] in users_seeded)
+
+    async def test_activity_is_cached_for_a_minute(
+        self, client: httpx.AsyncClient, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await seed_task("OcrTask", new_user())
+        reads: list[str] = []
+        real = users_module.collection
+
+        def counting(name: str):  # type: ignore[no-untyped-def]
+            reads.append(name)
+            return real(name)
+
+        monkeypatch.setattr(users_module, "collection", counting)
+        with as_caller(human(READ_SCOPE)):
+            await _page(client, q="bo-")
+            first = len(reads)
+            await _page(client, q="bo-")
+        assert first > 0
+        assert len(reads) == first
+
+    async def test_cut_activity_is_flagged_not_silent(
+        self, client: httpx.AsyncClient, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for _ in range(3):
+            await seed_task("OcrTask", new_user())
+        monkeypatch.setattr(users_module, "MAX_ACTIVITY_GROUPS", 1)
+        with as_caller(human(READ_SCOPE)):
+            page = await _page(client, q="bo-")
+        assert page["truncated"] is True
+
+    async def test_coin_sort_asks_only_the_candidates(
+        self, client: httpx.AsyncClient, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for _ in range(4):
+            await seed_task("OcrTask", new_user())
+        monkeypatch.setattr(users_module, "COINS_CANDIDATES", 2)
+        with as_caller(human(READ_SCOPE)):
+            page = await _page(client, q="bo-", sort="coins_used")
+        assert len(page["items"]) == 2
+        assert page["total"] == 2
+        assert page["truncated"] is True
+
+    async def test_usages_of_another_user_are_a_scope_mismatch(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.add_usage(user, [(2.0, "e1")])
+        saas.leak_user = new_user()
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance_error"] == "scope_mismatch"
+        assert row["coins_used"] is None
+        assert row["finance"] is None
+
+    async def test_quota_of_another_user_is_a_scope_mismatch(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        saas.quotas[user] = {"quota": "9", "available": "9"}
+        saas.leak_user = new_user()
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance_error"] == "scope_mismatch"
+        assert row["finance"] is None
+
+
+class TestLruCache:
+    def test_least_recently_used_is_evicted_first(self) -> None:
+        from apps.backoffice.cache import TTLCache
+
+        cache: TTLCache[str, int] = TTLCache(maxsize=2, ttl=60)
+        cache.set("a", 1)
+        cache.set("b", 2)
+        assert cache.get("a") == 1  # a is now the most recent
+        cache.set("c", 3)
+        assert cache.get("b") is None
+        assert cache.get("a") == 1
+        assert cache.get("c") == 3
+        assert len(cache) == 2
+
+    def test_expired_entries_are_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from apps.backoffice import cache as cache_module
+
+        clock = [100.0]
+        monkeypatch.setattr(cache_module.time, "monotonic", lambda: clock[0])
+        cache: cache_module.TTLCache[str, int] = cache_module.TTLCache(maxsize=4, ttl=60)
+        cache.set("a", 1)
+        clock[0] = 161.0
+        assert cache.get("a") is None
+        assert len(cache) == 0

@@ -124,3 +124,17 @@ async def test_stray_files_and_missing_scores_are_skipped(
     assert item["area"] == "stt"
     assert item["headline"] == []
     assert item["engines"] == ["x"]
+
+
+async def test_scores_and_report_are_capped(
+    client: httpx.AsyncClient, bench_root: Path
+) -> None:
+    run_dir = _run(bench_root, "summary", "run-1", {})
+    rows = "engine,quality\n" + "".join(f"e{i},0.5\n" for i in range(600))
+    (run_dir / "scores.csv").write_text(rows, encoding="utf-8")
+    (run_dir / "report.md").write_text("x" * 250_000, encoding="utf-8")
+    with as_caller(human(READ_SCOPE)):
+        body = (await client.get("/backoffice/benchmarks/summary/run-1")).json()
+    assert len(body["scores"]) == 500
+    assert len(body["report_md"]) == 200_000
+    assert body["report_truncated"] is True
