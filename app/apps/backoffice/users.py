@@ -17,7 +17,7 @@ from utils.billing import finance
 from . import saas
 from .cache import TTLCache
 from .saas import ScopeMismatchError
-from .sources import CHANNELS, SOURCES, channel_of, collection, utc
+from .sources import CHANNELS, SOURCES, aggregate, channel_of, collection, utc
 from .tasks import TaskFilter, list_tasks
 
 logger = logging.getLogger(__name__)
@@ -116,9 +116,9 @@ async def _activity(user_id: str | None) -> ActivityResult:
             "client": "$meta_data.client",
             "workspace": "$workspace_id",
         }
-        rows = (
-            await collection(source.collection)
-            .aggregate([
+        rows = await aggregate(
+            collection(source.collection),
+            [
                 {"$match": {"is_deleted": {"$ne": True}, **match_user, **source.extra}},
                 {
                     "$group": {
@@ -132,8 +132,8 @@ async def _activity(user_id: str | None) -> ActivityResult:
                         "last_active": {"$max": "$created_at"},
                     }
                 },
-            ])
-            .to_list(length=MAX_ACTIVITY_GROUPS + 1)
+            ],
+            MAX_ACTIVITY_GROUPS + 1,
         )
         truncated = truncated or len(rows) > MAX_ACTIVITY_GROUPS
         for row in rows[:MAX_ACTIVITY_GROUPS]:
@@ -155,9 +155,9 @@ async def _activity(user_id: str | None) -> ActivityResult:
             })
             if channel:
                 activity.channels.add(channel)
-    events = (
-        await collection("InsightEvent")
-        .aggregate([
+    events = await aggregate(
+        collection("InsightEvent"),
+        [
             {"$match": {"is_deleted": {"$ne": True}, **match_user}},
             {
                 "$group": {
@@ -166,8 +166,8 @@ async def _activity(user_id: str | None) -> ActivityResult:
                     "channels": {"$addToSet": "$channel"},
                 }
             },
-        ])
-        .to_list(length=MAX_ACTIVITY_GROUPS + 1)
+        ],
+        MAX_ACTIVITY_GROUPS + 1,
     )
     truncated = truncated or len(events) > MAX_ACTIVITY_GROUPS
     for row in events[:MAX_ACTIVITY_GROUPS]:
@@ -456,3 +456,77 @@ async def reveal_contact(user_id: str) -> dict[str, Any]:
                     "platform_user_id"
                 )
     return {**found, "username": None}
+
+
+MAX_CONTACT_USERS = 100
+
+
+async def contacts_for(user_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """
+    Return contact handles of many users at once, for the task list.
+
+    Same sources and precedence as ``reveal_contact`` (newest first, first value
+    wins), but batched: one query per collection instead of one per user.
+    ``best`` is the handle to reach the user: phone, then Telegram, then Bale.
+    """
+    ids = list(dict.fromkeys(u for u in user_ids if u))[:MAX_CONTACT_USERS]
+    found: dict[str, dict[str, Any]] = {
+        u: {"telegram_user_id": None, "bale_user_id": None, "phone": None} for u in ids
+    }
+    if not ids:
+        return {}
+    events = (
+        await collection("InsightEvent")
+        .find(
+            {"user_id": {"$in": ids}, "is_deleted": {"$ne": True}},
+            {"_id": 0, "user_id": 1, "phone_number": 1, "telegram_user_id": 1},
+        )
+        .sort("occurred_at", -1)
+        .to_list(length=200 * len(ids))
+    )
+    for event in events:
+        row = found.get(event.get("user_id"))
+        if row is None:
+            continue
+        row["phone"] = row["phone"] or event.get("phone_number")
+        row["telegram_user_id"] = row["telegram_user_id"] or event.get(
+            "telegram_user_id"
+        )
+    for source in SOURCES:
+        docs = (
+            await collection(source.collection)
+            .find(
+                {"user_id": {"$in": ids}, "is_deleted": {"$ne": True}, **source.extra},
+                {"_id": 0, "user_id": 1, "meta_data": 1},
+            )
+            .sort("created_at", -1)
+            .to_list(length=20 * len(ids))
+        )
+        for doc in docs:
+            row = found.get(doc.get("user_id"))
+            if row is None:
+                continue
+            _merge_meta(row, doc.get("meta_data") or {})
+    for row in found.values():
+        row["best"] = _best_contact(row)
+    return found
+
+
+def _merge_meta(row: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Fill missing contact fields of ``row`` from a task's ``meta_data``."""
+    row["phone"] = row["phone"] or meta.get("phone_number")
+    row["telegram_user_id"] = row["telegram_user_id"] or meta.get("telegram_user_id")
+    if meta.get("platform") == "bale":
+        row["bale_user_id"] = row["bale_user_id"] or meta.get("platform_user_id")
+
+
+def _best_contact(row: dict[str, Any]) -> dict[str, str] | None:
+    """Return the handle to reach a user: phone, then Telegram, then Bale."""
+    for kind, key in (
+        ("phone", "phone"),
+        ("telegram", "telegram_user_id"),
+        ("bale", "bale_user_id"),
+    ):
+        if row.get(key):
+            return {"kind": kind, "value": str(row[key])}
+    return None

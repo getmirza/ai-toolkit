@@ -116,6 +116,25 @@ async def reveal_contact(
     return contact
 
 
+@router.get("/contacts")
+async def contacts(
+    response: Response,
+    user_ids: Annotated[str, Query(max_length=6600, description="Comma-separated")],
+    admin: Admin = Depends(REVEAL),
+) -> dict[str, Any]:
+    """Contact handles for up to 100 users (task list). Audited before return."""
+    response.headers["Cache-Control"] = "no-store"
+    ids = [u.strip() for u in user_ids.split(",") if u.strip()]
+    if len(ids) > users.MAX_CONTACT_USERS or any(len(u) > 64 for u in ids):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "too many or bad ids")
+    with access_log("users.contacts", admin) as log:
+        for user_id in dict.fromkeys(ids):
+            await record(admin, "reveal_contact", f"user:{user_id}")
+        data = await users.contacts_for(ids)
+        log["rows"] = len(data)
+    return {"items": data}
+
+
 @router.get("/tasks", response_model=TaskPage)
 async def list_tasks(
     admin: Admin = Depends(READ),

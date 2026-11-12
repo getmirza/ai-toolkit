@@ -315,7 +315,9 @@ class TestMappingHelpers:
 
 @pytest.mark.usefixtures("cleanup")
 class TestCursorAndBounds:
-    async def test_cursor_keeps_rows_with_the_same_instant(self, client: httpx.AsyncClient) -> None:
+    async def test_cursor_keeps_rows_with_the_same_instant(
+        self, client: httpx.AsyncClient
+    ) -> None:
         user = new_user()
         instant = hours_ago(2)
         made = {
@@ -346,7 +348,11 @@ class TestCursorAndBounds:
             "TenantUserEntity",
             user,
             prompt_name="structure",
-            input_variables={"terms": ["a", "b"], "count": 3, "blob": {"x": "y" * 30_000}},
+            input_variables={
+                "terms": ["a", "b"],
+                "count": 3,
+                "blob": {"x": "y" * 30_000},
+            },
         )
         with as_caller(human(READ_SCOPE)):
             body = (await client.get(f"/backoffice/tasks/promptic/{uid}")).json()
@@ -362,9 +368,52 @@ class TestCursorAndBounds:
         assert user.status_code == 422
         assert task.status_code == 422
 
-    async def test_summary_is_cached_for_a_minute(self, client: httpx.AsyncClient) -> None:
+    async def test_summary_is_cached_for_a_minute(
+        self, client: httpx.AsyncClient
+    ) -> None:
         with as_caller(human(READ_SCOPE)):
             first = (await client.get("/backoffice/summary")).json()
             await seed_task("OcrTask", new_user(), status="error")
             second = (await client.get("/backoffice/summary")).json()
         assert first["generated_at"] == second["generated_at"]
+
+
+class _Cursor:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+
+    async def to_list(self, length: int) -> list[dict]:
+        return self.rows[:length]
+
+
+class _AsyncAggregateCollection:
+    """PyMongo's AsyncCollection: aggregate() is a coroutine returning a cursor."""
+
+    async def aggregate(self, pipeline: list) -> _Cursor:
+        return _Cursor([{"_id": "completed", "n": 2}])
+
+
+class _SyncAggregateCollection:
+    """Motor-style collection: aggregate() returns the cursor directly."""
+
+    def aggregate(self, pipeline: list) -> _Cursor:
+        return _Cursor([{"_id": "error", "n": 1}])
+
+
+@pytest.mark.unit
+class TestAggregateHelper:
+    async def test_awaits_a_coroutine_aggregate_as_production_pymongo_does(
+        self,
+    ) -> None:
+        # Production 0.1.142: summary and users returned 500 with
+        # "'coroutine' object has no attribute 'to_list'".
+        from apps.backoffice.sources import aggregate
+
+        rows = await aggregate(_AsyncAggregateCollection(), [], 10)  # type: ignore[arg-type]
+        assert rows == [{"_id": "completed", "n": 2}]
+
+    async def test_accepts_a_cursor_returned_directly(self) -> None:
+        from apps.backoffice.sources import aggregate
+
+        rows = await aggregate(_SyncAggregateCollection(), [], 10)  # type: ignore[arg-type]
+        assert rows == [{"_id": "error", "n": 1}]

@@ -11,10 +11,13 @@ import httpx
 import pytest
 
 from apps.backoffice import users as users_module
+from apps.backoffice.models import BackofficeAudit
 from server.config import Settings
 from tests.unit.backoffice_support import (
+    ADMIN_SCOPE,
     READ_SCOPE,
     FakeSaas,
+    api_key,
     as_caller,
     hours_ago,
     human,
@@ -291,6 +294,64 @@ class TestReveal:
             page = await _page(client, q=user)
         assert "+989120000004" not in str(page)
         assert "telegram_user_id" not in page["items"][0]
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestContactsForTaskList:
+    async def test_batch_returns_best_handle_per_user(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with_phone, telegram_only, bale_only, nothing = (new_user() for _ in range(4))
+        await seed_insight(
+            with_phone, phone_number="+989120000005", telegram_user_id="5"
+        )
+        await seed_insight(telegram_only, telegram_user_id="66")
+        await seed_task(
+            "TranscribeTask",
+            bale_only,
+            meta_data={"platform": "bale", "platform_user_id": "9002"},
+        )
+        ids = ",".join([with_phone, telegram_only, bale_only, nothing])
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get(
+                "/backoffice/contacts", params={"user_ids": ids}
+            )
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert items[with_phone]["best"] == {"kind": "phone", "value": "+989120000005"}
+        assert items[telegram_only]["best"] == {"kind": "telegram", "value": "66"}
+        assert items[bale_only]["best"] == {"kind": "bale", "value": "9002"}
+        assert items[nothing]["best"] is None
+
+    async def test_each_user_is_audited_without_values(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        await seed_insight(user, phone_number="+989120000006")
+        caller = human(READ_SCOPE)
+        with as_caller(caller):
+            await client.get("/backoffice/contacts", params={"user_ids": user})
+        row = await BackofficeAudit.find_one({"target": f"user:{user}"})
+        assert row is not None
+        assert row.action == "reveal_contact"
+        assert "+989120000006" not in str(row.model_dump())
+
+    async def test_api_key_is_refused(self, client: httpx.AsyncClient) -> None:
+        with as_caller(api_key(ADMIN_SCOPE)):
+            response = await client.get(
+                "/backoffice/contacts", params={"user_ids": new_user()}
+            )
+        assert response.status_code == 403
+
+    async def test_more_than_100_users_is_rejected(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        ids = ",".join(f"u{i}" for i in range(101))
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get(
+                "/backoffice/contacts", params={"user_ids": ids}
+            )
+        assert response.status_code == 422
 
 
 @pytest.mark.usefixtures("cleanup")

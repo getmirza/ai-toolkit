@@ -14,6 +14,7 @@ from .sources import (
     SOURCES,
     TEXT_LIMIT,
     Source,
+    aggregate,
     channel_of,
     channel_query,
     clip,
@@ -410,23 +411,27 @@ async def _summary(now: datetime) -> dict[str, Any]:
                 active[name].update(
                     u for u in await coll.distinct("user_id", match) if u
                 )
-            rows = await coll.aggregate([
-                {"$match": match},
-                {"$group": {"_id": "$task_status", "n": {"$sum": 1}}},
-            ]).to_list(length=1000)
+            rows = await aggregate(
+                coll,
+                [
+                    {"$match": match},
+                    {"$group": {"_id": "$task_status", "n": {"$sum": 1}}},
+                ],
+                1000,
+            )
             by_type = tasks[name].setdefault(source.type, {})
             for row in rows:
                 status = str(row["_id"])
                 by_type[status] = by_type.get(status, 0) + row["n"]
     cost: dict[str, float] = {}
     for name, since in windows.items():
-        total = (
-            await collection("task_charges")
-            .aggregate([
+        total = await aggregate(
+            collection("task_charges"),
+            [
                 {"$match": {"created_at": {"$gte": since}, "refunded_at": None}},
                 {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
-            ])
-            .to_list(length=1)
+            ],
+            1,
         )
         cost[name] = round(float(total[0]["total"]) if total else 0.0, 4)
     return {
