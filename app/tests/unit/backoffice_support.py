@@ -62,6 +62,41 @@ def api_key(*scopes: str) -> UserData:
     )
 
 
+class _PyMongoShapedCollection:
+    """
+    A mock collection whose ``aggregate`` is awaited first, like production.
+
+    Production runs PyMongo's async driver: ``aggregate()`` is a coroutine that
+    returns the cursor (``await (await coll.aggregate(...)).to_list()``). The
+    mongomock test client follows Motor, where ``aggregate()`` returns the cursor
+    directly, so code written for Motor passed the tests and failed in production
+    with "'coroutine' object has no attribute 'to_list'" (GlitchTip AI-TOOLKIT-1V).
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def aggregate(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.aggregate(*args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _production_shaped_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Back-office reads see the PyMongo async ``aggregate`` call shape."""
+    from apps.backoffice import sources, tasks, users
+
+    real = sources.collection
+
+    def shaped(name: str) -> Any:
+        return _PyMongoShapedCollection(real(name))
+
+    for module in (sources, tasks, users):
+        monkeypatch.setattr(module, "collection", shaped)
+
+
 @pytest.fixture(autouse=True)
 def _fresh_back_office_caches() -> Iterator[None]:
     """Every back-office cache starts empty, so a test sees its own data."""
