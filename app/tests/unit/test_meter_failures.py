@@ -191,14 +191,23 @@ async def test_precheck_passes_but_saas_refuses_the_usage(
 @pytest.mark.unit
 def test_usages_are_only_recorded_through_meter_cost() -> None:
     """A new call site that posts usages itself would bypass the counter."""
+    # The back-office (0.1.142, ae66c31) only reads usages (GET /usages) to
+    # show coins spent; it may name the path but must never write to it.
+    read_only = {"apps/backoffice/saas.py"}
     offenders = [
         str(path.relative_to(APP_ROOT))
         for folder in ("apps", "utils", "server")
         for path in (APP_ROOT / folder).rglob("*.py")
         if path.name != "finance.py"
+        and str(path.relative_to(APP_ROOT)) not in read_only
         and re.search(r"""["'/]usages["'/?]""", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+    for name in read_only:
+        text = (APP_ROOT / name).read_text(encoding="utf-8")
+        assert not re.search(
+            r"""\.(post|put|patch|delete)\(|["'](POST|PUT|PATCH|DELETE)["']""", text
+        ), name
 
 
 # Review findings ----------------------------------------------------------
