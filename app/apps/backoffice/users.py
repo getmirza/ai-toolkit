@@ -51,6 +51,9 @@ class Activity:
     last_active: datetime = _EPOCH
     channels: set[str] = field(default_factory=set)
     by_type: dict[str, int] = field(default_factory=dict)
+    # Workspace of the user's newest task: the one production checks quota for.
+    workspace_id: str | None = None
+    workspace_at: datetime = _EPOCH
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,7 @@ async def _activity(user_id: str | None) -> ActivityResult:
             "user": "$user_id",
             "platform": "$meta_data.platform",
             "client": "$meta_data.client",
+            "workspace": "$workspace_id",
         }
         rows = (
             await collection(source.collection)
@@ -140,7 +144,11 @@ async def _activity(user_id: str | None) -> ActivityResult:
             activity.by_type[source.type] = (
                 activity.by_type.get(source.type, 0) + row["task_count"]
             )
-            _bump(activity, utc(row["last_active"]))
+            last = utc(row["last_active"])
+            _bump(activity, last)
+            workspace = key_row.get("workspace")
+            if workspace and last and last >= activity.workspace_at:
+                activity.workspace_id, activity.workspace_at = workspace, last
             channel = channel_of({
                 "platform": key_row.get("platform"),
                 "client": key_row.get("client"),
@@ -177,6 +185,7 @@ def _row(user_id: str, activity: Activity) -> dict[str, Any]:
         "task_count": activity.task_count,
         "failed_count": activity.failed_count,
         "last_active": activity.last_active,
+        "workspace_id": activity.workspace_id,
         "coins_used": None,
         "finance": None,
         "finance_error": None,
@@ -227,11 +236,19 @@ async def _coins(
 
 
 async def _balance(
-    user_id: str, *, client: httpx.AsyncClient, breaker: SaasBreaker
+    user_id: str,
+    *,
+    workspace_id: str | None,
+    client: httpx.AsyncClient,
+    breaker: SaasBreaker,
 ) -> dict[str, Any]:
-    if (cached := _balance_cache.get(user_id)) is not None:
+    key = f"{user_id}:{workspace_id or ''}"
+    if (cached := _balance_cache.get(key)) is not None:
         return dict(cached)
-    quota = await _saas_call(breaker, lambda: saas.balance(user_id, client=client))
+    quota = await _saas_call(
+        breaker,
+        lambda: saas.balance(user_id, workspace_id=workspace_id, client=client),
+    )
     purchased = await _saas_call(
         breaker, lambda: saas.purchases(user_id, client=client)
     )
@@ -240,7 +257,7 @@ async def _balance(
         "overdue": quota.overdue,
         "purchased": purchased,
     }
-    _balance_cache.set(user_id, value)
+    _balance_cache.set(key, value)
     return dict(value)
 
 
@@ -270,7 +287,12 @@ async def _enrich(
             user_id, period_days=period_days, now=now, client=client, breaker=breaker
         )
         if balance:
-            row["finance"] = await _balance(user_id, client=client, breaker=breaker)
+            row["finance"] = await _balance(
+                user_id,
+                workspace_id=row.get("workspace_id"),
+                client=client,
+                breaker=breaker,
+            )
     except ScopeMismatchError:
         row["coins_used"], row["finance"] = None, None
         row["finance_error"] = "scope_mismatch"

@@ -84,6 +84,7 @@ class UserRow(BaseModel):
 
     user_id: str
     display_name: str | None
+    workspace_id: str | None = None
     channels: list[str]
     task_count: int
     failed_count: int

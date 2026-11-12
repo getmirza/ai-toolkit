@@ -90,10 +90,22 @@ async def purchases(
 
 
 async def balance(
-    user_id: str, *, client: httpx.AsyncClient | None = None
+    user_id: str,
+    *,
+    workspace_id: str | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> QuotaSchema:
-    """Return the user's quota snapshot (GET /enrollments/quotas), owner-checked."""
-    quota = await finance.get_quota_snapshot(user_id, client=client)
-    if quota.user_id is not None and quota.user_id != user_id:
-        raise ScopeMismatchError
-    return quota
+    """
+    Return the balance snapshot (GET /enrollments/quotas), as production reads it.
+
+    Production sends the task's workspace_id (apps/*/services.py). saas maps a
+    workspace equal to the requested user id to that user's personal scope, so
+    a user without a known workspace is asked with workspace_id = user_id.
+
+    The response's ``user_id`` is not checked: saas always overwrites it with
+    the caller's own uid (apps/enrollment/routes.py quotas), so it says nothing
+    about whose balance this is.
+    """
+    return await finance.get_quota_snapshot(
+        user_id, workspace_id=workspace_id or user_id, client=client
+    )

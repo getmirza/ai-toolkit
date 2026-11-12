@@ -176,6 +176,9 @@ class FakeSaas:
 
     def __init__(self) -> None:
         self.clients_opened = 0
+        # saas overwrites the quota's user_id with the caller's own uid.
+        self.caller_uid = "bo-key-owner"
+        self.quota_params: list[dict[str, str]] = []
         # When set, saas answers with rows of this user id (a finance key that
         # lost its owner scope); the requested user is then the wrong one.
         self.leak_user: str | None = None
@@ -224,10 +227,12 @@ class FakeSaas:
             raise httpx.ConnectError(SAAS_DOWN)
         params = request.url.params
         if path.endswith("/enrollments/quotas"):
-            quota = self.quotas.get(params["user_id"], {"quota": "0"})
-            owner = self.leak_user or params["user_id"]
+            self.quota_params.append(dict(params))
+            # Personal scope: a workspace equal to the user id is that user.
+            key = params.get("workspace_id") or params["user_id"]
+            quota = self.quotas.get(key, {"quota": "0"})
             return httpx.Response(
-                200, json={"asset": "coin", "user_id": owner, **quota}
+                200, json={"asset": "coin", "user_id": self.caller_uid, **quota}
             )
         if path.endswith("/usages"):
             rows = [u for u in self.usages if _usage_matches(u, params)]

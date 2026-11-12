@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -74,7 +75,7 @@ class TestCoinsFromSaas:
         await seed_task("TranscribeTask", big, meta_data={"platform": "bale"})
         await seed_task("OcrTask", small)
         with as_caller(human(READ_SCOPE)):
-            page = await _page(client, q="bo-")
+            page = await _page(client, q="bo-", sort="coins_used")
             ids = [row["user_id"] for row in page["items"]]
             assert ids.index(big) < ids.index(small)
             bale = await _page(client, q=big, channel="bale")
@@ -294,7 +295,9 @@ class TestReveal:
 
 @pytest.mark.usefixtures("cleanup")
 class TestSaasBounds:
-    async def test_default_sort_is_last_active(self, client: httpx.AsyncClient, saas: FakeSaas) -> None:
+    async def test_default_sort_is_last_active(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
         old, recent = new_user(), new_user()
         await seed_task("OcrTask", old, created=hours_ago(48))
         await seed_task("OcrTask", recent, created=hours_ago(1))
@@ -313,7 +316,9 @@ class TestSaasBounds:
             await _page(client, q="bo-", limit=1)
         assert len(saas.calls) <= 3  # one page row: coins, quota, enrollments
 
-    async def test_one_client_per_request(self, client: httpx.AsyncClient, saas: FakeSaas) -> None:
+    async def test_one_client_per_request(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
         for _ in range(5):
             await seed_task("OcrTask", new_user())
         with as_caller(human(READ_SCOPE)):
@@ -331,9 +336,17 @@ class TestSaasBounds:
             page = await _page(client, q="bo-", limit=200)
         # Calls already in flight may finish; no new call starts after the limit.
         assert len(saas.calls) <= users_module.FINANCE_CONCURRENCY
-        errors = {row["finance_error"] for row in page["items"] if row["user_id"] in users_seeded}
+        errors = {
+            row["finance_error"]
+            for row in page["items"]
+            if row["user_id"] in users_seeded
+        }
         assert "finance_skipped:saas_unavailable" in errors
-        assert all(row["finance"] is None for row in page["items"] if row["user_id"] in users_seeded)
+        assert all(
+            row["finance"] is None
+            for row in page["items"]
+            if row["user_id"] in users_seeded
+        )
 
     async def test_activity_is_cached_for_a_minute(
         self, client: httpx.AsyncClient, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
@@ -389,17 +402,39 @@ class TestSaasBounds:
         assert row["coins_used"] is None
         assert row["finance"] is None
 
-    async def test_quota_of_another_user_is_a_scope_mismatch(
+    async def test_balance_is_read_even_when_saas_echoes_the_caller(
         self, client: httpx.AsyncClient, saas: FakeSaas
     ) -> None:
+        # saas answers every quota with the caller's uid as user_id: the balance
+        # must still come through (the echoed id says nothing about the owner).
         user = new_user()
-        saas.quotas[user] = {"quota": "9", "available": "9"}
-        saas.leak_user = new_user()
+        saas.quotas[user] = {"quota": "9", "available": "6"}
         await seed_task("OcrTask", user)
         with as_caller(human(READ_SCOPE)):
             row = _one(await _page(client, q=user))
-        assert row["finance_error"] == "scope_mismatch"
-        assert row["finance"] is None
+        assert saas.caller_uid != user
+        assert row["finance"]["balance"] == pytest.approx(6.0)
+        assert row["finance_error"] is None
+
+    async def test_quota_uses_the_task_workspace_like_production(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user, workspace = new_user(), f"bo-ws-{uuid4().hex[:8]}"
+        saas.quotas[workspace] = {"quota": "20", "available": "4"}
+        await seed_task("OcrTask", user, workspace_id=workspace)
+        with as_caller(human(READ_SCOPE)):
+            row = _one(await _page(client, q=user))
+        assert row["finance"]["balance"] == pytest.approx(4.0)
+        assert saas.quota_params[-1]["workspace_id"] == workspace
+
+    async def test_user_without_a_workspace_is_asked_as_personal_scope(
+        self, client: httpx.AsyncClient, saas: FakeSaas
+    ) -> None:
+        user = new_user()
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            await _page(client, q=user)
+        assert saas.quota_params[-1]["workspace_id"] == user
 
 
 class TestLruCache:
@@ -421,7 +456,9 @@ class TestLruCache:
 
         clock = [100.0]
         monkeypatch.setattr(cache_module.time, "monotonic", lambda: clock[0])
-        cache: cache_module.TTLCache[str, int] = cache_module.TTLCache(maxsize=4, ttl=60)
+        cache: cache_module.TTLCache[str, int] = cache_module.TTLCache(
+            maxsize=4, ttl=60
+        )
         cache.set("a", 1)
         clock[0] = 161.0
         assert cache.get("a") is None
