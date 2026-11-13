@@ -1002,9 +1002,11 @@ def _refund_failure(usage_id: str, response: httpx.Response) -> RefundNotDoneErr
     )
 
 
-async def cancel_usage(usage_id: str | None) -> None:
+async def cancel_usage(usage_id: str | None) -> str | None:
     """
     Cancel a previously recorded usage; return only when saas accepted it.
+
+    Returns the coins that came back (text), or None when no cancel was needed.
 
     A 2xx (also the repeat of an earlier cancel, which returns the existing
     reversal) is success. Anything else raises ``RefundNotDoneError``: a busy saas
@@ -1016,7 +1018,7 @@ async def cancel_usage(usage_id: str | None) -> None:
         usage_id: The ID of the usage record to cancel.
     """
     if not usage_id:
-        return
+        return None
 
     if not Settings.finance_api_key:
         # Nothing was sent, so nothing was refunded: never report success.
@@ -1065,7 +1067,10 @@ async def cancel_usage(usage_id: str | None) -> None:
                                 status="ok",
                                 refs=[f"usage:{usage_id}"],
                             )
-                            return
+                            return _amount_text(
+                                _coins(response.json().get("returned_coins"))
+                                or Decimal(0)
+                            )
                         _trace_event(
                             "billing.refund",
                             status="fail",

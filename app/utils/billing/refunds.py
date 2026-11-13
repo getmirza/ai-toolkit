@@ -72,6 +72,7 @@ SWEEP_MAX_ROWS = 100
 # Part of it kept for refunds already decided (pending, kept or old), so newer
 # failed tasks cannot use the whole budget every sweep.
 SWEEP_RESERVED_SHARE = 0.2
+SWEEP_RESERVED_MIN_BUDGET = 5  # below this the whole budget keeps the normal order
 # A refund whose reversal was saved by an old saas is replayed with null contract
 # fields for ever. When saas is clearly new (it has answered with the contract),
 # a row that still gets no contract after this many tries or this long is sent
@@ -341,7 +342,7 @@ async def _refund_row(
 ) -> str:
     """Refund one charge; return "refunded", "pending" or "needs_review"."""
     try:
-        await finance.cancel_usage(row["_id"])
+        returned = await finance.cancel_usage(row["_id"])
         if row.get("attempt_id"):
             from utils.billing import attempts
 
@@ -364,6 +365,11 @@ async def _refund_row(
                     "refund_reason": reason,
                     "refund_state": REFUNDED,
                     "next_retry_at": None,
+                    **(
+                        {"refund_returned_amount": returned}
+                        if isinstance(returned, str)
+                        else {}
+                    ),
                 }
             },
         )
@@ -424,13 +430,10 @@ async def refund_task_outcome(
             pending += state == PENDING
             review += state == NEEDS_REVIEW
     returned = manual = unusable = Decimal(0)
-    if review:
-        async for row in _ledger().find({
-            "task_uid": task_uid,
-            "refunded_at": None,
-            "refund_state": NEEDS_REVIEW,
-        }):
-            returned += _dec(row.get("refund_returned_amount"))
+    # Over every row of the task: a fully refunded row and a partial one both count.
+    async for row in _ledger().find({"task_uid": task_uid}):
+        returned += _dec(row.get("refund_returned_amount"))
+        if row.get("refund_state") == NEEDS_REVIEW and row.get("refunded_at") is None:
             manual += _dec(row.get("refund_manual_amount"))
             unusable += _dec(row.get("refund_unusable_amount"))
     return RefundOutcome(
@@ -548,6 +551,13 @@ async def task_status(task_uid: str) -> str | None:
     return None
 
 
+def reserved_rows(budget: int) -> int:
+    """Return how many cancels of a sweep are reserved for decided (pending) refunds."""
+    if budget < SWEEP_RESERVED_MIN_BUDGET:
+        return 0
+    return int(budget * SWEEP_RESERVED_SHARE)
+
+
 async def _sweep_due(
     ledger: Ledger,
     now: datetime,
@@ -596,7 +606,7 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
     ledger = _ledger()
     counts = {"refunded": 0, "kept": 0, "open": 0, "retried": 0}
     tried: set[str] = set()
-    reserve = max(1, int(SWEEP_MAX_ROWS * SWEEP_RESERVED_SHARE))
+    reserve = reserved_rows(SWEEP_MAX_ROWS)
     left = await _sweep_due(ledger, now, reserve, tried, counts)
     budget = SWEEP_MAX_ROWS - reserve + left  # what phase 1 did not use
     rows = (
@@ -610,7 +620,9 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
             # time must not use up the budget or the batch.
             "$or": [{"next_retry_at": None}, {"next_retry_at": {"$lte": now}}],
         })
-        .sort([("next_retry_at", 1), ("created_at", 1)])
+        # Rows of tasks found still running go to the back (sweep_checked_at), so
+        # a pile of them cannot hide a failed row behind the batch limit.
+        .sort([("sweep_checked_at", 1), ("next_retry_at", 1), ("created_at", 1)])
         .limit(BATCH_LIMIT)
         .to_list(None)
     )
@@ -631,6 +643,10 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
                 counts["kept"] += result.modified_count
             elif status_of[task_uid] != FAILED:
                 counts["open"] += 1  # still running (or unknown): look again later
+                await ledger.update_many(
+                    {"task_uid": task_uid, "refunded_at": None},
+                    {"$set": {"sweep_checked_at": now}},
+                )
         if status_of[task_uid] == FAILED:
             tried.add(row["_id"])
             budget -= 1

@@ -705,6 +705,8 @@ UNVERIFIED_CASES = [
         ok("1", outcome="partial", manual_credit_coins="3.5", amount="5"),
         "refund_response_invalid",
     ),
+    # the parts must not exceed the refund amount (a "restored" answer with extra)
+    (ok("4.5", manual_credit_coins="1", amount="4.5"), "refund_response_invalid"),
     # usable is true exactly when unusable_coins is 0
     (ok("2", unusable_coins="0.4", usable=True), "refund_response_invalid"),
     (ok("2.4", usable=False), "refund_response_invalid"),
@@ -1130,3 +1132,110 @@ async def test_a_row_is_escalated_after_a_day_even_with_few_tries(
     await refunds.refund_task(old_task, reason="sweep")  # a day later
 
     assert (await _row(old))["refund_state"] == "needs_review"
+
+
+# --- review round 5: small budgets, open rows, route totals ---------------------
+
+
+@pytest.mark.parametrize(
+    ("budget", "reserve"), [(1, 0), (4, 0), (5, 1), (10, 2), (100, 20)]
+)
+def test_the_reserved_share_never_swallows_a_small_budget(
+    budget: int, reserve: int
+) -> None:
+    assert refunds.reserved_rows(budget) == reserve
+
+
+async def test_with_a_budget_of_one_new_failed_rows_are_not_starved(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(refunds, "SWEEP_MAX_ROWS", 1)
+    ledger = refunds._ledger()
+    await ledger.insert_one({
+        "_id": "old",
+        "task_uid": "old-task",
+        "amount": 1,
+        "refunded_at": None,
+        "kept": True,
+        "refund_state": "pending",
+        "next_retry_at": NOW - timedelta(hours=6),
+        "created_at": NOW - timedelta(days=5),
+    })
+    await ledger.insert_one({
+        "_id": "new",
+        "task_uid": "new-task",
+        "amount": 1,
+        "refunded_at": None,
+        "kept": False,
+        "created_at": NOW - timedelta(hours=1),
+    })
+    monkeypatch.setattr(
+        refunds,
+        "task_status",
+        AsyncMock(side_effect=lambda uid: "error" if uid == "new-task" else "running"),
+    )
+
+    await refunds.sweep_once(now=NOW)
+
+    # The whole (tiny) budget goes to the normal order: the new failed row first.
+    assert (await _row("new"))["refund_state"] == "refunded"
+    assert (await _row("old"))["refund_state"] == "pending"
+
+
+async def test_open_rows_of_running_tasks_cannot_hide_a_failed_row(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = refunds._ledger()
+    for i in range(refunds.BATCH_LIMIT + 5):
+        await ledger.insert_one({
+            "_id": f"run-{i:03}",
+            "task_uid": f"running-{i:03}",
+            "amount": 1,
+            "refunded_at": None,
+            "kept": False,
+            "created_at": NOW - timedelta(hours=2, minutes=i),
+        })
+    # The failed row is the NEWEST: behind every running one in age order.
+    await ledger.insert_one({
+        "_id": "failed",
+        "task_uid": "failed-task",
+        "amount": 1,
+        "refunded_at": None,
+        "kept": False,
+        "created_at": NOW - timedelta(minutes=30),
+    })
+    monkeypatch.setattr(
+        refunds,
+        "task_status",
+        AsyncMock(
+            side_effect=lambda uid: "error" if uid == "failed-task" else "running"
+        ),
+    )
+
+    for _ in range(3):
+        await refunds.sweep_once(now=NOW)
+        if (await _row("failed")).get("refund_state") == "refunded":
+            break
+
+    assert (await _row("failed"))["refund_state"] == "refunded"
+
+
+async def test_the_route_total_counts_every_row_of_the_task(
+    db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
+) -> None:
+    uid = await _route_charged(saas)  # one charge of 2.0
+    second = SimpleNamespace(uid=str(uuid4()), amount=4.5)
+    await refunds.remember_charge(second, {"service": "ocr", "task_uid": uid})
+    saas.answer(
+        ok("2.0"),
+        ok("1", outcome="partial", manual_credit_coins="3.5"),
+    )
+
+    reply = await client.post(
+        f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
+    )
+
+    body = reply.json()
+    assert reply.status_code == 409
+    # 2.0 from the fully refunded row + 1 from the partial one
+    assert (body["returned_amount"], body["manual_amount"]) == ("3", "3.5")
