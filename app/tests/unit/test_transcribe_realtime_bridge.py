@@ -414,6 +414,39 @@ class TestProviderFailover:
         # Never forwarded to the provider.
         assert all("op-42" not in str(item) for item in soniox.sent)
 
+    async def test_the_qalam_segments_mode_reaches_the_charge(self, bridge) -> None:
+        # The Qalam live text sends new audio on each reconnect: its live
+        # links of one recording add up (owner, 2026-11-13).
+        soniox = FakeProviderWs(soniox_script())
+        bridge.providers[SONIOX_URL].append(soniox)
+        client = (
+            FakeClient()
+            .config(**PCM_CONFIG, attempt_id="rec-7", attempt_mode="segments")
+            .audio(frame(1))
+            .end()
+        )
+
+        await run(client)
+
+        assert bridge.meter.await_args.kwargs["attempt_mode"] == "segments"
+        meta = bridge.persist.await_args.kwargs["session_meta"]
+        assert meta["attempt_mode"] == "segments"
+        assert all("segments" not in str(item) for item in soniox.sent)
+
+    async def test_an_unknown_attempt_mode_is_dropped(self, bridge) -> None:
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = (
+            FakeClient()
+            .config(**PCM_CONFIG, attempt_id="rec-7", attempt_mode="sum-all")
+            .audio(frame(1))
+            .end()
+        )
+
+        await run(client)
+
+        assert bridge.meter.await_args.kwargs["attempt_mode"] is None
+        assert "attempt_mode" not in bridge.persist.await_args.kwargs["session_meta"]
+
     async def test_without_attempt_id_the_session_is_charged_as_before(
         self, bridge
     ) -> None:
@@ -423,6 +456,7 @@ class TestProviderFailover:
         await run(client)
 
         assert bridge.meter.await_args.kwargs["attempt_id"] is None
+        assert bridge.meter.await_args.kwargs["attempt_mode"] is None
         assert "attempt_id" not in bridge.persist.await_args.kwargs["session_meta"]
 
     async def test_both_providers_fail_one_typed_error_and_recording_persisted(
