@@ -746,9 +746,89 @@ async def list_all_rows(
     raise SaasListIncompleteError(path)
 
 
+# One cancel call: tries, and the longest wait between two tries (seconds).
+CANCEL_ATTEMPTS = 3
+CANCEL_MAX_PAUSE = 10.0
+CANCEL_BASE_PAUSE = 0.5
+
+
+class RefundNotDoneError(Exception):
+    """
+    saas did not accept a cancel, so the coins are NOT back yet.
+
+    ``retryable`` is True for a busy or broken saas (503, other 5xx, timeout,
+    lost connection): the same cancel can be sent again, saas answers a repeat
+    with the existing reversal. It is False for an answer that will not change
+    (409 ``refund_conflict``, 401/403, other 4xx): a person must look.
+    """
+
+    def __init__(
+        self,
+        usage_id: str,
+        *,
+        retryable: bool,
+        status_code: int | None,
+        error_code: str | None,
+        retry_after: float | None = None,
+    ) -> None:
+        """Keep what the caller needs to decide: retry, or ask a person."""
+        self.usage_id = usage_id
+        self.retryable = retryable
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after = retry_after
+        super().__init__(
+            f"cancel of usage {usage_id} not done: status={status_code} "
+            f"error_code={error_code} retryable={retryable}"
+        )
+
+
+async def _pause(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Seconds from a numeric ``Retry-After`` header; None when absent or odd."""
+    try:
+        seconds = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return None
+    return seconds if 0 <= seconds < float("inf") else None
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    code = body.get("error_code")
+    if code is None and isinstance(body.get("detail"), dict):
+        code = body["detail"].get("error_code")
+    return code if isinstance(code, str) and len(code) <= 64 else None
+
+
+def _refund_failure(usage_id: str, response: httpx.Response) -> RefundNotDoneError:
+    status = response.status_code
+    return RefundNotDoneError(
+        usage_id,
+        retryable=status >= 500,
+        status_code=status,
+        error_code=_error_code(response),
+        retry_after=_retry_after(response),
+    )
+
+
 async def cancel_usage(usage_id: str | None) -> None:
     """
-    Cancel a previously recorded usage.
+    Cancel a previously recorded usage; return only when saas accepted it.
+
+    A 2xx (also the repeat of an earlier cancel, which returns the existing
+    reversal) is success. Anything else raises ``RefundNotDoneError``: a busy saas
+    (503, other 5xx) or a lost connection is tried again a few times here,
+    waiting ``Retry-After`` (or a short growing pause); the caller decides
+    what to do with what is still not done.
 
     Args:
         usage_id: The ID of the usage record to cancel.
@@ -760,8 +840,34 @@ async def cancel_usage(usage_id: str | None) -> None:
         return
 
     async with get_ufaas_client() as ufaas_client:
-        await ufaas_client.post(f"/usages/{usage_id}/cancel")
-    _trace_event("billing.refund", status="ok", refs=[f"usage:{usage_id}"])
+        for attempt in range(CANCEL_ATTEMPTS):
+            try:
+                response = await ufaas_client.post(f"/usages/{usage_id}/cancel")
+            except httpx.TransportError:
+                failure = RefundNotDoneError(
+                    usage_id, retryable=True, status_code=None, error_code="transport"
+                )
+            else:
+                if response.is_success:
+                    _trace_event(
+                        "billing.refund", status="ok", refs=[f"usage:{usage_id}"]
+                    )
+                    return
+                failure = _refund_failure(usage_id, response)
+            if not failure.retryable or attempt + 1 >= CANCEL_ATTEMPTS:
+                _trace_event(
+                    "billing.refund",
+                    status="fail",
+                    refs=[f"usage:{usage_id}"],
+                    detail=f"status={failure.status_code} code={failure.error_code}",
+                )
+                raise failure
+            wait = (
+                failure.retry_after
+                if failure.retry_after is not None
+                else CANCEL_BASE_PAUSE * 2**attempt
+            )
+            await _pause(min(wait, CANCEL_MAX_PAUSE))
 
 
 def _trace_event(step: str, **fields: object) -> None:
