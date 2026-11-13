@@ -1,6 +1,7 @@
 """Review findings on PR #116: overflow, explicit outcomes, load control, ordering."""
 
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -402,3 +403,137 @@ async def test_a_pending_row_of_a_finished_task_is_retried_in_the_same_sweep(
 
     assert counts["retried"] == 1
     assert (await _row(usage))["refund_state"] == "refunded"
+
+
+# --- review round 2 -------------------------------------------------------------
+
+
+def _held_transport(monkeypatch: pytest.MonkeyPatch, handler) -> None:
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def client():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://saas.test/"
+        ) as c:
+            yield c
+
+    monkeypatch.setattr(finance, "get_ufaas_client", client)
+
+
+async def test_overlapping_refunds_are_bounded_by_the_in_flight_limit(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """100 refunds start together and saas holds every answer: few get sent."""
+    import asyncio
+
+    tasks = [(await _charged())[0] for _ in range(100)]
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) >= finance.CANCEL_IN_FLIGHT:
+            release.set()  # the answers come only once the allowed ones are in
+        await release.wait()
+        return httpx.Response(503, json={"error_code": "cache_unavailable"})
+
+    _held_transport(monkeypatch, handler)
+
+    await asyncio.wait_for(
+        asyncio.gather(*(refunds.refund_task(t, reason="end") for t in tasks)), 10
+    )
+
+    assert len(calls) <= finance.BREAKER_THRESHOLD + finance.CANCEL_IN_FLIGHT
+    pending = await refunds._ledger().count_documents({"refund_state": "pending"})
+    assert pending == 100
+
+
+async def test_usage_busy_is_a_per_user_lock_not_an_outage(
+    db: None, saas: FakeSaas
+) -> None:
+    saas.answer(_busy("1", "usage_busy"))
+    for _ in range(finance.BREAKER_THRESHOLD * 2):
+        task, _usage = await _charged()
+        await refunds.refund_task(task, reason="task_failed")
+    # Every refund got its full set of tries; the breaker never opened.
+    assert len(saas.calls) == finance.BREAKER_THRESHOLD * 2 * finance.CANCEL_ATTEMPTS
+    assert finance.cancel_breaker_wait() == 0
+
+
+async def test_one_task_with_many_charges_respects_the_sweep_budget(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = str(uuid4())
+    for _ in range(refunds.SWEEP_MAX_ROWS + 25):
+        await refunds.remember_charge(
+            SimpleNamespace(uid=str(uuid4()), amount=1.0),
+            {"service": "ocr", "task_uid": task},
+        )
+    await refunds._ledger().update_many(
+        {}, {"$set": {"created_at": NOW - timedelta(hours=1)}}
+    )
+    monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="error"))
+
+    first = await refunds.sweep_once(now=NOW)
+    assert first["refunded"] == refunds.SWEEP_MAX_ROWS
+    assert len(saas.calls) == refunds.SWEEP_MAX_ROWS
+
+    second = await refunds.sweep_once(now=NOW)  # the rest goes in the next sweep
+    assert second["refunded"] == 25
+
+
+async def test_pending_rows_that_are_not_due_do_not_use_the_budget(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = refunds._ledger()
+    for i in range(200):
+        await ledger.insert_one({
+            "_id": f"future-{i}",
+            "task_uid": f"a{i:03}",
+            "amount": 1,
+            "refunded_at": None,
+            "kept": False,
+            "refund_state": "pending",
+            "next_retry_at": NOW + timedelta(hours=1),
+            "created_at": NOW - timedelta(hours=1),
+        })
+    await ledger.insert_one({
+        "_id": "due",
+        "task_uid": "z-due",
+        "amount": 1,
+        "refunded_at": None,
+        "kept": False,
+        "refund_state": "pending",
+        "next_retry_at": NOW - timedelta(seconds=1),
+        "created_at": NOW - timedelta(hours=1),
+    })
+    monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="error"))
+
+    await refunds.sweep_once(now=NOW)
+
+    assert (await _row("due"))["refund_state"] == "refunded"
+    assert saas.calls == ["/usages/due/cancel"]
+
+
+async def test_the_oldest_due_rows_go_first(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = refunds._ledger()
+    for i in range(refunds.SWEEP_MAX_ROWS + 1):
+        await ledger.insert_one({
+            "_id": f"u{i:03}",
+            "task_uid": f"t{i:03}",
+            "amount": 1,
+            "refunded_at": None,
+            "kept": True,  # only the due-retry pass sees these
+            "refund_state": "pending",
+            "next_retry_at": NOW - timedelta(minutes=i),  # u100 is the most overdue
+            "created_at": NOW - timedelta(days=5),
+        })
+    monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="completed"))
+
+    await refunds.sweep_once(now=NOW)
+
+    assert (await _row(f"u{refunds.SWEEP_MAX_ROWS:03}"))["refund_state"] == "refunded"
+    assert (await _row("u000"))["refund_state"] == "pending"  # the freshest waits

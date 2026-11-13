@@ -758,6 +758,14 @@ CANCEL_BASE_PAUSE = 0.5
 # cool-down; the callers leave their rows pending.
 BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN = 60.0
+# At most this many cancel requests are on the wire at once, so a burst of
+# refunds cannot all be sent before the first answers can open the breaker.
+# The breaker and this limit are per process (one worker in production).
+CANCEL_IN_FLIGHT = 5
+# A 503 with this code is saas's per-user lock, not an outage: it does not
+# count towards the breaker (the row is retried later like any other).
+_NOT_AN_OUTAGE = frozenset({"usage_busy"})
+_gate_state: dict[str, Any] = {}
 _CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 REFUND_MISCONFIGURED = REGISTRY.register(
@@ -774,6 +782,15 @@ _breaker: dict[str, float] = {"fails": 0.0, "open_until": 0.0}
 def reset_cancel_breaker() -> None:
     """Close the circuit breaker (tests, and a restart)."""
     _breaker.update(fails=0.0, open_until=0.0)
+    _gate_state.clear()
+
+
+def _gate() -> asyncio.Semaphore:
+    """Return the in-flight limit of the running event loop."""
+    loop = asyncio.get_running_loop()
+    if _gate_state.get("loop") is not loop:
+        _gate_state.update(loop=loop, sem=asyncio.Semaphore(CANCEL_IN_FLIGHT))
+    return _gate_state["sem"]
 
 
 def cancel_breaker_wait() -> float:
@@ -903,29 +920,38 @@ async def cancel_usage(usage_id: str | None) -> None:
 
     async with get_ufaas_client() as ufaas_client:
         for attempt in range(CANCEL_ATTEMPTS):
-            if (wait := cancel_breaker_wait()) > 0:
-                raise RefundNotDoneError(
-                    usage_id,
-                    retryable=True,
-                    status_code=None,
-                    error_code="breaker_open",
-                    retry_after=wait,
-                )
-            try:
-                response = await ufaas_client.post(f"/usages/{usage_id}/cancel")
-            except httpx.TransportError:
-                _breaker_result(False)
-                failure = RefundNotDoneError(
-                    usage_id, retryable=True, status_code=None, error_code="transport"
-                )
-            else:
-                _breaker_result(response.status_code < 500)
-                if response.is_success:
-                    _trace_event(
-                        "billing.refund", status="ok", refs=[f"usage:{usage_id}"]
+            async with _gate():
+                # Checked after the wait for a free slot: the answers of the
+                # requests ahead may have opened the breaker meanwhile.
+                if (wait := cancel_breaker_wait()) > 0:
+                    raise RefundNotDoneError(
+                        usage_id,
+                        retryable=True,
+                        status_code=None,
+                        error_code="breaker_open",
+                        retry_after=wait,
                     )
-                    return
-                failure = _refund_failure(usage_id, response)
+                try:
+                    response = await ufaas_client.post(f"/usages/{usage_id}/cancel")
+                except httpx.TransportError:
+                    _breaker_result(False)
+                    failure = RefundNotDoneError(
+                        usage_id,
+                        retryable=True,
+                        status_code=None,
+                        error_code="transport",
+                    )
+                else:
+                    _breaker_result(
+                        response.status_code < 500
+                        or _error_code(response) in _NOT_AN_OUTAGE
+                    )
+                    if response.is_success:
+                        _trace_event(
+                            "billing.refund", status="ok", refs=[f"usage:{usage_id}"]
+                        )
+                        return
+                    failure = _refund_failure(usage_id, response)
             if not failure.retryable or attempt + 1 >= CANCEL_ATTEMPTS:
                 _trace_event(
                     "billing.refund",
