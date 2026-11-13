@@ -11,13 +11,14 @@ import pytest
 from apps.insights import routes as insights_routes
 from tests.unit.test_billing_refund_outcomes import (
     NOW,
-    TRACE,
     FakeSaas,
     _busy,
     _charged,
     _conflict,
+    _naive,
     _row,
     clean_ledgers,
+    ok,
     saas,
 )
 from utils.billing import attempts, finance, refunds
@@ -60,7 +61,7 @@ async def test_the_outcome_says_refunded_pending_or_needs_review(
     db: None, saas: FakeSaas
 ) -> None:
     task, _ = await _charged()
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     done = await refunds.refund_task_outcome(task, reason="undelivered")
     assert (done.outcome, done.refunded, done.pending, done.needs_review) == (
         "refunded",
@@ -134,10 +135,10 @@ async def test_the_route_does_not_answer_200_for_a_refund_that_is_not_done(
     body = {"reason": "undelivered"}
 
     uid = await _route_charged(saas)
-    saas.answer(httpx.Response(200, json={}))
-    ok = await client.post(url.format(uid), json=body, headers=HEADERS)
-    assert ok.status_code == 200 and ok.json()["outcome"] == "refunded"
-    assert ok.json()["refunded"] == 1
+    saas.answer(ok())
+    done = await client.post(url.format(uid), json=body, headers=HEADERS)
+    assert done.status_code == 200 and done.json()["outcome"] == "refunded"
+    assert done.json()["refunded"] == 1
 
     uid = await _route_charged(saas)
     saas.answer(_busy("7"))
@@ -231,7 +232,7 @@ async def test_the_breaker_closes_again_after_the_cool_down(
     assert len(saas.calls) == calls  # open: nothing is sent
 
     saas.later(seconds=finance.BREAKER_COOLDOWN + 1, hours=1)
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     assert await refunds.refund_task(held, reason="sweep") == 1
     assert len(saas.calls) == calls + 1
 
@@ -254,7 +255,7 @@ async def test_the_sweep_stops_when_the_breaker_is_open_and_is_bounded(
     await refunds._ledger().update_many(
         {}, {"$set": {"created_at": NOW - timedelta(hours=1)}}
     )
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     monkey_status = AsyncMock(return_value="error")
     refunds.task_status, original = monkey_status, refunds.task_status
     try:
@@ -397,7 +398,7 @@ async def test_a_pending_row_of_a_finished_task_is_retried_in_the_same_sweep(
     saas.answer(_busy())
     await refunds.refund_task(task, reason="undelivered", include_kept=True)
     saas.later(hours=1)
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="completed"))
 
     counts = await refunds.sweep_once(now=saas.clock[0])
@@ -542,111 +543,12 @@ async def test_the_oldest_due_rows_go_first(
 
 # --- review round 3 -------------------------------------------------------------
 
-# Cancel answers captured from the real saas routes (0.1.19 and PR #11).
-SAAS_PLAIN_200 = {
-    "uid": "01a1d476-3e35-7bfb-9d91-60bbbf1614bd",
-    "meta_data": None,
-    "amount": "3.125",
-    "consumptions": [{"enrollment_id": "e1", "amount": "-3.125"}],
-}
-SAAS_11_MANUAL_CREDIT = {
-    "uid": "01a1d476-3e67-71c2-9c8f-cd5d3e8de4b6",
-    "meta_data": {
-        "refund_not_given_back": {
-            "e1": {
-                "amount": "3.125",
-                "reason": "invoiced",
-                "invoice_id": "inv-1",
-                "manual_credit_needed": "true",
-            }
-        },
-        "manual_credit_needed": True,
-    },
-    "amount": "3.125",
-    "consumptions": [{"enrollment_id": "e1", "amount": "-3.125"}],
-}
-
-
-@pytest.mark.parametrize("body", [SAAS_PLAIN_200, {}, None])
-async def test_a_plain_200_of_old_and_new_saas_is_refunded(
-    db: None, saas: FakeSaas, body: dict | None
-) -> None:
-    # 0.1.19 and #11 answer the same way when the coins really went back, so the
-    # toolkit cannot tell them apart: "refunded" is only true once #11 runs.
-    task, usage = await _charged()
-    saas.answer(
-        httpx.Response(200, json=body) if body is not None else httpx.Response(204)
-    )
-
-    assert await refunds.refund_task(task, reason="task_failed") == 1
-    assert (await _row(usage))["refund_state"] == "refunded"
-
-
-async def test_a_200_that_says_manual_credit_is_needed_is_not_a_refund(
-    db: None, saas: FakeSaas, caplog: pytest.LogCaptureFixture
-) -> None:
-    task, usage, user, attempt = await _attempt_charge(saas, amount=3.125)
-    saas.answer(httpx.Response(200, json=SAAS_11_MANUAL_CREDIT))
-
-    with caplog.at_level("WARNING", logger=refunds.__name__):
-        out = await refunds.refund_task_outcome(task, reason="task_failed")
-
-    assert (out.outcome, out.refunded, out.needs_review) == ("needs_review", 0, 1)
-    row = await _row(usage)
-    assert row["refunded_at"] is None
-    assert row["refund_state"] == "needs_review"
-    assert row["last_refund_error"] == {
-        "status_code": 200,
-        "error_code": "manual_credit_needed",
-    }
-    assert (row["refund_returned_amount"], row["refund_manual_amount"]) == (
-        "0",
-        "3.125",
-    )
-    assert len(saas.calls) == 1  # asking again would return the same reversal
-    # The attempt is still charged until a person has given the coins back.
-    doc = await attempts._ledger().find_one({"_id": attempts._doc_id(user, attempt)})
-    assert doc["charged"] == pytest.approx(3.125)
-    line = next(r.getMessage() for r in caplog.records if "needs_review" in r.message)
-    for part in (TRACE, task, usage, "3.125", "manual_credit_needed"):
-        assert part in line
-    # And it is never retried.
-    saas.later(days=1)
-    assert await refunds.refund_task(task, reason="sweep") == 0
-    assert len(saas.calls) == 1
-
-
-async def test_a_part_given_back_and_a_part_for_a_person_are_both_recorded(
-    db: None, saas: FakeSaas
-) -> None:
-    body = {
-        "amount": "4.5",
-        "meta_data": {
-            "refund_not_given_back": {
-                "e1": {
-                    "amount": "3.5",
-                    "reason": "invoiced",
-                    "manual_credit_needed": "true",
-                }
-            },
-            "manual_credit_needed": True,
-        },
-    }
-    task, usage = await _charged(4.5)
-    saas.answer(httpx.Response(200, json=body))
-
-    await refunds.refund_task(task, reason="task_failed")
-
-    row = await _row(usage)
-    assert row["refund_state"] == "needs_review"
-    assert (row["refund_returned_amount"], row["refund_manual_amount"]) == ("1", "3.5")
-
 
 async def test_the_route_answers_409_for_a_manual_credit(
     db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
 ) -> None:
     uid = await _route_charged(saas)
-    saas.answer(httpx.Response(200, json=SAAS_11_MANUAL_CREDIT))
+    saas.answer(ok("0", outcome="manual_credit", manual_credit_coins="3.125"))
 
     reply = await client.post(
         f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
@@ -685,3 +587,337 @@ async def test_oldest_due_row_wins_across_tasks(
     assert (await _row("a-old"))["refund_state"] == "refunded"
     assert (await _row("b-old"))["refund_state"] == "refunded"
     assert len(saas.calls) == refunds.SWEEP_MAX_ROWS
+
+
+# --- review round 4: the strict saas refund contract ----------------------------
+
+
+def _expect(state: str, code: str | None = None, **amounts: str) -> tuple:
+    return (state, code, amounts)
+
+
+CONTRACT_CASES = [
+    # (reply, expected ledger state, error code, returned, manual)
+    (ok(), "refunded", None, None, None),
+    (ok(outcome="replay", replay_of="restored"), "refunded", None, None, None),
+    (
+        ok("1", outcome="replay", replay_of="partial", manual_credit_coins="3.5"),
+        "needs_review",
+        "partial",
+        "1",
+        "3.5",
+    ),
+    (
+        ok("4.5", outcome="replay", replay_of="unusable_fallback", usable=False),
+        "needs_review",
+        "unusable_fallback",
+        "0",
+        "4.5",
+    ),
+    (
+        ok("1", outcome="partial", manual_credit_coins="3.5"),
+        "needs_review",
+        "partial",
+        "1",
+        "3.5",
+    ),
+    (
+        ok("0", outcome="manual_credit", manual_credit_coins="4.5"),
+        "needs_review",
+        "manual_credit",
+        "0",
+        "4.5",
+    ),
+    # The expired pack got the coins: the usable balance did not change.
+    (
+        ok("4.5", outcome="unusable_fallback", usable=False),
+        "needs_review",
+        "unusable_fallback",
+        "0",
+        "4.5",
+    ),
+    (ok(usable=False), "needs_review", "unusable_fallback", "0", "2.4"),
+    (ok(manual_credit_coins="1"), "needs_review", "manual_credit", "2.4", "1"),
+    (
+        ok(outcome="replay", replay_of="restored", usable=False),
+        "needs_review",
+        "unusable_fallback",
+        "0",
+        "2.4",
+    ),
+]
+UNVERIFIED_CASES = [
+    # old saas, and every malformed 200: never done, kept pending
+    (httpx.Response(200, json={"uid": "x"}), "refund_contract_missing"),
+    (httpx.Response(200, json={}), "refund_contract_missing"),
+    (httpx.Response(200, json=[]), "refund_contract_missing"),
+    (httpx.Response(200, json=["restored"]), "refund_contract_missing"),
+    (httpx.Response(200, text="OK"), "refund_contract_missing"),
+    (httpx.Response(204), "refund_contract_missing"),
+    (httpx.Response(200, json={"meta_data": None}), "refund_contract_missing"),
+    (
+        httpx.Response(200, json={"manual_credit_needed": "true"}),
+        "refund_contract_missing",
+    ),
+    (ok(refund_contract=2), "refund_contract_missing"),
+    (ok(refund_contract="1"), "refund_contract_missing"),
+    (ok(outcome="something_new"), "refund_response_invalid"),
+    # a replay must say what it repeats
+    (ok(outcome="replay"), "refund_response_invalid"),
+    (ok(outcome="replay", replay_of="replay"), "refund_response_invalid"),
+    (ok(outcome="replay", replay_of="weird"), "refund_response_invalid"),
+    # a reversal saved before the contract: every new field is present but null
+    (
+        httpx.Response(
+            200,
+            json={
+                "uid": "x",
+                "refund_contract": None,
+                "returned_coins": None,
+                "manual_credit_coins": None,
+                "usable": None,
+                "outcome": None,
+                "replay_of": None,
+            },
+        ),
+        "refund_contract_missing",
+    ),
+    (ok(outcome=None), "refund_response_invalid"),
+    (ok(usable="yes"), "refund_response_invalid"),
+    (ok(returned_coins="lots"), "refund_response_invalid"),
+    (ok(returned_coins="-1"), "refund_response_invalid"),
+    (ok(manual_credit_coins=None), "refund_response_invalid"),
+]
+
+
+@pytest.mark.parametrize(
+    ("reply", "state", "code", "returned", "manual"), CONTRACT_CASES
+)
+async def test_only_a_restored_usable_answer_is_a_refund(
+    db: None, saas: FakeSaas, reply, state, code, returned, manual
+) -> None:
+    task, usage = await _charged()
+    saas.answer(reply)
+
+    await refunds.refund_task(task, reason="task_failed")
+
+    row = await _row(usage)
+    assert row["refund_state"] == state
+    assert (row["refunded_at"] is not None) == (state == "refunded")
+    if code:
+        assert row["last_refund_error"] == {"status_code": 200, "error_code": code}
+        assert (row["refund_returned_amount"], row["refund_manual_amount"]) == (
+            returned,
+            manual,
+        )
+    assert len(saas.calls) == 1  # asking again would return the same answer
+
+
+@pytest.mark.parametrize(("reply", "code"), UNVERIFIED_CASES)
+async def test_an_old_or_malformed_answer_never_completes_a_refund(
+    db: None, saas: FakeSaas, caplog: pytest.LogCaptureFixture, reply, code
+) -> None:
+    task, usage = await _charged()
+    saas.answer(reply)
+
+    with caplog.at_level("WARNING", logger=refunds.__name__):
+        assert await refunds.refund_task(task, reason="task_failed") == 0
+
+    row = await _row(usage)
+    assert row["refunded_at"] is None
+    assert row["refund_state"] == "pending"
+    assert row["last_refund_error"] == {
+        "status_code": reply.status_code,
+        "error_code": code,
+    }
+    assert row["next_retry_at"] > _naive(NOW)  # the normal backoff
+    assert len(saas.calls) == 1 and saas.pauses == []
+    if code == "refund_contract_missing":
+        assert "deploy saas first" in caplog.text
+
+
+async def test_the_route_does_not_say_refunded_for_an_old_saas(
+    db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
+) -> None:
+    uid = await _route_charged(saas)
+    saas.answer(httpx.Response(200, json={"uid": "x"}))
+    reply = await client.post(
+        f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
+    )
+    assert reply.status_code == 503
+    assert reply.json()["outcome"] == "pending"
+
+
+async def test_the_route_tells_how_much_came_back_when_part_needs_a_person(
+    db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
+) -> None:
+    uid = await _route_charged(saas)
+    saas.answer(ok("1", outcome="partial", manual_credit_coins="3.5"))
+    reply = await client.post(
+        f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
+    )
+    assert reply.status_code == 409
+    body = reply.json()
+    assert body["outcome"] == "needs_review"
+    assert (body["returned_amount"], body["manual_amount"]) == ("1", "3.5")
+
+
+# --- review round 4: attempt accounting follows what really came back -----------
+
+
+def _charged_of(doc: dict) -> float:
+    return doc["charged"]
+
+
+async def _attempt_doc(user: str, attempt: str) -> dict:
+    return await attempts._ledger().find_one({"_id": attempts._doc_id(user, attempt)})
+
+
+async def test_a_partial_refund_lowers_the_attempt_by_what_came_back_only(
+    db: None, saas: FakeSaas
+) -> None:
+    task, usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    saas.answer(ok("1", outcome="partial", manual_credit_coins="3.5"))
+
+    await refunds.refund_task(task, reason="task_failed")
+
+    doc = await _attempt_doc(user, attempt)
+    assert doc["charged"] == pytest.approx(3.5)
+    assert doc["parts"][0]["charged"] == pytest.approx(3.5)
+    assert (await _row(usage))["refund_state"] == "needs_review"
+
+
+async def test_the_partial_accounting_is_idempotent(db: None, saas: FakeSaas) -> None:
+    _task, usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    row = await _row(usage)
+
+    for _ in range(3):  # a replay of the same answer must not lower it again
+        assert await attempts.partly_refunded(row, "1")
+
+    doc = await _attempt_doc(user, attempt)
+    assert doc["charged"] == pytest.approx(3.5)
+    assert doc["version"] == 1
+
+
+async def test_a_failed_partial_accounting_write_keeps_the_row_pending_then_repairs(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    saas.answer(ok("1", outcome="partial", manual_credit_coins="3.5"))
+    real = attempts.partly_refunded
+    monkeypatch.setattr(attempts, "partly_refunded", AsyncMock(return_value=False))
+
+    await refunds.refund_task(task, reason="task_failed")
+    assert (await _row(usage))["refund_state"] == "pending"
+    assert (await _attempt_doc(user, attempt))["charged"] == pytest.approx(4.5)
+
+    monkeypatch.setattr(attempts, "partly_refunded", real)
+    saas.later(hours=1)
+    await refunds.refund_task(task, reason="sweep")
+    assert (await _row(usage))["refund_state"] == "needs_review"
+    assert (await _attempt_doc(user, attempt))["charged"] == pytest.approx(3.5)
+
+
+async def test_a_manual_completion_releases_the_rest_of_the_attempt_once(
+    db: None, saas: FakeSaas
+) -> None:
+    task, usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    saas.answer(ok("1", outcome="partial", manual_credit_coins="3.5"))
+    await refunds.refund_task(task, reason="task_failed")
+
+    assert await refunds.complete_manual_credit(usage, note="credited by hand")
+    assert await refunds.complete_manual_credit(usage, note="again") is False
+
+    row = await _row(usage)
+    assert row["refund_state"] == "refunded" and row["refunded_at"] is not None
+    assert row["refund_reason"] == "manual_credit"
+    doc = await _attempt_doc(user, attempt)
+    assert doc["charged"] == pytest.approx(0)
+    assert doc["version"] == 2  # partial, then the rest: each exactly once
+
+
+async def test_a_full_refund_still_releases_the_whole_part(
+    db: None, saas: FakeSaas
+) -> None:
+    task, _usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    saas.answer(ok("4.5"))
+    await refunds.refund_task(task, reason="task_failed")
+    await refunds.refund_task(task, reason="again")
+    doc = await _attempt_doc(user, attempt)
+    assert doc["charged"] == pytest.approx(0) and doc["version"] == 1
+
+
+# --- review round 4: the sweep has one fair order -------------------------------
+
+
+async def test_an_old_kept_refund_is_not_starved_by_newer_failed_rows(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = refunds._ledger()
+    await ledger.insert_one({
+        "_id": "old",
+        "task_uid": "old-task",
+        "amount": 1,
+        "refunded_at": None,
+        "kept": True,
+        "refund_state": "pending",
+        "next_retry_at": NOW - timedelta(hours=6),
+        "created_at": NOW - timedelta(days=5),
+    })
+    monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="error"))
+    for sweep in range(3):
+        for i in range(refunds.SWEEP_MAX_ROWS):
+            await ledger.insert_one({
+                "_id": f"new-{sweep}-{i:03}",
+                "task_uid": f"new-{sweep}-{i:03}",
+                "amount": 1,
+                "refunded_at": None,
+                "kept": False,
+                "created_at": NOW - timedelta(hours=1),
+            })
+        await refunds.sweep_once(now=NOW)
+        if sweep == 0:  # the very first sweep already reaches the old row
+            assert (await _row("old"))["refund_state"] == "refunded"
+
+    assert len(saas.calls) == 3 * refunds.SWEEP_MAX_ROWS
+
+
+async def test_the_new_rows_keep_most_of_the_budget_when_many_old_rows_wait(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = refunds._ledger()
+    for i in range(refunds.SWEEP_MAX_ROWS * 2):
+        await ledger.insert_one({
+            "_id": f"old-{i:03}",
+            "task_uid": f"old-{i:03}",
+            "amount": 1,
+            "refunded_at": None,
+            "kept": True,
+            "refund_state": "pending",
+            "next_retry_at": NOW - timedelta(hours=6, minutes=i),
+            "created_at": NOW - timedelta(days=5),
+        })
+    for i in range(refunds.SWEEP_MAX_ROWS):
+        await ledger.insert_one({
+            "_id": f"new-{i:03}",
+            "task_uid": f"new-{i:03}",
+            "amount": 1,
+            "refunded_at": None,
+            "kept": False,
+            "created_at": NOW - timedelta(hours=1),
+        })
+    monkeypatch.setattr(refunds, "task_status", AsyncMock(return_value="error"))
+
+    await refunds.sweep_once(now=NOW)
+
+    new_done = await ledger.count_documents({
+        "_id": {"$regex": "^new-"},
+        "refund_state": "refunded",
+    })
+    old_done = await ledger.count_documents({
+        "_id": {"$regex": "^old-"},
+        "refund_state": "refunded",
+    })
+    assert new_done + old_done == refunds.SWEEP_MAX_ROWS
+    assert old_done >= refunds.SWEEP_MAX_ROWS // 5  # a reserved share
+    assert new_done >= refunds.SWEEP_MAX_ROWS // 5

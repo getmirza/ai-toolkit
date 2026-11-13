@@ -881,46 +881,86 @@ def _error_code(response: httpx.Response) -> str | None:
     return safe_code(code)
 
 
-def _manual_credit(
+# The answer of a cancel that saas PR #11 and later send (strict contract).
+REFUND_CONTRACT = 1
+_REVIEW_OUTCOMES = frozenset({"partial", "manual_credit", "unusable_fallback"})
+_OUTCOMES = frozenset({"restored", "replay", *_REVIEW_OUTCOMES})
+
+
+def _unverified(usage_id: str, status: int, code: str) -> RefundNotDoneError:
+    """Build the error for an answer we cannot trust: wait, never "done"."""
+    return RefundNotDoneError(
+        usage_id, retryable=True, status_code=status, error_code=code
+    )
+
+
+def _coins(value: object) -> Decimal | None:
+    """Return a coin amount from a string or number; None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+    return number if number.is_finite() and number >= 0 else None
+
+
+def _read_contract(
     usage_id: str, response: httpx.Response
 ) -> RefundNotDoneError | None:
     """
-    Return an error if saas recorded the cancel but did NOT give the coins back.
+    Check a 2xx cancel answer. Return None only when the coins are really back.
 
-    saas answers 200 and flags it in the reversal: ``meta_data.manual_credit_needed``
-    (a charge already on an issued invoice, saas PR #11) with the part left for a
-    person in ``meta_data.refund_not_given_back[...].amount``. The answers of
-    saas 0.1.19 and of PR #11 look the same when the coins went back, so an old
-    saas cannot be told apart here: "refunded" is only true once PR #11 runs.
+    A refund is done only if the answer says ``refund_contract == 1``, its
+    ``outcome`` is ``restored`` (or ``replay`` whose ``replay_of`` is
+    ``restored``: saas's repeat of a first success), ``usable`` is true and
+    ``manual_credit_coins`` is 0. Then:
+
+    - ``partial`` / ``manual_credit`` / ``unusable_fallback`` (or a restored
+      answer that is not usable or leaves coins for a person) -> a person must
+      look (``retryable=False``), with the amounts that came back / are left;
+    - no contract (an old saas answers 200 even when nothing came back), an
+      unknown contract version, or a malformed answer -> not trusted: the row
+      stays pending and is asked again later (``retryable=True``).
     """
+    status = response.status_code
     try:
         body = response.json()
     except ValueError:
+        return _unverified(usage_id, status, "refund_contract_missing")
+    version = body.get("refund_contract") if isinstance(body, dict) else None
+    if isinstance(version, bool) or version != REFUND_CONTRACT:
+        return _unverified(usage_id, status, "refund_contract_missing")
+    outcome = body.get("outcome")
+    returned = _coins(body.get("returned_coins"))
+    manual = _coins(body.get("manual_credit_coins"))
+    usable = body.get("usable")
+    # A replay stands for the outcome of the first success (``replay_of``).
+    effective = body.get("replay_of") if outcome == "replay" else outcome
+    if (
+        outcome not in _OUTCOMES
+        or effective not in _OUTCOMES - {"replay"}
+        or returned is None
+        or manual is None
+        or not isinstance(usable, bool)
+    ):
+        return _unverified(usage_id, status, "refund_response_invalid")
+    if effective == "restored" and usable and manual == 0:
         return None
-    meta = body.get("meta_data") if isinstance(body, dict) else None
-    if not isinstance(meta, dict):
-        return None
-    items = meta.get("refund_not_given_back")
-    items = items if isinstance(items, dict) else {}
-    flagged = [
-        item
-        for item in items.values()
-        if isinstance(item, dict)
-        and str(item.get("manual_credit_needed")).lower() == "true"
-    ]
-    if meta.get("manual_credit_needed") is not True and not flagged:
-        return None
-    total = _decimal(body.get("amount"))
-    manual = sum((_decimal(item.get("amount")) for item in flagged), Decimal(0))
-    manual = min(manual, total) if flagged else total
+    if not usable:
+        # The coins sit where the user cannot spend them: nothing came back.
+        manual, returned = manual + returned, Decimal(0)
+        code = "unusable_fallback"
+    else:
+        code = effective if effective in _REVIEW_OUTCOMES else "manual_credit"
     return RefundNotDoneError(
         usage_id,
         retryable=False,
-        status_code=response.status_code,
-        error_code="manual_credit_needed",
+        status_code=status,
+        error_code=code,
         amounts={
-            "total": _amount_text(total),
-            "returned": _amount_text(total - manual),
+            "total": _amount_text(returned + manual),
+            "returned": _amount_text(returned),
             "manual": _amount_text(manual),
         },
     )
@@ -928,14 +968,6 @@ def _manual_credit(
 
 def _amount_text(value: Decimal) -> str:
     return format(value.normalize(), "f") if value else "0"
-
-
-def _decimal(value: object) -> Decimal:
-    try:
-        number = Decimal(str(value))
-    except (ArithmeticError, ValueError):
-        return Decimal(0)
-    return number if number.is_finite() and number >= 0 else Decimal(0)
 
 
 def _refund_failure(usage_id: str, response: httpx.Response) -> RefundNotDoneError:
@@ -1006,7 +1038,7 @@ async def cancel_usage(usage_id: str | None) -> None:
                         or _error_code(response) in _NOT_AN_OUTAGE
                     )
                     if response.is_success:
-                        if (manual := _manual_credit(usage_id, response)) is None:
+                        if (problem := _read_contract(usage_id, response)) is None:
                             _trace_event(
                                 "billing.refund",
                                 status="ok",
@@ -1017,9 +1049,9 @@ async def cancel_usage(usage_id: str | None) -> None:
                             "billing.refund",
                             status="fail",
                             refs=[f"usage:{usage_id}"],
-                            detail="manual_credit_needed",
+                            detail=f"code={problem.error_code}",
                         )
-                        raise manual
+                        raise problem
                     failure = _refund_failure(usage_id, response)
             if not failure.retryable or attempt + 1 >= CANCEL_ATTEMPTS:
                 _trace_event(
