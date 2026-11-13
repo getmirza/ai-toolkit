@@ -766,6 +766,16 @@ CANCEL_IN_FLIGHT = 5
 # count towards the breaker (the row is retried later like any other).
 _NOT_AN_OUTAGE = frozenset({"usage_busy"})
 _gate_state: dict[str, Any] = {}
+# Set when saas has answered with the refund contract at least once in this
+# process: from then on saas is known to be new.
+_contract_seen = {"seen": False}
+
+
+def contract_seen() -> bool:
+    """Return True once a saas answer with ``refund_contract == 1`` was read."""
+    return _contract_seen["seen"]
+
+
 _CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 REFUND_MISCONFIGURED = REGISTRY.register(
@@ -783,6 +793,7 @@ def reset_cancel_breaker() -> None:
     """Close the circuit breaker (tests, and a restart)."""
     _breaker.update(fails=0.0, open_until=0.0)
     _gate_state.clear()
+    _contract_seen["seen"] = False
 
 
 def _gate() -> asyncio.Semaphore:
@@ -936,6 +947,7 @@ def _read_contract(
     version = body.get("refund_contract") if isinstance(body, dict) else None
     if isinstance(version, bool) or version != REFUND_CONTRACT:
         return _unverified(usage_id, status, "refund_contract_missing")
+    _contract_seen["seen"] = True
     outcome = body.get("outcome")
     returned = _coins(body.get("returned_coins"))
     manual = _coins(body.get("manual_credit_coins"))

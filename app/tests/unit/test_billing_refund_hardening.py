@@ -1051,3 +1051,82 @@ async def test_the_mixed_case_says_3_5_came_back_and_1_did_not(
     assert (out.returned_amount, out.owed_amount) == ("3.5", "1")
     doc = await _attempt_doc(user, attempt)
     assert doc["charged"] == pytest.approx(1.0)  # only the 3.5 left the attempt
+
+
+# A reversal saved by an old saas: after the upgrade saas replays it with the
+# contract fields present but null, for ever.
+NULL_CONTRACT_REPLAY = {
+    "uid": "old-reversal",
+    "amount": "4.5",
+    "refund_contract": None,
+    "outcome": None,
+    "usable": None,
+    "returned_coins": None,
+    "manual_credit_coins": None,
+    "unusable_coins": None,
+    "replay_of": None,
+}
+
+
+async def test_a_reversal_from_before_the_contract_is_escalated_once_saas_is_new(
+    db: None, saas: FakeSaas, caplog: pytest.LogCaptureFixture
+) -> None:
+    old_task, old = await _charged()
+    new_task, _new = await _charged()
+
+    # saas is new: another refund gets a contract answer.
+    saas.answer(ok())
+    assert await refunds.refund_task(new_task, reason="task_failed") == 1
+
+    saas.answer(httpx.Response(200, json=NULL_CONTRACT_REPLAY))
+    states = []
+    with caplog.at_level("WARNING", logger=refunds.__name__):
+        for _ in range(refunds.CONTRACT_MISSING_TRIES + 1):
+            await refunds.refund_task(old_task, reason="sweep")
+            states.append((await _row(old))["refund_state"])
+            saas.later(hours=1)
+
+    assert states[: refunds.CONTRACT_MISSING_TRIES - 1] == ["pending"] * (
+        refunds.CONTRACT_MISSING_TRIES - 1
+    )
+    row = await _row(old)
+    assert row["refund_state"] == "needs_review"
+    assert row["last_refund_error"]["error_code"] == "reversal_predates_contract"
+    assert row["refunded_at"] is None
+    assert "reversal predates the contract: reconcile manually" in caplog.text
+    # And "deploy saas first" is no longer said once saas is clearly new.
+    assert "deploy saas first" not in caplog.text
+    calls = len(saas.calls)
+    saas.later(days=2)
+    await refunds.refund_task(old_task, reason="sweep")
+    assert len(saas.calls) == calls  # never asked again
+
+
+async def test_a_row_stays_pending_for_ever_while_saas_is_still_old(
+    db: None, saas: FakeSaas
+) -> None:
+    task, usage = await _charged()
+    saas.answer(httpx.Response(200, json={"uid": "x"}))  # no contract at all
+
+    for _ in range(refunds.CONTRACT_MISSING_TRIES * 3):
+        await refunds.refund_task(task, reason="sweep")
+        saas.later(hours=2)
+
+    assert (await _row(usage))["refund_state"] == "pending"  # saas is not new
+
+
+async def test_a_row_is_escalated_after_a_day_even_with_few_tries(
+    db: None, saas: FakeSaas
+) -> None:
+    old_task, old = await _charged()
+    new_task, _new = await _charged()
+    saas.answer(ok())
+    await refunds.refund_task(new_task, reason="task_failed")
+    saas.answer(httpx.Response(200, json=NULL_CONTRACT_REPLAY))
+
+    await refunds.refund_task(old_task, reason="sweep")  # first sight
+    assert (await _row(old))["refund_state"] == "pending"
+    saas.later(hours=25)
+    await refunds.refund_task(old_task, reason="sweep")  # a day later
+
+    assert (await _row(old))["refund_state"] == "needs_review"

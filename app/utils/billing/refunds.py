@@ -72,6 +72,12 @@ SWEEP_MAX_ROWS = 100
 # Part of it kept for refunds already decided (pending, kept or old), so newer
 # failed tasks cannot use the whole budget every sweep.
 SWEEP_RESERVED_SHARE = 0.2
+# A refund whose reversal was saved by an old saas is replayed with null contract
+# fields for ever. When saas is clearly new (it has answered with the contract),
+# a row that still gets no contract after this many tries or this long is sent
+# to a person.
+CONTRACT_MISSING_TRIES = 6
+CONTRACT_MISSING_AFTER = timedelta(hours=24)
 # A pending refund waits RETRY_BASE_DELAY, then twice as long, up to the cap.
 RETRY_BASE_DELAY = timedelta(minutes=1)
 RETRY_MAX_DELAY = timedelta(minutes=30)
@@ -172,61 +178,40 @@ def _retry_delay(attempts: int, retry_after: float | None) -> timedelta:
     return min(delay, RETRY_MAX_DELAY)
 
 
-async def _not_done(
-    row: dict[str, Any], task_uid: str, exc: Exception, now: datetime
-) -> str:
-    """Keep a refund Finance did not accept as pending or needs_review."""
-    if isinstance(exc, finance.RefundNotDoneError):
-        retryable, status_code, error_code = (
-            exc.retryable,
-            exc.status_code,
-            exc.error_code,
-        )
-        retry_after = exc.retry_after
-        error_code = finance.safe_code(error_code)
-    else:  # an unexpected error: try again later, keep the stack trace
-        _log().exception("billing.refund_failed task=%s usage=%s", task_uid, row["_id"])
-        retryable, status_code, error_code, retry_after = (
-            True,
-            None,
-            type(exc).__name__,
-            None,
-        )
-    amounts = getattr(exc, "amounts", None) or {}
-    if amounts and row.get("attempt_id"):
-        from utils.billing import attempts
+def _contract_missing(row: dict[str, Any], now: datetime) -> tuple[int, datetime, bool]:
+    """
+    Count a try without the refund contract; say if the row must go to a person.
 
-        # Only what really came back leaves the attempt's charge (idempotent).
-        if not await attempts.partly_refunded(row, amounts["returned"]):
-            retryable, status_code, error_code, retry_after, amounts = (
-                True,
-                None,
-                "attempt_ledger",
-                None,
-                {},
-            )
-    state = PENDING if retryable else NEEDS_REVIEW
-    attempts = int(row.get("refund_attempts") or 0) + 1
-    update: dict[str, Any] = {
-        "refund_state": state,
-        "refund_attempts": attempts,
-        "last_refund_error": {"status_code": status_code, "error_code": error_code},
-        "next_retry_at": (
-            now + _retry_delay(attempts, retry_after) if retryable else None
-        ),
-    }
-    if amounts:  # saas recorded the cancel but part of it needs a person
-        update["refund_returned_amount"] = amounts["returned"]
-        update["refund_manual_amount"] = amounts["manual"]
-        update["refund_unusable_amount"] = amounts["unusable"]
-    try:
-        await _ledger().update_one(
-            {"_id": row["_id"], "refunded_at": None}, {"$set": update}
+    Returns ``(tries, first_seen, escalate)``. Escalation needs saas to be clearly
+    new (it has answered with the contract): then a row that still gets none
+    after ``CONTRACT_MISSING_TRIES`` tries or ``CONTRACT_MISSING_AFTER`` has a
+    reversal saved before the contract, and asking again never helps.
+    """
+    tries = int(row.get("contract_missing_tries") or 0) + 1
+    since = row.get("contract_missing_since")
+    first = _aware(since) if since else now
+    late = tries >= CONTRACT_MISSING_TRIES or now - first >= CONTRACT_MISSING_AFTER
+    return tries, first, finance.contract_seen() and late
+
+
+def _log_not_done(
+    state: str,
+    row: dict[str, Any],
+    task_uid: str,
+    error_code: str | None,
+    status_code: int | None,
+    attempts: int,
+    amounts: dict[str, str],
+) -> None:
+    """Write the structured warning of a refund that is not done."""
+    if error_code == "reversal_predates_contract":
+        _log().warning(
+            "billing.refund_reversal_predates_contract task=%s usage=%s: reversal "
+            "predates the contract: reconcile manually",
+            task_uid,
+            row["_id"],
         )
-    except Exception:
-        _log().exception("billing.refund_state_not_saved usage=%s", row["_id"])
-    REFUND_PROBLEMS.inc(outcome=state)
-    if error_code == "refund_contract_missing":
+    elif error_code == "refund_contract_missing" and not finance.contract_seen():
         _log().warning(
             "billing.refund_contract_missing task=%s usage=%s: saas refund contract "
             "missing: deploy saas first (the refund waits, it is not done)",
@@ -250,6 +235,66 @@ async def _not_done(
         amounts.get("manual"),
         amounts.get("unusable"),
     )
+
+
+async def _not_done(
+    row: dict[str, Any], task_uid: str, exc: Exception, now: datetime
+) -> str:
+    """Keep a refund Finance did not accept as pending or needs_review."""
+    if isinstance(exc, finance.RefundNotDoneError):
+        retryable, status_code = exc.retryable, exc.status_code
+        error_code, retry_after = finance.safe_code(exc.error_code), exc.retry_after
+    else:  # an unexpected error: try again later, keep the stack trace
+        _log().exception("billing.refund_failed task=%s usage=%s", task_uid, row["_id"])
+        retryable, status_code, error_code, retry_after = (
+            True,
+            None,
+            type(exc).__name__,
+            None,
+        )
+    amounts = getattr(exc, "amounts", None) or {}
+    missing: tuple[int, datetime] | None = None
+    if error_code == "refund_contract_missing":
+        tries, first, escalate = _contract_missing(row, now)
+        missing = (tries, first)
+        if escalate:
+            retryable, error_code = False, "reversal_predates_contract"
+    if amounts and row.get("attempt_id"):
+        from utils.billing import attempts
+
+        # Only what really came back leaves the attempt's charge (idempotent).
+        if not await attempts.partly_refunded(row, amounts["returned"]):
+            retryable, status_code, error_code, retry_after, amounts = (
+                True,
+                None,
+                "attempt_ledger",
+                None,
+                {},
+            )
+    state = PENDING if retryable else NEEDS_REVIEW
+    attempts = int(row.get("refund_attempts") or 0) + 1
+    update: dict[str, Any] = {
+        "refund_state": state,
+        "refund_attempts": attempts,
+        "last_refund_error": {"status_code": status_code, "error_code": error_code},
+        "next_retry_at": (
+            now + _retry_delay(attempts, retry_after) if retryable else None
+        ),
+    }
+    if missing:
+        update["contract_missing_tries"], update["contract_missing_since"] = missing
+    if amounts:  # saas recorded the cancel but part of it needs a person
+        update["refund_returned_amount"] = amounts["returned"]
+        update["refund_manual_amount"] = amounts["manual"]
+        update["refund_unusable_amount"] = amounts["unusable"]
+    try:
+        await _ledger().update_one(
+            {"_id": row["_id"], "refunded_at": None}, {"$set": update}
+        )
+    except Exception:
+        _log().exception("billing.refund_state_not_saved usage=%s", row["_id"])
+    REFUND_PROBLEMS.inc(outcome=state)
+    _log_not_done(state, row, task_uid, error_code, status_code, attempts, amounts)
     return state
 
 
