@@ -755,7 +755,19 @@ class TestCancelUsage:
         from utils.billing.finance import cancel_usage
 
         mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
+        mock_client.post = AsyncMock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "refund_contract": 1,
+                    "outcome": "restored",
+                    "usable": True,
+                    "returned_coins": "1",
+                    "manual_credit_coins": "0",
+                    "replay_of": None,
+                },
+            )
+        )
 
         with (
             patch("utils.billing.finance.Settings") as mock_settings,
