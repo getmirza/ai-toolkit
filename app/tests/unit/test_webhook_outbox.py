@@ -166,6 +166,37 @@ async def test_gives_up_after_24_hours(db, sent):
     assert row["last_error"] == "HTTP 500"
 
 
+async def test_give_ups_of_many_tasks_make_one_error_report(
+    db, sent, caplog, monkeypatch
+):
+    """
+    GlitchTip groups log errors by their final text. With the task id in the
+    text, one wrong customer URL (2026-11-13: 35 tasks to a 127.0.0.1 URL)
+    opened 35 separate issues. The error text must be the same for every task;
+    the task id stays in a warning line for the logs.
+    """
+    # The app's logging setup disables loggers made before it; turn ours on.
+    monkeypatch.setattr(webhook_outbox.logger, "disabled", False)
+    _calls, codes = sent
+    late = T0 + timedelta(hours=24)
+    tasks = [await finished_task(), await finished_task()]
+    for task in tasks:
+        await webhook_outbox.after_final_emit(task, failed=True, extra={})
+        await outbox().update_one(
+            {"task_uid": task.uid},
+            {"$set": {"created_at": T0, "next_attempt_at": late}},
+        )
+    codes.extend([404, 404])
+    with caplog.at_level("WARNING", logger=webhook_outbox.__name__):
+        await webhook_outbox.deliver_due(TranscribeTask, now=late)
+
+    errors = {r.getMessage() for r in caplog.records if r.levelname == "ERROR"}
+    assert len(errors) == 1
+    assert not any(task.uid in text for task in tasks for text in errors)
+    details = " ".join(r.getMessage() for r in caplog.records)
+    assert all(task.uid in details for task in tasks)
+
+
 def test_wait_grows_and_then_stays():
     waits = [webhook_outbox.next_wait(n).total_seconds() for n in range(1, 10)]
     assert waits[:6] == [60, 300, 900, 3600, 3 * 3600, 6 * 3600]
