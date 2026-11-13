@@ -13,6 +13,9 @@ Rules:
   has its own recovery, and a late repeat could send a user the result twice.
 - Only tasks with exactly one webhook URL, because the library does not say
   which of several URLs failed.
+- Loopback URLs (``127.x``, ``localhost``, ``::1``) are never retried: from
+  our server they reach our own API, never the customer (2026-11-12: one
+  customer sent ``127.0.0.1:8000`` and got 24 h of useless 404 retries).
 - Every retry carries ``X-Mirza-Event-Id`` (``<task uid>:<status>``), the same
   on each attempt, so the receiver can drop repeats.
 - If a later POST for the same task succeeds, the pending retry is cancelled;
@@ -22,6 +25,7 @@ Rules:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -83,6 +87,18 @@ def is_bot_url(url: str) -> bool:
     return urlsplit(url).path.startswith(BOT_PATH_PREFIX)
 
 
+def is_unreachable_url(url: str) -> bool:
+    """Tell whether the URL can only reach this server itself (loopback)."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
 def build_body(task: object, extra: dict[str, object]) -> str:
     """Rebuild the JSON body exactly as fastapi_mongo_base.emit_signals does."""
     model = cast("Any", task)
@@ -140,6 +156,9 @@ async def after_final_emit(
                 uid, len(urls),
             )  # fmt: skip
             return
+        if is_unreachable_url(customer[0]):
+            logger.warning("webhook_outbox.skip task=%s reason=loopback_url", uid)
+            return
         await _remember(outbox, task, customer[0], build_body(task, extra))
     except Exception:
         logger.exception("webhook_outbox.remember_failed task=%s", uid)
@@ -189,6 +208,17 @@ async def _claim(outbox: Outbox, now: datetime) -> dict[str, Any] | None:
 
 async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
     """Try one row once; return delivered / pending / failed."""
+    if is_unreachable_url(row["url"]):
+        # Rows stored before this check: close them quietly, no POST, no error.
+        await outbox.update_one(
+            {"_id": row["_id"]},
+            {"$set": {"status": "failed", "last_error": "unreachable_url",
+                      "updated_at": now}},
+        )  # fmt: skip
+        logger.warning(
+            "webhook_outbox.skip task=%s reason=loopback_url", row["task_uid"]
+        )
+        return "failed"
     attempt = int(row.get("attempts", 1)) + 1
     headers = {
         "Content-Type": "application/json",
