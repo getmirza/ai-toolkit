@@ -356,3 +356,69 @@ class TestTenantPin:
             response = await client.get("/backoffice/summary")
         assert response.status_code == 403
         assert "backoffice_tenant_forbidden" in response.text
+
+
+class TestAccessProbe:
+    """GET /backoffice/access only tells the menu if the caller may read."""
+
+    async def test_permitted_person_is_allowed(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/access")
+        assert response.status_code == 200
+        assert response.json() == {"allowed": True}
+        assert response.headers["cache-control"] == "no-store"
+
+    async def test_no_scope_is_403(self, client: httpx.AsyncClient) -> None:
+        with as_caller(human()):
+            response = await client.get("/backoffice/access")
+        assert response.status_code == 403
+        assert "allowed" not in response.text
+
+    async def test_other_tenant_is_403(self, client: httpx.AsyncClient) -> None:
+        other = UserData(
+            sub="bo-other",
+            tenant_id="someone-else",
+            scopes=[READ_SCOPE],
+            token_type="access",
+        )
+        with as_caller(other):
+            response = await client.get("/backoffice/access")
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize("scope", [READ_SCOPE, ADMIN_SCOPE])
+    async def test_api_key_is_403(self, client: httpx.AsyncClient, scope: str) -> None:
+        with as_caller(api_key(scope)):
+            response = await client.get(
+                "/backoffice/access", headers={"x-api-key": "k"}
+            )
+        assert response.status_code == 403
+        assert "human_required" in response.text
+
+    async def test_no_token_is_401(self, client: httpx.AsyncClient) -> None:
+        response = await client.get("/backoffice/access")
+        assert response.status_code == 401
+
+    async def test_writes_the_access_log_line(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from apps.backoffice import audit
+
+        lines: list[str] = []
+        monkeypatch.setattr(
+            audit.logger,
+            "info",
+            lambda fmt, *args: lines.append(fmt % args),
+        )
+        caller = human(READ_SCOPE)
+        with as_caller(caller):
+            await client.get("/backoffice/access")
+        assert len(lines) == 1
+        assert "endpoint=access " in lines[0]
+        assert f"admin={caller.sub} " in lines[0]
+
+    async def test_writes_no_audit_row(self, client: httpx.AsyncClient) -> None:
+        before = await BackofficeAudit.find_all().count()
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/access")
+        assert response.status_code == 200
+        assert await BackofficeAudit.find_all().count() == before
