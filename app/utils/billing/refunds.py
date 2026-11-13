@@ -188,6 +188,7 @@ async def _not_done(
             type(exc).__name__,
             None,
         )
+    amounts = getattr(exc, "amounts", None) or {}
     state = PENDING if retryable else NEEDS_REVIEW
     attempts = int(row.get("refund_attempts") or 0) + 1
     update: dict[str, Any] = {
@@ -198,6 +199,9 @@ async def _not_done(
             now + _retry_delay(attempts, retry_after) if retryable else None
         ),
     }
+    if amounts:  # saas recorded the cancel but part of it needs a person
+        update["refund_returned_amount"] = amounts["returned"]
+        update["refund_manual_amount"] = amounts["manual"]
     try:
         await _ledger().update_one(
             {"_id": row["_id"], "refunded_at": None}, {"$set": update}
@@ -208,7 +212,7 @@ async def _not_done(
     # No secrets and no user content: ids, status and the saas error code only.
     _log().warning(
         "billing.refund_%s trace=%s task=%s usage=%s status=%s error_code=%s "
-        "attempts=%s amount=%s service=%s",
+        "attempts=%s amount=%s service=%s returned=%s manual=%s",
         state,
         get_trace_id() or row.get("trace_id"),
         task_uid,
@@ -218,6 +222,8 @@ async def _not_done(
         attempts,
         row.get("amount"),
         row.get("service"),
+        amounts.get("returned"),
+        amounts.get("manual"),
     )
     return state
 
