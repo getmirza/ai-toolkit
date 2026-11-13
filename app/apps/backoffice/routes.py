@@ -298,9 +298,7 @@ async def list_listening(admin: Admin = Depends(READ)) -> dict[str, Any]:
             listening.list_run_ids, Settings.backoffice_listening_dir
         )
         configured = bool(Settings.backoffice_listening_dir)
-        done = listening.progress(
-            await listening.my_ratings(admin.user_id), list(runs)
-        )
+        done = listening.progress(await listening.my_ratings(admin.user_id), list(runs))
         items = [
             {"run_id": run_id, "total": len(samples), "done": done[run_id]}
             for run_id, samples in runs.items()
@@ -311,11 +309,13 @@ async def list_listening(admin: Admin = Depends(READ)) -> dict[str, Any]:
 
 @router.get("/listening/{run_id}")
 async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, Any]:
-    """Samples (id and reference text only) with the caller's own scores."""
+    """Return the samples (id and reference text only) with the caller's own scores."""
     with access_log("listening.detail", admin) as log:
         samples = await asyncio.to_thread(_listening_samples, run_id)
         await record(admin, "view_listening", f"listening:{run_id}")
-        mine = {r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)}
+        mine = {
+            r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)
+        }
         items = []
         for sample in samples:
             row = mine.get(sample["sample_id"])
@@ -326,7 +326,9 @@ async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, 
                 "note": row.note if row else None,
             })
         done = sum(
-            1 for i in items if i["naturalness"] is not None and i["intelligibility"] is not None
+            1
+            for i in items
+            if i["naturalness"] is not None and i["intelligibility"] is not None
         )
         log["rows"] = len(items)
     return {"run_id": run_id, "total": len(items), "done": done, "samples": items}
@@ -383,11 +385,13 @@ async def rate_listening(
 
 @router.get("/listening/{run_id}/export")
 async def export_listening(run_id: str, admin: Admin = Depends(READ)) -> Response:
-    """The caller's scores as CSV, one row per sample in form order."""
+    """Return the caller's scores as CSV, one row per sample in form order."""
     with access_log("listening.export", admin) as log:
         samples = await asyncio.to_thread(_listening_samples, run_id)
         await record(admin, "export_listening", f"listening:{run_id}")
-        mine = {r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)}
+        mine = {
+            r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)
+        }
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow([

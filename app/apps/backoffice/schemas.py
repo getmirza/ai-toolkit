@@ -133,4 +133,6 @@ class ListeningRatingIn(BaseModel):
 
     naturalness: Score = None
     intelligibility: Score = None
-    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+    note: (
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None
+    ) = None

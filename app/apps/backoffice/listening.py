@@ -57,7 +57,7 @@ def _read_form(run_dir: Path) -> list[dict[str, str]]:
 
 
 def read_samples(configured: str | None, run_id: str) -> list[dict[str, str]] | None:
-    """Samples of one run in form order; None when the run is absent."""
+    """Return the samples of one run in form order; None when the run is absent."""
     run_dir = _run_dir(configured, run_id)
     if run_dir is None:
         return None
@@ -97,7 +97,7 @@ def _is_done(row: BackofficeListeningRating) -> bool:
 
 
 async def my_ratings(admin_user_id: str, run_id: str | None = None) -> list[Any]:
-    """The caller's saved rows, for one run or all runs."""
+    """Return the caller's saved rows, for one run or all runs."""
     query: dict[str, Any] = {"admin_user_id": admin_user_id}
     if run_id is not None:
         query["run_id"] = run_id
@@ -105,7 +105,7 @@ async def my_ratings(admin_user_id: str, run_id: str | None = None) -> list[Any]
 
 
 def progress(rows: list[Any], run_ids: list[str]) -> dict[str, int]:
-    """Number of fully scored samples per run."""
+    """Count the fully scored samples per run."""
     done = dict.fromkeys(run_ids, 0)
     for row in rows:
         if row.run_id in done and _is_done(row):
@@ -132,7 +132,9 @@ async def save_rating(
         row = await BackofficeListeningRating.find_one(where)
         is_new = row is None
         if row is None:
-            row = BackofficeListeningRating(**where)
+            row = BackofficeListeningRating(
+                admin_user_id=admin_user_id, run_id=run_id, sample_id=sample_id
+            )
         row.naturalness = naturalness
         row.intelligibility = intelligibility
         row.note = note or None

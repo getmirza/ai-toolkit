@@ -274,7 +274,9 @@ class TestExport:
         self, client: httpx.AsyncClient
     ) -> None:
         with as_caller(human(UPDATE_SCOPE, READ_SCOPE)):
-            await _put(client, "S002", naturalness=3, intelligibility=4, note='a,"b"\nc')
+            await _put(
+                client, "S002", naturalness=3, intelligibility=4, note='a,"b"\nc'
+            )
             response = await client.get(f"/backoffice/listening/{RUN}/export")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/csv")
