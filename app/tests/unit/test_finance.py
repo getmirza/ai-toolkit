@@ -764,6 +764,8 @@ class TestCancelUsage:
                     "usable": True,
                     "returned_coins": "1",
                     "manual_credit_coins": "0",
+                    "unusable_coins": "0",
+                    "amount": "1",
                     "replay_of": None,
                 },
             )

@@ -9,6 +9,7 @@ marked refunded, so the refund was lost for good.
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -26,18 +27,39 @@ TRACE = "0198f7a2-5b1c-7d3e-8a4f-0123456789ab"
 Reply = httpx.Response | Exception
 
 
+def _coins(value: object) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except ArithmeticError:
+        return Decimal(0)
+
+
 def ok(coins: str = "2.4", **over: object) -> httpx.Response:
-    """Return saas's answer for a cancel that really gave the coins back (contract 1)."""
-    body = {
+    """
+    Return saas's cancel answer (contract 1); by default all coins are back.
+
+    ``amount`` (the refund amount) defaults to the sum of the three parts,
+    which is the contract's invariant; override it to break the invariant.
+    """
+    body: dict[str, object] = {
         "refund_contract": 1,
         "outcome": "restored",
         "usable": True,
         "returned_coins": coins,
         "manual_credit_coins": "0",
+        "unusable_coins": "0",
         "replay_of": None,
         "uid": "reversal-1",
     }
-    return httpx.Response(200, json={**body, **over})
+    body.update(over)
+    if "amount" not in over:
+        parts = (
+            body["returned_coins"],
+            body["manual_credit_coins"],
+            body["unusable_coins"],
+        )
+        body["amount"] = str(sum((_coins(part) for part in parts), Decimal(0)))
+    return httpx.Response(200, json=body)
 
 
 class FakeSaas:

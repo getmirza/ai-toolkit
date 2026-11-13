@@ -597,51 +597,75 @@ def _expect(state: str, code: str | None = None, **amounts: str) -> tuple:
 
 
 CONTRACT_CASES = [
-    # (reply, expected ledger state, error code, returned, manual)
-    (ok(), "refunded", None, None, None),
-    (ok(outcome="replay", replay_of="restored"), "refunded", None, None, None),
-    (
-        ok("1", outcome="replay", replay_of="partial", manual_credit_coins="3.5"),
-        "needs_review",
-        "partial",
-        "1",
-        "3.5",
-    ),
-    (
-        ok("4.5", outcome="replay", replay_of="unusable_fallback", usable=False),
-        "needs_review",
-        "unusable_fallback",
-        "0",
-        "4.5",
-    ),
+    # (reply, ledger state, error code, returned, manual, unusable)
+    (ok(), "refunded", None, None, None, None),
+    (ok(outcome="replay", replay_of="restored"), "refunded", None, None, None, None),
+    # something spendable came back AND something is owed
     (
         ok("1", outcome="partial", manual_credit_coins="3.5"),
         "needs_review",
         "partial",
         "1",
         "3.5",
+        "0",
     ),
+    # the mixed example: 3 spendable, 2 only on an expired pack
+    (
+        ok("3", outcome="partial", unusable_coins="2", usable=False),
+        "needs_review",
+        "partial",
+        "3",
+        "0",
+        "2",
+    ),
+    # nothing came back, part is owed
     (
         ok("0", outcome="manual_credit", manual_credit_coins="4.5"),
         "needs_review",
         "manual_credit",
         "0",
         "4.5",
+        "0",
     ),
-    # The expired pack got the coins: the usable balance did not change.
+    # The expired pack got the coins: nothing spendable came back.
     (
-        ok("4.5", outcome="unusable_fallback", usable=False),
+        ok("0", outcome="unusable_fallback", unusable_coins="4.5", usable=False),
         "needs_review",
         "unusable_fallback",
         "0",
+        "0",
         "4.5",
     ),
-    (ok(usable=False), "needs_review", "unusable_fallback", "0", "2.4"),
-    (ok(manual_credit_coins="1"), "needs_review", "manual_credit", "2.4", "1"),
+    # a replay repeats the numbers and the outcome of the first success
     (
-        ok(outcome="replay", replay_of="restored", usable=False),
+        ok("1", outcome="replay", replay_of="partial", manual_credit_coins="3.5"),
+        "needs_review",
+        "partial",
+        "1",
+        "3.5",
+        "0",
+    ),
+    (
+        ok(
+            "0",
+            outcome="replay",
+            replay_of="unusable_fallback",
+            unusable_coins="4.5",
+            usable=False,
+        ),
         "needs_review",
         "unusable_fallback",
+        "0",
+        "0",
+        "4.5",
+    ),
+    # "restored" with something left over is not done, whatever its label says
+    (ok("1.4", manual_credit_coins="1"), "needs_review", "partial", "1.4", "1", "0"),
+    (
+        ok("0", unusable_coins="2.4", usable=False),
+        "needs_review",
+        "unusable_fallback",
+        "0",
         "0",
         "2.4",
     ),
@@ -662,6 +686,18 @@ UNVERIFIED_CASES = [
     (ok(refund_contract=2), "refund_contract_missing"),
     (ok(refund_contract="1"), "refund_contract_missing"),
     (ok(outcome="something_new"), "refund_response_invalid"),
+    # the three parts must add up to the refund amount
+    (ok("2.4", amount="9"), "refund_response_invalid"),
+    (ok("2.4", amount=None), "refund_response_invalid"),
+    (
+        ok("1", outcome="partial", manual_credit_coins="3.5", amount="5"),
+        "refund_response_invalid",
+    ),
+    # usable is true exactly when unusable_coins is 0
+    (ok("2", unusable_coins="0.4", usable=True), "refund_response_invalid"),
+    (ok("2.4", usable=False), "refund_response_invalid"),
+    (ok(unusable_coins=None), "refund_response_invalid"),
+    (ok(unusable_coins="-1"), "refund_response_invalid"),
     # a replay must say what it repeats
     (ok(outcome="replay"), "refund_response_invalid"),
     (ok(outcome="replay", replay_of="replay"), "refund_response_invalid"),
@@ -691,10 +727,10 @@ UNVERIFIED_CASES = [
 
 
 @pytest.mark.parametrize(
-    ("reply", "state", "code", "returned", "manual"), CONTRACT_CASES
+    ("reply", "state", "code", "returned", "manual", "unusable"), CONTRACT_CASES
 )
 async def test_only_a_restored_usable_answer_is_a_refund(
-    db: None, saas: FakeSaas, reply, state, code, returned, manual
+    db: None, saas: FakeSaas, reply, state, code, returned, manual, unusable
 ) -> None:
     task, usage = await _charged()
     saas.answer(reply)
@@ -706,10 +742,11 @@ async def test_only_a_restored_usable_answer_is_a_refund(
     assert (row["refunded_at"] is not None) == (state == "refunded")
     if code:
         assert row["last_refund_error"] == {"status_code": 200, "error_code": code}
-        assert (row["refund_returned_amount"], row["refund_manual_amount"]) == (
-            returned,
-            manual,
-        )
+        assert (
+            row["refund_returned_amount"],
+            row["refund_manual_amount"],
+            row["refund_unusable_amount"],
+        ) == (returned, manual, unusable)
     assert len(saas.calls) == 1  # asking again would return the same answer
 
 
@@ -760,6 +797,38 @@ async def test_the_route_tells_how_much_came_back_when_part_needs_a_person(
     body = reply.json()
     assert body["outcome"] == "needs_review"
     assert (body["returned_amount"], body["manual_amount"]) == ("1", "3.5")
+    assert body["unusable_amount"] == "0"
+
+
+async def test_the_route_tells_about_coins_written_to_an_expired_pack(
+    db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
+) -> None:
+    uid = await _route_charged(saas)
+    saas.answer(ok("3", outcome="partial", unusable_coins="2", usable=False))
+    reply = await client.post(
+        f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
+    )
+    body = reply.json()
+    assert reply.status_code == 409 and body["outcome"] == "needs_review"
+    assert (
+        body["returned_amount"],
+        body["manual_amount"],
+        body["unusable_amount"],
+    ) == (
+        "3",
+        "0",
+        "2",
+    )
+
+
+async def test_unusable_coins_never_lower_the_attempt(db: None, saas: FakeSaas) -> None:
+    task, _usage, user, attempt = await _attempt_charge(saas, amount=5.0)
+    saas.answer(ok("3", outcome="partial", unusable_coins="2", usable=False))
+
+    await refunds.refund_task(task, reason="task_failed")
+
+    doc = await attempts._ledger().find_one({"_id": attempts._doc_id(user, attempt)})
+    assert doc["charged"] == pytest.approx(2.0)  # only the 3 spendable coins left it
 
 
 # --- review round 4: attempt accounting follows what really came back -----------

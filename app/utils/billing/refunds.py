@@ -218,6 +218,7 @@ async def _not_done(
     if amounts:  # saas recorded the cancel but part of it needs a person
         update["refund_returned_amount"] = amounts["returned"]
         update["refund_manual_amount"] = amounts["manual"]
+        update["refund_unusable_amount"] = amounts["unusable"]
     try:
         await _ledger().update_one(
             {"_id": row["_id"], "refunded_at": None}, {"$set": update}
@@ -235,7 +236,7 @@ async def _not_done(
     # No secrets and no user content: ids, status and the saas error code only.
     _log().warning(
         "billing.refund_%s trace=%s task=%s usage=%s status=%s error_code=%s "
-        "attempts=%s amount=%s service=%s returned=%s manual=%s",
+        "attempts=%s amount=%s service=%s returned=%s manual=%s unusable=%s",
         state,
         get_trace_id() or row.get("trace_id"),
         task_uid,
@@ -247,6 +248,7 @@ async def _not_done(
         row.get("service"),
         amounts.get("returned"),
         amounts.get("manual"),
+        amounts.get("unusable"),
     )
     return state
 
@@ -268,6 +270,7 @@ class RefundOutcome:
     # Coins that came back / are left for a person, over the rows that need review.
     returned_amount: str = "0"
     manual_amount: str = "0"
+    unusable_amount: str = "0"
 
     @property
     def outcome(self) -> str:
@@ -369,7 +372,7 @@ async def refund_task_outcome(
             refunded += state == "refunded_now"
             pending += state == PENDING
             review += state == NEEDS_REVIEW
-    returned = manual = Decimal(0)
+    returned = manual = unusable = Decimal(0)
     if review:
         async for row in _ledger().find({
             "task_uid": task_uid,
@@ -378,6 +381,7 @@ async def refund_task_outcome(
         }):
             returned += _dec(row.get("refund_returned_amount"))
             manual += _dec(row.get("refund_manual_amount"))
+            unusable += _dec(row.get("refund_unusable_amount"))
     return RefundOutcome(
         refunded,
         pending,
@@ -385,6 +389,7 @@ async def refund_task_outcome(
         attempted,
         format(returned.normalize(), "f") if returned else "0",
         format(manual.normalize(), "f") if manual else "0",
+        format(unusable.normalize(), "f") if unusable else "0",
     )
 
 

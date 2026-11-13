@@ -911,17 +911,22 @@ def _read_contract(
     """
     Check a 2xx cancel answer. Return None only when the coins are really back.
 
-    A refund is done only if the answer says ``refund_contract == 1``, its
-    ``outcome`` is ``restored`` (or ``replay`` whose ``replay_of`` is
-    ``restored``: saas's repeat of a first success), ``usable`` is true and
-    ``manual_credit_coins`` is 0. Then:
+    The answer splits the refund amount in three parts that must add up to it:
+    ``returned_coins`` (spendable value restored), ``manual_credit_coins`` (owed,
+    a person must give them) and ``unusable_coins`` (written only to a pack that
+    cannot be spent). ``usable`` is true exactly when ``unusable_coins`` is 0.
 
-    - ``partial`` / ``manual_credit`` / ``unusable_fallback`` (or a restored
-      answer that is not usable or leaves coins for a person) -> a person must
-      look (``retryable=False``), with the amounts that came back / are left;
+    A refund is done only if ``refund_contract == 1``, the outcome is
+    ``restored`` (or ``replay`` whose ``replay_of`` is ``restored``), ``usable``
+    is true, and ``manual_credit_coins`` and ``unusable_coins`` are 0. Then:
+
+    - ``partial`` / ``manual_credit`` / ``unusable_fallback`` (or a replay of
+      those, or a restored answer with something left over) -> a person must
+      look (``retryable=False``), with the three amounts;
     - no contract (an old saas answers 200 even when nothing came back), an
-      unknown contract version, or a malformed answer -> not trusted: the row
-      stays pending and is asked again later (``retryable=True``).
+      unknown contract version, or a malformed answer (also: the three parts do
+      not add up to the refund amount) -> not trusted: the row stays pending and
+      is asked again later (``retryable=True``).
     """
     status = response.status_code
     try:
@@ -934,34 +939,38 @@ def _read_contract(
     outcome = body.get("outcome")
     returned = _coins(body.get("returned_coins"))
     manual = _coins(body.get("manual_credit_coins"))
+    unusable = _coins(body.get("unusable_coins"))
+    total = _coins(body.get("amount"))
     usable = body.get("usable")
     # A replay stands for the outcome of the first success (``replay_of``).
     effective = body.get("replay_of") if outcome == "replay" else outcome
     if (
         outcome not in _OUTCOMES
         or effective not in _OUTCOMES - {"replay"}
-        or returned is None
-        or manual is None
+        or None in (returned, manual, unusable, total)
         or not isinstance(usable, bool)
+        or usable != (unusable == 0)
+        or returned + manual + unusable != total
     ):
         return _unverified(usage_id, status, "refund_response_invalid")
-    if effective == "restored" and usable and manual == 0:
+    if effective == "restored" and manual == 0 and unusable == 0:
         return None
-    if not usable:
-        # The coins sit where the user cannot spend them: nothing came back.
-        manual, returned = manual + returned, Decimal(0)
-        code = "unusable_fallback"
+    if effective in _REVIEW_OUTCOMES:
+        code = effective
+    elif returned > 0:
+        code = "partial"
     else:
-        code = effective if effective in _REVIEW_OUTCOMES else "manual_credit"
+        code = "manual_credit" if manual > 0 else "unusable_fallback"
     return RefundNotDoneError(
         usage_id,
         retryable=False,
         status_code=status,
         error_code=code,
         amounts={
-            "total": _amount_text(returned + manual),
+            "total": _amount_text(total),
             "returned": _amount_text(returned),
             "manual": _amount_text(manual),
+            "unusable": _amount_text(unusable),
         },
     )
 
