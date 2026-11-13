@@ -840,8 +840,10 @@ class RefundNotDoneError(Exception):
         status_code: int | None,
         error_code: str | None,
         retry_after: float | None = None,
+        amounts: dict[str, str] | None = None,
     ) -> None:
         """Keep what the caller needs to decide: retry, or ask a person."""
+        self.amounts = amounts
         self.usage_id = usage_id
         self.retryable = retryable
         self.status_code = status_code
@@ -877,6 +879,63 @@ def _error_code(response: httpx.Response) -> str | None:
     if code is None and isinstance(body.get("detail"), dict):
         code = body["detail"].get("error_code")
     return safe_code(code)
+
+
+def _manual_credit(
+    usage_id: str, response: httpx.Response
+) -> RefundNotDoneError | None:
+    """
+    Return an error if saas recorded the cancel but did NOT give the coins back.
+
+    saas answers 200 and flags it in the reversal: ``meta_data.manual_credit_needed``
+    (a charge already on an issued invoice, saas PR #11) with the part left for a
+    person in ``meta_data.refund_not_given_back[...].amount``. The answers of
+    saas 0.1.19 and of PR #11 look the same when the coins went back, so an old
+    saas cannot be told apart here: "refunded" is only true once PR #11 runs.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    meta = body.get("meta_data") if isinstance(body, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    items = meta.get("refund_not_given_back")
+    items = items if isinstance(items, dict) else {}
+    flagged = [
+        item
+        for item in items.values()
+        if isinstance(item, dict)
+        and str(item.get("manual_credit_needed")).lower() == "true"
+    ]
+    if meta.get("manual_credit_needed") is not True and not flagged:
+        return None
+    total = _decimal(body.get("amount"))
+    manual = sum((_decimal(item.get("amount")) for item in flagged), Decimal(0))
+    manual = min(manual, total) if flagged else total
+    return RefundNotDoneError(
+        usage_id,
+        retryable=False,
+        status_code=response.status_code,
+        error_code="manual_credit_needed",
+        amounts={
+            "total": _amount_text(total),
+            "returned": _amount_text(total - manual),
+            "manual": _amount_text(manual),
+        },
+    )
+
+
+def _amount_text(value: Decimal) -> str:
+    return format(value.normalize(), "f") if value else "0"
+
+
+def _decimal(value: object) -> Decimal:
+    try:
+        number = Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return Decimal(0)
+    return number if number.is_finite() and number >= 0 else Decimal(0)
 
 
 def _refund_failure(usage_id: str, response: httpx.Response) -> RefundNotDoneError:
@@ -947,10 +1006,20 @@ async def cancel_usage(usage_id: str | None) -> None:
                         or _error_code(response) in _NOT_AN_OUTAGE
                     )
                     if response.is_success:
+                        if (manual := _manual_credit(usage_id, response)) is None:
+                            _trace_event(
+                                "billing.refund",
+                                status="ok",
+                                refs=[f"usage:{usage_id}"],
+                            )
+                            return
                         _trace_event(
-                            "billing.refund", status="ok", refs=[f"usage:{usage_id}"]
+                            "billing.refund",
+                            status="fail",
+                            refs=[f"usage:{usage_id}"],
+                            detail="manual_credit_needed",
                         )
-                        return
+                        raise manual
                     failure = _refund_failure(usage_id, response)
             if not failure.retryable or attempt + 1 >= CANCEL_ATTEMPTS:
                 _trace_event(
