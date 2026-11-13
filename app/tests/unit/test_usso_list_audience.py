@@ -7,12 +7,14 @@ only accepted a string ``aud``, so every connector call failed with 422.
 """
 
 import base64
+import importlib.metadata
 import json
 import time
 from unittest.mock import patch
 
 import pytest
 import usso_jwt.schemas
+from packaging.version import Version
 
 from utils.usso import get_usso
 
@@ -45,6 +47,14 @@ def _token(aud: object) -> str:
     ],
 )
 def test_token_with_list_or_string_aud_is_accepted(aud: object) -> None:
+    # This case is not flaky: it fails only in an environment with an old
+    # usso (for example a .venv not synced since usso>=0.33.6 was required).
+    # Say so plainly instead of a pydantic "string_type" error.
+    installed = importlib.metadata.version("usso")
+    assert not isinstance(aud, list) or Version(installed) >= Version("0.33.6"), (
+        f"usso {installed} is installed; 0.33.6+ is required for a list aud. "
+        "Run `uv sync --dev` in app/."
+    )
     # Signature checking is usso_jwt's job; here we check that the claims
     # reach ai-toolkit as a user instead of failing validation.
     with patch.object(usso_jwt.schemas.JWT, "verify", return_value=True):
