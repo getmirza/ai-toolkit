@@ -44,7 +44,7 @@ from apps.webpage.routes import router as webpage_router
 from apps.websearch.routes import router as websearch_router
 from apps.youtube.routes import router as youtube_router
 from utils import content_cache, webhook_outbox
-from utils.billing import refunds
+from utils.billing import attempts, refunds
 from utils.free_fallback.worker import run_free_fallback_worker
 from utils.interrupted import fail_interrupted_tasks
 from utils.lifecycle import track_lifespan
@@ -80,6 +80,7 @@ app = app_factory.create_app(
         content_cache.init_indexes,
         webhook_outbox.init_indexes,
         refunds.init_indexes,
+        attempts.init_indexes,
         resume_stuck_ocr_tasks,
         fail_interrupted_tasks,
     ],

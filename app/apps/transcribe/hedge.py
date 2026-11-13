@@ -25,6 +25,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from server.config import Settings
 from utils import conditions
 from utils.billing import finance
+from utils.billing.attempts import attempt_meta
 from utils.tracing import trace_scope
 
 from . import batch_price
@@ -177,6 +178,7 @@ async def _race(task: TranscribeTask) -> None:
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
                 "hedged_soniox_job": task.transcription_job_id,
+                **attempt_meta(task),
             },
             workspace_id=task.workspace_id,
         )

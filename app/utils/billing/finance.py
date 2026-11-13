@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -367,6 +368,12 @@ async def meter_cost(
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
     idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
+    # One attempt is charged once (owner, 2026-11-12).
+    attempt_id, idempotency_key, amount, meta_data = await _attempt_part(
+        user_id, workspace_id, amount, meta_data, idempotency_key
+    )
+    if amount <= 0 and attempt_id:
+        return None  # an earlier part of the attempt already paid for this
     failure_context = {
         "user_id": user_id,
         "workspace_id": workspace_id,
@@ -414,6 +421,7 @@ async def meter_cost(
                 )
                 if attempt + 1 >= attempts or not retryable_status:
                     _record_meter_failure(exc, **failure_context)
+                    await _release_refused(exc, attempt_id, user_id, idempotency_key)
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
             except asyncio.CancelledError as exc:
@@ -426,11 +434,122 @@ async def meter_cost(
                 raise
             else:
                 # Kept under its task, so a failed task gets it back.
-                from utils.billing import refunds
-
-                await refunds.remember_charge(usage, meta_data)
+                await _remember_charge(
+                    usage, meta_data, user_id, attempt_id, idempotency_key
+                )
                 return usage
     return None
+
+
+async def _attempt_part(
+    user_id: str,
+    workspace_id: str | None,
+    amount: float,
+    meta_data: dict | None,
+    key: str | None,
+) -> tuple[str | None, str | None, float, dict | None]:
+    """
+    Return ``(attempt_id, key, amount to charge now, metadata)``.
+
+    Without an attempt id nothing changes. With one, only what this part
+    costs above the attempt's earlier charges is charged; 0 means an earlier
+    part already paid for it.
+    """
+    attempt_id, meta_data = _attempt_of(meta_data)
+    if not attempt_id:
+        return None, key, amount, meta_data
+    from utils.billing import attempts
+
+    key = key or f"ai-toolkit:attempt-part:{uuid4()}"
+    meta = dict(meta_data or {})
+    try:
+        charge = await attempts.reserve(
+            user_id=user_id,
+            attempt_id=attempt_id,
+            key=key,
+            amount=amount,
+            meta_data=meta,
+        )
+    except Exception as exc:
+        _record_meter_failure(
+            exc,
+            reason="other",
+            user_id=user_id,
+            workspace_id=workspace_id,
+            amount=amount,
+            meta_data=meta,
+            idempotency_key=key,
+        )
+        raise
+    if charge <= 0:
+        _log_attempt_covered(attempt_id, amount, meta)
+    meta["attempt_requested"] = amount
+    return attempt_id, key, charge, meta
+
+
+async def _remember_charge(
+    usage: UsageSchema,
+    meta_data: dict | None,
+    user_id: str,
+    attempt_id: str | None,
+    key: str | None,
+) -> None:
+    """Keep the charge under its task (refunds) and its attempt."""
+    from utils.billing import refunds
+
+    if not (attempt_id and key):
+        await refunds.remember_charge(usage, meta_data)
+        return
+    from utils.billing import attempts
+
+    await attempts.remember_usage(user_id, attempt_id, key, str(usage.uid))
+    await refunds.remember_charge(usage, meta_data, user_id=user_id, charge_key=key)
+
+
+def _attempt_of(meta_data: dict | None) -> tuple[str | None, dict | None]:
+    """Return the valid attempt id of a charge; an invalid one is dropped."""
+    if not meta_data or "attempt_id" not in meta_data:
+        return None, meta_data
+    from utils.billing import attempts
+
+    attempt_id = attempts.clean_attempt_id(meta_data.get("attempt_id"))
+    if attempt_id is None:
+        meta_data = {k: v for k, v in meta_data.items() if k != "attempt_id"}
+    return attempt_id, meta_data
+
+
+async def _release_refused(
+    exc: Exception, attempt_id: str | None, user_id: str, key: str | None
+) -> None:
+    """
+    Give the attempt's part back when saas refused the usage (4xx).
+
+    A 5xx or a lost connection may still have been recorded, so that part
+    stays reserved: an attempt may be charged too little, never twice.
+    """
+    refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
+    if refused and attempt_id and key:
+        from utils.billing import attempts
+
+        await attempts.release(user_id, attempt_id, key)
+
+
+def _log_attempt_covered(attempt_id: str, requested: float, meta_data: dict) -> None:
+    """Log a part of an attempt that an earlier part already paid for."""
+    logging.getLogger(__name__).info(
+        "billing.attempt_covered attempt=%s service=%s task_uid=%s requested=%s",
+        attempt_id,
+        meta_data.get("service"),
+        meta_data.get("task_uid"),
+        requested,
+    )
+    _trace_event(
+        "billing.meter",
+        status="ok",
+        cost=0.0,
+        refs=[f"task:{meta_data['task_uid']}"] if meta_data.get("task_uid") else [],
+        detail=f"covered_by_attempt={attempt_id} requested={requested:g}",
+    )
 
 
 def _meter_failure_reason(exc: BaseException) -> tuple[str, int | None]:

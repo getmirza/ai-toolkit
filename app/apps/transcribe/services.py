@@ -28,6 +28,7 @@ from apps.library import hooks as library_hooks
 from server.config import Settings
 from utils import conditions, free_fallback, task_metrics, texttools
 from utils.billing import finance
+from utils.billing.attempts import attempt_meta
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
 from utils.inline_source import is_media_reference
@@ -740,6 +741,7 @@ async def _process_chunked_transcribe(
                 "chunks": len(ordered_results),
                 "task_uid": task.uid,
                 **batch_price.meter_meta(task),
+                **attempt_meta(task),
             },
             workspace_id=task.workspace_id,
         )
@@ -1198,6 +1200,7 @@ async def process_transcription_webhook(
                 "audio_duration_ms": job_result.audio_duration_ms,
                 "task_uid": task.uid,
                 **batch_price.meter_meta(task),
+                **attempt_meta(task),
             },
             workspace_id=task.workspace_id,
         )

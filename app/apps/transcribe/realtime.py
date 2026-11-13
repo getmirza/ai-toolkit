@@ -31,6 +31,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.attempts import clean_attempt_id
 from utils.integrations import media
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
@@ -588,6 +589,7 @@ async def meter_realtime_session(
     workspace_id: str | None = None,
     provider: str = "soniox",
     audio_duration_ms: float | None = None,
+    attempt_id: str | None = None,
 ) -> None:
     """Meter transcription cost; log failures without failing the session."""
     duration_s = _session_duration_seconds(
@@ -608,6 +610,8 @@ async def meter_realtime_session(
         "task_uid": task_uid,
         "audio_duration_seconds": duration_s,
     }
+    if attempt_id:
+        meta_data["attempt_id"] = attempt_id
     if priced_as != provider:
         meta_data["priced_as"] = priced_as
     try:
@@ -762,6 +766,9 @@ class _Session:
     finalized_ms: float = 0.0
     provider_audio_ms: float = 0.0
     monitor: BacklogMonitor | None = None
+    # One id for every request of one client attempt (live link, retries,
+    # batch fallback), so the attempt is charged once (owner, 2026-11-12).
+    attempt_id: str | None = None
 
     def record_audio(self, data: bytes) -> None:
         """Keep a received frame; raise ``AudioBufferError`` past the save limit."""
@@ -841,10 +848,11 @@ async def _open_session(
         replay_buffer=AudioBuffer(max_bytes, enabled=not save_audio),
         bytes_per_second=bytes_per_second,
         frame_bytes=frame_bytes,
+        attempt_id=clean_attempt_id(client_config.get("attempt_id")),
     )
     logger.info(
         "Realtime session start session=%s user=%s audio_format=%s sample_rate=%s "
-        "channels=%s save_audio=%s vocab_terms=%d",
+        "channels=%s save_audio=%s vocab_terms=%d attempt=%s",
         session.session_id,
         user.uid,
         audio_format,
@@ -852,6 +860,7 @@ async def _open_session(
         num_channels,
         save_audio,
         len(vocabulary),
+        session.attempt_id or "-",
     )
     return session
 
@@ -1646,6 +1655,7 @@ async def _finish_session(
             "providers": list(session.providers_used),
             "failover": len(session.providers_used) > 1,
             "end_reason": session.end_reason,
+            **({"attempt_id": session.attempt_id} if session.attempt_id else {}),
         },
     )
     _add_live_speakers(session, task, file_url, failed)
@@ -1660,6 +1670,7 @@ async def _finish_session(
             workspace_id=session.user.workspace_id,
             provider=provider,
             audio_duration_ms=duration_ms,
+            attempt_id=session.attempt_id,
         )
     if provider in PROVIDERS:
         outcome = "failed" if failed else "completed"

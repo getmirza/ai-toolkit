@@ -141,7 +141,9 @@ class TestXVideoPreparation:
             processing_phase="video_audio_extraction"
         )
         upload.assert_awaited_once()
-        wait_readable.assert_awaited_once_with("https://media.test/f/extracted-audio.m4a")
+        wait_readable.assert_awaited_once_with(
+            "https://media.test/f/extracted-audio.m4a"
+        )
 
     async def test_unreadable_extracted_audio_keeps_the_original_url(self) -> None:
         from io import BytesIO
@@ -780,6 +782,8 @@ class TestTranscriptionQuotaAndMetering:
         task.user_id = "user_123"
         task.transcription_job_id = "job_123"
         task.task_status = TaskStatusEnum.processing
+        # The keyboard names its attempt; the charge must carry it.
+        task.meta_data = {"attempt_id": "op-7"}
         task.update_and_emit = AsyncMock()
         task.save = AsyncMock(return_value=task)
 
@@ -824,6 +828,7 @@ class TestTranscriptionQuotaAndMetering:
         mock_meter.assert_called_once()
         # Cost should be ceil((60000 / 60 / 1000) * 10) = 10
         assert mock_meter.call_args[0][1] == pytest.approx(1.2)
+        assert mock_meter.call_args.kwargs["meta_data"]["attempt_id"] == "op-7"
 
     async def test_metering_failure_still_delivers_the_transcript(self) -> None:
         """
@@ -1783,9 +1788,7 @@ class TestLargeDownloadIsReducedToAudio:
                 new_callable=AsyncMock,
                 return_value=small_audio,
             ) as extract,
-            patch.object(
-                services, "submit_bytes", new_callable=AsyncMock
-            ) as submit,
+            patch.object(services, "submit_bytes", new_callable=AsyncMock) as submit,
             patch.object(services, "is_gdrive_url", return_value=True),
         ):
             submit.return_value = MagicMock(id="job", status="queued")

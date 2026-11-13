@@ -115,6 +115,23 @@ class TestProcessEconomy:
         assert task.audio_duration_seconds == pytest.approx(120)
         assert task.model == "shenava-koochik-v1.0"
 
+    async def test_the_charge_names_the_attempt_of_the_task(self) -> None:
+        task = _task(meta_data={"attempt_id": "op-1"})
+        usage = MagicMock(amount=0.24, uid="usage-1")
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=_engine(duration=120)),
+            patch.object(
+                economy.finance, "meter_cost", AsyncMock(return_value=usage)
+            ) as meter,
+            patch.object(economy.services, "save_result", AsyncMock(return_value=task)),
+            patch.object(economy.conditions, "get_conditions") as get_conditions,
+        ):
+            get_conditions.return_value.release_condition = AsyncMock()
+            await economy.process_economy(task)
+
+        assert meter.await_args.kwargs["meta_data"]["attempt_id"] == "op-1"
+
     async def test_engine_failure_is_an_error_and_is_not_billed(self) -> None:
         task = _task()
         engine = _engine()
