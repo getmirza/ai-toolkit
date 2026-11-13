@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -135,6 +136,34 @@ def _times(doc: dict[str, Any]) -> tuple[datetime | None, float | None]:
     return finished, round((finished - started).total_seconds(), 3)
 
 
+_REFUND_RANK = {"needs_review": 2, "pending": 1}
+_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _refund_error(charge: dict[str, Any]) -> str | None:
+    """Return the allowlisted saas error code of a charge's last failed refund."""
+    code = (charge.get("last_refund_error") or {}).get("error_code")
+    return code if isinstance(code, str) and _CODE_RE.fullmatch(code) else None
+
+
+def refund_state_of(charges: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """
+    Return the refund state a person must see for a task, and its error code.
+
+    A charge waiting for a person outranks one waiting for a retry; with
+    neither, "refunded" if any charge was refunded, else None.
+    """
+    worst = max(
+        (c for c in charges if c.get("refund_state") in _REFUND_RANK),
+        key=lambda c: _REFUND_RANK[c["refund_state"]],
+        default=None,
+    )
+    if worst is not None:
+        return worst["refund_state"], _refund_error(worst)
+    refunded = any(c.get("refunded_at") is not None for c in charges)
+    return ("refunded" if refunded else None), None
+
+
 def cost_of(charges: list[dict[str, Any]]) -> tuple[float, bool]:
     """Coins kept after refunds, and whether any charge was refunded."""
     kept = sum(
@@ -151,6 +180,7 @@ def _row(
     finished, duration = _times(doc)
     provider, model = _provider_model(doc)
     cost, refunded = cost_of(charges)
+    refund_state, refund_error = refund_state_of(charges)
     error = None
     if status == "error":
         error = short_error(doc.get("error") or doc.get("task_report"))
@@ -168,6 +198,8 @@ def _row(
         "prompt_name": doc.get("prompt_name"),
         "cost": cost,
         "refunded": refunded,
+        "refund_state": refund_state,
+        "refund_error": refund_error,
         "error": error,
     }
 
@@ -188,6 +220,8 @@ async def load_charges(uids: list[str]) -> dict[str, list[dict[str, Any]]]:
                 "amount": 1,
                 "refunded_at": 1,
                 "created_at": 1,
+                "refund_state": 1,
+                "last_refund_error.error_code": 1,
             },
         )
         .to_list(length=10_000)
@@ -327,6 +361,8 @@ async def task_detail(task_type: str, uid: str) -> dict[str, Any] | None:
                     "service": c.get("service"),
                     "amount": float(c.get("amount") or 0),
                     "refunded": c.get("refunded_at") is not None,
+                    "refund_state": c.get("refund_state"),
+                    "refund_error": _refund_error(c),
                     "created_at": utc(c.get("created_at")),
                 }
                 for c in charges
@@ -434,8 +470,24 @@ async def _summary(now: datetime) -> dict[str, Any]:
             1,
         )
         cost[name] = round(float(total[0]["total"]) if total else 0.0, 4)
+    stuck = await aggregate(
+        collection("task_charges"),
+        [
+            {
+                "$match": {
+                    "refunded_at": None,
+                    "refund_state": {"$in": list(_REFUND_RANK)},
+                }
+            },
+            {"$group": {"_id": "$refund_state", "n": {"$sum": 1}}},
+        ],
+        10,
+    )
+    refunds = dict.fromkeys(_REFUND_RANK, 0)
+    refunds.update({str(row["_id"]): row["n"] for row in stuck})
     return {
         "generated_at": now,
+        "refunds": refunds,
         "users_total": len(users),
         "active_7d": len(active["7d"]),
         "active_30d": len(active["30d"]),
