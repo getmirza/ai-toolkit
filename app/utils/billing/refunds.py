@@ -407,73 +407,74 @@ async def task_status(task_uid: str) -> str | None:
 
 
 async def sweep_once(now: datetime | None = None) -> dict[str, int]:
-    """Refund failed tasks the fast path missed; stop checking finished ones."""
+    """
+    Refund failed tasks the fast path missed; stop checking finished ones.
+
+    Rows are spent from one global order (most overdue first), not task by
+    task, so a task with many fresh rows cannot delay an older refund of
+    another task. At most ``SWEEP_MAX_ROWS`` cancels are tried per sweep.
+    """
     now = now or _now()
     ledger = _ledger()
     rows = (
         await ledger
-        .find(
-            {
-                "refunded_at": None,
-                "kept": {"$ne": True},
-                "refund_state": {"$ne": NEEDS_REVIEW},
-                "created_at": {"$gte": now - SWEEP_LOOKBACK, "$lt": now - SWEEP_GRACE},
-                # Only rows that can be tried now: a retry still waiting for its
-                # time must not use up the budget or the batch.
-                "$or": [{"next_retry_at": None}, {"next_retry_at": {"$lte": now}}],
-            },
-            {"task_uid": 1},
-        )
+        .find({
+            "refunded_at": None,
+            "kept": {"$ne": True},
+            "refund_state": {"$ne": NEEDS_REVIEW},
+            "created_at": {"$gte": now - SWEEP_LOOKBACK, "$lt": now - SWEEP_GRACE},
+            # Only rows that can be tried now: a retry still waiting for its
+            # time must not use up the budget or the batch.
+            "$or": [{"next_retry_at": None}, {"next_retry_at": {"$lte": now}}],
+        })
         .sort([("next_retry_at", 1), ("created_at", 1)])
         .limit(BATCH_LIMIT)
         .to_list(None)
     )
     counts = {"refunded": 0, "kept": 0, "open": 0, "retried": 0}
-    budget = SWEEP_MAX_ROWS  # charge rows this sweep may still touch
-    attempted: set[str] = set()
-    for task_uid in dict.fromkeys(row["task_uid"] for row in rows):
+    budget = SWEEP_MAX_ROWS  # cancels this sweep may still try
+    tried: set[str] = set()
+    status_of: dict[str, str | None] = {}
+    for row in rows:
         if budget <= 0 or finance.cancel_breaker_wait() > 0:
             break  # Finance is unreachable or the sweep is big: the next one goes on
-        status = await task_status(task_uid)
-        if status == FAILED:
-            outcome = await refund_task_outcome(
-                task_uid, reason="sweep", now=now, limit=budget
-            )
-            counts["refunded"] += outcome.refunded
-            budget -= outcome.attempted
-            attempted.add(task_uid)
-        elif status in FINISHED:
-            result = await ledger.update_many(
-                {"task_uid": task_uid, "refunded_at": None}, {"$set": {"kept": True}}
-            )
-            counts["kept"] += result.modified_count
-        else:
-            counts["open"] += 1  # still running (or unknown): look again later
+        task_uid = row["task_uid"]
+        if task_uid not in status_of:
+            status_of[task_uid] = await task_status(task_uid)
+            if status_of[task_uid] in FINISHED:
+                result = await ledger.update_many(
+                    {"task_uid": task_uid, "refunded_at": None},
+                    {"$set": {"kept": True}},
+                )
+                counts["kept"] += result.modified_count
+            elif status_of[task_uid] != FAILED:
+                counts["open"] += 1  # still running (or unknown): look again later
+        if status_of[task_uid] == FAILED:
+            tried.add(row["_id"])
+            budget -= 1
+            state = await _refund_row(row, task_uid, "sweep", now)
+            counts["refunded"] += state == "refunded_now"
     # A refund Finance did not accept is already decided: retry it when due,
     # also when the sweep would skip its row (kept, or older than the lookback).
     due = (
         await ledger
-        .find(
-            {
-                "refunded_at": None,
-                "refund_state": PENDING,
-                "next_retry_at": {"$lte": now},
-            },
-            {"task_uid": 1},
-        )
+        .find({
+            "refunded_at": None,
+            "refund_state": PENDING,
+            "next_retry_at": {"$lte": now},
+        })
         .sort("next_retry_at", 1)  # the most overdue first
         .limit(BATCH_LIMIT)
         .to_list(None)
     )
-    due_tasks = list(dict.fromkeys(row["task_uid"] for row in due))
-    for task_uid in [t for t in due_tasks if t not in attempted]:
+    for row in due:
         if budget <= 0 or finance.cancel_breaker_wait() > 0:
             break
-        outcome = await refund_task_outcome(
-            task_uid, reason="retry", include_kept=True, now=now, limit=budget
-        )
-        counts["retried"] += outcome.refunded
-        budget -= outcome.attempted
+        if row["_id"] in tried:
+            continue
+        budget -= 1
+        state = await _refund_row(row, row["task_uid"], "retry", now)
+        counts["retried"] += state == "refunded_now"
     return counts
 
 
