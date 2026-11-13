@@ -397,6 +397,34 @@ class TestProviderFailover:
         )
 
     @pytest.mark.asyncio
+    async def test_the_attempt_id_reaches_the_charge_and_the_record(
+        self, bridge
+    ) -> None:
+        # One attempt is charged once: the live part must name its attempt.
+        soniox = FakeProviderWs(soniox_script())
+        bridge.providers[SONIOX_URL].append(soniox)
+        client = (
+            FakeClient().config(**PCM_CONFIG, attempt_id="op-42").audio(frame(1)).end()
+        )
+
+        await run(client)
+
+        assert bridge.meter.await_args.kwargs["attempt_id"] == "op-42"
+        assert bridge.persist.await_args.kwargs["session_meta"]["attempt_id"] == "op-42"
+        # Never forwarded to the provider.
+        assert all("op-42" not in str(item) for item in soniox.sent)
+
+    async def test_without_attempt_id_the_session_is_charged_as_before(
+        self, bridge
+    ) -> None:
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+
+        await run(client)
+
+        assert bridge.meter.await_args.kwargs["attempt_id"] is None
+        assert "attempt_id" not in bridge.persist.await_args.kwargs["session_meta"]
+
     async def test_both_providers_fail_one_typed_error_and_recording_persisted(
         self, bridge, caplog
     ) -> None:

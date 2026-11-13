@@ -19,6 +19,7 @@ import logging
 from server.config import Settings
 from utils import conditions, task_metrics
 from utils.billing import finance
+from utils.billing.attempts import attempt_meta
 
 from . import batch_price, diarizer, services
 from .free_engine import (
@@ -100,6 +101,7 @@ async def process_economy(
                 "audio_duration_ms": int(duration * 1000),
                 "task_uid": task.uid,
                 **batch_price.meter_meta(task),
+                **attempt_meta(task),
             },
             workspace_id=task.workspace_id,
         )

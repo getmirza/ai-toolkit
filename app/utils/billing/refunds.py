@@ -35,6 +35,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
+from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
 
@@ -67,26 +68,44 @@ def _status(task: object) -> str:
     return str(getattr(status, "value", status) or "")
 
 
-async def remember_charge(usage: object, meta_data: dict | None) -> None:
-    """Write a successful charge to the ledger under its task. Never raises."""
-    task_uid = (meta_data or {}).get("task_uid")
+async def remember_charge(
+    usage: object,
+    meta_data: dict | None,
+    *,
+    user_id: str | None = None,
+    charge_key: str | None = None,
+) -> None:
+    """
+    Write a successful charge to the ledger under its task. Never raises.
+
+    A charge of an attempt also keeps its attempt, user and charge key, so a
+    refund lowers what the attempt counts as charged (``attempts.refunded``).
+    """
+    meta = meta_data or {}
+    task_uid = meta.get("task_uid")
     usage_uid = getattr(usage, "uid", None)
     if not task_uid or not usage_uid:
         return
+    row: dict[str, Any] = {
+        "task_uid": str(task_uid),
+        "service": meta.get("service"),
+        "source": "realtime" if meta.get("realtime") else "batch",
+        "amount": float(getattr(usage, "amount", 0) or 0),
+        "trace_id": get_trace_id(),
+        "created_at": _now(),
+        "refunded_at": None,
+        "kept": False,
+    }
+    if meta.get("attempt_id"):
+        row.update({
+            "attempt_id": meta["attempt_id"],
+            "requested_amount": meta.get("attempt_requested"),
+            "user_id": user_id,
+            "charge_key": charge_key,
+        })
     try:
         await _ledger().update_one(
-            {"_id": str(usage_uid)},
-            {
-                "$setOnInsert": {
-                    "task_uid": str(task_uid),
-                    "service": (meta_data or {}).get("service"),
-                    "amount": float(getattr(usage, "amount", 0) or 0),
-                    "created_at": _now(),
-                    "refunded_at": None,
-                    "kept": False,
-                }
-            },
-            upsert=True,
+            {"_id": str(usage_uid)}, {"$setOnInsert": row}, upsert=True
         )
     except Exception:
         logger.exception(
@@ -124,6 +143,10 @@ async def refund_task(task_uid: str, *, reason: str, include_kept: bool = False)
             {"_id": row["_id"], "refunded_at": None},
             {"$set": {"refunded_at": _now(), "refund_reason": reason}},
         )
+        if row.get("attempt_id"):
+            from utils.billing import attempts
+
+            await attempts.refunded(row)
         refunded += 1
         logger.warning(
             "billing.refunded task=%s usage=%s amount=%s service=%s reason=%s",
