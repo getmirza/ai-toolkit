@@ -108,8 +108,11 @@ async def _no_sleep(_: float) -> None:
     return None
 
 
-async def live_charge(user: str, attempt: str | None, seconds: float) -> None:
+async def live_charge(
+    user: str, attempt: str | None, seconds: float, mode: str | None = None
+) -> None:
     """Charge a live session the way the realtime bridge does when it ends."""
+    extra = {"attempt_mode": mode} if mode else {}
     await realtime.meter_realtime_session(
         user_id=user,
         model="stt-rt",
@@ -118,6 +121,7 @@ async def live_charge(user: str, attempt: str | None, seconds: float) -> None:
         task_uid=f"rt-{uuid4()}",
         audio_duration_ms=seconds * 1000,
         attempt_id=attempt,
+        **extra,
     )
 
 
@@ -511,3 +515,183 @@ async def test_the_part_charge_is_a_short_decimal(db: None, saas: FakeSaas) -> N
 
     second = Decimal(str(saas.posts[-1]["amount"]))
     assert -second.as_tuple().exponent <= 6
+
+
+# --- the Qalam app: live text while recording, then the file -------------------
+#
+# Owner decision 2026-11-13: a Qalam recording that first gives live text and
+# then a file transcription is one attempt, charged once. Unlike the keyboard,
+# a reconnect of the Qalam live text does NOT replay the recording: each live
+# link carries new audio (``attempt_mode: "segments"``). So the live links add
+# up, and the whole attempt costs max(sum of the live links, the file), once.
+#
+# Observed 2026-11-04 (production, read-only): a 33-minute recording had two
+# live links (1108 s + 869.6 s) and then the file (1984.7 s); all three were
+# charged in full, about 39.55 coins too much.
+
+SEGMENTS = "segments"
+
+
+async def test_qalam_live_links_then_the_file_are_charged_once(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 1108.0, SEGMENTS)
+    await live_charge(payer, "rec-1", 869.6, SEGMENTS)
+    await batch_charge(payer, "rec-1", 1984.7)
+
+    assert saas.total(payer) == pytest.approx(1984.7 * PER_SECOND)
+
+
+async def test_qalam_live_links_alone_are_each_charged(
+    db: None, saas: FakeSaas
+) -> None:
+    # The file never came (deleted, signed out): the live links carried
+    # different audio, so each is paid; a reconnect is not a free replay.
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await live_charge(payer, "rec-1", 40.0, SEGMENTS)
+
+    assert saas.total(payer) == pytest.approx(100.0 * PER_SECOND)
+
+
+async def test_qalam_many_reconnects_then_the_file_are_charged_once(
+    db: None, saas: FakeSaas
+) -> None:
+    # A long meeting on a weak network: the live text reconnects many times.
+    # No live link may fall out of the attempt and be paid twice.
+    payer = user()
+    for _ in range(8):
+        await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await batch_charge(payer, "rec-1", 480.0)
+
+    assert saas.total(payer) == pytest.approx(480.0 * PER_SECOND)
+
+
+async def test_qalam_the_more_expensive_side_is_paid_once(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await live_charge(payer, "rec-1", 40.0, SEGMENTS)
+    await batch_charge(payer, "rec-1", 90.0)
+
+    assert saas.total(payer) == pytest.approx(100.0 * PER_SECOND)
+
+
+async def test_qalam_a_failed_file_task_and_its_retry_are_charged_once(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 30.0, SEGMENTS)
+    failed = f"batch-{uuid4()}"
+    await batch_charge(payer, "rec-1", 80.0, task_uid=failed)
+    await refunds.refund_task(failed, reason="task_failed")
+    # The app makes a new task from the same upload, with the same attempt id.
+    await batch_charge(payer, "rec-1", 80.0)
+
+    assert saas.total(payer) == pytest.approx(80.0 * PER_SECOND)
+
+
+async def test_qalam_without_attempt_id_is_charged_as_before(
+    db: None, saas: FakeSaas
+) -> None:
+    # An older Qalam app sends no attempt id: live text and file are each
+    # charged, exactly as today.
+    payer = user()
+    await live_charge(payer, None, 30.0)
+    await batch_charge(payer, None, 30.0)
+
+    assert saas.total(payer) == pytest.approx(60.0 * PER_SECOND)
+
+
+async def test_an_unknown_attempt_mode_is_a_replay_as_before(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "op-1", 1.0, "something-else")
+    await live_charge(payer, "op-1", 2.5, "something-else")
+
+    assert saas.total(payer) == pytest.approx(2.5 * PER_SECOND)
+
+
+async def test_qalam_live_parts_are_recorded_as_segments(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await live_charge(payer, "rec-1", 40.0, SEGMENTS)
+
+    record = await attempts.find(payer, "rec-1")
+    assert record is not None
+    assert [p["mode"] for p in record["parts"]] == [SEGMENTS, SEGMENTS]
+    assert [p["charged"] for p in record["parts"]] == pytest.approx([
+        60.0 * PER_SECOND,
+        40.0 * PER_SECOND,
+    ])
+    assert all(
+        saas_post["meta_data"].get("attempt_mode") == SEGMENTS
+        for saas_post in saas.posts
+    )
+
+
+async def test_qalam_the_file_between_live_links_is_charged_once(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await batch_charge(payer, "rec-1", 100.0)
+    await live_charge(payer, "rec-1", 40.0, SEGMENTS)
+
+    assert saas.total(payer) == pytest.approx(100.0 * PER_SECOND)
+
+
+async def test_qalam_more_file_tasks_than_a_dictation_makes_stay_in_the_attempt(
+    db: None, saas: FakeSaas
+) -> None:
+    # Found in review: the app makes a new task from the same upload after a
+    # failed task, a lost task (404) or an empty text. Covered tasks (charge 0)
+    # have no charge to refund, so they stay counted; the third task must not
+    # be charged on its own on top of the live text.
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    for _ in range(4):
+        await batch_charge(payer, "rec-1", 50.0)
+
+    assert saas.total(payer) == pytest.approx(60.0 * PER_SECOND)
+
+
+async def test_concurrent_qalam_parts_are_charged_once(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payer = user()
+    slow = _SlowReads(attempts._ledger())
+    monkeypatch.setattr(attempts, "_ledger", lambda: slow)
+    await asyncio.gather(
+        *(live_charge(payer, "rec-1", 30.0, SEGMENTS) for _ in range(4)),
+        batch_charge(payer, "rec-1", 100.0),
+    )
+
+    assert slow.lost_races > 0  # the parts really raced
+    assert saas.total(payer) == pytest.approx(120.0 * PER_SECOND)
+
+
+async def test_a_refunded_qalam_live_link_stops_counting(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    task_uid = f"rt-{uuid4()}"
+    await realtime.meter_realtime_session(
+        user_id=payer,
+        model="stt-rt",
+        final_audio_proc_ms=None,
+        total_audio_proc_ms=None,
+        task_uid=task_uid,
+        audio_duration_ms=60_000,
+        attempt_id="rec-1",
+        attempt_mode=SEGMENTS,
+    )
+    await refunds.refund_task(task_uid, reason="test")
+    await batch_charge(payer, "rec-1", 50.0)
+
+    assert saas.total(payer) == pytest.approx(50.0 * PER_SECOND)

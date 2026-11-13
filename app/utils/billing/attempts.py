@@ -17,13 +17,19 @@ that names an attempt goes through ``reserve``:
   retried charge gets the same amount and saas returns the same usage;
 - a compare-and-set on ``version`` makes concurrent parts safe.
 
+The Qalam app (owner, 2026-11-13) also sends ``attempt_mode: "segments"``
+with its live text: a reconnect sends only new audio, so its live links add
+up and together count as one part. A recording then costs the larger of its
+live links' sum and its file transcription, once.
+
 Requests without an attempt id are charged exactly as before.
 
 Record (collection ``attempt_charges``, one document per user and attempt)::
 
     {_id: "<user_id>:<attempt_id>", user_id, attempt_id, charged, version,
      created_at, updated_at,
-     parts: [{key, source: "realtime"|"batch", requested, charged, task_uid,
+     parts: [{key, source: "realtime"|"batch", mode: "segments"|None,
+              requested, charged, task_uid,
               trace_id, usage_id, at, released_at, refunded_at}]}
 
 Support finds every part of an attempt here; ``task_charges`` rows and the
@@ -60,6 +66,18 @@ WINDOW = timedelta(days=7, hours=1)
 # links; one batch fallback plus one later recovery of the kept audio. More
 # parts than this are not one dictation, so they are charged on their own.
 MAX_PARTS = {"realtime": 4, "batch": 2}
+# The Qalam app sends ``attempt_mode: "segments"`` with its live text: a
+# reconnect sends only new audio, so the live links of one recording add up
+# (owner, 2026-11-13). Each link is paid at least what it adds; only a file
+# transcription of the same recording is covered by them, and they by it.
+SEGMENTS = "segments"
+# A long meeting on a weak network reconnects many times; none of those links
+# may fall out of the attempt (it would then be paid again by the file).
+MAX_SEGMENT_PARTS = 200
+# The Qalam app makes a new file task from the same upload after a failed or
+# lost task and after an empty text. A covered task (charge 0) has nothing to
+# refund, so it stays counted; more room keeps such retries in the attempt.
+MAX_SEGMENT_BATCH_PARTS = 5
 
 Ledger = AsyncCollection[dict[str, Any]]
 
@@ -81,6 +99,15 @@ def _ledger() -> Ledger:
 
     model = cast("Any", TranscribeTask)
     return model.get_pymongo_collection().database[COLLECTION]
+
+
+def clean_attempt_mode(raw: object) -> str | None:
+    """Return ``"segments"`` when the client says so, else None (a replay)."""
+    if raw == SEGMENTS:
+        return SEGMENTS
+    if raw is not None:
+        logger.warning("billing.attempt_mode_ignored")
+    return None
 
 
 def clean_attempt_id(raw: object) -> str | None:
@@ -127,17 +154,53 @@ def _aware(value: object) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def _closed(doc: dict[str, Any], source: str) -> str | None:
+def mode_of(meta_data: dict[str, Any]) -> str | None:
+    """``segments`` for a Qalam live link that carries new audio, else None."""
+    if source_of(meta_data) == "realtime" and meta_data.get("attempt_mode") == SEGMENTS:
+        return SEGMENTS
+    return None
+
+
+def _segments(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        p for p in doc.get("parts") or [] if _active(p) and p.get("mode") == SEGMENTS
+    ]
+
+
+def _closed(doc: dict[str, Any], source: str, mode: str | None) -> str | None:
     """Return why the attempt takes no more parts of ``source``, else None."""
     created = _aware(doc.get("created_at"))
     if created is not None and _now() - created > WINDOW:
         return "window"
+    if mode == SEGMENTS:
+        if len(_segments(doc)) >= MAX_SEGMENT_PARTS:
+            return "too_many_parts"
+        return None
     active = [
-        p for p in doc.get("parts") or [] if _active(p) and p.get("source") == source
+        p
+        for p in doc.get("parts") or []
+        if _active(p) and p.get("source") == source and p.get("mode") != SEGMENTS
     ]
-    if len(active) >= MAX_PARTS.get(source, 1):
+    limit = MAX_PARTS.get(source, 1)
+    if source == "batch" and _segments(doc):
+        limit = MAX_SEGMENT_BATCH_PARTS
+    if len(active) >= limit:
         return "too_many_parts"
     return None
+
+
+def _price(doc: dict[str, Any], amount: float, mode: str | None) -> float:
+    """
+    Return what the attempt costs with this part (the difference rule).
+
+    A replay (keyboard live link, any batch task) costs its own price. The
+    live links of a Qalam recording carry different audio, so together they
+    are one part: their sum.
+    """
+    if mode != SEGMENTS:
+        return float(amount)
+    earlier = sum(float(p.get("requested") or 0.0) for p in _segments(doc))
+    return earlier + float(amount)
 
 
 async def _ensure(user_id: str, attempt_id: str) -> None:
@@ -193,7 +256,8 @@ async def reserve(
             if _active(part):
                 return float(part.get("charged") or 0.0)
         source = source_of(meta_data)
-        reason = _closed(doc, source)
+        mode = mode_of(meta_data)
+        reason = _closed(doc, source, mode)
         if reason:
             logger.warning(
                 "billing.attempt_closed attempt=%s source=%s reason=%s task=%s "
@@ -206,12 +270,13 @@ async def reserve(
             return None
         already = float(doc.get("charged") or 0.0)
         # Rounded like a coin amount, so saas gets a short decimal.
-        delta = round(max(0.0, float(amount) - already), 6)
+        delta = round(max(0.0, _price(doc, amount, mode) - already), 6)
         if delta < _EPSILON:
             delta = 0.0
         part = {
             "key": key,
             "source": source,
+            "mode": mode,
             "requested": float(amount),
             "charged": delta,
             "task_uid": meta_data.get("task_uid"),
@@ -231,10 +296,11 @@ async def reserve(
         )
         if result.modified_count:
             logger.info(
-                "billing.attempt_part attempt=%s source=%s requested=%s "
+                "billing.attempt_part attempt=%s source=%s mode=%s requested=%s "
                 "charged_before=%s charge_now=%s task=%s",
                 attempt_id,
                 part["source"],
+                mode or "replay",
                 amount,
                 already,
                 delta,
