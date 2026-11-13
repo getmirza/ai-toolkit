@@ -35,7 +35,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from pymongo.asynchronous.collection import AsyncCollection
@@ -52,6 +52,14 @@ _ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}")
 _MAX_TRIES = 20
 # Amounts below this are rounding noise, not a charge.
 _EPSILON = 1e-9
+# An attempt is one dictation. The keyboard keeps unsent audio for 7 days and
+# then retries it under the same id; after that window a new request is
+# charged on its own, as before.
+WINDOW = timedelta(days=7, hours=1)
+# Most active parts one dictation can make: the keyboard opens at most 3 live
+# links; one batch fallback plus one later recovery of the kept audio. More
+# parts than this are not one dictation, so they are charged on their own.
+MAX_PARTS = {"realtime": 4, "batch": 2}
 
 Ledger = AsyncCollection[dict[str, Any]]
 
@@ -112,6 +120,26 @@ def _active(part: dict[str, Any]) -> bool:
     return not part.get("released_at")
 
 
+def _aware(value: object) -> datetime | None:
+    """Mongo returns naive UTC datetimes; compare them as UTC."""
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _closed(doc: dict[str, Any], source: str) -> str | None:
+    """Return why the attempt takes no more parts of ``source``, else None."""
+    created = _aware(doc.get("created_at"))
+    if created is not None and _now() - created > WINDOW:
+        return "window"
+    active = [
+        p for p in doc.get("parts") or [] if _active(p) and p.get("source") == source
+    ]
+    if len(active) >= MAX_PARTS.get(source, 1):
+        return "too_many_parts"
+    return None
+
+
 async def _ensure(user_id: str, attempt_id: str) -> None:
     now = _now()
     with contextlib.suppress(DuplicateKeyError):  # a concurrent part made it
@@ -138,12 +166,16 @@ async def reserve(
     key: str,
     amount: float,
     meta_data: dict[str, Any],
-) -> float:
+) -> float | None:
     """
     Reserve this part of the attempt; return what it may charge now.
 
     A part already reserved under ``key`` (a retry) gets its first amount
-    again, so the retry asks saas for the same usage.
+    again, so the retry asks saas for the same usage. A retry of a refunded
+    part charges nothing (saas would return the cancelled usage).
+
+    None: the attempt is closed (too old, or more parts than one dictation
+    makes); the caller charges this request on its own, as before.
     """
     await _ensure(user_id, attempt_id)
     ledger = _ledger()
@@ -154,15 +186,32 @@ async def reserve(
             await _ensure(user_id, attempt_id)
             continue
         for part in doc.get("parts") or []:
-            if part.get("key") == key and _active(part):
+            if part.get("key") != key:
+                continue
+            if part.get("refunded_at"):
+                return 0.0
+            if _active(part):
                 return float(part.get("charged") or 0.0)
+        source = source_of(meta_data)
+        reason = _closed(doc, source)
+        if reason:
+            logger.warning(
+                "billing.attempt_closed attempt=%s source=%s reason=%s task=%s "
+                "(charged on its own)",
+                attempt_id,
+                source,
+                reason,
+                meta_data.get("task_uid"),
+            )
+            return None
         already = float(doc.get("charged") or 0.0)
-        delta = max(0.0, float(amount) - already)
+        # Rounded like a coin amount, so saas gets a short decimal.
+        delta = round(max(0.0, float(amount) - already), 6)
         if delta < _EPSILON:
             delta = 0.0
         part = {
             "key": key,
-            "source": source_of(meta_data),
+            "source": source,
             "requested": float(amount),
             "charged": delta,
             "task_uid": meta_data.get("task_uid"),
@@ -220,7 +269,8 @@ async def _change_part(
         now = _now()
         updates: dict[str, Any] = {f"parts.{index}.{field}": now, "updated_at": now}
         if field == "refunded_at":
-            # A refunded part no longer counts, but a retry of it is not new.
+            # A refunded part no longer counts; a retry of it (same key) is
+            # recognised by ``refunded_at`` in ``reserve`` and charges nothing.
             updates[f"parts.{index}.released_at"] = now
         result = await ledger.update_one(
             {"_id": doc_id, "version": doc.get("version", 0)},

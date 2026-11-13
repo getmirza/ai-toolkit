@@ -373,7 +373,9 @@ async def meter_cost(
         user_id, workspace_id, amount, meta_data, idempotency_key
     )
     if amount <= 0 and attempt_id:
-        return None  # an earlier part of the attempt already paid for this
+        # An earlier part of the attempt already paid for this one: nothing is
+        # charged, and the caller records 0 (not the full price) on its task.
+        return _covered_usage(user_id, workspace_id)
     failure_context = {
         "user_id": user_id,
         "workspace_id": workspace_id,
@@ -458,6 +460,8 @@ async def _attempt_part(
     attempt_id, meta_data = _attempt_of(meta_data)
     if not attempt_id:
         return None, key, amount, meta_data
+    if amount < 0:
+        return None, key, amount, meta_data  # not a charge: left as before
     from utils.billing import attempts
 
     key = key or f"ai-toolkit:attempt-part:{uuid4()}"
@@ -481,10 +485,31 @@ async def _attempt_part(
             idempotency_key=key,
         )
         raise
+    if charge is None:
+        # The attempt is closed: this request is charged on its own.
+        meta["attempt_closed"] = True
+        return None, key, amount, meta
     if charge <= 0:
         _log_attempt_covered(attempt_id, amount, meta)
     meta["attempt_requested"] = amount
     return attempt_id, key, charge, meta
+
+
+def _covered_usage(user_id: str, workspace_id: str | None) -> UsageSchema:
+    """
+    Return a zero usage for a part an earlier part already paid for.
+
+    It is not sent to saas and has no id; the attempt record shows which
+    usage paid (``attempt_charges``).
+    """
+    return UsageSchema.model_construct(
+        uid=None,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        asset="coin",
+        amount=Decimal(0),
+        consumptions=[],
+    )
 
 
 async def _remember_charge(

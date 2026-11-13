@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,9 @@ from utils.billing import attempts, finance, refunds
 from utils.tracing import bind_trace_id, reset_trace_id
 
 pytestmark = pytest.mark.unit
+
+# The saas fixture turns asyncio.sleep off (no retry waits); keep the real one.
+_real_sleep = asyncio.sleep
 
 # Soniox at the default price: 1 coin a minute with a 1.2 markup.
 PER_SECOND = 1.2 / 60
@@ -305,13 +309,41 @@ async def test_a_failed_batch_task_refunds_only_its_own_part(
     assert saas.total(payer) == pytest.approx(3.0 * PER_SECOND)
 
 
+class _SlowReads:
+    """The attempt record, with a pause after each read: parts interleave."""
+
+    def __init__(self, ledger: Any) -> None:
+        self._ledger = ledger
+        self.lost_races = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ledger, name)
+
+    async def find_one(self, *args: Any, **kwargs: Any) -> Any:
+        row = await self._ledger.find_one(*args, **kwargs)
+        await _real_sleep(0.005)
+        return row
+
+    async def update_one(self, *args: Any, **kwargs: Any) -> Any:
+        result = await self._ledger.update_one(*args, **kwargs)
+        if "version" in args[0] and not result.modified_count:
+            self.lost_races += 1
+        return result
+
+
 async def test_concurrent_parts_of_one_attempt_are_charged_once(
-    db: None, saas: FakeSaas
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payer = user()
-    saas.delay = 0.01
-    await asyncio.gather(*(batch_charge(payer, "op-1", 2.0) for _ in range(6)))
+    slow = _SlowReads(attempts._ledger())
+    monkeypatch.setattr(attempts, "_ledger", lambda: slow)
+    # Up to what one dictation makes: 4 live links and 2 batch tasks.
+    await asyncio.gather(
+        *(live_charge(payer, "op-1", 2.0) for _ in range(4)),
+        *(batch_charge(payer, "op-1", 2.0) for _ in range(2)),
+    )
 
+    assert slow.lost_races > 0  # the parts really raced
     assert len(saas.live(payer)) == 1
     assert saas.total(payer) == pytest.approx(2.0 * PER_SECOND)
 
@@ -406,3 +438,76 @@ def test_attempt_meta_reads_only_a_valid_id() -> None:
 async def test_releasing_an_unknown_part_changes_nothing(db: None) -> None:
     await attempts.release("nobody", "op-x", "k")
     assert await attempts.find("nobody", "op-x") is None
+
+
+# --- an attempt is one dictation, not an open discount -------------------------
+
+
+async def test_a_covered_part_returns_a_zero_usage_for_its_task(
+    db: None, saas: FakeSaas
+) -> None:
+    # The task then records 0 for this part, not the full price.
+    payer = user()
+    await live_charge(payer, "op-1", 3.0)
+    usage = await batch_charge(payer, "op-1", 2.0)
+
+    assert usage is not None
+    assert getattr(usage, "amount", None) == Decimal(0)
+    assert getattr(usage, "uid", "x") is None
+    assert len(saas.posts) == 1
+
+
+async def test_more_batch_parts_than_one_dictation_makes_are_charged_on_their_own(
+    db: None, saas: FakeSaas
+) -> None:
+    # A changed client reusing one id for many tasks gets no discount past
+    # what one dictation can make (batch fallback + one recovery).
+    payer = user()
+    for _ in range(3):
+        await batch_charge(payer, "op-1", 2.0)
+
+    assert saas.total(payer) == pytest.approx(2 * 2.0 * PER_SECOND)
+    assert saas.posts[-1]["meta_data"]["attempt_closed"] is True
+
+
+async def test_an_old_attempt_takes_no_new_parts(db: None, saas: FakeSaas) -> None:
+    payer = user()
+    await live_charge(payer, "op-1", 2.0)
+    await (
+        refunds
+        ._ledger()
+        .database[attempts.COLLECTION]
+        .update_one(
+            {"_id": f"{payer}:op-1"},
+            {"$set": {"created_at": datetime.now(UTC) - timedelta(days=8)}},
+        )
+    )
+    await batch_charge(payer, "op-1", 2.0)
+
+    assert saas.total(payer) == pytest.approx(2 * 2.0 * PER_SECOND)
+
+
+async def test_a_retry_of_a_refunded_part_charges_nothing(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    task_uid = f"batch-{uuid4()}"
+    await batch_charge(payer, "op-1", 2.0, task_uid=task_uid)
+    await refunds.refund_task(task_uid, reason="task_failed")
+
+    await batch_charge(payer, "op-1", 2.0, task_uid=task_uid)
+
+    assert saas.total(payer) == 0
+    record = await attempts.find(payer, "op-1")
+    assert record is not None
+    assert record["charged"] == pytest.approx(0)
+    assert len(record["parts"]) == 1
+
+
+async def test_the_part_charge_is_a_short_decimal(db: None, saas: FakeSaas) -> None:
+    payer = user()
+    await live_charge(payer, "op-1", 1.1)
+    await batch_charge(payer, "op-1", 2.3)
+
+    second = Decimal(str(saas.posts[-1]["amount"]))
+    assert -second.as_tuple().exponent <= 6
