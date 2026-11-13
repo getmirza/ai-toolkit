@@ -9,7 +9,7 @@ resolved in code from the text unless the caller names one, and
 """
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -386,7 +386,9 @@ class TestMakeAgainAndFailures:
             seen.append(query)
             return _Query(None)
 
-        cutoff = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+        # The cutoff must be inside the 7-day reuse window to be the bound;
+        # a fixed date stopped being "newer" once the window passed it.
+        cutoff = datetime.now(UTC) - timedelta(minutes=1)
         with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
             assert await routes._earlier_result("k", "t1", "u1", cutoff) is None
         assert seen[0]["created_at"]["$gte"] == cutoff
