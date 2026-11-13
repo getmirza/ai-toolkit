@@ -606,7 +606,7 @@ async def test_a_200_that_says_manual_credit_is_needed_is_not_a_refund(
     assert len(saas.calls) == 1  # asking again would return the same reversal
     # The attempt is still charged until a person has given the coins back.
     doc = await attempts._ledger().find_one({"_id": attempts._doc_id(user, attempt)})
-    assert doc["charged"] == 3.125
+    assert doc["charged"] == pytest.approx(3.125)
     line = next(r.getMessage() for r in caplog.records if "needs_review" in r.message)
     for part in (TRACE, task, usage, "3.125", "manual_credit_needed"):
         assert part in line
