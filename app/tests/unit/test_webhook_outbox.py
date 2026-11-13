@@ -166,6 +166,37 @@ async def test_gives_up_after_24_hours(db, sent):
     assert row["last_error"] == "HTTP 500"
 
 
+@pytest.mark.parametrize(
+    ("code", "level"),
+    [(404, "warning"), (403, "warning"), (500, "error"), (429, "error")],
+)
+async def test_giving_up_is_an_error_event_only_for_our_side(
+    db, sent, monkeypatch, code, level
+):
+    """A customer's 4xx refusal is a warning; outages and slow answers stay errors."""
+    _calls, codes = sent
+    task = await finished_task()
+    await webhook_outbox.after_final_emit(task, failed=True, extra={})
+    late = T0 + timedelta(hours=24)
+    await outbox().update_one(
+        {"task_uid": task.uid}, {"$set": {"created_at": T0, "next_attempt_at": late}}
+    )
+    codes.append(code)
+    logged: list[str] = []
+    monkeypatch.setattr(
+        webhook_outbox.logger, "warning", lambda *a, **k: logged.append("warning")
+    )
+    monkeypatch.setattr(
+        webhook_outbox.logger, "error", lambda *a, **k: logged.append("error")
+    )
+
+    await webhook_outbox.deliver_due(TranscribeTask, now=late)
+
+    [row] = await rows(task)
+    assert row["status"] == "failed"
+    assert logged == [level]
+
+
 def test_wait_grows_and_then_stays():
     waits = [webhook_outbox.next_wait(n).total_seconds() for n in range(1, 10)]
     assert waits[:6] == [60, 300, 900, 3600, 3 * 3600, 6 * 3600]
