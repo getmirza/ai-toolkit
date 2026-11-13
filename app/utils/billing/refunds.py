@@ -25,6 +25,15 @@ Safety:
   with a growing wait. An answer that will not change (409 ``refund_conflict``,
   401/403, other 4xx) sets ``refund_state="needs_review"``: it is not retried
   and is logged and counted for a person to look at (card 66).
+- Order on success: Finance accepts the cancel, then the attempt's accounting
+  (``attempts.refunded``, safe to repeat), then the row is marked. A crash or a
+  failed write in between leaves the row open; the next pass repeats all three.
+- Load control: ``finance.cancel_usage`` shares a circuit breaker (after five
+  unanswered requests in a row no cancel is sent for a minute), waits get
+  jitter, and one sweep touches at most ``SWEEP_MAX_ROWS`` rows.
+- ``refund_task_outcome`` says "refunded", "pending" or "needs_review"; the
+  bot's route (``POST /billing/tasks/{uid}/refund``) turns it into 200, 503
+  or 409 so a caller never announces a refund that did not happen.
 - Only tasks whose status is "error" are refunded; a finished task keeps its
   charge, and the sweep then stops checking it.
 - Nothing here ever raises into the task: a failed refund is logged and tried
@@ -34,6 +43,7 @@ Safety:
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -55,6 +65,9 @@ SWEEP_LOOKBACK = timedelta(days=3)
 # A just-failed task is left to the fast path for this long.
 SWEEP_GRACE = timedelta(minutes=2)
 BATCH_LIMIT = 200
+# One sweep touches at most this many charge rows (a long outage must not
+# make every sweep a burst of requests).
+SWEEP_MAX_ROWS = 100
 # A pending refund waits RETRY_BASE_DELAY, then twice as long, up to the cap.
 RETRY_BASE_DELAY = timedelta(minutes=1)
 RETRY_MAX_DELAY = timedelta(minutes=30)
@@ -144,16 +157,20 @@ async def remember_charge(
 
 
 def _retry_delay(attempts: int, retry_after: float | None) -> timedelta:
-    """Wait before the next try: doubling per failed round, at least Retry-After."""
-    delay = RETRY_BASE_DELAY * 2 ** max(attempts - 1, 0)
+    """Wait before the next try: doubling per failed round, with jitter, capped."""
+    # Clamp the exponent first: a huge count must not overflow the duration.
+    exponent = min(max(attempts - 1, 0), 16)
+    delay = timedelta(
+        seconds=finance.jitter(RETRY_BASE_DELAY.total_seconds() * 2**exponent)
+    )
     if retry_after:
-        delay = max(delay, timedelta(seconds=retry_after))
+        delay = max(delay, timedelta(seconds=min(retry_after, 86_400)))
     return min(delay, RETRY_MAX_DELAY)
 
 
 async def _not_done(
     row: dict[str, Any], task_uid: str, exc: Exception, now: datetime
-) -> None:
+) -> str:
     """Keep a refund Finance did not accept as pending or needs_review."""
     if isinstance(exc, finance.RefundNotDoneError):
         retryable, status_code, error_code = (
@@ -162,6 +179,7 @@ async def _not_done(
             exc.error_code,
         )
         retry_after = exc.retry_after
+        error_code = finance.safe_code(error_code)
     else:  # an unexpected error: try again later, keep the stack trace
         _log().exception("billing.refund_failed task=%s usage=%s", task_uid, row["_id"])
         retryable, status_code, error_code, retry_after = (
@@ -201,44 +219,57 @@ async def _not_done(
         row.get("amount"),
         row.get("service"),
     )
+    return state
 
 
-async def refund_task(
-    task_uid: str,
-    *,
-    reason: str,
-    include_kept: bool = False,
-    now: datetime | None = None,
-) -> int:
+@dataclass(frozen=True)
+class RefundOutcome:
     """
-    Cancel every charge of ``task_uid`` not refunded yet; return how many.
+    What a refund pass achieved for one task, in rows.
 
-    A charge is counted only when Finance accepted its cancel. One that is
-    waiting for its next try, or needs review, is skipped (see module doc).
-
-    ``include_kept`` also refunds charges the sweep kept because the task
-    finished: the bot asks for it when the finished result never reached the
-    user (``POST /billing/tasks/{uid}/refund``, owner decision 2026-11-07).
+    ``outcome`` is "needs_review" if any row waits for a person, else
+    "pending" if any row is waiting for its next try, else "refunded" (also
+    when the task had nothing to refund).
     """
-    ledger = _ledger()
-    now = now or _now()
-    query: dict[str, Any] = {
-        "task_uid": task_uid,
-        "refunded_at": None,
-        "refund_state": {"$ne": NEEDS_REVIEW},
-        "$or": [{"next_retry_at": None}, {"next_retry_at": {"$lte": now}}],
-    }
-    if not include_kept:
-        query["kept"] = {"$ne": True}
-    rows = await ledger.find(query).to_list(None)
-    refunded = 0
-    for row in rows:
-        try:
-            await finance.cancel_usage(row["_id"])
-        except Exception as exc:
-            await _not_done(row, task_uid, exc, now)
-            continue
-        result = await ledger.update_one(
+
+    refunded: int = 0
+    pending: int = 0
+    needs_review: int = 0
+
+    @property
+    def outcome(self) -> str:
+        """Name the worst state of the task's rows."""
+        if self.needs_review:
+            return NEEDS_REVIEW
+        return PENDING if self.pending else REFUNDED
+
+    @property
+    def rows(self) -> int:
+        """Charge rows this pass looked at."""
+        return self.refunded + self.pending + self.needs_review
+
+
+async def _refund_row(
+    row: dict[str, Any], task_uid: str, reason: str, now: datetime
+) -> str:
+    """Refund one charge; return "refunded", "pending" or "needs_review"."""
+    try:
+        await finance.cancel_usage(row["_id"])
+        if row.get("attempt_id"):
+            from utils.billing import attempts
+
+            # First the attempt's accounting (safe to repeat), then the row:
+            # a crash in between leaves the row open and the next pass repeats
+            # the cancel (saas answers with the same reversal) and this call.
+            if not await attempts.refunded(row):
+                failure = finance.RefundNotDoneError(
+                    row["_id"],
+                    retryable=True,
+                    status_code=None,
+                    error_code="attempt_ledger",
+                )
+                return await _not_done(row, task_uid, failure, now)
+        result = await _ledger().update_one(
             {"_id": row["_id"], "refunded_at": None},
             {
                 "$set": {
@@ -249,22 +280,75 @@ async def refund_task(
                 }
             },
         )
-        if not result.modified_count:
-            continue  # a concurrent pass already recorded it
-        if row.get("attempt_id"):
-            from utils.billing import attempts
+    except Exception as exc:
+        return await _not_done(row, task_uid, exc, now)
+    if not result.modified_count:
+        return REFUNDED  # a concurrent pass already recorded it
+    logger.warning(
+        "billing.refunded task=%s usage=%s amount=%s service=%s reason=%s",
+        task_uid,
+        row["_id"],
+        row.get("amount"),
+        row.get("service"),
+        reason,
+    )
+    return "refunded_now"
 
-            await attempts.refunded(row)
-        refunded += 1
-        logger.warning(
-            "billing.refunded task=%s usage=%s amount=%s service=%s reason=%s",
-            task_uid,
-            row["_id"],
-            row.get("amount"),
-            row.get("service"),
-            reason,
-        )
-    return refunded
+
+async def refund_task_outcome(
+    task_uid: str,
+    *,
+    reason: str,
+    include_kept: bool = False,
+    now: datetime | None = None,
+) -> RefundOutcome:
+    """
+    Cancel every charge of ``task_uid`` not refunded yet; say how it went.
+
+    A charge counts as refunded only when Finance accepted its cancel. One
+    waiting for its next try is reported as pending without a new request; one
+    that needs a person is reported as needs_review (see module doc).
+
+    ``include_kept`` also refunds charges the sweep kept because the task
+    finished: the bot asks for it when the finished result never reached the
+    user (``POST /billing/tasks/{uid}/refund``, owner decision 2026-11-07).
+    """
+    now = now or _now()
+    query: dict[str, Any] = {"task_uid": task_uid, "refunded_at": None}
+    if not include_kept:
+        query["kept"] = {"$ne": True}
+    rows = await _ledger().find(query).to_list(None)
+    refunded = pending = review = 0
+    for row in rows:
+        if row.get("refund_state") == NEEDS_REVIEW:
+            review += 1
+        elif (retry_at := row.get("next_retry_at")) and _aware(retry_at) > now:
+            pending += 1
+        else:
+            state = await _refund_row(row, task_uid, reason, now)
+            refunded += state == "refunded_now"
+            pending += state == PENDING
+            review += state == NEEDS_REVIEW
+    return RefundOutcome(refunded, pending, review)
+
+
+async def refund_task(
+    task_uid: str,
+    *,
+    reason: str,
+    include_kept: bool = False,
+    now: datetime | None = None,
+) -> int:
+    """Cancel the charges of ``task_uid``; return how many were refunded now."""
+    outcome = await refund_task_outcome(
+        task_uid, reason=reason, include_kept=include_kept, now=now
+    )
+    return outcome.refunded
+
+
+def _aware(moment: datetime) -> datetime:
+    """Return ``moment`` with a time zone (a driver may hand it back naive UTC)."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 async def after_final(task: object) -> None:
@@ -327,11 +411,17 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
         .to_list(None)
     )
     counts = {"refunded": 0, "kept": 0, "open": 0, "retried": 0}
-    swept = {row["task_uid"] for row in rows}
-    for task_uid in sorted(swept):
+    budget = SWEEP_MAX_ROWS  # charge rows this sweep may still touch
+    attempted: set[str] = set()
+    for task_uid in sorted({row["task_uid"] for row in rows}):
+        if budget <= 0 or finance.cancel_breaker_wait() > 0:
+            break  # Finance is unreachable or the sweep is big: the next one goes on
         status = await task_status(task_uid)
         if status == FAILED:
-            counts["refunded"] += await refund_task(task_uid, reason="sweep", now=now)
+            outcome = await refund_task_outcome(task_uid, reason="sweep", now=now)
+            counts["refunded"] += outcome.refunded
+            budget -= max(outcome.rows, 1)
+            attempted.add(task_uid)
         elif status in FINISHED:
             result = await ledger.update_many(
                 {"task_uid": task_uid, "refunded_at": None}, {"$set": {"kept": True}}
@@ -354,10 +444,14 @@ async def sweep_once(now: datetime | None = None) -> dict[str, int]:
         .limit(BATCH_LIMIT)
         .to_list(None)
     )
-    for task_uid in sorted({row["task_uid"] for row in due} - swept):
-        counts["retried"] += await refund_task(
+    for task_uid in sorted({row["task_uid"] for row in due} - attempted):
+        if budget <= 0 or finance.cancel_breaker_wait() > 0:
+            break
+        outcome = await refund_task_outcome(
             task_uid, reason="retry", include_kept=True, now=now
         )
+        counts["retried"] += outcome.refunded
+        budget -= max(outcome.rows, 1)
     return counts
 
 

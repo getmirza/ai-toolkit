@@ -34,10 +34,14 @@ class FakeSaas:
         self.calls: list[str] = []
         self.pauses: list[float] = []
         self.clock = [NOW]
+        self.mono = [1000.0]
         monkeypatch.setattr(finance.Settings, "finance_api_key", "test-key")
         monkeypatch.setattr(refunds.Settings, "refund_failed_tasks_enabled", True)
         monkeypatch.setattr(finance, "get_ufaas_client", self._client)
         monkeypatch.setattr(finance, "_pause", self._pause)
+        monkeypatch.setattr(finance, "jitter", lambda seconds: seconds)
+        monkeypatch.setattr(finance, "_clock", lambda: self.mono[0])
+        finance.reset_cancel_breaker()
         monkeypatch.setattr(refunds, "_now", lambda: self.clock[0])
 
     def answer(self, *replies: Reply) -> None:
@@ -61,7 +65,21 @@ class FakeSaas:
         self.pauses.append(seconds)
 
     def later(self, **delta: float) -> None:
-        self.clock[0] += timedelta(**delta)
+        step = timedelta(**delta)
+        self.clock[0] += step
+        self.mono[0] += step.total_seconds()
+
+
+@pytest.fixture(autouse=True)
+async def clean_ledgers(db: None):
+    """Empty the shared ledgers before and after each test."""
+    from utils.billing import attempts
+
+    for ledger in (refunds._ledger(), attempts._ledger()):
+        await ledger.delete_many({})
+    yield
+    for ledger in (refunds._ledger(), attempts._ledger()):
+        await ledger.delete_many({})
 
 
 @pytest.fixture
