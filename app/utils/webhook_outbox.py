@@ -230,10 +230,15 @@ async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
                 }
             },
         )
-        logger.error(
-            "webhook_outbox.gave_up task=%s attempts=%s error=%s",
-            row["task_uid"], attempt, error,
+        # Task details go in a warning (kept in the logs). The error text stays
+        # the same for every task: GlitchTip groups by the final text, so one
+        # wrong customer URL used by many tasks must make one issue, not one
+        # per task (2026-11-13: 35 issues from one 127.0.0.1 URL).
+        logger.warning(
+            "webhook_outbox.gave_up task=%s url_host=%s attempts=%s error=%s",
+            row["task_uid"], urlsplit(row["url"]).hostname, attempt, error,
         )  # fmt: skip
+        logger.error("webhook_outbox.gave_up: customer webhook not delivered in 24 h")
         return "failed"
     await outbox.update_one(
         {"_id": row["_id"]},
