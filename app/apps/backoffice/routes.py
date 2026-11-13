@@ -35,6 +35,8 @@ WRITE = require_backoffice("update")
 # even an admin one (e.g. mirza-bot), is refused.
 REVEAL = require_backoffice("read", human_only=True)
 FULL_CONTENT = require_backoffice("read", human_only=True)
+# The menu probe: the same read check, for a person only (menus are for people).
+PROBE = require_backoffice("read", human_only=True)
 PeriodDays = Annotated[int, Query(ge=1, le=365)]
 IdPath = Annotated[str, Path(min_length=1, max_length=64)]
 Limit = Annotated[int, Query(ge=1, le=200)]
@@ -42,6 +44,17 @@ Limit = Annotated[int, Query(ge=1, le=200)]
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+@router.get("/access")
+async def access_probe(
+    response: Response, admin: Admin = Depends(PROBE)
+) -> dict[str, bool]:
+    """Tell a signed-in person whether the back-office menu may be shown."""
+    response.headers["Cache-Control"] = "no-store"
+    with access_log("access", admin) as log:
+        log["rows"] = 0
+    return {"allowed": True}
 
 
 @router.get("/summary")
