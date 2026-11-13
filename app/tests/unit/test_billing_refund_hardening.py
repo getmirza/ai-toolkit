@@ -1002,3 +1002,52 @@ async def test_the_new_rows_keep_most_of_the_budget_when_many_old_rows_wait(
     assert new_done + old_done == refunds.SWEEP_MAX_ROWS
     assert old_done >= refunds.SWEEP_MAX_ROWS // 5  # a reserved share
     assert new_done >= refunds.SWEEP_MAX_ROWS // 5
+
+
+# --- review round 5: the real shapes of the fallback cases ----------------------
+
+
+async def test_a_pure_fallback_records_the_owed_coins_nowhere_else(
+    db: None, client: httpx.AsyncClient, events_key: None, saas: FakeSaas
+) -> None:
+    # 4.5 coins written only to an expired pack: saas sends returned 0, manual 0,
+    # unusable 4.5. All 4.5 are still owed to the user.
+    uid = await _route_charged(saas)
+    saas.answer(
+        ok("0", outcome="unusable_fallback", unusable_coins="4.5", usable=False)
+    )
+    reply = await client.post(
+        f"/billing/tasks/{uid}/refund", json={"reason": "undelivered"}, headers=HEADERS
+    )
+    body = reply.json()
+    assert reply.status_code == 409
+    assert (
+        body["returned_amount"],
+        body["manual_amount"],
+        body["unusable_amount"],
+    ) == (
+        "0",
+        "0",
+        "4.5",
+    )
+    assert body["owed_amount"] == "4.5"  # manual + unusable
+
+
+async def test_the_mixed_case_says_3_5_came_back_and_1_did_not(
+    db: None, saas: FakeSaas
+) -> None:
+    # 1 coin drawn from a pack that then expired (no active pack) + 3.5 on credit.
+    task, usage, user, attempt = await _attempt_charge(saas, amount=4.5)
+    saas.answer(ok("3.5", outcome="partial", unusable_coins="1", usable=False))
+
+    out = await refunds.refund_task_outcome(task, reason="task_failed")
+
+    row = await _row(usage)
+    assert (
+        row["refund_returned_amount"],
+        row["refund_manual_amount"],
+        row["refund_unusable_amount"],
+    ) == ("3.5", "0", "1")
+    assert (out.returned_amount, out.owed_amount) == ("3.5", "1")
+    doc = await _attempt_doc(user, attempt)
+    assert doc["charged"] == pytest.approx(1.0)  # only the 3.5 left the attempt

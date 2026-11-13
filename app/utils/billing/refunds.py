@@ -273,6 +273,12 @@ class RefundOutcome:
     unusable_amount: str = "0"
 
     @property
+    def owed_amount(self) -> str:
+        """Coins still owed to the user: those left for a person plus the unusable."""
+        owed = _dec(self.manual_amount) + _dec(self.unusable_amount)
+        return format(owed.normalize(), "f") if owed else "0"
+
+    @property
     def outcome(self) -> str:
         """Name the worst state of the task's rows."""
         if self.needs_review:

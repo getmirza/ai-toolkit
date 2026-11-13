@@ -58,6 +58,8 @@ async def refund_task(task_uid: str, body: RefundRequest) -> JSONResponse:
         "returned_amount": result.returned_amount,
         "manual_amount": result.manual_amount,
         "unusable_amount": result.unusable_amount,
+        # What is still owed to the user: left for a person + not spendable.
+        "owed_amount": result.owed_amount,
     }
     if result.outcome == refunds.REFUNDED:
         return JSONResponse(payload)
