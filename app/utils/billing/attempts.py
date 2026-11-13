@@ -74,6 +74,10 @@ SEGMENTS = "segments"
 # A long meeting on a weak network reconnects many times; none of those links
 # may fall out of the attempt (it would then be paid again by the file).
 MAX_SEGMENT_PARTS = 200
+# The Qalam app makes a new file task from the same upload after a failed or
+# lost task and after an empty text. A covered task (charge 0) has nothing to
+# refund, so it stays counted; more room keeps such retries in the attempt.
+MAX_SEGMENT_BATCH_PARTS = 5
 
 Ledger = AsyncCollection[dict[str, Any]]
 
@@ -177,7 +181,10 @@ def _closed(doc: dict[str, Any], source: str, mode: str | None) -> str | None:
         for p in doc.get("parts") or []
         if _active(p) and p.get("source") == source and p.get("mode") != SEGMENTS
     ]
-    if len(active) >= MAX_PARTS.get(source, 1):
+    limit = MAX_PARTS.get(source, 1)
+    if source == "batch" and _segments(doc):
+        limit = MAX_SEGMENT_BATCH_PARTS
+    if len(active) >= limit:
         return "too_many_parts"
     return None
 

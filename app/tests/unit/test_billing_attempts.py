@@ -633,3 +633,65 @@ async def test_qalam_live_parts_are_recorded_as_segments(
         saas_post["meta_data"].get("attempt_mode") == SEGMENTS
         for saas_post in saas.posts
     )
+
+
+async def test_qalam_the_file_between_live_links_is_charged_once(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    await batch_charge(payer, "rec-1", 100.0)
+    await live_charge(payer, "rec-1", 40.0, SEGMENTS)
+
+    assert saas.total(payer) == pytest.approx(100.0 * PER_SECOND)
+
+
+async def test_qalam_more_file_tasks_than_a_dictation_makes_stay_in_the_attempt(
+    db: None, saas: FakeSaas
+) -> None:
+    # Found in review: the app makes a new task from the same upload after a
+    # failed task, a lost task (404) or an empty text. Covered tasks (charge 0)
+    # have no charge to refund, so they stay counted; the third task must not
+    # be charged on its own on top of the live text.
+    payer = user()
+    await live_charge(payer, "rec-1", 60.0, SEGMENTS)
+    for _ in range(4):
+        await batch_charge(payer, "rec-1", 50.0)
+
+    assert saas.total(payer) == pytest.approx(60.0 * PER_SECOND)
+
+
+async def test_concurrent_qalam_parts_are_charged_once(
+    db: None, saas: FakeSaas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payer = user()
+    slow = _SlowReads(attempts._ledger())
+    monkeypatch.setattr(attempts, "_ledger", lambda: slow)
+    await asyncio.gather(
+        *(live_charge(payer, "rec-1", 30.0, SEGMENTS) for _ in range(4)),
+        batch_charge(payer, "rec-1", 100.0),
+    )
+
+    assert slow.lost_races > 0  # the parts really raced
+    assert saas.total(payer) == pytest.approx(120.0 * PER_SECOND)
+
+
+async def test_a_refunded_qalam_live_link_stops_counting(
+    db: None, saas: FakeSaas
+) -> None:
+    payer = user()
+    task_uid = f"rt-{uuid4()}"
+    await realtime.meter_realtime_session(
+        user_id=payer,
+        model="stt-rt",
+        final_audio_proc_ms=None,
+        total_audio_proc_ms=None,
+        task_uid=task_uid,
+        audio_duration_ms=60_000,
+        attempt_id="rec-1",
+        attempt_mode=SEGMENTS,
+    )
+    await refunds.refund_task(task_uid, reason="test")
+    await batch_charge(payer, "rec-1", 50.0)
+
+    assert saas.total(payer) == pytest.approx(50.0 * PER_SECOND)
