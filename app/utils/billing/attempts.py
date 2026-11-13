@@ -345,7 +345,8 @@ async def _change_part(
         if result.modified_count:
             return amount
     logger.error("billing.attempt_update_failed attempt=%s key=%s", attempt_id, key)
-    return None
+    msg = "attempt ledger kept changing"
+    raise RuntimeError(msg)
 
 
 async def release(user_id: str, attempt_id: str, key: str) -> None:
@@ -376,19 +377,27 @@ async def remember_usage(
         logger.exception("billing.attempt_usage_not_saved attempt=%s", attempt_id)
 
 
-async def refunded(row: dict[str, Any]) -> None:
-    """Stop counting a refunded charge of an attempt. Never raises."""
+async def refunded(row: dict[str, Any]) -> bool:
+    """
+    Stop counting a refunded charge of an attempt. Never raises.
+
+    Safe to repeat: a part already marked refunded is left alone, so it is
+    never given back twice. Returns False only when the ledger could not be
+    written; the caller then keeps the charge open and calls this again.
+    """
     attempt_id, user_id, key = (
         row.get("attempt_id"),
         row.get("user_id"),
         row.get("charge_key"),
     )
     if not (attempt_id and user_id and key):
-        return
+        return True
     try:
         await _change_part(str(user_id), str(attempt_id), str(key), "refunded_at")
     except Exception:
         logger.exception("billing.attempt_refund_not_saved attempt=%s", attempt_id)
+        return False
+    return True
 
 
 async def init_indexes() -> None:

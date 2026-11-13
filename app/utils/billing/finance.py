@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+import random
+import re
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -750,6 +753,56 @@ async def list_all_rows(
 CANCEL_ATTEMPTS = 3
 CANCEL_MAX_PAUSE = 10.0
 CANCEL_BASE_PAUSE = 0.5
+# Shared load control: after this many cancel requests in a row that saas
+# did not answer (5xx, timeout, lost connection), no cancel is sent for the
+# cool-down; the callers leave their rows pending.
+BREAKER_THRESHOLD = 5
+BREAKER_COOLDOWN = 60.0
+_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+REFUND_MISCONFIGURED = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_billing_refund_misconfigured_total",
+        "Refunds that could not be sent because ai-toolkit is not configured.",
+        {"reason": ("finance_key_missing",)},
+    )
+)
+_clock = time.monotonic
+_breaker: dict[str, float] = {"fails": 0.0, "open_until": 0.0}
+
+
+def reset_cancel_breaker() -> None:
+    """Close the circuit breaker (tests, and a restart)."""
+    _breaker.update(fails=0.0, open_until=0.0)
+
+
+def cancel_breaker_wait() -> float:
+    """Seconds left before cancels are sent again; 0 when the breaker is closed."""
+    return max(0.0, _breaker["open_until"] - _clock())
+
+
+def jitter(seconds: float) -> float:
+    """Spread a wait over +0..25% so many callers do not retry together."""
+    return seconds * random.uniform(1.0, 1.25)  # ruff: ignore[suspicious-non-cryptographic-random-usage]
+
+
+def safe_code(value: object) -> str | None:
+    """Return a saas error code if it is plain text; ``unknown`` if it is not."""
+    if value is None:
+        return None
+    if isinstance(value, str) and _CODE_RE.fullmatch(value):
+        return value
+    return "unknown"
+
+
+def _breaker_result(sent_ok: bool) -> None:
+    """Count one cancel request that reached saas (True) or did not (False)."""
+    if sent_ok:
+        _breaker.update(fails=0.0)
+        return
+    _breaker["fails"] += 1
+    if _breaker["fails"] >= BREAKER_THRESHOLD:
+        _breaker.update(fails=0.0, open_until=_clock() + BREAKER_COOLDOWN)
 
 
 class RefundNotDoneError(Exception):
@@ -806,7 +859,7 @@ def _error_code(response: httpx.Response) -> str | None:
     code = body.get("error_code")
     if code is None and isinstance(body.get("detail"), dict):
         code = body["detail"].get("error_code")
-    return code if isinstance(code, str) and len(code) <= 64 else None
+    return safe_code(code)
 
 
 def _refund_failure(usage_id: str, response: httpx.Response) -> RefundNotDoneError:
@@ -833,21 +886,40 @@ async def cancel_usage(usage_id: str | None) -> None:
     Args:
         usage_id: The ID of the usage record to cancel.
     """
-    if usage_id is None:
+    if not usage_id:
         return
 
     if not Settings.finance_api_key:
-        return
+        # Nothing was sent, so nothing was refunded: never report success.
+        REFUND_MISCONFIGURED.inc(reason="finance_key_missing")
+        logging.getLogger(__name__).error(
+            "billing.refund_misconfigured reason=finance_key_missing usage=%s "
+            "(the finance API key is not set; the refund stays pending)",
+            usage_id,
+        )
+        raise RefundNotDoneError(
+            usage_id, retryable=True, status_code=None, error_code="finance_key_missing"
+        )
 
     async with get_ufaas_client() as ufaas_client:
         for attempt in range(CANCEL_ATTEMPTS):
+            if (wait := cancel_breaker_wait()) > 0:
+                raise RefundNotDoneError(
+                    usage_id,
+                    retryable=True,
+                    status_code=None,
+                    error_code="breaker_open",
+                    retry_after=wait,
+                )
             try:
                 response = await ufaas_client.post(f"/usages/{usage_id}/cancel")
             except httpx.TransportError:
+                _breaker_result(False)
                 failure = RefundNotDoneError(
                     usage_id, retryable=True, status_code=None, error_code="transport"
                 )
             else:
+                _breaker_result(response.status_code < 500)
                 if response.is_success:
                     _trace_event(
                         "billing.refund", status="ok", refs=[f"usage:{usage_id}"]
@@ -867,7 +939,7 @@ async def cancel_usage(usage_id: str | None) -> None:
                 if failure.retry_after is not None
                 else CANCEL_BASE_PAUSE * 2**attempt
             )
-            await _pause(min(wait, CANCEL_MAX_PAUSE))
+            await _pause(min(jitter(wait), CANCEL_MAX_PAUSE))
 
 
 def _trace_event(step: str, **fields: object) -> None:
