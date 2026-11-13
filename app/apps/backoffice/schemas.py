@@ -123,3 +123,14 @@ class AuditPage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+Score = Annotated[int, Field(strict=True, ge=1, le=5)] | None
+
+
+class ListeningRatingIn(BaseModel):
+    """Scores of one listening sample; each save replaces the previous one."""
+
+    naturalness: Score = None
+    intelligibility: Score = None
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
