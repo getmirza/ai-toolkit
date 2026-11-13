@@ -31,6 +31,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      # System tools the app image also has (see app/Dockerfile); audio tests
+      # call ffprobe and fail without it.
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Install uv
         run: pip install uv
 
