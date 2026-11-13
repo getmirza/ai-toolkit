@@ -73,8 +73,8 @@ async def test_undelivered_result_is_refunded_once(
     again = await client.post(url, json={"reason": "undelivered"}, headers=HEADERS)
 
     assert first.status_code == 200, first.text
-    assert first.json() == {"refunded": 1}
-    assert again.json() == {"refunded": 0}
+    assert first.json()["refunded"] == 1 and first.json()["outcome"] == "refunded"
+    assert again.json()["refunded"] == 0 and again.json()["outcome"] == "refunded"
     cancel.assert_awaited_once_with(usage_uid)
     row = await refunds._ledger().find_one({"_id": usage_uid})
     assert row["refund_reason"] == "undelivered"
