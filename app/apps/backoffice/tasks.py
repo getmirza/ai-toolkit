@@ -146,6 +146,23 @@ def _refund_error(charge: dict[str, Any]) -> str | None:
     return code if isinstance(code, str) and _CODE_RE.fullmatch(code) else None
 
 
+_AMOUNT_RE = re.compile(r"[0-9]{1,12}(\.[0-9]{1,8})?")
+
+
+def _refund_amounts(charge: dict[str, Any]) -> dict[str, str] | None:
+    """Return the coins that came back / are owed / are unusable, or None."""
+    parts = {
+        name: charge.get(f"refund_{name}_amount")
+        for name in ("returned", "manual", "unusable")
+    }
+    if all(value is None for value in parts.values()):
+        return None
+    return {
+        name: value if isinstance(value, str) and _AMOUNT_RE.fullmatch(value) else "0"
+        for name, value in parts.items()
+    }
+
+
 def refund_state_of(charges: list[dict[str, Any]]) -> tuple[str | None, str | None]:
     """
     Return the refund state a person must see for a task, and its error code.
@@ -222,6 +239,9 @@ async def load_charges(uids: list[str]) -> dict[str, list[dict[str, Any]]]:
                 "created_at": 1,
                 "refund_state": 1,
                 "last_refund_error.error_code": 1,
+                "refund_returned_amount": 1,
+                "refund_manual_amount": 1,
+                "refund_unusable_amount": 1,
             },
         )
         .to_list(length=10_000)
@@ -363,6 +383,7 @@ async def task_detail(task_type: str, uid: str) -> dict[str, Any] | None:
                     "refunded": c.get("refunded_at") is not None,
                     "refund_state": c.get("refund_state"),
                     "refund_error": _refund_error(c),
+                    "refund_amounts": _refund_amounts(c),
                     "created_at": utc(c.get("created_at")),
                 }
                 for c in charges

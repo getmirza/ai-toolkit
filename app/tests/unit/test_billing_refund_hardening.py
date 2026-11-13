@@ -177,6 +177,13 @@ async def test_backoffice_shows_the_refund_state_and_allowlisted_code(
         task, 2.0, refund_state="needs_review", error_code="refund_conflict"
     )
     await seed_charge(task, 1.0, refund_state="pending", error_code="usage_busy")
+    await seed_charge(
+        task,
+        5.0,
+        refund_state="needs_review",
+        error_code="partial",
+        amounts=("3", "0", "2"),
+    )
 
     with as_caller(human(READ_SCOPE)):
         row = (await client.get("/backoffice/tasks", params={"user_id": user})).json()[
@@ -190,7 +197,12 @@ async def test_backoffice_shows_the_refund_state_and_allowlisted_code(
     assert row["refund_state"] == "needs_review"  # the worst state of its charges
     assert row["refund_error"] == "refund_conflict"
     states = sorted(c["refund_state"] for c in detail["cost"]["charges"])
-    assert states == ["needs_review", "pending"]
+    assert states == ["needs_review", "needs_review", "pending"]
+    mixed = next(c for c in detail["cost"]["charges"] if c["refund_error"] == "partial")
+    # coins that came back / are owed / were written to an expired pack
+    assert mixed["refund_amounts"] == {"returned": "3", "manual": "0", "unusable": "2"}
+    plain = next(c for c in detail["cost"]["charges"] if c["refund_state"] == "pending")
+    assert plain["refund_amounts"] is None
     assert summary["refunds"]["needs_review"] >= 1
     assert summary["refunds"]["pending"] >= 1
 
