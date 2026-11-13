@@ -166,6 +166,36 @@ async def test_gives_up_after_24_hours(db, sent):
     assert row["last_error"] == "HTTP 500"
 
 
+LOOPBACK = "http://127.0.0.1:8000/hooks/stt-webhook/secret"
+
+
+@pytest.mark.parametrize(
+    "url", [LOOPBACK, "http://localhost:9000/x", "http://[::1]/x", "http://0.0.0.0/x"]
+)
+async def test_loopback_webhooks_are_not_queued(db, url):
+    # 2026-11-12: a customer sent webhook_url=127.0.0.1:8000. From our server
+    # that is our own API, so every retry got 404 for 24 h, then an error.
+    task = await finished_task(url=url)
+    await webhook_outbox.after_final_emit(task, failed=True, extra={})
+    assert await rows(task) == []
+
+
+async def test_pending_loopback_row_is_closed_without_sending(db, sent, caplog):
+    calls, _codes = sent
+    task = await finished_task()
+    await outbox().insert_one({
+        "task_uid": task.uid, "url": LOOPBACK, "status": "pending", "body": "{}",
+        "headers": {}, "event_id": f"{task.uid}:completed", "attempts": 3,
+        "created_at": T0, "next_attempt_at": T0,
+    })  # fmt: skip
+    await webhook_outbox.deliver_due(TranscribeTask, now=T0)
+    [row] = await rows(task)
+    assert calls == []
+    assert row["status"] == "failed"
+    assert row["last_error"] == "unreachable_url"
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
 def test_wait_grows_and_then_stays():
     waits = [webhook_outbox.next_wait(n).total_seconds() for n in range(1, 10)]
     assert waits[:6] == [60, 300, 900, 3600, 3 * 3600, 6 * 3600]
