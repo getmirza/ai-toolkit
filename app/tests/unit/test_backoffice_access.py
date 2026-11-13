@@ -397,3 +397,28 @@ class TestAccessProbe:
     async def test_no_token_is_401(self, client: httpx.AsyncClient) -> None:
         response = await client.get("/backoffice/access")
         assert response.status_code == 401
+
+    async def test_writes_the_access_log_line(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from apps.backoffice import audit
+
+        lines: list[str] = []
+        monkeypatch.setattr(
+            audit.logger,
+            "info",
+            lambda fmt, *args: lines.append(fmt % args),
+        )
+        caller = human(READ_SCOPE)
+        with as_caller(caller):
+            await client.get("/backoffice/access")
+        assert len(lines) == 1
+        assert "endpoint=access " in lines[0]
+        assert f"admin={caller.sub} " in lines[0]
+
+    async def test_writes_no_audit_row(self, client: httpx.AsyncClient) -> None:
+        before = await BackofficeAudit.find_all().count()
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/access")
+        assert response.status_code == 200
+        assert await BackofficeAudit.find_all().count() == before
