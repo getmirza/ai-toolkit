@@ -243,6 +243,42 @@ class TestCleanupRoute:
         assert resp.uid == "p1"
         assert run.await_args.kwargs["workspace_id"] == "ws1"
 
+    async def test_logs_lengths_and_kept_words_without_text(self) -> None:
+        # A cleanup that got only part of a dictation must be visible in the
+        # log by length alone; the words themselves are never logged.
+        task = MagicMock(
+            uid="p1",
+            task_status=TaskStatusEnum.completed,
+            result="سلام دنیا.",
+            error=None,
+        )
+        with (
+            patch.object(
+                routes.services, "cleanup_dictation", AsyncMock(return_value=task)
+            ),
+            patch.object(routes.logger, "info") as log,
+        ):
+            await routes.cleanup(
+                CleanupRequest(text="خب سلام دنیا", transcribe_task_uid="tr1"),
+                user=_user(),
+            )
+        call = next(c for c in log.call_args_list if c.args[0] == "dictation_cleanup")
+        fields = call.kwargs["extra"]
+        assert fields["input_chars"] == len("خب سلام دنیا")
+        assert fields["output_chars"] == len("سلام دنیا.")
+        assert fields["kept_word_share"] == pytest.approx(2 / 3, abs=0.01)
+        assert fields["task_uid"] == "p1"
+        assert fields["transcribe_task_uid"] == "tr1"
+        assert fields["status"] == "completed"
+        assert not any("سلام" in str(v) for v in [*call.args, *fields.values()])
+
+    def test_kept_word_share(self) -> None:
+        assert routes._kept_word_share("", "") == pytest.approx(1.0)
+        assert routes._kept_word_share("الف ب ب", "ب، الف.") == pytest.approx(
+            2 / 3, abs=0.01
+        )
+        assert routes._kept_word_share("الف ب", "") == pytest.approx(0.0)
+
     async def test_insufficient_quota_is_402(self) -> None:
         task = MagicMock(
             uid="p1",
