@@ -234,12 +234,14 @@ class Settings(config.Settings):
         if model.strip()
     ]
     # Element mode: models tried after OCR_VLM_MODEL when it is rate limited or
-    # down, in order. They must read images (DeepSeek cannot), so none is added
-    # without a probe with a real crop.
+    # down, in order. They must read images: each was probed with a real crop
+    # (2026-11-14: gpt-6-luna and deepseek-v4.1-flash both read a Persian line;
+    # a model is added only after such a probe). DeepSeek is the last resort.
     ocr_element_fallback_models: ClassVar[list[str]] = [
         model.strip()
         for model in os.getenv(
-            "OCR_ELEMENT_FALLBACK_MODELS", "codex/gpt-6-luna"
+            "OCR_ELEMENT_FALLBACK_MODELS",
+            "codex/gpt-6-luna,opencode-go/deepseek-v4.1-flash",
         ).split(",")
         if model.strip()
     ]
