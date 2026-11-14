@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from fastapi import APIRouter, Depends, Response
@@ -12,6 +14,7 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
 
 from utils.auth import require_tenant_id, require_user_id
+from utils.tracing import get_trace_id
 from utils.usso import get_usso
 
 from . import release, services
@@ -495,6 +498,23 @@ async def make_title(
     return TitleResponse(title=title)
 
 
+_WORD_RE = re.compile(r"\w+")
+
+
+def _kept_word_share(raw: str, cleaned: str) -> float:
+    """Share of the raw words that are still in the cleaned text (1.0 if none)."""
+    words = _WORD_RE.findall(raw)
+    if not words:
+        return 1.0
+    left = Counter(_WORD_RE.findall(cleaned))
+    kept = 0
+    for word in words:
+        if left[word] > 0:
+            left[word] -= 1
+            kept += 1
+    return kept / len(words)
+
+
 @router.post("/cleanup", response_model=CleanupResponse)
 async def cleanup(
     data: CleanupRequest, user: UserData = Depends(auth)
@@ -507,6 +527,20 @@ async def cleanup(
         workspace_id=_workspace_id(user),
         transcribe_task_uid=data.transcribe_task_uid,
         mode=data.mode or "speed",
+    )
+    # Lengths only, never the words: a cleanup that received part of a
+    # dictation shows here as a short input against the realtime task's text.
+    logger.info(
+        "dictation_cleanup",
+        extra={
+            "input_chars": len(data.text),
+            "output_chars": len(task.result or ""),
+            "kept_word_share": round(_kept_word_share(data.text, task.result or ""), 3),
+            "task_uid": str(task.uid),
+            "transcribe_task_uid": data.transcribe_task_uid,
+            "status": str(getattr(task.task_status, "value", task.task_status)),
+            "trace_id": get_trace_id(),
+        },
     )
     if task.task_status != TaskStatusEnum.completed or not task.result:
         insufficient = task.error == "insufficient_quota"
