@@ -18,7 +18,15 @@ from server.config import Settings
 from utils.auth import can_act_on_behalf, require_user_id
 
 from .models import GistBatch, GistJudgment, GistPair, GistSource
-from .schemas import BatchBundle, JudgmentIn, PairScores
+from .schemas import (
+    DIMENSIONS_BY_KIND,
+    SCORE_AXES_BY_KIND,
+    BatchBundle,
+    BundleCandidate,
+    BundleSource,
+    JudgmentIn,
+    PairScores,
+)
 
 _LABELS = (
     r"(?:The )?[Gg]ist|Bottom line|Reasoning(?: and key links)?|Key (?:points|links)"
@@ -93,8 +101,36 @@ def raise_still_blind() -> NoReturn:
 # import
 
 
+def candidate_parts(value: str | BundleCandidate) -> tuple[str, list[str]]:
+    """Return a candidate's text and pictures (old bundles hold a bare string)."""
+    if isinstance(value, str):
+        return value, []
+    return value.text, list(value.images)
+
+
+def prepare_text(kind: str, text: str) -> str:
+    """
+    Return the candidate text as it is shown to the judge.
+
+    Gist text is cleaned of labels and bold that could reveal a system. OCR text
+    is Markdown the judge must see as the engine wrote it: ``clean`` would eat
+    words such as «نتیجه» or «خلاصه» from real page content, so it never runs.
+    """
+    return clean(text) if kind == "gist" else text
+
+
+def _check_source_content(kind: str, source: BundleSource) -> None:
+    """Gist sources need text; OCR sources need page images or text."""
+    if kind == "gist" and not source.text.strip():
+        _fail_bundle(f"source {source.id}: text is empty")
+    if kind == "ocr" and not (source.text.strip() or source.images):
+        _fail_bundle(f"source {source.id}: needs page images or text")
+
+
 def validate_bundle(bundle: BatchBundle) -> None:
     """Reject a bundle whose key points at systems or texts it does not carry."""
+    for s in bundle.sources:
+        _check_source_content(bundle.kind, s)
     sids = {s.id for s in bundle.sources}
     for p in bundle.pairs:
         if p.sid not in sids:
@@ -140,9 +176,25 @@ async def import_bundle(
                 "fa": "این دسته قبلاً وارد شده است.",
             },
         )
+    # Judgments carry axes of their own kind; mixing would leave them dangling.
+    if (
+        existing
+        and existing.kind != bundle.kind
+        and await GistJudgment.find(GistJudgment.batch == bundle.batch).count()
+    ):
+        raise BaseHTTPException(
+            status_code=409,
+            error_code="gist_batch_kind_changed",
+            detail=f"Batch {bundle.batch} is {existing.kind} and has judgments",
+            message={
+                "en": "Cannot change the kind of a batch that has judgments.",
+                "fa": "نوع دسته‌ای که داوری دارد قابل تغییر نیست.",
+            },
+        )
     if existing:
         await GistSource.find(GistSource.batch == bundle.batch).delete()
         await GistPair.find(GistPair.batch == bundle.batch).delete()
+        existing.kind = bundle.kind
         existing.created = bundle.created
         existing.systems = dict(bundle.systems)
         existing.imported_by = user_id
@@ -150,6 +202,7 @@ async def import_bundle(
     else:
         batch = await GistBatch(
             batch=bundle.batch,
+            kind=bundle.kind,
             created=bundle.created,
             systems=dict(bundle.systems),
             imported_by=user_id,
@@ -162,17 +215,22 @@ async def import_bundle(
             lang=s.lang,
             words=s.words if s.words is not None else word_count(s.text),
             text=s.text,
+            images=list(s.images),
             reference_summaries=list(s.reference_summaries),
         ).insert()
     for p in bundle.pairs:
+        a_text, a_images = candidate_parts(bundle.candidates[p.A][p.sid])
+        b_text, b_images = candidate_parts(bundle.candidates[p.B][p.sid])
         await GistPair(
             batch=bundle.batch,
             pair=p.pair,
             sid=p.sid,
             a_system=p.A,
             b_system=p.B,
-            a_text=clean(bundle.candidates[p.A][p.sid]),
-            b_text=clean(bundle.candidates[p.B][p.sid]),
+            a_text=prepare_text(bundle.kind, a_text),
+            b_text=prepare_text(bundle.kind, b_text),
+            a_images=a_images,
+            b_images=b_images,
         ).insert()
     return batch, existing is not None
 
@@ -187,6 +245,30 @@ async def judgments_for(batch: str, judge_user_id: str) -> dict[str, GistJudgmen
         GistJudgment.batch == batch, GistJudgment.judge_user_id == judge_user_id
     ).to_list()
     return {j.pair: j for j in rows}
+
+
+def check_judgment_axes(kind: str, data: JudgmentIn) -> None:
+    """Refuse a main-difference axis or score axis that belongs to another kind."""
+    if data.dimension and data.dimension not in DIMENSIONS_BY_KIND[kind]:
+        _bad_axis(kind, data.dimension)
+    if data.scores:
+        allowed = SCORE_AXES_BY_KIND[kind]
+        for side in (data.scores.A, data.scores.B):
+            for axis, value in side.model_dump().items():
+                if value is not None and axis not in allowed:
+                    _bad_axis(kind, axis)
+
+
+def _bad_axis(kind: str, axis: str) -> NoReturn:
+    raise BaseHTTPException(
+        status_code=422,
+        error_code="gist_bad_axis",
+        detail=f"Axis {axis} does not exist for a {kind} batch",
+        message={
+            "en": f"Axis {axis} is not used by {kind} batches.",
+            "fa": "این معیار برای این نوع دسته وجود ندارد.",
+        },
+    )
 
 
 async def save_judgment(
