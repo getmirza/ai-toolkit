@@ -783,6 +783,30 @@ def _failed_pages(result: object) -> list[int]:
     return [p.page_number for p in pages if p.failed]
 
 
+_DEGRADED_PAGES_FA = "> ⚠️ این صفحه‌ها با موتور محلی و کیفیت پایین‌تر (متن ساده، بدون جدول) خوانده شدند و هزینه‌ای برایشان کم نشد: {pages}\n\n"  # ruff: ignore[ambiguous-unicode-character-string]
+_DEGRADED_PAGES_EN = "> ⚠️ These pages were read by the local engine at lower quality (plain text, no tables) and were not charged: {pages}\n\n"
+
+
+def _degraded_pages(result: object, tall: "TallSplit | None" = None) -> list[int]:
+    """Return the pages local OCR read after the cloud models failed (as sent)."""
+    pages = getattr(getattr(result, "stats", None), "pages", None) or []
+    numbers = [p.page_number for p in pages if getattr(p, "degraded", False)]
+    if tall is None:
+        return numbers
+    return sorted({tall.source_of(number) for number in numbers})
+
+
+def _degraded_pages_notice(pages: list[int], task: OcrTask) -> str:
+    """Build the visible line naming lower-quality pages ("" when none)."""
+    if not pages:
+        return ""
+    listed = ", ".join(str(p) for p in pages)
+    locale = str((task.meta_data or {}).get("locale") or "fa").lower()
+    if locale.startswith("fa"):
+        return _DEGRADED_PAGES_FA.format(pages=listed.translate(_FA_DIGITS))
+    return _DEGRADED_PAGES_EN.format(pages=listed)
+
+
 def _failed_pages_notice(pages: list[int], task: OcrTask, total: int) -> str:
     """Build the visible first line naming unread pages ("" when none)."""
     if not pages:
@@ -835,7 +859,7 @@ def _pick_pipeline[P](
     if native:
         # Formulas are the only part read by a model: the model OCR uses today.
         return pipeline_cls(
-            mode="native", page_models=[Settings.ocr_vlm_model, "mirza-chat"]
+            mode="native", page_models=[Settings.ocr_vlm_model, *Settings.ocr_element_fallback_models]
         )
     return pipeline_cls()
 
@@ -968,11 +992,16 @@ async def _process_with_document_intelligence(
     di_pipeline.cleanup()
 
     failed_pages = _failed_source_pages(result, tall)
-    delivered_pages = page_count - len(failed_pages)
+    degraded_pages = _degraded_pages(result, tall)
+    delivered_pages = page_count - len(failed_pages) - len(degraded_pages)
     if len(failed_pages) * 2 > page_count:
         shutil.rmtree(result.output_dir, ignore_errors=True)
         return await _save_mostly_failed(task, len(failed_pages), page_count)
-    raw = _failed_pages_notice(failed_pages, task, page_count) + result.markdown
+    raw = (
+        _failed_pages_notice(failed_pages, task, page_count)
+        + _degraded_pages_notice(degraded_pages, task)
+        + result.markdown
+    )
     refined, refine_meta, refine_enabled = await _refine_document_intelligence_markdown(
         task, raw
     )
@@ -1042,6 +1071,7 @@ async def _process_with_document_intelligence(
             "pages": delivered_pages,
             "pages_total": page_count,
             "failed_pages": failed_pages,
+            "degraded_pages": degraded_pages,
         },
     )
 
@@ -1053,6 +1083,7 @@ async def _process_with_document_intelligence(
         "model": di_pipeline.model_label,
         "usage": {"pages": delivered_pages},
         "failed_pages": failed_pages,
+        "degraded_pages": degraded_pages,
         "stats": summarize_stats(
             result.stats,
             include_elements=Settings.ocr_di_output_debug,

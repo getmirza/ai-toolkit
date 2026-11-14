@@ -26,6 +26,7 @@ import pymupdf
 from PIL import Image
 
 from apps.ocr import checkpoint_store
+from apps.ocr.pipeline.normalization import normalize_persian
 
 from .assets import Asset, AssetManager
 from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
@@ -164,6 +165,21 @@ def _page_from_checkpoint(data: dict) -> tuple[PageAST, PageStats]:
     return page_ast, page_stat
 
 
+# Local PaddleOCR is CPU bound: one page at a time, so a rescue never takes the
+# cores the cloud-read pages of other tasks still need.
+_LOCAL_OCR_LOCK = asyncio.Lock()
+
+
+async def _read_locally(image: Image.Image) -> str | None:
+    """Read ``image`` with the in-process PaddleOCR (plain text, no layout)."""
+    from apps.ocr.paddle_ocr_services import _predict_single_image
+
+    buffer = BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=90)
+    async with _LOCAL_OCR_LOCK:
+        return await asyncio.to_thread(_predict_single_image, buffer)
+
+
 @dataclass
 class PageStats:
     """Represent PageStats."""
@@ -174,6 +190,8 @@ class PageStats:
     elements: list[dict] = field(default_factory=list)
     failed: bool = False
     error: str | None = None
+    # Read by local PaddleOCR because no cloud model could (weaker, no tables).
+    degraded: bool = False
 
 
 @dataclass
@@ -247,6 +265,7 @@ def summarize_stats(stats: PipelineStats, include_elements: bool = False) -> dic
             if confidences
             else None,
             "failed": p.failed,
+            "degraded": p.degraded,
         }
         if p.failed:
             failed_pages.append(p.page_number)
@@ -437,6 +456,7 @@ class DocumentIntelligencePipeline:
         )
 
         await self._retry_failed_pages(document.pages, page_results, task_uid)
+        await self._rescue_failed_pages(document.pages, page_results)
 
         page_asts = [result[0] for result in page_results if result is not None]
         page_stats = [result[1] for result in page_results if result is not None]
@@ -525,7 +545,7 @@ class DocumentIntelligencePipeline:
         (2026-10-29: 104 of 117 pages came back empty and the task was still
         marked completed and charged).
         """
-        if task_uid and not result[1].failed:
+        if task_uid and not result[1].failed and not result[1].degraded:
             await checkpoint_store.save_page(
                 task_uid, page.page_number, _page_to_checkpoint(*result)
             )
@@ -551,6 +571,77 @@ class DocumentIntelligencePipeline:
             retried = await self._attempt_page(page)
             await self._checkpoint(task_uid, page, retried)
             page_results[index] = retried
+
+    async def _rescue_failed_pages(
+        self,
+        pages: list[Page],
+        page_results: list[tuple[PageAST, PageStats] | None],
+    ) -> None:
+        """
+        Read each page no cloud model could with local PaddleOCR, in place.
+
+        The page is marked ``degraded`` (plain text, no tables, lower quality)
+        and is never checkpointed, so a resumed task asks the cloud models
+        again. A page local OCR cannot read either stays failed.
+        """
+        from server.config import Settings
+
+        if not Settings.ocr_local_rescue:
+            return
+        for index, page in enumerate(pages):
+            result = page_results[index]
+            if result is None or not result[1].failed:
+                continue
+            rescued = await self._read_page_locally(page, result[1].error)
+            if rescued is not None:
+                page_results[index] = rescued
+
+    async def _read_page_locally(
+        self, page: Page, cloud_error: str | None
+    ) -> tuple[PageAST, PageStats] | None:
+        """Return the local reading of ``page``, or None when it has no text."""
+        t0 = time.time()
+        try:
+            image = await asyncio.to_thread(page.ensure_image)
+            text = await _read_locally(image)
+            width, height = image.width, image.height
+        except Exception:
+            logger.warning(
+                "Page %d: local OCR failed; the page stays unread",
+                page.page_number,
+                exc_info=True,
+            )
+            return None
+        finally:
+            page.release_image()
+            release_freed_memory()
+        text = normalize_persian((text or "").strip())
+        if not text:
+            return None
+        logger.warning(
+            "Page %d read by local OCR (cloud models failed: %s)",
+            page.page_number,
+            cloud_error,
+        )
+        node = ASTNode(
+            type=LayoutType.paragraph, text=text, page_number=page.page_number
+        )
+        return (
+            PageAST(
+                page_number=page.page_number,
+                nodes=[node],
+                page_width=width,
+                page_height=height,
+                page_dpi=self.dpi,
+            ),
+            PageStats(
+                page_number=page.page_number,
+                layout_time=0.0,
+                vlm_time=time.time() - t0,
+                degraded=True,
+                error=f"cloud: {cloud_error}"[:300],
+            ),
+        )
 
     async def _detect_layout(self, page: Page) -> list[LayoutElement]:
         """

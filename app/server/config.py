@@ -229,7 +229,8 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "OCR_PAGE_MODELS",
-            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,mirza-chat",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,"
+            "opencode-go/deepseek-v4.1-flash",
         ).split(",")
         if model.strip()
     ]
@@ -245,6 +246,13 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
+    # A page no cloud model could read is read by local PaddleOCR (plain text,
+    # marked as lower quality, not charged) instead of being left empty.
+    ocr_local_rescue: bool = os.getenv("OCR_LOCAL_RESCUE", "true").lower() not in {
+        "0",
+        "false",
+        "no",
+    }
     ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
     # A PDF whose every page holds real text (made by Word or LibreOffice) is
     # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
