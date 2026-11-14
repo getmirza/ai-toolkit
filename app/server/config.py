@@ -238,7 +238,9 @@ class Settings(config.Settings):
     # without a probe with a real crop.
     ocr_element_fallback_models: ClassVar[list[str]] = [
         model.strip()
-        for model in os.getenv("OCR_ELEMENT_FALLBACK_MODELS", "codex/gpt-6-luna").split(",")
+        for model in os.getenv(
+            "OCR_ELEMENT_FALLBACK_MODELS", "codex/gpt-6-luna"
+        ).split(",")
         if model.strip()
     ]
     ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))

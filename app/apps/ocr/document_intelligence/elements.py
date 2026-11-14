@@ -136,7 +136,9 @@ class ElementProcessor:
             from server.config import Settings
 
             vlm_model = Settings.ocr_vlm_model
-            fallbacks = [m for m in Settings.ocr_element_fallback_models if m != vlm_model]
+            fallbacks = [
+                m for m in Settings.ocr_element_fallback_models if m != vlm_model
+            ]
         else:
             # A model chosen by the caller (a benchmark, a test) is the only one.
             fallbacks = []

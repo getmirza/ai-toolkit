@@ -1066,9 +1066,13 @@ def _chain_candidates(chain: ModelChain, *, api_key: str | None) -> list[str]:
     return candidates
 
 
-def _without_cooling(
-    candidates: list[str], report: "_ChainReport"
-) -> list[str]:
+def _note_rate_limit(model: str, failure: UpstreamFailure | None) -> None:
+    """Start ``model``'s cooldown when it answered 429."""
+    if failure is not None and failure.reason == "rate_limited":
+        MODEL_COOLDOWNS.start(model, Settings.llm_model_cooldown_s)
+
+
+def _without_cooling(candidates: list[str], report: "_ChainReport") -> list[str]:
     """
     Return ``candidates`` without the models that answered 429 lately.
 
@@ -1786,9 +1790,7 @@ async def _complete_with_chain(
     report.sticky()
     loop = asyncio.get_running_loop()
     ends_at = loop.time() + chain.budget_s
-    candidates = _without_cooling(
-        _chain_candidates(chain, api_key=api_key), report
-    )
+    candidates = _without_cooling(_chain_candidates(chain, api_key=api_key), report)
     _start_bypass(report, candidates, loop.time())
     first_error: OpenRouterRequestError | None = None
     failed_model: str | None = None
@@ -1811,8 +1813,7 @@ async def _complete_with_chain(
         except OpenRouterRequestError as error:
             failure = _attempt_failure(error, route)
             report.failed(model, error, failure)
-            if failure is not None and failure.reason == "rate_limited":
-                MODEL_COOLDOWNS.start(model, Settings.llm_model_cooldown_s)
+            _note_rate_limit(model, failure)
             if first_error is None:
                 first_error = error
                 if failure is None and not chain.replaces_failed:
