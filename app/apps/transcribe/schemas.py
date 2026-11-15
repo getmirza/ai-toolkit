@@ -203,6 +203,10 @@ class TranscribeTaskSchema(
     user_id: str
     tenant_id: str
     file_url: str
+    # Set only from the Idempotency-Key header, scoped to tenant and user
+    # (utils/task_routes.scoped_key); never from the request body.
+    idempotency_key: str | None = None
+    idempotency_fingerprint: str | None = None
     audio_duration_seconds: float | None = None
     provider: str = "soniox"
     model: str | None = None

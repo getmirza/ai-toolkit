@@ -18,6 +18,7 @@ from fastapi_mongo_base.errors.status import NotFoundError
 from soniox.types import TranscriptionWebhook
 
 from utils.task_routes import (
+    REPLAY_HEADER,
     AbstractTaskUSSORouter,
     bind_router,
     create_and_start_task,
@@ -128,12 +129,24 @@ class TranscribeRouter(AbstractTaskUSSORouter):
         background_tasks: BackgroundTasks,
         blocking: bool = False,
         refresh: bool = False,
+        # FastAPI injects it for HTTP calls; the upload routes call this without it.
+        response: Response = None,  # type: ignore[assignment]
     ) -> TranscribeTask:
-        """Create a new transcription task from a file URL."""
+        """
+        Create a new transcription task from a file URL.
+
+        With an ``Idempotency-Key`` header, a repeat of the same create returns the
+        first task (200, ``Idempotent-Replayed: true``) and starts or bills nothing.
+        """
         item = await create_and_start_task(
             self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         task = cast(TranscribeTask, item)
+        if getattr(request.state, "idempotent_replay", False):
+            if response is not None:
+                response.status_code = 200
+                response.headers[REPLAY_HEADER] = "true"
+            return task
         # Same object the background start saves later, so the estimate is stored
         # and also returned in this response.
         if not task.cache_source_uid:
