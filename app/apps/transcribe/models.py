@@ -42,17 +42,6 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
             ),
         ]
 
-    @classmethod
-    def can_restart_stale_draft(cls) -> bool:
-        """
-        Say if a replayed draft task may be started (utils/task_routes.py).
-
-        With the queue on, start_processing leaves "draft" at once, so a draft a
-        minute old was never started. With it off, start_now may keep "draft"
-        while it downloads, so a restart could run the task twice.
-        """
-        return Settings.transcribe_queue_enabled
-
     @property
     def webhook_exclude_fields(self) -> set[str]:
         """Keep subtitle and segment data out of the webhook payload (it is large)."""

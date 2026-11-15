@@ -220,55 +220,103 @@ def queue_on(monkeypatch):
     monkeypatch.setattr(Settings, "transcribe_queue_enabled", True)
 
 
+async def _never_started(**kwargs) -> int:
+    from apps.transcribe import reconciler
+
+    return await reconciler.start_never_started(**kwargs)
+
+
+@pytest.fixture
+def starts(monkeypatch):
+    """Count start_processing calls made by the reconciler."""
+    calls: list[str] = []
+
+    async def start(self, **_kwargs):
+        calls.append(self.uid)
+        self.task_status = "init"
+        await self.save()
+
+    monkeypatch.setattr(TranscribeTask, "start_processing", start)
+    return calls
+
+
 @pytest.mark.usefixtures("queue_on")
-async def test_a_task_whose_create_died_before_starting_is_started_once(owner):
-    """The first create made the task, then died before starting it (still draft)."""
+async def test_a_resend_returns_the_draft_and_the_reconciler_starts_it_once(
+    owner, starts
+):
+    """The first create made the task and died before starting it; core resent at once."""
     first = await _create("k-dead", Background())  # its background start never runs
-    await _age(first, 120)
-
-    resend_1, resend_2 = Background(), Background()
-    again = await _create("k-dead", resend_1)
-    await _create("k-dead", resend_2)
-
+    resend = Background()
+    again = await _create("k-dead", resend)
     assert again.uid == first.uid
-    assert len(resend_1.started) == 1  # the claim lets exactly one resend start it
-    assert resend_2.started == []
-    assert await _count(owner) == 1
+    assert resend.started == []  # a replay never starts anything itself
+
+    await _age(first, 600)
+    await _never_started()
+    await _never_started()  # started once, then it is no longer a draft
+    assert starts.count(first.uid) == 1
+    assert (await TranscribeTask.find_one({"uid": first.uid})).task_status == "init"
 
 
 @pytest.mark.usefixtures("queue_on")
-async def test_a_fresh_draft_is_not_restarted(owner):
-    """Its own create may still be about to start it."""
-    await _create("k-fresh", Background())
-    resend = Background()
-    await _create("k-fresh", resend)
+async def test_a_young_draft_is_left_to_its_own_create(owner, starts):
+    first = await _create("k-fresh", Background())
+    await _age(first, 120)  # a slow first start, not a dead one
 
-    assert resend.started == []
+    await _never_started()
+    assert first.uid not in starts
 
 
-async def test_without_the_queue_a_draft_is_never_restarted(owner, monkeypatch):
+async def test_without_the_queue_a_draft_is_never_restarted(owner, starts, monkeypatch):
     from server.config import Settings
 
     monkeypatch.setattr(Settings, "transcribe_queue_enabled", False)
     first = await _create("k-noqueue", Background())
-    await _age(first, 120)
-    resend = Background()
-    await _create("k-noqueue", resend)
+    await _age(first, 600)
 
-    assert resend.started == []
+    assert await _never_started() == 0
+    assert first.uid not in starts
 
 
 @pytest.mark.usefixtures("queue_on")
-async def test_a_started_task_is_not_restarted(owner):
-    first = await _create("k-started", Background())
+async def test_keyless_and_started_tasks_are_left_alone(owner, starts):
+    keyless = await _create(None, Background())
+    started = await _create("k-started", Background())
     await TranscribeTask.get_pymongo_collection().update_one(
-        {"uid": first.uid}, {"$set": {"task_status": "init"}}
+        {"uid": started.uid}, {"$set": {"task_status": "init"}}
     )
-    await _age(first, 120)
-    resend = Background()
-    await _create("k-started", resend)
+    await _age(keyless, 600)
+    await _age(started, 600)
 
-    assert resend.started == []
+    await _never_started()
+    assert keyless.uid not in starts
+    assert started.uid not in starts
+
+
+@pytest.mark.usefixtures("queue_on")
+async def test_a_failed_start_is_tried_again_on_the_next_pass(owner, monkeypatch):
+    first = await _create("k-flaky", Background())
+    await _age(first, 600)
+    attempts = {"n": 0}
+
+    async def flaky(self, **_kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("queue down")  # ruff: ignore[raise-vanilla-args]
+        self.task_status = "init"
+        await self.save()
+
+    async def start(self, **kwargs):
+        if self.uid == first.uid:
+            return await flaky(self, **kwargs)
+        self.task_status = "init"  # leftovers of other tests
+        await self.save()
+
+    monkeypatch.setattr(TranscribeTask, "start_processing", start)
+    await _never_started()
+    await _never_started()
+    assert attempts["n"] == 2
+    assert (await TranscribeTask.find_one({"uid": first.uid})).task_status == "init"
 
 
 async def test_only_the_file_decides_if_a_resend_is_the_same_request(owner):
