@@ -332,3 +332,15 @@ async def test_ocr_tasks_get_a_cache_key(db, owner):
     key = await content_cache.cache_key(first)
     assert key == await content_cache.cache_key(second)
     assert refine_model_chain().models
+
+
+@pytest.mark.parametrize("state", ["needs_choice", "choosing", "declined"])
+async def test_task_waiting_for_free_tier_choice_is_not_a_cache_source(db, owner, state):
+    """A resend of the file after a top-up must not wait on a parked task."""
+    source = await make_task(owner)
+    await content_cache.reuse_or_register(source)
+    source.task_status = "init"
+    source.fallback_state = state
+    await source.save()
+    target = await make_task(owner)
+    assert not await content_cache.reuse_or_register(target)

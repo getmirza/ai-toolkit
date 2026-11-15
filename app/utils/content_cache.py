@@ -26,6 +26,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
 
 from server.config import Settings
+from utils.free_fallback.policy import PARKED_FALLBACK_STATES
 from utils.prom import REGISTRY, Counter
 
 if TYPE_CHECKING:
@@ -230,6 +231,10 @@ def _hedged(source: ExtractionTask) -> bool:
 
 def _usable(source: ExtractionTask, now: datetime) -> bool:
     if source.is_deleted:
+        return False
+    # A task parked for the user's free-tier answer never produces a result on
+    # its own; a follower would wait for it for the whole wait limit.
+    if getattr(source, "fallback_state", None) in PARKED_FALLBACK_STATES:
         return False
     # A free-tier result came from the weaker engine. Handing it out later
     # would give a user who has since topped up the weak text for free.

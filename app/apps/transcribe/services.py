@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -33,6 +34,7 @@ from utils.billing import finance
 from utils.billing.attempts import attempt_meta
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
+from utils.free_fallback.policy import FallbackState
 from utils.inline_source import is_media_reference
 from utils.integrations.media import (
     internal_media_url,
@@ -500,31 +502,66 @@ async def choose_free_fallback(task: TranscribeTask, choice: str) -> TranscribeT
     does. ``decline`` ends it without processing. Repeating the same answer
     returns the task unchanged; the other answer after one is a conflict.
     """
-    if choice == "free":
-        if task.is_free_fallback is True:
-            return task
-        if task.fallback_state != "needs_choice":
-            raise _choice_conflict()
-        routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
-        logging.info(
-            "free_fallback.choice_made capability=stt task=%s choice=free routed=%s",
-            task.uid,
-            routed,
-        )
-        if routed is free_fallback.RouteResult.queued:
-            await conditions.get_conditions().release_condition(task.uid)
-            return task
-        return await save_error(task, "insufficient_quota")
+    target: FallbackState = "choosing" if choice == "free" else "declined"
+    if not await _claim_choice(task, target):
+        # Another tap (or request) answered first, or no question is open.
+        return await _settled_choice(task, choice)
 
-    if task.fallback_state == "declined":
-        return task
-    if task.fallback_state != "needs_choice":
-        raise _choice_conflict()
-    task.fallback_state = "declined"
+    task.fallback_state = target
     logging.info(
-        "free_fallback.choice_made capability=stt task=%s choice=decline", task.uid
+        "free_fallback.choice_made capability=stt task=%s choice=%s", task.uid, choice
     )
-    return await save_error(task, "insufficient_quota_declined")
+    if choice == "decline":
+        return await save_error(task, DECLINED_FREE_CHOICE_CODE)
+
+    routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    if routed is free_fallback.RouteResult.queued:
+        await conditions.get_conditions().release_condition(task.uid)
+        return task
+    task.fallback_state = "failed"
+    return await save_error(task, "insufficient_quota")
+
+
+# Error code of a declined question. Not a quota code: the bot must not show a
+# quota message for it (see mirza-bot routes, _notify_task_error).
+DECLINED_FREE_CHOICE_CODE = "free_choice_declined"
+
+
+async def _claim_choice(task: TranscribeTask, target: str) -> bool:
+    """
+    Move a parked task to ``target`` in one conditional write.
+
+    Only the first caller matches ``fallback_state == "needs_choice"``; every
+    other tap or race sees no match. The check and the write are one database
+    operation, so two taps (or a free tap and a decline) cannot both win.
+    """
+    collection = TranscribeTask.get_pymongo_collection()
+    claimed = await collection.find_one_and_update(
+        {"uid": task.uid, "fallback_state": "needs_choice"},
+        {"$set": {"fallback_state": target}},
+    )
+    return claimed is not None
+
+
+async def _stored_choice_state(task: TranscribeTask) -> dict[str, Any] | None:
+    """Read the stored choice fields of a task (None when it no longer exists)."""
+    collection = TranscribeTask.get_pymongo_collection()
+    return await collection.find_one(
+        {"uid": task.uid}, {"fallback_state": 1, "is_free_fallback": 1}
+    )
+
+
+async def _settled_choice(task: TranscribeTask, choice: str) -> TranscribeTask:
+    """Answer a tap that lost the claim: repeat of the same answer, or a conflict."""
+    stored = await _stored_choice_state(task) or {}
+    state = stored.get("fallback_state")
+    if choice == "free" and (
+        stored.get("is_free_fallback") is True or state == "choosing"
+    ):
+        return task
+    if choice == "decline" and state == "declined":
+        return task
+    raise _choice_conflict()
 
 
 async def process_transcribe(
@@ -559,7 +596,10 @@ async def process_transcribe(
 
     quota, estimated_cost = await _quota_for_transcription(task, provider)
     if quota < estimated_cost:
-        if task.ask_before_free_fallback is True:
+        # Ask only when the free route can really run for this caller.
+        if task.ask_before_free_fallback is True and free_fallback.is_offered(
+            task, free_fallback.Capability.stt
+        ):
             return await _hold_for_free_choice(task, quota=quota, cost=estimated_cost)
         return await _route_unfunded(task)
     if is_social_video:

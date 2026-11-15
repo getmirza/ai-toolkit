@@ -7,7 +7,7 @@ from .policy import (
     FreeFallbackFieldsMixin,
     is_enabled,
 )
-from .routing import RouteResult, route_task
+from .routing import RouteResult, is_offered, route_task
 
 __all__ = [
     "FREE_FALLBACK_NOTICE",
@@ -16,5 +16,6 @@ __all__ = [
     "FreeFallbackFieldsMixin",
     "RouteResult",
     "is_enabled",
+    "is_offered",
     "route_task",
 ]

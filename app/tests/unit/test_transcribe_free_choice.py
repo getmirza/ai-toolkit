@@ -69,6 +69,7 @@ class TestOptInHoldsUnfundedTask:
     """Opted-in bot task: short credit stops the task before any processing."""
 
     async def test_short_credit_waits_for_choice_and_runs_nothing(self) -> None:
+        """Precondition: the free tier is enabled for this server (see is_offered)."""
         task = _task(ask=True)
         quota, route, prep, soniox, save_error, conds = _patched_process(NO_CREDIT)
         with (
@@ -78,6 +79,7 @@ class TestOptInHoldsUnfundedTask:
             soniox as soniox_mock,
             save_error as err,
             conds,
+            patch("utils.free_fallback.routing.is_enabled", return_value=True),
         ):
             result = await services.process_transcribe(task)
 
@@ -94,7 +96,16 @@ class TestOptInHoldsUnfundedTask:
     async def test_hold_logs_a_structured_event(self, caplog) -> None:
         task = _task(ask=True)
         quota, route, prep, soniox, save_error, conds = _patched_process(NO_CREDIT)
-        with quota, route, prep, soniox, save_error, conds, caplog.at_level("INFO"):
+        with (
+            quota,
+            route,
+            prep,
+            soniox,
+            save_error,
+            conds,
+            patch("utils.free_fallback.routing.is_enabled", return_value=True),
+            caplog.at_level("INFO"),
+        ):
             await services.process_transcribe(task)
         assert "free_fallback.choice_asked" in caplog.text
         assert f"task={task.uid}" in caplog.text
@@ -122,6 +133,14 @@ class TestOptInHoldsUnfundedTask:
 
 
 @pytest.mark.unit
+def _claim(*, won: bool, stored: dict | None = None):
+    """Simulate the database claim: whether this tap won, and the stored state."""
+    return (
+        patch.object(services, "_claim_choice", AsyncMock(return_value=won)),
+        patch.object(services, "_stored_choice_state", AsyncMock(return_value=stored)),
+    )
+
+
 class TestChooseFreeFallback:
     """The user's tap on the question: run free once, or decline."""
 
@@ -129,7 +148,10 @@ class TestChooseFreeFallback:
         task = _task(state="needs_choice")
         route = AsyncMock(return_value=RouteResult.queued)
         conds = MagicMock(release_condition=AsyncMock())
+        claim, stored = _claim(won=True)
         with (
+            claim,
+            stored,
             patch.object(services.free_fallback, "route_task", route),
             patch.object(services.conditions, "get_conditions", return_value=conds),
             patch.object(services.finance, "meter_cost", AsyncMock()) as meter,
@@ -144,7 +166,21 @@ class TestChooseFreeFallback:
     async def test_repeated_free_tap_does_not_route_twice(self) -> None:
         task = _task(state="queued", is_free=True)
         route = AsyncMock(return_value=RouteResult.queued)
-        with patch.object(services.free_fallback, "route_task", route):
+        claim, stored = _claim(
+            won=False, stored={"fallback_state": "queued", "is_free_fallback": True}
+        )
+        with claim, stored, patch.object(services.free_fallback, "route_task", route):
+            result = await services.choose_free_fallback(task, "free")
+        assert result is task
+        route.assert_not_awaited()
+
+    async def test_free_tap_while_first_tap_is_routing_returns_without_routing(
+        self,
+    ) -> None:
+        task = _task(state="needs_choice")
+        route = AsyncMock()
+        claim, stored = _claim(won=False, stored={"fallback_state": "choosing"})
+        with claim, stored, patch.object(services.free_fallback, "route_task", route):
             result = await services.choose_free_fallback(task, "free")
         assert result is task
         route.assert_not_awaited()
@@ -152,7 +188,10 @@ class TestChooseFreeFallback:
     async def test_free_choice_disabled_keeps_quota_error(self) -> None:
         task = _task(state="needs_choice")
         conds = MagicMock(release_condition=AsyncMock())
+        claim, stored = _claim(won=True)
         with (
+            claim,
+            stored,
             patch.object(
                 services.free_fallback,
                 "route_task",
@@ -163,37 +202,46 @@ class TestChooseFreeFallback:
         ):
             await services.choose_free_fallback(task, "free")
         save_error.assert_awaited_once_with(task, "insufficient_quota")
+        assert task.fallback_state == "failed"
 
     async def test_decline_processes_nothing_and_is_terminal(self) -> None:
         task = _task(state="needs_choice")
         route = AsyncMock()
         save_error = AsyncMock(side_effect=lambda t, *_a, **_k: t)
+        claim, stored = _claim(won=True)
         with (
+            claim,
+            stored,
             patch.object(services.free_fallback, "route_task", route),
             patch.object(services, "save_error", save_error),
         ):
             await services.choose_free_fallback(task, "decline")
         route.assert_not_awaited()
         assert task.fallback_state == "declined"
-        save_error.assert_awaited_once_with(task, "insufficient_quota_declined")
+        save_error.assert_awaited_once_with(task, "free_choice_declined")
 
     async def test_repeated_decline_is_idempotent(self) -> None:
         task = _task(state="declined")
         route = AsyncMock()
-        with patch.object(services.free_fallback, "route_task", route):
+        claim, stored = _claim(won=False, stored={"fallback_state": "declined"})
+        with claim, stored, patch.object(services.free_fallback, "route_task", route):
             result = await services.choose_free_fallback(task, "decline")
         assert result is task
         route.assert_not_awaited()
 
     async def test_free_after_decline_is_a_conflict(self) -> None:
         task = _task(state="declined")
-        with pytest.raises(BaseHTTPException) as exc:
+        claim, stored = _claim(won=False, stored={"fallback_state": "declined"})
+        with claim, stored, pytest.raises(BaseHTTPException) as exc:
             await services.choose_free_fallback(task, "free")
         assert exc.value.status_code == 409
 
     async def test_decline_after_free_is_a_conflict(self) -> None:
         task = _task(state="queued", is_free=True)
-        with pytest.raises(BaseHTTPException) as exc:
+        claim, stored = _claim(
+            won=False, stored={"fallback_state": "queued", "is_free_fallback": True}
+        )
+        with claim, stored, pytest.raises(BaseHTTPException) as exc:
             await services.choose_free_fallback(task, "decline")
         assert exc.value.status_code == 409
 
@@ -201,7 +249,10 @@ class TestChooseFreeFallback:
         """A paid or finished task has no question open; nothing may change."""
         task = _task(state=None)
         route = AsyncMock()
+        claim, stored = _claim(won=False, stored={"fallback_state": None})
         with (
+            claim,
+            stored,
             patch.object(services.free_fallback, "route_task", route),
             pytest.raises(BaseHTTPException) as exc,
         ):
@@ -212,7 +263,10 @@ class TestChooseFreeFallback:
     async def test_free_choice_logs_the_decision(self, caplog) -> None:
         task = _task(state="needs_choice")
         conds = MagicMock(release_condition=AsyncMock())
+        claim, stored = _claim(won=True)
         with (
+            claim,
+            stored,
             patch.object(
                 services.free_fallback,
                 "route_task",
@@ -224,6 +278,42 @@ class TestChooseFreeFallback:
             await services.choose_free_fallback(task, "free")
         assert "free_fallback.choice_made" in caplog.text
         assert "choice=free" in caplog.text
+
+
+@pytest.mark.unit
+class TestQuestionOnlyWhenFreeRouteRuns:
+    """Never ask about a free route that the caller cannot get."""
+
+    async def test_denied_caller_keeps_the_quota_error(self) -> None:
+        task = _task(ask=True)
+        task.fallback_denied = True
+        quota, route, prep, soniox, save_error, conds = _patched_process(
+            NO_CREDIT, route=RouteResult.disabled
+        )
+        with quota, route as route_mock, prep, soniox, save_error as err, conds:
+            await services.process_transcribe(task)
+        assert task.fallback_state is None
+        route_mock.assert_awaited_once()
+        err.assert_awaited_once_with(task, "insufficient_quota")
+
+    async def test_free_tier_disabled_keeps_the_quota_error(self) -> None:
+        task = _task(ask=True)
+        quota, route, prep, soniox, save_error, conds = _patched_process(
+            NO_CREDIT, route=RouteResult.disabled
+        )
+        with (
+            quota,
+            route as route_mock,
+            prep,
+            soniox,
+            save_error as err,
+            conds,
+            patch("utils.free_fallback.routing.is_enabled", return_value=False),
+        ):
+            await services.process_transcribe(task)
+        assert task.fallback_state is None
+        err.assert_awaited_once_with(task, "insufficient_quota")
+        route_mock.assert_awaited_once()
 
 
 @pytest.mark.unit
