@@ -13,9 +13,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 import wave
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any, Protocol
 
@@ -33,6 +36,7 @@ from server.config import Settings
 from utils.billing import finance
 from utils.billing.attempts import clean_attempt_id, clean_attempt_mode
 from utils.integrations import media
+from utils.lifecycle import wait_for_shutdown
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
 
@@ -451,6 +455,110 @@ async def _package_recording(
     return _Recording(audio, audio_filename_for_format(fmt), "raw")
 
 
+REALTIME_AUDIO_PENDING = "realtime://audio-pending"
+
+
+async def _upload_recording(
+    user: UserData,
+    audio: bytes,
+    audio_format: str,
+    sample_rate: object,
+    num_channels: object,
+) -> tuple[str | None, str | None, dict[str, Any]]:
+    """Package and upload a recording: (file_url, upload_error, recording_meta)."""
+    recording = await _package_recording(audio, audio_format, sample_rate, num_channels)
+    buf = BytesIO(recording.data)
+    buf.name = recording.filename
+    recording_meta: dict[str, Any] = {
+        "audio_container": recording.container,
+        "audio_bytes": len(audio),
+    }
+    try:
+        file_url = await media.upload_file(
+            buf,
+            user_id=str(user.uid),
+            workspace_id=user.workspace_id,
+        )
+    except Exception:
+        # Keep going: the transcript must not be lost with the recording.
+        logger.exception("Failed to upload realtime audio for user %s", user.uid)
+        recording_meta["audio_upload_failed"] = True
+        return None, "Failed to upload recorded audio", recording_meta
+    return file_url, None, recording_meta
+
+
+async def upload_realtime_audio(
+    task: TranscribeTask | None,
+    *,
+    user: UserData,
+    audio: bytes,
+    audio_format: str,
+    sample_rate: object,
+    num_channels: object,
+) -> str | None:
+    """
+    Upload the audio of a task made with ``upload_later`` and update the task.
+
+    A failed upload sets the task to ``error`` with ``realtime://missing-audio``,
+    as a synchronous upload failure does; the transcript stays.
+    """
+    file_url, upload_error, recording_meta = await _upload_recording(
+        user, audio, audio_format, sample_rate, num_channels
+    )
+    if task is None:
+        if file_url:
+            logger.error(
+                "Realtime audio uploaded but its task was not saved user=%s url=%s",
+                user.uid,
+                file_url,
+            )
+        return file_url
+    meta = dict(task.meta_data or {})
+    meta.pop("audio_pending", None)
+    meta.update(recording_meta)
+    meta["audio_saved"] = bool(file_url)
+    task.meta_data = meta
+    task.file_url = file_url or "realtime://missing-audio"
+    if upload_error:
+        task.task_status = TaskStatusEnum.error
+    try:
+        await task.save()
+    except Exception:
+        logger.exception(
+            "Failed to save the realtime audio on task=%s url=%s", task.uid, file_url
+        )
+    return file_url
+
+
+# A task still waiting for its audio this long after "finished" lost it (a
+# restart cut the upload off).
+PENDING_AUDIO_LOST_AFTER_SECONDS = 15 * 60
+
+
+async def settle_pending_audio(now: datetime | None = None) -> int:
+    """
+    Mark tasks whose late audio upload never ended; return how many.
+
+    The text reached the user, so the task stays as it is (an error would
+    refund the charge); only the placeholder becomes ``missing-audio``.
+    """
+    before = (now or datetime.now(UTC)) - timedelta(
+        seconds=PENDING_AUDIO_LOST_AFTER_SECONDS
+    )
+    result = await TranscribeTask.get_pymongo_collection().update_many(
+        {"file_url": REALTIME_AUDIO_PENDING, "updated_at": {"$lt": before}},
+        {
+            "$set": {
+                "file_url": "realtime://missing-audio",
+                "meta_data.audio_saved": False,
+                "meta_data.audio_lost": "upload_interrupted",
+            },
+            "$unset": {"meta_data.audio_pending": ""},
+        },
+    )
+    return result.modified_count
+
+
 async def persist_realtime_session(
     *,
     user: UserData,
@@ -468,9 +576,15 @@ async def persist_realtime_session(
     sample_rate: object = None,
     num_channels: object = 1,
     session_meta: dict[str, Any] | None = None,
+    upload_later: bool = False,
 ) -> tuple[TranscribeTask | None, str | None, str | None]:
     """
     Upload recording (unless ``save_audio`` is false) and create a ``TranscribeTask``.
+
+    With ``upload_later`` the task is created at once with the
+    ``realtime://audio-pending`` placeholder and nothing is uploaded; the
+    caller then runs ``upload_realtime_audio`` (the client gets its text
+    without waiting for the upload).
 
     With ``save_audio`` false nothing is uploaded; the task is a completed
     text-only task whose ``file_url`` is a ``realtime://`` placeholder. A
@@ -485,27 +599,13 @@ async def persist_realtime_session(
     file_url: str | None = None
     upload_error: str | None = None
     recording_meta: dict[str, Any] = {}
-    if save_audio and audio:
-        recording = await _package_recording(
-            audio, audio_format, sample_rate, num_channels
+    pending = upload_later and save_audio and bool(audio)
+    if pending:
+        recording_meta = {"audio_pending": True, "audio_bytes": len(audio)}
+    elif save_audio and audio:
+        file_url, upload_error, recording_meta = await _upload_recording(
+            user, audio, audio_format, sample_rate, num_channels
         )
-        buf = BytesIO(recording.data)
-        buf.name = recording.filename
-        recording_meta = {
-            "audio_container": recording.container,
-            "audio_bytes": len(audio),
-        }
-        try:
-            file_url = await media.upload_file(
-                buf,
-                user_id=str(user.uid),
-                workspace_id=user.workspace_id,
-            )
-        except Exception:
-            # Keep going: the transcript must not be lost with the recording.
-            logger.exception("Failed to upload realtime audio for user %s", user.uid)
-            upload_error = "Failed to upload recorded audio"
-            recording_meta["audio_upload_failed"] = True
 
     duration_s = _session_duration_seconds(
         audio_duration_ms,
@@ -513,7 +613,7 @@ async def persist_realtime_session(
         total_audio_proc_ms,
     )
     failed = failure_reason is not None
-    stored = bool(file_url) or not save_audio
+    stored = bool(file_url) or not save_audio or pending
     meta_data: dict[str, Any] = {
         "realtime": True,
         "audio_saved": bool(file_url),
@@ -526,7 +626,9 @@ async def persist_realtime_session(
     item: dict[str, Any] = {
         "file_url": file_url
         or (
-            "realtime://audio-not-saved"
+            REALTIME_AUDIO_PENDING
+            if pending
+            else "realtime://audio-not-saved"
             if not save_audio
             else "realtime://missing-audio"
         ),
@@ -762,6 +864,8 @@ class _Session:
     replay_overflow: bool = False
     accept_audio: bool = True
     end_requested: bool = False
+    # When the client asked to end (monotonic), to time the finish.
+    end_requested_at: float | None = None
     client_gone: bool = False
     end_reason: str = "client_end"
     provider: str | None = None
@@ -911,6 +1015,7 @@ def _request_end(session: _Session, queue: asyncio.Queue[_ClientItem]) -> None:
     if session.end_requested:
         return
     session.end_requested = True
+    session.end_requested_at = time.monotonic()
     session.accept_audio = False
     queue.put_nowait(("end", b""))
 
@@ -1628,12 +1733,167 @@ def _add_live_speakers(
         live_speakers.start(task, session.timed_words, model=session.model)
 
 
+# Work that runs after the client has its text (audio upload, speakers, charge).
+_AFTER_FINISH: set[asyncio.Task[None]] = set()
+
+
+def _spawn_after_finish(coro: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(coro)
+    _AFTER_FINISH.add(task)
+    task.add_done_callback(_AFTER_FINISH.discard)
+
+
+async def drain_after_finish() -> None:
+    """Wait for every after-finish job (tests and shutdown)."""
+    while _AFTER_FINISH:
+        await asyncio.gather(*list(_AFTER_FINISH), return_exceptions=True)
+
+
+async def run_after_finish_worker() -> None:
+    """App lifespan worker: on shutdown, let after-finish jobs complete."""
+    while not await wait_for_shutdown(3600):
+        pass
+    if _AFTER_FINISH:
+        logger.info("Waiting for %d realtime after-finish jobs", len(_AFTER_FINISH))
+    await drain_after_finish()
+
+
+def _ms_since(start: float | None) -> int | None:
+    return None if start is None else round((time.monotonic() - start) * 1000)
+
+
+async def _after_finish(
+    session: _Session,
+    task: TranscribeTask | None,
+    *,
+    audio: bytes,
+    upload: bool,
+    provider: str,
+    duration_ms: float | None,
+    progress_final: int | float | None,
+    progress_total: int | float | None,
+    timing: dict[str, int | None],
+) -> None:
+    """Upload the audio and charge the session, in parallel, after "finished"."""
+
+    async def upload_audio() -> None:
+        started = time.monotonic()
+        file_url = None
+        if upload:
+            file_url = await upload_realtime_audio(
+                task,
+                user=session.user,
+                audio=audio,
+                audio_format=session.audio_format,
+                sample_rate=session.sample_rate,
+                num_channels=session.num_channels,
+            )
+        timing["upload_ms"] = _ms_since(started) if upload else None
+        _add_live_speakers(session, task, file_url, False)
+
+    async def charge() -> None:
+        started = time.monotonic()
+        await meter_realtime_session(
+            user_id=str(session.user.uid),
+            model=session.model,
+            final_audio_proc_ms=progress_final,
+            total_audio_proc_ms=progress_total,
+            task_uid=str(task.uid) if task is not None else None,
+            workspace_id=session.user.workspace_id,
+            provider=provider,
+            audio_duration_ms=duration_ms,
+            attempt_id=session.attempt_id,
+            attempt_mode=session.attempt_mode if session.attempt_id else None,
+        )
+        timing["meter_ms"] = _ms_since(started)
+
+    try:
+        results = await asyncio.gather(upload_audio(), charge(), return_exceptions=True)
+    except asyncio.CancelledError:
+        # Shutdown ran out of time: say what was left; the reconciler settles a
+        # task still waiting for its audio.
+        logger.error(  # ruff: ignore[error-instead-of-exception] - no traceback: a cancel is not a bug
+            "Realtime after-finish cut off by shutdown session=%s task_uid=%s "
+            "upload_done=%s charge_done=%s",
+            session.session_id,
+            task.uid if task is not None else None,
+            "upload_ms" in timing or not upload,
+            "meter_ms" in timing,
+        )
+        raise
+    try:
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error(
+                    "Realtime after-finish step failed session=%s task_uid=%s",
+                    session.session_id,
+                    task.uid if task is not None else None,
+                    exc_info=result,
+                )
+    finally:
+        logger.info(
+            "Realtime finish timing session=%s task_uid=%s %s",
+            session.session_id,
+            task.uid if task is not None else None,
+            " ".join(f"{key}={value}" for key, value in timing.items()),
+        )
+
+
+async def _send_failure(
+    session: _Session,
+    provider: str,
+    reason: str | None,
+    internal_error: bool,
+    task: TranscribeTask | None,
+) -> None:
+    error: dict[str, Any] = {
+        "type": "error",
+        "code": "internal_error" if internal_error else "provider_error",
+        "provider": provider,
+        "reason": reason,
+        "retryable": True,
+        "detail": GENERIC_FAILURE_DETAIL,
+    }
+    if task is not None:
+        error["task_uid"] = str(task.uid)
+    await _send_client(session, error)
+
+
+async def _send_finished(
+    session: _Session,
+    task: TranscribeTask | None,
+    file_url: str | None,
+    persist_error: str | None,
+    progress_final: int | float | None,
+    progress_total: int | float | None,
+) -> None:
+    if persist_error:
+        await _send_client(session, {"type": "error", "detail": persist_error})
+    finished_msg: dict[str, Any] = {
+        "type": "finished",
+        "final_audio_proc_ms": progress_final,
+        "total_audio_proc_ms": progress_total,
+    }
+    if task is not None:
+        finished_msg["task_uid"] = str(task.uid)
+    if file_url:
+        finished_msg["file_url"] = file_url
+    await _send_client(session, finished_msg)
+
+
 async def _finish_session(
     session: _Session,
     failure: RealtimeProviderError | None,
     internal_error: bool,
 ) -> None:
-    """Persist and meter the session, then tell the client how it ended."""
+    """
+    Tell the client how the session ended as soon as its task exists.
+
+    A completed session gets "finished" right after its task is saved; the
+    audio upload, speakers and the charge run after that (the user may go a
+    little into debt for that moment; owner, 2026-11-15). A failed session is
+    persisted with its audio first, so the error carries a complete record.
+    """
     reason = (
         "internal_error" if internal_error else (failure.reason if failure else None)
     )
@@ -1642,10 +1902,16 @@ async def _finish_session(
     provider = session.provider or "soniox"
     duration_ms = _billable_audio_ms(session)
     progress_final, progress_total = _session_progress(session)
+    audio = session.audio_buffer.getvalue()
+    upload_later = not failed and session.save_audio and bool(audio)
+    timing: dict[str, int | None] = {
+        "end_to_provider_done_ms": _ms_since(session.end_requested_at)
+    }
+    record_started = time.monotonic()
 
     task, file_url, persist_error = await persist_realtime_session(
         user=session.user,
-        audio=session.audio_buffer.getvalue(),
+        audio=audio,
         audio_format=session.audio_format,
         model=session.model,
         transcript="".join(session.final_text_parts),
@@ -1670,22 +1936,9 @@ async def _finish_session(
                 else {}
             ),
         },
+        upload_later=upload_later,
     )
-    _add_live_speakers(session, task, file_url, failed)
-    # Failed sessions were never billed; that stays so.
-    if not failed:
-        await meter_realtime_session(
-            user_id=str(session.user.uid),
-            model=session.model,
-            final_audio_proc_ms=progress_final,
-            total_audio_proc_ms=progress_total,
-            task_uid=str(task.uid) if task is not None else None,
-            workspace_id=session.user.workspace_id,
-            provider=provider,
-            audio_duration_ms=duration_ms,
-            attempt_id=session.attempt_id,
-            attempt_mode=session.attempt_mode if session.attempt_id else None,
-        )
+    timing["record_ms"] = _ms_since(record_started)
     if provider in PROVIDERS:
         outcome = "failed" if failed else "completed"
         SESSIONS_TOTAL.inc(provider=provider, outcome=outcome)
@@ -1705,34 +1958,37 @@ async def _finish_session(
             task.uid if task is not None else None,
             get_trace_id(),
         )
-    if session.client_gone:
-        return
-    if failed:
-        error: dict[str, Any] = {
-            "type": "error",
-            "code": "internal_error" if internal_error else "provider_error",
-            "provider": provider,
-            "reason": reason,
-            "retryable": True,
-            "detail": GENERIC_FAILURE_DETAIL,
-        }
-        if task is not None:
-            error["task_uid"] = str(task.uid)
-        await _send_client(session, error)
-    else:
-        if persist_error:
-            await _send_client(session, {"type": "error", "detail": persist_error})
-        finished_msg: dict[str, Any] = {
-            "type": "finished",
-            "final_audio_proc_ms": progress_final,
-            "total_audio_proc_ms": progress_total,
-        }
-        if task is not None:
-            finished_msg["task_uid"] = str(task.uid)
-        if file_url:
-            finished_msg["file_url"] = file_url
-        await _send_client(session, finished_msg)
-    await _close_client(session)
+    try:
+        if not session.client_gone:
+            if failed:
+                await _send_failure(session, provider, reason, internal_error, task)
+            else:
+                await _send_finished(
+                    session,
+                    task,
+                    file_url,
+                    persist_error,
+                    progress_final,
+                    progress_total,
+                )
+                timing["end_to_finished_ms"] = _ms_since(session.end_requested_at)
+            await _close_client(session)
+    finally:
+        # Failed sessions were never billed; that stays so.
+        if not failed:
+            _spawn_after_finish(
+                _after_finish(
+                    session,
+                    task,
+                    audio=audio,
+                    upload=upload_later,
+                    provider=provider,
+                    duration_ms=duration_ms,
+                    progress_final=progress_final,
+                    progress_total=progress_total,
+                    timing=timing,
+                )
+            )
 
 
 async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
