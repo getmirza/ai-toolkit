@@ -31,6 +31,7 @@ from . import eta, services
 from .models import TranscribeTask
 from .realtime import handle_realtime_session
 from .schemas import (
+    TranscribeFreeFallbackChoice,
     TranscribeTaskBase64Schema,
     TranscribeTaskSchema,
     TranscribeTaskSchemaCreate,
@@ -111,6 +112,11 @@ class TranscribeRouter(AbstractTaskUSSORouter):
             methods=["GET"],
         )
         self.router.add_api_route(
+            "/{uid}/free-fallback-choice",
+            self.choose_free_fallback,
+            methods=["POST"],
+        )
+        self.router.add_api_route(
             "/{uid}/subtitles/{format}",
             self.get_subtitles,
             methods=["GET"],
@@ -153,6 +159,13 @@ class TranscribeRouter(AbstractTaskUSSORouter):
             await eta.attach(task)
         await library_hooks.attach_task("transcribe", task)
         return task
+
+    async def choose_free_fallback(
+        self, request: Request, uid: str, data: TranscribeFreeFallbackChoice
+    ) -> TranscribeTask:
+        """Answer the free-tier question of a task that waits for the user."""
+        task: TranscribeTask = await self.retrieve_item(request, uid)
+        return await services.choose_free_fallback(task, data.choice)
 
     async def get_result(self, request: Request, uid: str) -> Response:
         """Retrieve the result of a completed transcription task."""
