@@ -8,15 +8,20 @@ authorisation, tenant-scoped queries) into a single base class so that
 concrete task routers can use single inheritance.
 """
 
+import hashlib
+import logging
+import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
 from fastapi import APIRouter, BackgroundTasks, Query, Request
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.models import BaseEntity
 from fastapi_mongo_base.routes import AbstractTaskRouter, PaginatedResponse
 from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
 from pydantic import BaseModel
+from pymongo.errors import DuplicateKeyError
 
 from server.config import Settings
 from utils import auth
@@ -104,6 +109,63 @@ def _fallback_denied_fields(
     return {"fallback_denied": auth.is_free_fallback_denied(request=request, user=user)}
 
 
+log = logging.getLogger(__name__)
+
+# A caller that may send the same create twice (a timeout, a restarted worker) sends
+# one stable key per job. A second create with that key returns the first task and
+# starts or bills nothing. Only models with ``accepts_idempotency_key`` read it.
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+REPLAY_HEADER = "Idempotent-Replayed"
+_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+
+
+def _key_error(code: str, status_code: int) -> BaseHTTPException:
+    return BaseHTTPException(
+        status_code=status_code,
+        error_code=code,
+        detail=code,
+        message={"en": code, "fa": code},
+    )
+
+
+def idempotency_key(request: Request | None) -> str | None:
+    """Read the caller's key for this create; refuse a malformed one (400)."""
+    raw = request.headers.get(IDEMPOTENCY_HEADER) if request is not None else None
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip()
+    if not _KEY_PATTERN.fullmatch(key):
+        raise _key_error("invalid_idempotency_key", 400)
+    return key
+
+
+def _fingerprint(item_data: dict[str, object]) -> str:
+    """Hash what the create asked for, without the parts stamped per request."""
+    body = {k: v for k, v in item_data.items() if k != "meta_data"}
+    return hashlib.sha256(repr(sorted(body.items())).encode()).hexdigest()
+
+
+def scoped_key(tenant_id: str, user_id: str, key: str) -> str:
+    """Scope the stored key so one user's key never matches another user's task."""
+    return hashlib.sha256(f"{tenant_id}\x00{user_id}\x00{key}".encode()).hexdigest()
+
+
+async def _earlier_task(model: type[BaseEntity], scoped: str) -> BaseEntity | None:
+    return await model.find_one({"idempotency_key": scoped})
+
+
+def _replay(
+    request: Request, earlier: BaseEntity, fingerprint: str, key: str
+) -> BaseEntity:
+    """Return the first task for this key; refuse a different request under it."""
+    if getattr(earlier, "idempotency_fingerprint", None) != fingerprint:
+        log.warning("idempotency key %s reused for a different request", key)
+        raise _key_error("idempotency_key_reused", 409)
+    request.state.idempotent_replay = True
+    log.info("idempotent replay: key %s -> task %s", key, earlier.uid)
+    return earlier
+
+
 async def create_and_start_task(
     router: AbstractTaskUSSORouter,
     request: Request,
@@ -120,6 +182,19 @@ async def create_and_start_task(
     tenant_id = require_tenant_id(user)
     owner_id = getattr(data, "user_id", None) or require_user_id(user)
     item_data = data.model_dump(exclude_none=True)
+    key = (
+        idempotency_key(request)
+        if getattr(router.model, "accepts_idempotency_key", False)
+        else None
+    )
+    fingerprint = _fingerprint(item_data) if key else None
+    scoped = scoped_key(tenant_id, owner_id, key) if key else None
+    if scoped:
+        earlier = await _earlier_task(router.model, scoped)
+        if earlier is not None:
+            return _replay(request, earlier, fingerprint, key)
+        item_data["idempotency_key"] = scoped
+        item_data["idempotency_fingerprint"] = fingerprint
     meta_data = stamp_meta(item_data.get("meta_data"))
     meta_data.setdefault("client", auth.request_client(request, user))
     item_data["meta_data"] = meta_data
@@ -131,14 +206,21 @@ async def create_and_start_task(
             user_id=owner_id,
             workspace_id=getattr(data, "workspace_id", None),
         )
-    item = await router.model.create_item({
-        **item_data,
-        "tenant_id": tenant_id,
-        "user_id": owner_id,
-        "workspace_id": getattr(data, "workspace_id", None),
-        **(extra or {}),
-        **_fallback_denied_fields(router.model, request, user),
-    })
+    try:
+        item = await router.model.create_item({
+            **item_data,
+            "tenant_id": tenant_id,
+            "user_id": owner_id,
+            "workspace_id": getattr(data, "workspace_id", None),
+            **(extra or {}),
+            **_fallback_denied_fields(router.model, request, user),
+        })
+    except DuplicateKeyError:
+        # Two creates with one key raced; the unique index let one through.
+        earlier = await _earlier_task(router.model, scoped) if scoped else None
+        if earlier is None:
+            raise
+        return _replay(request, earlier, fingerprint, key)
     from utils import content_cache
 
     if await content_cache.reuse_or_register(item, refresh=refresh):

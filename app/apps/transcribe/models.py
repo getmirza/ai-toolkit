@@ -5,6 +5,7 @@ from typing import ClassVar
 
 from fastapi_mongo_base.models import TenantUserEntity
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from pymongo import ASCENDING, IndexModel
 
 from server.config import Settings
 
@@ -18,6 +19,28 @@ class TranscribeTask(TenantUserEntity, TranscribeTaskSchema):
     accepts_blocking_hint: ClassVar[bool] = True
     # Base64 / data-URL input is moved to Media on create (utils/inline_source.py).
     offload_inline_source: ClassVar[bool] = True
+    # An Idempotency-Key header makes a repeated create return the first task
+    # (utils/task_routes.py). The index keeps one task per key even under a race.
+    accepts_idempotency_key: ClassVar[bool] = True
+
+    class Settings(TenantUserEntity.Settings):
+        """Beanie settings: the default collection plus one task per idempotency key."""
+
+        # The base Settings is abstract; inheriting that would drop this model from
+        # the startup model discovery (fastapi_mongo_base.db.mongo).
+        __abstract__ = False
+        name = "TranscribeTask"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            # The stored key already holds tenant and user (task_routes.scoped_key).
+            # Sparse: tasks without a key are not in the index.
+            IndexModel(
+                [("idempotency_key", ASCENDING)],
+                unique=True,
+                sparse=True,
+                name="one_task_per_idempotency_key",
+            ),
+        ]
 
     @property
     def webhook_exclude_fields(self) -> set[str]:
