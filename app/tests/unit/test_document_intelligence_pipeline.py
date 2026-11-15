@@ -7,7 +7,6 @@ Order -> AST -> Renderers -> Assets without needing GPU/network access.
 """
 
 import asyncio
-import time
 from io import BytesIO
 from unittest.mock import AsyncMock, patch
 
@@ -522,6 +521,8 @@ class TestPageConcurrency:
     ) -> None:
         n_pages = 4
         delay = 0.15
+        in_flight = 0
+        max_in_flight = 0
 
         async def slow_vlm_call(
             _self,
@@ -531,7 +532,13 @@ class TestPageConcurrency:
             response_format=None,
             max_tokens: int = 1024,
         ) -> str:
-            await asyncio.sleep(delay)
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(delay)
+            finally:
+                in_flight -= 1
             return "some text"
 
         fake_document = _fake_document_with_pages(n_pages)
@@ -552,21 +559,15 @@ class TestPageConcurrency:
                     slow_vlm_call,
                 ),
             ):
-                start = time.monotonic()
                 result = await pipeline.process(_blank_image(), "test.pdf")
-                elapsed = time.monotonic() - start
         finally:
             pipeline.cleanup()
 
         assert len(result.stats.pages) == n_pages
-        # Fully sequential (old behavior) would take at least n_pages * delay
-        # (each page's VLM stage alone, ignoring layout time). Overlapping
-        # pages should land well under half of that.
-        serial_time = n_pages * delay
-        assert elapsed < serial_time * 0.6, (
-            f"elapsed={elapsed:.3f}s not much faster than fully-serial "
-            f"{serial_time:.3f}s -- pages look strictly sequential"
-        )
+        # Counting calls that are in flight at the same moment does not depend
+        # on how loaded the machine is (a wall-clock limit failed on a busy CI
+        # runner). Strictly sequential pages never have two calls in flight.
+        assert max_in_flight > 1, "pages look strictly sequential"
 
     async def test_page_order_preserved_regardless_of_completion_order(self) -> None:
         """
