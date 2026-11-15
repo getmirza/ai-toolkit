@@ -202,3 +202,82 @@ async def test_the_route_answers_a_repeat_with_200_and_skips_the_library(
     assert repeat_response.status_code == 200
     assert repeat_response.headers["Idempotent-Replayed"] == "true"
     assert attach.await_count == 1
+
+
+async def _age(task, seconds: int) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    await TranscribeTask.get_pymongo_collection().update_one(
+        {"uid": task.uid},
+        {"$set": {"created_at": datetime.now(UTC) - timedelta(seconds=seconds)}},
+    )
+
+
+@pytest.fixture
+def queue_on(monkeypatch):
+    from server.config import Settings
+
+    monkeypatch.setattr(Settings, "transcribe_queue_enabled", True)
+
+
+@pytest.mark.usefixtures("queue_on")
+async def test_a_task_whose_create_died_before_starting_is_started_once(owner):
+    """The first create made the task, then died before starting it (still draft)."""
+    first = await _create("k-dead", Background())  # its background start never runs
+    await _age(first, 120)
+
+    resend_1, resend_2 = Background(), Background()
+    again = await _create("k-dead", resend_1)
+    await _create("k-dead", resend_2)
+
+    assert again.uid == first.uid
+    assert len(resend_1.started) == 1  # the claim lets exactly one resend start it
+    assert resend_2.started == []
+    assert await _count(owner) == 1
+
+
+@pytest.mark.usefixtures("queue_on")
+async def test_a_fresh_draft_is_not_restarted(owner):
+    """Its own create may still be about to start it."""
+    await _create("k-fresh", Background())
+    resend = Background()
+    await _create("k-fresh", resend)
+
+    assert resend.started == []
+
+
+async def test_without_the_queue_a_draft_is_never_restarted(owner, monkeypatch):
+    from server.config import Settings
+
+    monkeypatch.setattr(Settings, "transcribe_queue_enabled", False)
+    first = await _create("k-noqueue", Background())
+    await _age(first, 120)
+    resend = Background()
+    await _create("k-noqueue", resend)
+
+    assert resend.started == []
+
+
+@pytest.mark.usefixtures("queue_on")
+async def test_a_started_task_is_not_restarted(owner):
+    first = await _create("k-started", Background())
+    await TranscribeTask.get_pymongo_collection().update_one(
+        {"uid": first.uid}, {"$set": {"task_status": "init"}}
+    )
+    await _age(first, 120)
+    resend = Background()
+    await _create("k-started", resend)
+
+    assert resend.started == []
+
+
+async def test_only_the_file_decides_if_a_resend_is_the_same_request(owner):
+    """Fields resolved per deploy (model name, lane) must not turn a resend into a 409."""
+    first = await _create("k-file", Background())
+    body = {"file_url": FILE, "model": "another-tier", "meta_data": {"case_id": "c1"}}
+    changed = SimpleNamespace(
+        user_id=None, workspace_id=None, model_dump=lambda exclude_none=True: dict(body)
+    )
+    again = await _create("k-file", Background(), changed)
+
+    assert again.uid == first.uid

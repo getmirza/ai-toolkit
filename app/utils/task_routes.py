@@ -12,7 +12,7 @@ import hashlib
 import logging
 import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from fastapi import APIRouter, BackgroundTasks, Query, Request
@@ -140,9 +140,8 @@ def idempotency_key(request: Request | None) -> str | None:
 
 
 def _fingerprint(item_data: dict[str, object]) -> str:
-    """Hash what the create asked for, without the parts stamped per request."""
-    body = {k: v for k, v in item_data.items() if k != "meta_data"}
-    return hashlib.sha256(repr(sorted(body.items())).encode()).hexdigest()
+    """Hash the file the caller asked for; other fields may be resolved per deploy."""
+    return hashlib.sha256(str(item_data.get("file_url")).encode()).hexdigest()
 
 
 def scoped_key(tenant_id: str, user_id: str, key: str) -> str:
@@ -164,6 +163,44 @@ def _replay(
     request.state.idempotent_replay = True
     log.info("idempotent replay: key %s -> task %s", key, earlier.uid)
     return earlier
+
+
+# A replayed task still in "draft" this long after it was made was never started:
+# the create that made it died first (models opt in, see can_restart_stale_draft).
+STALE_DRAFT_SECONDS = 60
+
+
+async def _start_if_never_started(
+    model: type[BaseEntity], earlier: BaseEntity, background_tasks: BackgroundTasks
+) -> None:
+    """Start, exactly once, a task whose first create died before starting it."""
+    restartable = getattr(model, "can_restart_stale_draft", None)
+    if restartable is None or not restartable():
+        return
+    if getattr(earlier, "task_status", None) != "draft" or getattr(
+        earlier, "cache_source_uid", None
+    ):
+        return
+    now = datetime.now(UTC)
+    created = earlier.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    if (now - created).total_seconds() < STALE_DRAFT_SECONDS:
+        return
+    claimed = await model.get_pymongo_collection().find_one_and_update(
+        {
+            "uid": earlier.uid,
+            "task_status": "draft",
+            "meta_data.idempotent_restart_at": {"$exists": False},
+        },
+        {"$set": {"meta_data.idempotent_restart_at": now}},
+    )
+    if claimed is None:
+        return  # another replay won the claim, or the task moved on
+    log.warning(
+        "idempotent replay: task %s was never started; starting it", earlier.uid
+    )
+    background_tasks.add_task(earlier.start_processing)
 
 
 async def create_and_start_task(
@@ -192,7 +229,9 @@ async def create_and_start_task(
     if scoped:
         earlier = await _earlier_task(router.model, scoped)
         if earlier is not None:
-            return _replay(request, earlier, fingerprint, key)
+            replay = _replay(request, earlier, fingerprint, key)
+            await _start_if_never_started(router.model, replay, background_tasks)
+            return replay
         item_data["idempotency_key"] = scoped
         item_data["idempotency_fingerprint"] = fingerprint
     meta_data = stamp_meta(item_data.get("meta_data"))
@@ -220,6 +259,7 @@ async def create_and_start_task(
         earlier = await _earlier_task(router.model, scoped) if scoped else None
         if earlier is None:
             raise
+        # The winner's create is alive and starts it; never restart here.
         return _replay(request, earlier, fingerprint, key)
     from utils import content_cache
 
