@@ -18,6 +18,7 @@ import uuid
 import wave
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any, Protocol
 
@@ -527,6 +528,35 @@ async def upload_realtime_audio(
             "Failed to save the realtime audio on task=%s url=%s", task.uid, file_url
         )
     return file_url
+
+
+# A task still waiting for its audio this long after "finished" lost it (a
+# restart cut the upload off).
+PENDING_AUDIO_LOST_AFTER_SECONDS = 15 * 60
+
+
+async def settle_pending_audio(now: datetime | None = None) -> int:
+    """
+    Mark tasks whose late audio upload never ended; return how many.
+
+    The text reached the user, so the task stays as it is (an error would
+    refund the charge); only the placeholder becomes ``missing-audio``.
+    """
+    before = (now or datetime.now(UTC)) - timedelta(
+        seconds=PENDING_AUDIO_LOST_AFTER_SECONDS
+    )
+    result = await TranscribeTask.get_pymongo_collection().update_many(
+        {"file_url": REALTIME_AUDIO_PENDING, "updated_at": {"$lt": before}},
+        {
+            "$set": {
+                "file_url": "realtime://missing-audio",
+                "meta_data.audio_saved": False,
+                "meta_data.audio_lost": "upload_interrupted",
+            },
+            "$unset": {"meta_data.audio_pending": ""},
+        },
+    )
+    return result.modified_count
 
 
 async def persist_realtime_session(
@@ -1736,6 +1766,7 @@ async def _after_finish(
     session: _Session,
     task: TranscribeTask | None,
     *,
+    audio: bytes,
     upload: bool,
     provider: str,
     duration_ms: float | None,
@@ -1752,7 +1783,7 @@ async def _after_finish(
             file_url = await upload_realtime_audio(
                 task,
                 user=session.user,
-                audio=session.audio_buffer.getvalue(),
+                audio=audio,
                 audio_format=session.audio_format,
                 sample_rate=session.sample_rate,
                 num_channels=session.num_channels,
@@ -1778,6 +1809,19 @@ async def _after_finish(
 
     try:
         results = await asyncio.gather(upload_audio(), charge(), return_exceptions=True)
+    except asyncio.CancelledError:
+        # Shutdown ran out of time: say what was left; the reconciler settles a
+        # task still waiting for its audio.
+        logger.error(  # ruff: ignore[error-instead-of-exception] - no traceback: a cancel is not a bug
+            "Realtime after-finish cut off by shutdown session=%s task_uid=%s "
+            "upload_done=%s charge_done=%s",
+            session.session_id,
+            task.uid if task is not None else None,
+            "upload_ms" in timing or not upload,
+            "meter_ms" in timing,
+        )
+        raise
+    try:
         for result in results:
             if isinstance(result, BaseException):
                 logger.error(
@@ -1936,6 +1980,7 @@ async def _finish_session(
                 _after_finish(
                     session,
                     task,
+                    audio=audio,
                     upload=upload_later,
                     provider=provider,
                     duration_ms=duration_ms,

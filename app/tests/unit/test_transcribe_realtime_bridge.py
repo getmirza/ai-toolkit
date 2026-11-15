@@ -1605,3 +1605,34 @@ class TestUploadLater:
         assert task.task_status == realtime.TaskStatusEnum.error
         assert task.meta_data["audio_upload_failed"] is True
         assert task.meta_data["audio_saved"] is False
+
+
+@pytest.mark.unit
+class TestInterruptedAfterFinish:
+    @pytest.mark.asyncio
+    async def test_a_job_cut_off_by_shutdown_is_logged(self, bridge, caplog) -> None:
+        bridge.persist.return_value = (SimpleNamespace(uid="task-1"), None, None)
+        never = asyncio.Event()
+
+        async def stuck_upload(*args, **kwargs):
+            await never.wait()
+
+        bridge.upload.side_effect = stuck_upload
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+        await asyncio.wait_for(realtime.handle_realtime_session(client), timeout=5)
+
+        jobs = list(realtime._AFTER_FINISH)
+        assert jobs
+        for _ in range(5):  # let the job reach its upload
+            await asyncio.sleep(0)
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+        cut = [
+            r for r in errors_logged(caplog) if "cut off by shutdown" in r.getMessage()
+        ]
+        assert len(cut) == 1
+        assert "task_uid=task-1" in cut[0].getMessage()
+        assert "upload_done=False" in cut[0].getMessage()

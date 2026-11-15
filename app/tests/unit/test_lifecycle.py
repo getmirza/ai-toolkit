@@ -112,7 +112,7 @@ class TestAcquireSlot:
 class TestStopSeconds:
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [(None, 5.0), ("", 5.0), ("2.5", 2.5), ("-1", 0.0), ("soon", 5.0)],
+        [(None, 12.0), ("", 12.0), ("2.5", 2.5), ("-1", 0.0), ("soon", 12.0)],
     )
     def test_env(
         self, raw: str | None, expected: float, monkeypatch: pytest.MonkeyPatch

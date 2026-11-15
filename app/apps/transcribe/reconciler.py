@@ -23,7 +23,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import diarizer, download_retry, services
+from . import diarizer, download_retry, realtime, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -105,3 +105,8 @@ async def run_transcribe_reconciler() -> None:
                 logger.warning("transcribe.speakers_settled count=%s", settled)
         except Exception:
             logger.exception("Transcribe speaker settle pass failed")
+        try:
+            if lost := await realtime.settle_pending_audio():
+                logger.error("transcribe.realtime_audio_lost count=%s", lost)
+        except Exception:
+            logger.exception("Realtime pending-audio settle pass failed")
