@@ -13,7 +13,7 @@ from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import BaseModel, Field, model_validator
 
 from utils.downloaders import download_bytes
-from utils.free_fallback.policy import FreeFallbackFieldsMixin
+from utils.free_fallback.policy import FreeChoice, FreeFallbackFieldsMixin
 from utils.inline_source import InlineSourceGuardMixin, is_media_reference
 from utils.integrations.media import (
     download_by_storage_uri,
@@ -43,6 +43,12 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     model: str | None = None
     # ``batch`` runs only while no fast task waits (see lane.py).
     lane: lanes.Lane = lanes.FAST
+    # Opt-in (bot): an unfunded task waits for the user's choice instead of
+    # moving to the free tier at once. Other clients keep the automatic path.
+    ask_before_free_fallback: bool = Field(
+        default=False,
+        description="Ask the user before the free tier when credit is short.",
+    )
     # Filled in on create: the stable public name and the batch start policy.
     mirza_model: str | None = None
     lane_note: str | None = None
@@ -92,6 +98,12 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
         """Return audio file content encoded as base64 string."""
         content = await self.file_content()
         return base64.b64encode(content.getvalue()).decode("utf-8")
+
+
+class TranscribeFreeFallbackChoice(BaseModel):
+    """The user's answer to "run on the free tier?" for a waiting task."""
+
+    choice: FreeChoice
 
 
 class ChunkMetadata(BaseModel):
@@ -216,6 +228,11 @@ class TranscribeTaskSchema(
     # Queue lane ("fast" or "batch") and, for batch, when it starts.
     lane: str = lanes.FAST
     lane_note: str | None = None
+    # Opt-in (bot): stop an unfunded task and ask the user before the free tier.
+    ask_before_free_fallback: bool = False
+    # Set when the task waits for that choice: coins it needs and coins held.
+    fallback_choice_amount: float | None = None
+    fallback_choice_balance: float | None = None
     result: str | None = None
     usage_amount: float | None = None
     usage_id: str | None = None

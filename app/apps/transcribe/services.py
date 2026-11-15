@@ -7,12 +7,14 @@ import mimetypes
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 from beanie.exceptions import CollectionWasNotInitialized
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from soniox import SonioxClient
 from soniox.languages import Language
@@ -428,8 +430,10 @@ async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
     return await save_error(task, "insufficient_quota")
 
 
-async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
-    """Pre-flight quota deduction for transcribe."""
+async def _quota_for_transcription(
+    task: TranscribeTask, provider: str
+) -> tuple[Decimal | float, Decimal | float]:
+    """Return ``(coins the user can spend, coins this transcription needs)``."""
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
@@ -446,7 +450,81 @@ async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
         raise_exception=False,
         workspace_id=task.workspace_id,
     )
+    return quota, estimated_cost
+
+
+async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
+    """Pre-flight quota deduction for transcribe."""
+    quota, estimated_cost = await _quota_for_transcription(task, provider)
     return quota >= estimated_cost
+
+
+def _choice_conflict() -> BaseHTTPException:
+    return BaseHTTPException(
+        status_code=409,
+        error_code="free_choice_not_pending",
+        detail="No free-tier question is open for this task.",
+        message={"en": "No free-tier question is open for this task."},
+    )
+
+
+async def _hold_for_free_choice(
+    task: TranscribeTask, *, quota: Decimal | float, cost: Decimal | float
+) -> TranscribeTask:
+    """
+    Stop an opted-in unfunded task until the user answers the question.
+
+    Nothing is processed and nothing is charged; the free tier starts only
+    through ``choose_free_fallback``.
+    """
+    task.fallback_state = "needs_choice"
+    task.fallback_choice_amount = float(cost)
+    task.fallback_choice_balance = float(quota)
+    task.task_status = TaskStatusEnum.init
+    logging.info(
+        "free_fallback.choice_asked capability=stt task=%s required=%s balance=%s",
+        task.uid,
+        float(cost),
+        float(quota),
+    )
+    await task.update_and_emit(task_report="Waiting for the user's free-tier choice")
+    await conditions.get_conditions().release_condition(task.uid)
+    return task
+
+
+async def choose_free_fallback(task: TranscribeTask, choice: str) -> TranscribeTask:
+    """
+    Apply the user's answer to the free-tier question.
+
+    ``free`` queues the task on the free tier exactly as automatic routing
+    does. ``decline`` ends it without processing. Repeating the same answer
+    returns the task unchanged; the other answer after one is a conflict.
+    """
+    if choice == "free":
+        if task.is_free_fallback is True:
+            return task
+        if task.fallback_state != "needs_choice":
+            raise _choice_conflict()
+        routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+        logging.info(
+            "free_fallback.choice_made capability=stt task=%s choice=free routed=%s",
+            task.uid,
+            routed,
+        )
+        if routed is free_fallback.RouteResult.queued:
+            await conditions.get_conditions().release_condition(task.uid)
+            return task
+        return await save_error(task, "insufficient_quota")
+
+    if task.fallback_state == "declined":
+        return task
+    if task.fallback_state != "needs_choice":
+        raise _choice_conflict()
+    task.fallback_state = "declined"
+    logging.info(
+        "free_fallback.choice_made capability=stt task=%s choice=decline", task.uid
+    )
+    return await save_error(task, "insufficient_quota_declined")
 
 
 async def process_transcribe(
@@ -479,7 +557,10 @@ async def process_transcribe(
     if x_post is not None and not x_post.has_video:
         return await _complete_with_x_post(task, x_post)
 
-    if not await _check_and_deduct_quota(task, provider):
+    quota, estimated_cost = await _quota_for_transcription(task, provider)
+    if quota < estimated_cost:
+        if task.ask_before_free_fallback is True:
+            return await _hold_for_free_choice(task, quota=quota, cost=estimated_cost)
         return await _route_unfunded(task)
     if is_social_video:
         task.processing_phase = "video_audio_extraction"
