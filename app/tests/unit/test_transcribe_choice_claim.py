@@ -214,3 +214,23 @@ async def test_periodic_reconciler_runs_the_parked_choice_recovery() -> None:
     ):
         await module.run_transcribe_reconciler()
     settle.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_claim_time_survives_the_route_save(db, owner) -> None:
+    """A full task save by the free route must not erase the claim time."""
+    uid = await _parked(owner)
+
+    async def route_saves_task(task, _capability):
+        # route_task persists the whole in-memory task before admitting it.
+        await task.save()
+        return RouteResult.queued
+
+    with (
+        patch.object(services.free_fallback, "route_task", route_saves_task),
+        _release(),
+    ):
+        await services.choose_free_fallback(await _load(uid), "free")
+    stored = await _stored(uid)
+    assert stored["fallback_state"] == "choosing"
+    assert stored.get("fallback_choice_at") is not None

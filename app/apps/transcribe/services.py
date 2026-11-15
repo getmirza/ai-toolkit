@@ -504,11 +504,15 @@ async def choose_free_fallback(task: TranscribeTask, choice: str) -> TranscribeT
     returns the task unchanged; the other answer after one is a conflict.
     """
     target: FallbackState = "choosing" if choice == "free" else "declined"
-    if not await _claim_choice(task, target):
+    claimed_at = datetime.now(UTC)
+    if not await _claim_choice(task, target, claimed_at):
         # Another tap (or request) answered first, or no question is open.
         return await _settled_choice(task, choice)
 
+    # Mirror the claim in memory: the route saves this whole object, and a stale
+    # value there would erase the claim time in the database.
     task.fallback_state = target
+    task.fallback_choice_at = claimed_at
     logging.info(
         "free_fallback.choice_made capability=stt task=%s choice=%s", task.uid, choice
     )
@@ -555,7 +559,9 @@ async def _release_claim(task: TranscribeTask) -> bool:
 DECLINED_FREE_CHOICE_CODE = "free_choice_declined"
 
 
-async def _claim_choice(task: TranscribeTask, target: str) -> bool:
+async def _claim_choice(
+    task: TranscribeTask, target: FallbackState, claimed_at: datetime
+) -> bool:
     """
     Move a parked task to ``target`` in one conditional write.
 
@@ -566,7 +572,7 @@ async def _claim_choice(task: TranscribeTask, target: str) -> bool:
     collection = TranscribeTask.get_pymongo_collection()
     claimed = await collection.find_one_and_update(
         {"uid": task.uid, "fallback_state": "needs_choice"},
-        {"$set": {"fallback_state": target, "fallback_choice_at": datetime.now(UTC)}},
+        {"$set": {"fallback_state": target, "fallback_choice_at": claimed_at}},
     )
     return claimed is not None
 
