@@ -495,7 +495,13 @@ class TestHandleRealtimeSession:
             '{"finished":true,"final_audio_proc_ms":1200,"total_audio_proc_ms":1300}',
         ])
         user = SimpleNamespace(uid="user-1", tenant_id="tenant-1", workspace_id=None)
-        task = SimpleNamespace(uid="task-99")
+        task = SimpleNamespace(
+            uid="task-99",
+            file_url="realtime://audio-pending",
+            meta_data={"audio_pending": True},
+            task_status=None,
+            save=AsyncMock(),
+        )
 
         with (
             patch(
@@ -531,7 +537,12 @@ class TestHandleRealtimeSession:
             ) as meter,
         ):
             await realtime.handle_realtime_session(websocket)
+            await realtime.drain_after_finish()
 
+        # The audio reached its task after "finished", and was saved there.
+        assert task.file_url == "https://media/x.webm"
+        assert task.meta_data["audio_saved"] is True
+        task.save.assert_awaited_once()
         mock_ws_connect.assert_called_once()
         assert mock_ws_connect.call_args.kwargs.get("additional_headers") == {
             "Authorization": "Bearer sk-test"
@@ -579,8 +590,13 @@ class TestSaveAudioFlagEndToEnd:
             patch("apps.transcribe.realtime.websockets.connect", return_value=fake),
             patch("apps.transcribe.realtime.persist_realtime_session", persist),
             patch("apps.transcribe.realtime.meter_realtime_session", meter),
+            patch(
+                "apps.transcribe.realtime.upload_realtime_audio",
+                AsyncMock(return_value=None),
+            ),
         ):
             await realtime.handle_realtime_session(websocket)
+            await realtime.drain_after_finish()
         meter.assert_awaited_once()
         return persist, fake
 
