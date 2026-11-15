@@ -1587,11 +1587,12 @@ def _attempt_failure(error: object, route: _Route) -> UpstreamFailure | None:
 
     A direct provider's 400/422 also moves on: providers differ in which
     parameters they accept, so one rejecting a request says nothing about
-    the next.
+    the next. So does its 401/403: a revoked or restricted key of one
+    provider must not stop the chain (the cleanup chain starts on Groq).
     """
     failure = chain_failure(error)
     status = getattr(error, "status_code", None)
-    if failure is None and route.direct and status in {400, 422}:
+    if failure is None and route.direct and status in {400, 401, 403, 422}:
         return UpstreamFailure(status, "direct_rejected")
     return failure
 
@@ -1685,13 +1686,13 @@ def _start_bypass(
 
 
 def _is_empty_reply(data: dict) -> bool:
-    """Return True for a completion whose first choice has no content."""
+    """Return True for a completion whose first choice has no message or content."""
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
     message = choices[0].get("message") if isinstance(choices[0], dict) else None
     if not isinstance(message, dict):
-        return False
+        return True  # no message at all: nothing to serve
     return not message.get("content") and not message.get("tool_calls")
 
 

@@ -616,6 +616,35 @@ def test_openai_default_temperature_is_kept() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_direct_key_refusal_moves_on_to_the_next_entry(
+    routes, keys, status
+) -> None:
+    # Review of the Groq-first cleanup chain: a restricted or revoked key on
+    # the head entry must not take dictation down; the old first model answers.
+    refused = (status, {"error": {"message": "Forbidden"}}, {})
+    router = Router({"gemini-x": refused, "b": _ok("b", "ok")})
+    with _serve(router):
+        data = await or_client.complete_chat_json(
+            _body(), fallback_models=["direct:gemini/gemini-x", "b"]
+        )
+    assert data["chain_model"] == "b"
+    assert f"direct:gemini/gemini-x:{status}/" in _chain_lines(routes)[0][1]
+
+
+@pytest.mark.unit
+async def test_reply_without_a_message_moves_on(routes, keys) -> None:
+    router = Router({
+        "a": (200, {"choices": [{"finish_reason": "stop"}], "model": "a"}, {}),
+        "b": _ok("b", "ok"),
+    })
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(), fallback_models=["a", "b"])
+    assert data["chain_model"] == "b"
+    assert "a:502/empty_reply" in _chain_lines(routes)[0][1]
+
+
+@pytest.mark.unit
 async def test_empty_reply_moves_on(routes, keys) -> None:
     router = Router({"a": _ok("a", ""), "b": _ok("b", "ok")})
     with _serve(router):
