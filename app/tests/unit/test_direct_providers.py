@@ -563,6 +563,20 @@ def test_reasoning_effort_reaches_only_openai(provider: str, kept: bool) -> None
 
 
 @pytest.mark.unit
+def test_groq_qwen_has_thinking_turned_off() -> None:
+    # Groq's Qwen3 thinks by default (seconds of hidden tokens); the bench
+    # (lab/cleanup-speed) ran it with reasoning_effort "none" at 0.18 s.
+    sent = direct.adapt_request(
+        "groq", "qwen/qwen3.8-27b", {"messages": []}, stream=False
+    )
+    assert sent["reasoning_effort"] == "none"
+    other = direct.adapt_request(
+        "groq", "openai/gpt-oss-120b", {"messages": []}, stream=False
+    )
+    assert "reasoning_effort" not in other
+
+
+@pytest.mark.unit
 def test_openai_reasoning_model_with_tools_turns_reasoning_off() -> None:
     # Live 2026-11-01: gpt-6-luna on /v1/chat/completions answered 400
     # "Function tools with reasoning_effort are not supported ... set
@@ -652,7 +666,14 @@ def test_cheap_chains_start_their_direct_section_with_openai_luna(
     raw = yaml.safe_load(prompt.read_text(encoding="utf-8"))
     if raw["cost_tier"] != "cheap":
         pytest.skip("quality prompt")
-    assert _direct_entries(prompt)[0] == "direct:openai/gpt-6-luna"
+    # A fast direct head in front of the router entries (cleanup: Groq qwen,
+    # owner 2026-11-15) is not the Omniroute-down section: look behind it.
+    models = PromptEngine().load_model_config(prompt)["models"]
+    behind_head = models[
+        next(i for i, m in enumerate(models) if not direct.is_direct(m)) :
+    ]
+    first_direct = next(m for m in behind_head if direct.is_direct(m))
+    assert first_direct == "direct:openai/gpt-6-luna"
 
 
 @pytest.mark.unit

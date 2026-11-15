@@ -111,6 +111,10 @@ models:
     input: 0.25
     output: 1.50
     source: openrouter google/gemini-3.1-flash-lite (Gemini API, GEMINI_API_KEY)
+  direct:groq/qwen/qwen3.8-27b:
+    input: 0.29
+    output: 0.59
+    source: assumed from Groq's list price for Qwen3-32B (same class); qwen3.8-27b is not on the price page we read
   direct:groq/openai/gpt-oss-120b:
     input: 0.15
     output: 0.60

@@ -1562,3 +1562,36 @@ async def test_stream_model_missing_from_the_catalog_fails_over(routes) -> None:
         ]
 
     assert deltas == ["ok"]
+
+
+@pytest.mark.unit
+def test_cleanup_chain_starts_with_fast_groq_and_falls_back_to_the_old_first() -> None:
+    # Owner 2026-11-15 (card 97): dictation cleanup is 10x faster on Groq
+    # qwen3.8-27b (median 0.18 s vs 2.0 s). Groq allows 8000 tokens a minute,
+    # so the previous first model must stay right behind it.
+    chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
+    assert chain[0] == "direct:groq/qwen/qwen3.8-27b"
+    assert chain[1] == "codex/gpt-6-luna"
+
+
+@pytest.mark.unit
+def test_direct_provider_outcomes_are_counted_for_the_rate_limit_alert() -> None:
+    # Owner 2026-11-15: tell me when Groq's per-minute cap is hit often, so I
+    # can top it up. The alert reads rate_limited / (ok + rate_limited + failed).
+    counter = or_client.DIRECT_CALLS
+    counter.clear()
+    report = or_client._ChainReport(or_client.ModelChain(("direct:groq/m", "b")))
+    report.failed(
+        "direct:groq/m", RuntimeError("x"), or_client.UpstreamFailure(429, "rate_limit")
+    )
+    report.failed(
+        "direct:groq/m", RuntimeError("x"), or_client.UpstreamFailure(503, "upstream")
+    )
+    report.failed("b", RuntimeError("x"), or_client.UpstreamFailure(429, "rate_limit"))
+    report.log("direct:groq/m")
+    assert counter.value(provider="groq", outcome="rate_limited") == 1
+    assert counter.value(provider="groq", outcome="failed") == 1
+    assert counter.value(provider="groq", outcome="ok") == 1
+    assert (
+        counter.value(provider="other", outcome="rate_limited") == 0
+    )  # "b" is not direct

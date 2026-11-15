@@ -6,6 +6,10 @@ name: cleanup
 # have a list price <= $1.00 input and <= $4.00 output per 1M tokens
 # (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
 # cost_tier quality has no cap.
+# Groq qwen3.8-27b first (owner 2026-11-15, card 97): median 0.18 s against 2.0 s for
+# codex/gpt-6-luna, same words kept (lab/cleanup-speed/RESULTS.md). Groq allows
+# 8000 tokens a minute on our key, so a 429 moves on to the old first model; the
+# mirza_toolkit_direct_calls_total alert tells the owner when to raise the cap.
 # Why: cheap class, same order as translate (2026-10-24 blind Persian test).
 # No two adjacent entries share a route.
 # Free tail ($0, 60 s cap per attempt): auto/best-free is fastest (2 s);
@@ -15,6 +19,7 @@ name: cleanup
 # the free tail, the free one ends the chain.
 cost_tier: cheap
 models:
+  - direct:groq/qwen/qwen3.8-27b
   - codex/gpt-6-luna
   - opencode-go/deepseek-v4.1-flash
   - codex/gpt-5.6-luna
