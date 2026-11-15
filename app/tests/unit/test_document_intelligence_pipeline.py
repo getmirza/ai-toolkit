@@ -7,7 +7,6 @@ Order -> AST -> Renderers -> Assets without needing GPU/network access.
 """
 
 import asyncio
-import time
 from io import BytesIO
 from unittest.mock import AsyncMock, patch
 
