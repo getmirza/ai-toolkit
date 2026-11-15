@@ -177,7 +177,17 @@ class TestJudgingFlow:
 
         key = {p["pair"]: p for p in bundle["pairs"]}
         pv = (await client.get(f"{BASE}/batches/flow1/pairs/P01")).json()
-        assert set(pv) == {"pair", "sid", "A", "B", "judgment"}
+        assert set(pv) == {
+            "pair",
+            "sid",
+            "kind",
+            "A",
+            "B",
+            "A_images",
+            "B_images",
+            "judgment",
+        }
+        assert pv["kind"] == "gist" and pv["A_images"] == [] and pv["B_images"] == []
         assert pv["judgment"] is None
         assert "**" not in pv["A"] and "Gist:" not in pv["A"]
         for name in SYSTEMS:
@@ -332,4 +342,205 @@ class TestJudgingFlow:
         r = await client.put(
             f"{BASE}/batches/flow3/pairs/P01/judgment", json={"verdict": "maybe"}
         )
+        assert r.status_code == 422
+
+
+# ----------------------------------------------------------------------------
+# kind "ocr": page images, Markdown text, its own axes
+
+PIXEL = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+OCR_SYSTEMS = {"el_prod": "element@production", "pg_gem": "page@gemini"}
+OCR_MD = {
+    "el_prod": "# نتیجه: جدول\n\n**خلاصه:** نمونه\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+    "pg_gem": "# عنوان\n\nمتن دیگر",
+}
+
+
+def make_ocr_bundle(batch: str = "ocr1") -> dict:
+    return {
+        "batch": batch,
+        "kind": "ocr",
+        "created": "2026-11-14",
+        "systems": OCR_SYSTEMS,
+        "sources": [
+            {"id": "page_a", "family": "table", "lang": "fa", "images": [PIXEL, PIXEL]},
+            {"id": "page_b", "family": "scan", "lang": "en", "images": [PIXEL]},
+        ],
+        "candidates": {
+            "el_prod": {
+                "page_a": {"text": OCR_MD["el_prod"], "images": [PIXEL]},
+                "page_b": {"text": OCR_MD["el_prod"]},
+            },
+            "pg_gem": {
+                "page_a": {"text": OCR_MD["pg_gem"], "images": [PIXEL, PIXEL]},
+                "page_b": OCR_MD["pg_gem"],  # a bare string is fine too
+            },
+        },
+        "pairs": [
+            {"pair": "P01", "sid": "page_a", "A": "el_prod", "B": "pg_gem"},
+            {"pair": "P02", "sid": "page_b", "A": "pg_gem", "B": "el_prod"},
+        ],
+    }
+
+
+@pytest.mark.unit
+class TestOcrBatch:
+    async def test_import_keeps_markdown_and_images_and_stays_blind(
+        self, client, as_judge
+    ):
+        r = await client.post(f"{BASE}/batches/import", json=make_ocr_bundle())
+        assert r.status_code == 200, r.text
+        assert r.json()["n_pairs"] == 2
+
+        row = next(
+            b
+            for b in (await client.get(f"{BASE}/batches")).json()
+            if b["batch"] == "ocr1"
+        )
+        assert row["kind"] == "ocr"
+        detail = (await client.get(f"{BASE}/batches/ocr1")).json()
+        assert detail["kind"] == "ocr"
+        assert {t["sid"]: t["n_images"] for t in detail["texts"]} == {
+            "page_a": 2,
+            "page_b": 1,
+        }
+
+        src = (await client.get(f"{BASE}/batches/ocr1/sources/page_a")).json()
+        assert src["kind"] == "ocr" and src["images"] == [PIXEL, PIXEL]
+        assert src["text"] == "" and src["words"] == 0
+
+        # clean() must not touch OCR text: labels and bold stay
+        pv = (await client.get(f"{BASE}/batches/ocr1/pairs/P01")).json()
+        assert pv["kind"] == "ocr"
+        assert pv["A"] == OCR_MD["el_prod"]
+        assert pv["B"] == OCR_MD["pg_gem"]
+        assert pv["A_images"] == [PIXEL] and pv["B_images"] == [PIXEL, PIXEL]
+        pv2 = (await client.get(f"{BASE}/batches/ocr1/pairs/P02")).json()
+        assert pv2["A"] == OCR_MD["pg_gem"] and pv2["B_images"] == []
+
+        # nothing before reveal names a system
+        seen = str(detail) + str(src) + str(pv) + str(pv2) + str(row)
+        for forbidden in (*OCR_SYSTEMS, *OCR_SYSTEMS.values(), "a_system", "b_system"):
+            assert forbidden not in seen
+        assert (await client.get(f"{BASE}/batches/ocr1/results")).status_code == 409
+
+    async def test_ocr_axes_only_on_ocr_batches(self, client, as_judge):
+        await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr2"))
+        await client.post(f"{BASE}/batches/import", json=make_bundle("gist2"))
+        url = f"{BASE}/batches/ocr2/pairs/P01/judgment"
+        ok = await client.put(
+            url,
+            json={
+                "verdict": "A",
+                "dimension": "tables",
+                "scores": {
+                    "A": {"text_accuracy": 5, "tables": 4},
+                    "B": {"structure": 2, "completeness": 3},
+                },
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["scores"]["A"]["tables"] == 4
+        # gist axes are refused on an OCR batch, in the verdict and in the scores
+        bad = await client.put(url, json={"verdict": "A", "dimension": "faithfulness"})
+        assert bad.status_code == 422
+        bad = await client.put(
+            url, json={"verdict": "tie", "scores": {"A": {"faithfulness": 3}}}
+        )
+        assert bad.status_code == 422
+        # and OCR axes are refused on a gist batch
+        gurl = f"{BASE}/batches/gist2/pairs/P01/judgment"
+        assert (
+            await client.put(gurl, json={"verdict": "A", "dimension": "tables"})
+        ).status_code == 422
+        assert (
+            await client.put(
+                gurl, json={"verdict": "tie", "scores": {"B": {"structure": 3}}}
+            )
+        ).status_code == 422
+        # gist axes still work on gist (including coherence as a dimension)
+        assert (
+            await client.put(
+                gurl,
+                json={
+                    "verdict": "B",
+                    "dimension": "coherence",
+                    "scores": {"A": {"faithfulness": 4}},
+                },
+            )
+        ).status_code == 200
+
+    async def test_results_count_ocr_dimensions(self, client, as_judge):
+        await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr3"))
+        for pid, dim in (("P01", "structure"), ("P02", "completeness")):
+            r = await client.put(
+                f"{BASE}/batches/ocr3/pairs/{pid}/judgment",
+                json={"verdict": "A", "dimension": dim},
+            )
+            assert r.status_code == 200
+        res = (await client.get(f"{BASE}/batches/ocr3/results")).json()
+        assert res["kind"] == "ocr"
+        assert res["dimensions"]["el_prod"] == {"structure": 1}
+        assert res["dimensions"]["pg_gem"] == {"completeness": 1}
+
+    async def test_old_gist_batch_without_kind_is_gist(self, client, as_judge):
+        bundle = make_bundle("old1")  # no "kind" key: the old format
+        assert "kind" not in bundle
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+        src = (await client.get(f"{BASE}/batches/old1/sources/arg_1")).json()
+        assert src["kind"] == "gist" and src["images"] == []
+        pv = (await client.get(f"{BASE}/batches/old1/pairs/P01")).json()
+        assert "**" not in pv["A"]  # clean() still runs for gist
+        # an old stored judgment shape (3 gist score keys) stays valid
+        r = await client.put(
+            f"{BASE}/batches/old1/pairs/P01/judgment",
+            json={
+                "verdict": "A",
+                "dimension": "coverage",
+                "scores": {"A": {"faithfulness": 4, "coverage": 3, "concision": 2}},
+            },
+        )
+        assert r.status_code == 200
+
+    async def test_replace_with_other_kind_is_refused_once_judged(
+        self, client, as_judge
+    ):
+        await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr4"))
+        await client.put(
+            f"{BASE}/batches/ocr4/pairs/P01/judgment", json={"verdict": "tie"}
+        )
+        other = make_bundle("ocr4")
+        r = await client.post(f"{BASE}/batches/import?replace=true", json=other)
+        assert r.status_code == 409
+        # same kind is fine
+        r = await client.post(
+            f"{BASE}/batches/import?replace=true", json=make_ocr_bundle("ocr4")
+        )
+        assert r.status_code == 200 and r.json()["replaced"] is True
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda b: b["sources"][0]["images"].append("https://example.com/x.jpg"),
+            lambda b: b["sources"][0]["images"].append("javascript:alert(1)"),
+            lambda b: b["sources"][0]["images"].append("data:text/html;base64,AAAA"),
+            lambda b: b["sources"][0].update(images=[PIXEL] * 13),
+            lambda b: b["sources"][0].update(
+                images=[], text=""
+            ),  # ocr: nothing to show
+            lambda b: b.update(kind="video"),
+        ],
+    )
+    async def test_bad_ocr_bundles_are_rejected(self, client, as_judge, mutate):
+        bundle = make_ocr_bundle("ocrbad")
+        mutate(bundle)
+        r = await client.post(f"{BASE}/batches/import", json=bundle)
+        assert r.status_code == 422, r.text
+
+    async def test_gist_source_still_needs_text(self, client, as_judge):
+        bundle = make_bundle("gistbad")
+        bundle["sources"][0]["text"] = ""
+        r = await client.post(f"{BASE}/batches/import", json=bundle)
         assert r.status_code == 422

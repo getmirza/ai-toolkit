@@ -1,5 +1,5 @@
 """
-Back-office API for blind judging of gist (لب مطلب) candidates.
+Back-office API for blind judging of gist (لب مطلب) and OCR candidates.
 
 Mounted at ``/backoffice/compare``. Every route needs a judge (see
 ``services.is_judge``). Until a batch is revealed, no response carries a
@@ -21,6 +21,7 @@ from .models import GistBatch, GistJudgment, GistPair, GistSource
 from .schemas import (
     BatchBundle,
     BatchDetail,
+    BatchKind,
     BatchSummary,
     Dimension,
     ImportResult,
@@ -78,6 +79,7 @@ async def list_batches(uid: str = Depends(judge_id)) -> list[BatchSummary]:
         out.append(
             BatchSummary(
                 batch=b.batch,
+                kind=cast("BatchKind", b.kind),
                 created=b.created,
                 n_texts=len({p.sid for p in pairs}),
                 n_pairs=n_pairs,
@@ -118,6 +120,7 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
             family=s.family,
             lang=s.lang,
             words=s.words,
+            n_images=len(s.images),
             pairs=[p.pair for p in pairs if p.sid == s.sid],
             judged=[p.pair for p in pairs if p.sid == s.sid and p.pair in judged],
         )
@@ -125,6 +128,7 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
     ]
     return BatchDetail(
         batch=b.batch,
+        kind=cast("BatchKind", b.kind),
         created=b.created,
         revealed=services.is_revealed(b),
         complete=len(pairs) > 0 and len(judged) >= len(pairs),
@@ -135,16 +139,18 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
 @router.get("/batches/{batch}/sources/{sid}", response_model=SourceView)
 async def source(batch: str, sid: str, uid: str = Depends(judge_id)) -> SourceView:
     """Full source text plus reference summaries."""
-    await _batch(batch)
+    b = await _batch(batch)
     s = await GistSource.find_one(GistSource.batch == batch, GistSource.sid == sid)
     if s is None:
         services.raise_not_found(f"text {sid}")
     return SourceView(
         sid=s.sid,
+        kind=cast("BatchKind", b.kind),
         family=s.family,
         lang=s.lang,
         words=s.words,
         text=s.text,
+        images=s.images,
         reference_summaries=s.reference_summaries,
     )
 
@@ -152,7 +158,7 @@ async def source(batch: str, sid: str, uid: str = Depends(judge_id)) -> SourceVi
 @router.get("/batches/{batch}/pairs/{pair}", response_model=PairView)
 async def pair_view(batch: str, pair: str, uid: str = Depends(judge_id)) -> PairView:
     """One blinded pair with this judge's judgment, if any."""
-    await _batch(batch)
+    b = await _batch(batch)
     p = await GistPair.find_one(GistPair.batch == batch, GistPair.pair == pair)
     if p is None:
         services.raise_not_found(f"pair {pair}")
@@ -164,8 +170,11 @@ async def pair_view(batch: str, pair: str, uid: str = Depends(judge_id)) -> Pair
     return PairView(
         pair=p.pair,
         sid=p.sid,
+        kind=cast("BatchKind", b.kind),
         A=p.a_text,
         B=p.b_text,
+        A_images=p.a_images,
+        B_images=p.b_images,
         judgment=_judgment_view(j) if j else None,
     )
 
@@ -175,10 +184,11 @@ async def put_judgment(
     batch: str, pair: str, data: JudgmentIn, uid: str = Depends(judge_id)
 ) -> JudgmentView:
     """Save or change this judge's verdict on a pair."""
-    await _batch(batch)
+    b = await _batch(batch)
     p = await GistPair.find_one(GistPair.batch == batch, GistPair.pair == pair)
     if p is None:
         services.raise_not_found(f"pair {pair}")
+    services.check_judgment_axes(b.kind, data)
     return _judgment_view(await services.save_judgment(p, data, judge_user_id=uid))
 
 
@@ -216,6 +226,7 @@ async def results(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
     b, result = await _unblinded(batch, uid)
     return {
         "batch": b.batch,
+        "kind": b.kind,
         "created": b.created,
         "system_labels": b.systems,
         "revealed_at": b.revealed_at.isoformat() if b.revealed_at else None,
@@ -229,6 +240,7 @@ async def export(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
     b, result = await _unblinded(batch, uid)
     return {
         "batch": b.batch,
+        "kind": b.kind,
         "created": b.created,
         "systems": b.systems,
         "judge_user_id": uid,

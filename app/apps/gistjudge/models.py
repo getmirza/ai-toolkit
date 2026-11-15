@@ -19,6 +19,7 @@ class GistBatch(BaseEntity):
     """A judged batch: the key's systems and the unblinding state."""
 
     batch: str
+    kind: str = "gist"  # "gist" or "ocr"; batches stored before this field are gist
     created: str = ""
     systems: dict[str, str] = Field(default_factory=dict)
     imported_by: str = ""
@@ -43,7 +44,8 @@ class GistSource(BaseEntity):
     family: str = "?"
     lang: str = "?"
     words: int = 0
-    text: str
+    text: str = ""
+    images: list[str] = Field(default_factory=list)
     reference_summaries: list[str] = Field(default_factory=list)
 
     class Settings:
@@ -57,7 +59,7 @@ class GistSource(BaseEntity):
 
 
 class GistPair(BaseEntity):
-    """A blinded pair: which system is A and B, and their cleaned texts."""
+    """A blinded pair: which system is A and B, and their texts (cleaned for gist)."""
 
     batch: str
     pair: str
@@ -66,6 +68,8 @@ class GistPair(BaseEntity):
     b_system: str
     a_text: str
     b_text: str
+    a_images: list[str] = Field(default_factory=list)
+    b_images: list[str] = Field(default_factory=list)
 
     class Settings:
         """One document per batch and pair id."""
