@@ -1092,6 +1092,28 @@ def _chain_candidates(chain: ModelChain, *, api_key: str | None) -> list[str]:
     return candidates
 
 
+def _note_rate_limit(model: str, failure: UpstreamFailure | None) -> None:
+    """Start ``model``'s cooldown when it answered 429."""
+    if failure is not None and failure.reason == "rate_limited":
+        MODEL_COOLDOWNS.start(model, Settings.llm_model_cooldown_s)
+
+
+def _without_cooling(candidates: list[str], report: "_ChainReport") -> list[str]:
+    """
+    Return ``candidates`` without the models that answered 429 lately.
+
+    Only while a model is left that is not cooling: a list of cooling models
+    is still walked in full, as the one left standing may have recovered.
+    """
+    ready = [model for model in candidates if not MODEL_COOLDOWNS.is_cooling(model)]
+    if not ready or len(ready) == len(candidates):
+        return candidates
+    for model in candidates:
+        if model not in ready:
+            report.skip(model, "cooling")
+    return ready
+
+
 @dataclass(slots=True)
 class _LlmCall:
     """One HTTP attempt at an LLM route, logged once as an ``llm.call`` line."""
@@ -1522,6 +1544,49 @@ class _RouterBreaker:
 
 
 ROUTER_BREAKER: Final = _RouterBreaker()
+
+
+class _ModelCooldowns:
+    """
+    Remembers which models answered 429 lately, process-wide.
+
+    A rate-limited model keeps refusing for a while (the router says "all
+    credentials are cooling down"). Without this memory every call of a job,
+    e.g. each page of an OCR file, asks that model first and waits for the
+    same refusal before the next model of its list serves it. A walk skips a
+    cooling model while another one is left, and asks it again once
+    LLM_MODEL_COOLDOWN_S has passed.
+    """
+
+    def __init__(self) -> None:
+        """Start with no model cooling."""
+        self.until: dict[str, float] = {}
+        self.clock: Callable[[], float] = time.monotonic
+
+    def start(self, model: str, seconds: float) -> None:
+        """Mark ``model`` as cooling for ``seconds``; a later end wins."""
+        if seconds <= 0:
+            return
+        end = self.clock() + seconds
+        if end > self.until.get(model, 0.0):
+            self.until[model] = end
+
+    def is_cooling(self, model: str) -> bool:
+        """Return True while ``model``'s cooldown runs."""
+        end = self.until.get(model)
+        if end is None:
+            return False
+        if self.clock() >= end:
+            del self.until[model]
+            return False
+        return True
+
+    def reset(self) -> None:
+        """Forget all state (tests)."""
+        self.until.clear()
+
+
+MODEL_COOLDOWNS: Final = _ModelCooldowns()
 # A failure that is not an HTTP error: the reply had no content.
 _EMPTY_REPLY_FAILURE: Final = UpstreamFailure(502, "empty_reply")
 
@@ -1752,7 +1817,7 @@ async def _complete_with_chain(
     report.sticky()
     loop = asyncio.get_running_loop()
     ends_at = loop.time() + chain.budget_s
-    candidates = _chain_candidates(chain, api_key=api_key)
+    candidates = _without_cooling(_chain_candidates(chain, api_key=api_key), report)
     _start_bypass(report, candidates, loop.time())
     first_error: OpenRouterRequestError | None = None
     failed_model: str | None = None
@@ -1775,6 +1840,7 @@ async def _complete_with_chain(
         except OpenRouterRequestError as error:
             failure = _attempt_failure(error, route)
             report.failed(model, error, failure)
+            _note_rate_limit(model, failure)
             if first_error is None:
                 first_error = error
                 if failure is None and not chain.replaces_failed:

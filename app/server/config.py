@@ -229,10 +229,30 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "OCR_PAGE_MODELS",
-            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,mirza-chat",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,"
+            "opencode-go/deepseek-v4.1-flash",
         ).split(",")
         if model.strip()
     ]
+    # Element mode: models tried after OCR_VLM_MODEL when it is rate limited or
+    # down, in order. They must read images: each was probed with a real crop
+    # (2026-11-14: gpt-6-luna and deepseek-v4.1-flash both read a Persian line;
+    # a model is added only after such a probe). DeepSeek is the last resort.
+    ocr_element_fallback_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "OCR_ELEMENT_FALLBACK_MODELS",
+            "codex/gpt-6-luna,opencode-go/deepseek-v4.1-flash",
+        ).split(",")
+        if model.strip()
+    ]
+    # A page no cloud model could read is read by local PaddleOCR (plain text,
+    # marked as lower quality, not charged) instead of being left empty.
+    ocr_local_rescue: bool = os.getenv("OCR_LOCAL_RESCUE", "true").lower() not in {
+        "0",
+        "false",
+        "no",
+    }
     ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
     # A PDF whose every page holds real text (made by Word or LibreOffice) is
     # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
@@ -302,6 +322,9 @@ class Settings(config.Settings):
     # first; background work (chunk parts, translate tasks, OCR refine) the
     # second.
     llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
+    # A model that answered 429 is skipped by model-list walks this long, then
+    # asked again. The router's own "cooling down" lasts about a minute.
+    llm_model_cooldown_s: float = float(os.getenv("LLM_MODEL_COOLDOWN_S", "60"))
     llm_chain_background_deadline_s: float = float(
         os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
     )
