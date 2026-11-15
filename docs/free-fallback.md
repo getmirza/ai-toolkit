@@ -60,6 +60,15 @@ move on its own when credit is short:
 
 Clients that do not send the flag keep the automatic route above.
 
+A claim never stays in `choosing`:
+- If the free route raises after the claim, the question goes back to
+  `needs_choice` and the answer is a 503 (the bot tells the user to tap again).
+- The periodic reconciler (`settle_parked_choices`) resets a `choosing` claim
+  older than `FREE_CHOICE_CLAIM_TIMEOUT_SECONDS` (120) to `needs_choice`, logged
+  as `free_fallback.choice_recovered`.
+- A question nobody answered within `FREE_CHOICE_TTL_SECONDS` (6 h) is declined
+  (`free_fallback.choice_expired`), even when the bot is gone.
+
 ## Fair use and concurrency
 
 Source: owner directive, 2026-10-08. It replaces the per-user cap of 3

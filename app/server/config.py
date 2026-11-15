@@ -437,6 +437,12 @@ class Settings(config.Settings):
     transcribe_reconcile_max_age_seconds: int = int(
         os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
     )
+    # Free-tier question: a claim not routed within this many seconds goes back to
+    # the question; a question nobody answered within the TTL is declined.
+    free_choice_claim_timeout_seconds: int = int(
+        os.getenv("FREE_CHOICE_CLAIM_TIMEOUT_SECONDS", 120)
+    )
+    free_choice_ttl_seconds: int = int(os.getenv("FREE_CHOICE_TTL_SECONDS", 6 * 3600))
     # Re-send failed customer webhooks of finished tasks (utils/webhook_outbox.py).
     webhook_retry_enabled: bool = os.getenv("WEBHOOK_RETRY_ENABLED", "1") == "1"
     webhook_retry_interval_seconds: float = float(

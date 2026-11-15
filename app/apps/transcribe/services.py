@@ -482,6 +482,7 @@ async def _hold_for_free_choice(
     task.fallback_state = "needs_choice"
     task.fallback_choice_amount = float(cost)
     task.fallback_choice_balance = float(quota)
+    task.fallback_asked_at = datetime.now(UTC)
     task.task_status = TaskStatusEnum.init
     logging.info(
         "free_fallback.choice_asked capability=stt task=%s required=%s balance=%s",
@@ -514,12 +515,39 @@ async def choose_free_fallback(task: TranscribeTask, choice: str) -> TranscribeT
     if choice == "decline":
         return await save_error(task, DECLINED_FREE_CHOICE_CODE)
 
-    routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    try:
+        routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    except Exception as exc:
+        # Never leave the claim behind: the question goes back, so a re-tap works.
+        released = await _release_claim(task)
+        logging.exception(
+            "free_fallback.choice_failed capability=stt task=%s released=%s",
+            task.uid,
+            released,
+        )
+        raise BaseHTTPException(
+            status_code=503,
+            error_code="free_choice_unavailable",
+            detail="The free-tier answer could not be recorded. Try again.",
+            message={"en": "The free-tier answer could not be recorded. Try again."},
+        ) from exc
     if routed is free_fallback.RouteResult.queued:
         await conditions.get_conditions().release_condition(task.uid)
         return task
     task.fallback_state = "failed"
     return await save_error(task, "insufficient_quota")
+
+
+async def _release_claim(task: TranscribeTask) -> bool:
+    """Put a claimed question back to needs_choice; False when it was no longer ours."""
+    collection = TranscribeTask.get_pymongo_collection()
+    released = await collection.find_one_and_update(
+        {"uid": task.uid, "fallback_state": "choosing"},
+        {"$set": {"fallback_state": "needs_choice"}},
+    )
+    if released is not None:
+        task.fallback_state = "needs_choice"
+    return released is not None
 
 
 # Error code of a declined question. Not a quota code: the bot must not show a
@@ -538,7 +566,7 @@ async def _claim_choice(task: TranscribeTask, target: str) -> bool:
     collection = TranscribeTask.get_pymongo_collection()
     claimed = await collection.find_one_and_update(
         {"uid": task.uid, "fallback_state": "needs_choice"},
-        {"$set": {"fallback_state": target}},
+        {"$set": {"fallback_state": target, "fallback_choice_at": datetime.now(UTC)}},
     )
     return claimed is not None
 

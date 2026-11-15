@@ -233,6 +233,9 @@ class TranscribeTaskSchema(
     # Set when the task waits for that choice: coins it needs and coins held.
     fallback_choice_amount: float | None = None
     fallback_choice_balance: float | None = None
+    # When the question was asked (expiry) and when a tap claimed it (recovery).
+    fallback_asked_at: datetime | None = None
+    fallback_choice_at: datetime | None = None
     result: str | None = None
     usage_amount: float | None = None
     usage_id: str | None = None

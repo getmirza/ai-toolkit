@@ -4,16 +4,20 @@ One winner for the free-tier answer, checked against the database.
 Two taps (or a «تأیید» and a «رد») load the same parked task and race. The
 claim is one conditional write on fallback_state == "needs_choice", so the
 free route runs once and the other answer is refused or repeated.
+
+A claim never stays in "choosing": a failed route puts the question back, a
+claim left behind by a crash is reset, and an unanswered question is declined.
 """
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
-from apps.transcribe import services
+from apps.transcribe import reconciler, services
 from apps.transcribe.models import TranscribeTask
 from utils.free_fallback import RouteResult
 
@@ -30,12 +34,12 @@ def signals(monkeypatch):
     monkeypatch.setattr(TranscribeTask, "emit_signals", AsyncMock())
 
 
-async def _parked(owner) -> str:
+async def _parked(owner, **fields) -> str:
     """Create a task waiting for the user's answer; return its uid."""
     task = await TranscribeTask.create_item({**owner, "file_url": URL})
     await TranscribeTask.get_pymongo_collection().update_one(
         {"uid": task.uid},
-        {"$set": {"fallback_state": "needs_choice", "task_status": "init"}},
+        {"$set": {"fallback_state": "needs_choice", "task_status": "init", **fields}},
     )
     return task.uid
 
@@ -44,9 +48,12 @@ async def _load(uid: str) -> TranscribeTask:
     return await TranscribeTask.find_one({"uid": uid})
 
 
+async def _stored(uid: str) -> dict:
+    return await TranscribeTask.get_pymongo_collection().find_one({"uid": uid})
+
+
 async def _stored_state(uid: str) -> str | None:
-    doc = await TranscribeTask.get_pymongo_collection().find_one({"uid": uid})
-    return doc.get("fallback_state")
+    return (await _stored(uid)).get("fallback_state")
 
 
 def _release():
@@ -116,3 +123,94 @@ async def test_decline_then_free_is_refused_in_the_database(db, owner) -> None:
     assert exc.value.status_code == 409
     route.assert_not_awaited()
     assert await _stored_state(uid) == "declined"
+
+
+# --- A failed route never leaves the claim behind -------------------------
+
+
+@pytest.mark.unit
+async def test_failed_route_puts_the_question_back_and_a_retap_works(db, owner) -> None:
+    """(a) Exception after the claim: 5xx to the bot, question back, re-tap works."""
+    uid = await _parked(owner)
+    failing = AsyncMock(side_effect=RuntimeError("redis down"))
+    with (
+        patch.object(services.free_fallback, "route_task", failing),
+        _release(),
+        pytest.raises(BaseHTTPException) as exc,
+    ):
+        await services.choose_free_fallback(await _load(uid), "free")
+    assert exc.value.status_code == 503
+    assert await _stored_state(uid) == "needs_choice"
+
+    retry = AsyncMock(return_value=RouteResult.queued)
+    with patch.object(services.free_fallback, "route_task", retry), _release():
+        await services.choose_free_fallback(await _load(uid), "free")
+    retry.assert_awaited_once()
+
+
+# --- Recovery of claims left behind by a crash, and of unanswered questions --
+
+
+@pytest.mark.unit
+async def test_claim_left_behind_by_a_crash_is_reset_to_the_question(
+    db, owner, caplog
+) -> None:
+    """(b) A choosing claim older than the claim timeout goes back to needs_choice."""
+    old = datetime.now(UTC) - timedelta(minutes=10)
+    uid = await _parked(owner, fallback_state="choosing", fallback_choice_at=old)
+    with caplog.at_level("WARNING"):
+        counts = await reconciler.settle_parked_choices()
+    assert await _stored_state(uid) == "needs_choice"
+    assert counts["choice_recovered"] == 1
+    assert "free_fallback.choice_recovered" in caplog.text
+
+
+@pytest.mark.unit
+async def test_fresh_claim_is_left_alone(db, owner) -> None:
+    fresh = datetime.now(UTC) - timedelta(seconds=10)
+    uid = await _parked(owner, fallback_state="choosing", fallback_choice_at=fresh)
+    await reconciler.settle_parked_choices()
+    assert await _stored_state(uid) == "choosing"
+
+
+@pytest.mark.unit
+async def test_unanswered_question_is_declined_after_the_ttl(db, owner) -> None:
+    """Bot gone: a question nobody answered in the TTL is declined, not waiting forever."""
+    asked = datetime.now(UTC) - timedelta(hours=7)
+    uid = await _parked(owner, fallback_asked_at=asked)
+    save_error = AsyncMock(side_effect=lambda t, *_a, **_k: t)
+    with patch.object(reconciler.services, "save_error", save_error):
+        counts = await reconciler.settle_parked_choices()
+    assert await _stored_state(uid) == "declined"
+    assert counts["choice_expired"] == 1
+    save_error.assert_awaited_once()
+    assert save_error.await_args.args[1] == "free_choice_declined"
+
+
+@pytest.mark.unit
+async def test_recent_question_is_not_expired(db, owner) -> None:
+    asked = datetime.now(UTC) - timedelta(hours=1)
+    uid = await _parked(owner, fallback_asked_at=asked)
+    await reconciler.settle_parked_choices()
+    assert await _stored_state(uid) == "needs_choice"
+
+
+@pytest.mark.unit
+async def test_periodic_reconciler_runs_the_parked_choice_recovery() -> None:
+    """The existing periodic loop also settles parked choices."""
+    from apps.transcribe import reconciler as module
+
+    with (
+        patch.object(module.Settings, "transcribe_reconcile_enabled", True),
+        patch.object(module, "wait_for_shutdown", AsyncMock(side_effect=[False, True])),
+        patch.object(module, "reconcile_once", AsyncMock(return_value={})),
+        patch.object(
+            module, "settle_parked_choices", AsyncMock(return_value={})
+        ) as settle,
+        patch.object(module.diarizer, "settle_abandoned", AsyncMock(return_value=0)),
+        patch.object(
+            module.realtime, "settle_pending_audio", AsyncMock(return_value=0)
+        ),
+    ):
+        await module.run_transcribe_reconciler()
+    settle.assert_awaited_once()
