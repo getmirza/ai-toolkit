@@ -563,6 +563,20 @@ def test_reasoning_effort_reaches_only_openai(provider: str, kept: bool) -> None
 
 
 @pytest.mark.unit
+def test_groq_qwen_has_thinking_turned_off() -> None:
+    # Groq's Qwen3 thinks by default (seconds of hidden tokens); the bench
+    # (lab/cleanup-speed) ran it with reasoning_effort "none" at 0.18 s.
+    sent = direct.adapt_request(
+        "groq", "qwen/qwen3.8-27b", {"messages": []}, stream=False
+    )
+    assert sent["reasoning_effort"] == "none"
+    other = direct.adapt_request(
+        "groq", "openai/gpt-oss-120b", {"messages": []}, stream=False
+    )
+    assert "reasoning_effort" not in other
+
+
+@pytest.mark.unit
 def test_openai_reasoning_model_with_tools_turns_reasoning_off() -> None:
     # Live 2026-11-01: gpt-6-luna on /v1/chat/completions answered 400
     # "Function tools with reasoning_effort are not supported ... set
@@ -599,6 +613,35 @@ def test_openai_default_temperature_is_kept() -> None:
         "temperature": 1,
         "max_completion_tokens": 5000,
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_direct_key_refusal_moves_on_to_the_next_entry(
+    routes, keys, status
+) -> None:
+    # Review of the Groq-first cleanup chain: a restricted or revoked key on
+    # the head entry must not take dictation down; the old first model answers.
+    refused = (status, {"error": {"message": "Forbidden"}}, {})
+    router = Router({"gemini-x": refused, "b": _ok("b", "ok")})
+    with _serve(router):
+        data = await or_client.complete_chat_json(
+            _body(), fallback_models=["direct:gemini/gemini-x", "b"]
+        )
+    assert data["chain_model"] == "b"
+    assert f"direct:gemini/gemini-x:{status}/" in _chain_lines(routes)[0][1]
+
+
+@pytest.mark.unit
+async def test_reply_without_a_message_moves_on(routes, keys) -> None:
+    router = Router({
+        "a": (200, {"choices": [{"finish_reason": "stop"}], "model": "a"}, {}),
+        "b": _ok("b", "ok"),
+    })
+    with _serve(router):
+        data = await or_client.complete_chat_json(_body(), fallback_models=["a", "b"])
+    assert data["chain_model"] == "b"
+    assert "a:502/empty_reply" in _chain_lines(routes)[0][1]
 
 
 @pytest.mark.unit
@@ -652,7 +695,14 @@ def test_cheap_chains_start_their_direct_section_with_openai_luna(
     raw = yaml.safe_load(prompt.read_text(encoding="utf-8"))
     if raw["cost_tier"] != "cheap":
         pytest.skip("quality prompt")
-    assert _direct_entries(prompt)[0] == "direct:openai/gpt-6-luna"
+    # A fast direct head in front of the router entries (cleanup: Groq qwen,
+    # owner 2026-11-15) is not the Omniroute-down section: look behind it.
+    models = PromptEngine().load_model_config(prompt)["models"]
+    behind_head = models[
+        next(i for i, m in enumerate(models) if not direct.is_direct(m)) :
+    ]
+    first_direct = next(m for m in behind_head if direct.is_direct(m))
+    assert first_direct == "direct:openai/gpt-6-luna"
 
 
 @pytest.mark.unit

@@ -18,13 +18,31 @@ import yaml
 from server.config import Settings
 from utils.billing.free_models import is_free_model
 from utils.integrations.direct_providers import (
+    PROVIDERS as DIRECT_PROVIDERS,
+)
+from utils.integrations.direct_providers import (
     adapt_request,
     direct_target,
     is_direct,
+    split_direct,
 )
+from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
+
+# How each direct provider answered a chain attempt. The Groq rate-limit alert
+# reads rate_limited / (ok + rate_limited + failed) (monitoring/host-alerts).
+DIRECT_CALLS = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_direct_calls_total",
+        "Chain attempts on direct providers: served, rate limited (429) or failed.",
+        {
+            "provider": tuple(DIRECT_PROVIDERS),
+            "outcome": ("ok", "rate_limited", "failed"),
+        },
+    )
+)
 # One ``llm.call`` line per HTTP attempt; its own logger so it can be tuned.
 call_logger = logging.getLogger(f"{__name__}.calls")
 
@@ -985,6 +1003,12 @@ class _ChainReport:
         else:
             reason = type(error).__name__
         self.skipped.append(f"{model}:{reason}")
+        if is_direct(model):
+            limited = failure is not None and failure.status == 429
+            DIRECT_CALLS.inc(
+                provider=split_direct(model)[0],
+                outcome="rate_limited" if limited else "failed",
+            )
 
     def skip(self, model: str, reason: str) -> None:
         """Record an entry that was not tried (router_down, no_key)."""
@@ -1021,6 +1045,8 @@ class _ChainReport:
         # A model a previous part of the same job moved past is expected,
         # not a failure of this call.
         only_sticky = all(entry.endswith(":sticky") for entry in self.skipped)
+        if served_by and is_direct(served_by):
+            DIRECT_CALLS.inc(provider=split_direct(served_by)[0], outcome="ok")
         level = logging.INFO if served_by and only_sticky else logging.WARNING
         logger.log(
             level,
@@ -1561,11 +1587,12 @@ def _attempt_failure(error: object, route: _Route) -> UpstreamFailure | None:
 
     A direct provider's 400/422 also moves on: providers differ in which
     parameters they accept, so one rejecting a request says nothing about
-    the next.
+    the next. So does its 401/403: a revoked or restricted key of one
+    provider must not stop the chain (the cleanup chain starts on Groq).
     """
     failure = chain_failure(error)
     status = getattr(error, "status_code", None)
-    if failure is None and route.direct and status in {400, 422}:
+    if failure is None and route.direct and status in {400, 401, 403, 422}:
         return UpstreamFailure(status, "direct_rejected")
     return failure
 
@@ -1659,13 +1686,13 @@ def _start_bypass(
 
 
 def _is_empty_reply(data: dict) -> bool:
-    """Return True for a completion whose first choice has no content."""
+    """Return True for a completion whose first choice has no message or content."""
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
     message = choices[0].get("message") if isinstance(choices[0], dict) else None
     if not isinstance(message, dict):
-        return False
+        return True  # no message at all: nothing to serve
     return not message.get("content") and not message.get("tool_calls")
 
 

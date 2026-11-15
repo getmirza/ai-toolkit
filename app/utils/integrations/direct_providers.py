@@ -144,6 +144,7 @@ def direct_target(entry: str) -> DirectTarget | None:
 # OpenAI reasoning models (GPT-5/6 families, o-series) reject ``max_tokens``
 # ("Use 'max_completion_tokens' instead") and any temperature but the
 # default 1 (verified live against the OpenAI API, 2026-10-24).
+_GROQ_QWEN = re.compile(r"^qwen/qwen3")
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|gpt-6|o\d)")
 # Of those, only the GPT-6 family takes reasoning_effort "none"; GPT-5 and
 # the o-series answer 400 to it.
@@ -164,6 +165,7 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
       MIN_REASONING_COMPLETION_TOKENS; with tools they get
       ``reasoning_effort: none`` unless the caller set one.
     - streams to openai/openrouter ask for usage (``stream_options``).
+    - groq qwen3: ``reasoning_effort: none`` (thinking off).
     - gemini, groq, openrouter, cerebras, mistral, deepseek: accepted as
       sent (OpenAI-compatible ``max_tokens``, ``temperature``,
       ``response_format``).
@@ -172,6 +174,9 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
     if provider != "openai":
         # OpenAI's values ("none") are not portable: Gemini 3.5 answers 400.
         request.pop("reasoning_effort", None)
+    if provider == "groq" and _GROQ_QWEN.match(model):
+        # Qwen3 thinks by default; "none" is what the speed bench used (0.18 s).
+        request["reasoning_effort"] = "none"
     if provider == "openai":
         max_tokens = request.pop("max_tokens", None)
         if _OPENAI_REASONING.match(model):
