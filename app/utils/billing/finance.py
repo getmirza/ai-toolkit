@@ -43,6 +43,9 @@ METER_FAILURES = REGISTRY.register(
 # breaks matching against universal (variant=null) enrollments / quotas.
 _raw_resource_variant = getattr(Settings, "UFAAS_RESOURCE_VARIANT", None)
 resource_variant: str | None = _raw_resource_variant or None
+# The asset every price is in; other assets (``dictation_seconds``) are named
+# by their caller.
+COIN = "coin"
 DEFAULT_MARKUP = 1.2
 
 
@@ -321,13 +324,13 @@ def _task_idempotency_key(meta_data: dict | None) -> str | None:
     return None
 
 
-def _usage_request(context: dict) -> UsageCreateSchema:
+def _usage_request(context: dict, asset: str = COIN) -> UsageCreateSchema:
     """Build the usage body; a bad amount or user id is a counted failure."""
     try:
         return UsageCreateSchema(
             user_id=context["user_id"],
             workspace_id=context["workspace_id"],
-            asset="coin",
+            asset=asset,
             amount=Decimal(str(context["amount"])),
             variant=resource_variant,
             meta_data=context["meta_data"],
@@ -339,6 +342,43 @@ def _usage_request(context: dict) -> UsageCreateSchema:
         raise
 
 
+def _log_metered(
+    usage: UsageSchema,
+    meta_data: dict | None,
+    user_id: str,
+    workspace_id: str | None,
+    idempotency_key: str | None,
+    asset: str,
+) -> None:
+    """Log a recorded usage and add it to the request's event log."""
+    meta = meta_data or {}
+    logging.getLogger(__name__).info(
+        "task.1_4.manual_verify metered service=%s amount=%s "
+        "user_id=%s workspace_id=%s usage_id=%s idempotency_key=%s asset=%s",
+        meta.get("service"),
+        usage.amount,
+        user_id,
+        workspace_id,
+        usage.uid,
+        idempotency_key,
+        asset,
+    )
+    detail = f"service={meta.get('service') or '-'}"
+    if asset != COIN:
+        detail += f" asset={asset} amount={usage.amount}"
+    _trace_event(
+        "billing.meter",
+        status="ok",
+        # "cost" is coins; another asset is named in the detail.
+        cost=float(usage.amount) if asset == COIN else 0.0,
+        refs=[
+            f"usage:{usage.uid}",
+            *([f"task:{meta['task_uid']}"] if meta.get("task_uid") else []),
+        ],
+        detail=detail,
+    )
+
+
 async def meter_cost(
     user_id: str,
     amount: float,
@@ -346,6 +386,7 @@ async def meter_cost(
     *,
     workspace_id: str | None = None,
     idempotency_key: str | None = None,
+    asset: str = COIN,
 ) -> UsageSchema | None:
     """
     Record usage cost for a user.
@@ -358,6 +399,8 @@ async def meter_cost(
             shared quota pool instead of the user's personal balance,
             while user_id still records who incurred it.
         idempotency_key: Stable operation key used by Finance to make retries safe.
+        asset: What is spent; ``amount`` is in its unit. Only coins take part
+            in the attempt ledger and the task charge ledger (refunds).
 
     Returns:
         The created usage record schema.
@@ -370,7 +413,7 @@ async def meter_cost(
     idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
     # One attempt is charged once (owner, 2026-11-12).
     attempt_id, idempotency_key, amount, meta_data = await _attempt_part(
-        user_id, workspace_id, amount, meta_data, idempotency_key
+        user_id, workspace_id, amount, meta_data, idempotency_key, asset
     )
     if amount <= 0 and attempt_id:
         # An earlier part of the attempt already paid for this one: nothing is
@@ -383,7 +426,7 @@ async def meter_cost(
         "meta_data": meta_data,
         "idempotency_key": idempotency_key,
     }
-    usage_schema = _usage_request(failure_context)
+    usage_schema = _usage_request(failure_context, asset)
     async with get_ufaas_client() as ufaas_client:
         attempts = 3 if idempotency_key else 1
         for attempt in range(attempts):
@@ -393,29 +436,8 @@ async def meter_cost(
                 )
                 usage_response.raise_for_status()
                 usage = UsageSchema.model_validate(usage_response.json())
-                logging.getLogger(__name__).info(
-                    "task.1_4.manual_verify metered service=%s amount=%s "
-                    "user_id=%s workspace_id=%s usage_id=%s idempotency_key=%s",
-                    (meta_data or {}).get("service"),
-                    usage.amount,
-                    user_id,
-                    workspace_id,
-                    usage.uid,
-                    idempotency_key,
-                )
-                _trace_event(
-                    "billing.meter",
-                    status="ok",
-                    cost=float(usage.amount),
-                    refs=[
-                        f"usage:{usage.uid}",
-                        *(
-                            [f"task:{meta_data['task_uid']}"]
-                            if (meta_data or {}).get("task_uid")
-                            else []
-                        ),
-                    ],
-                    detail=f"service={(meta_data or {}).get('service') or '-'}",
+                _log_metered(
+                    usage, meta_data, user_id, workspace_id, idempotency_key, asset
                 )
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 retryable_status = not isinstance(exc, httpx.HTTPStatusError) or (
@@ -437,7 +459,7 @@ async def meter_cost(
             else:
                 # Kept under its task, so a failed task gets it back.
                 await _remember_charge(
-                    usage, meta_data, user_id, attempt_id, idempotency_key
+                    usage, meta_data, user_id, attempt_id, idempotency_key, asset
                 )
                 return usage
     return None
@@ -449,14 +471,18 @@ async def _attempt_part(
     amount: float,
     meta_data: dict | None,
     key: str | None,
+    asset: str = COIN,
 ) -> tuple[str | None, str | None, float, dict | None]:
     """
     Return ``(attempt_id, key, amount to charge now, metadata)``.
 
     Without an attempt id nothing changes. With one, only what this part
     costs above the attempt's earlier charges is charged; 0 means an earlier
-    part already paid for it.
+    part already paid for it. The attempt ledger counts coins: a usage of
+    another asset is never a part of an attempt.
     """
+    if asset != COIN:
+        return None, key, amount, meta_data
     attempt_id, meta_data = _attempt_of(meta_data)
     if not attempt_id:
         return None, key, amount, meta_data
@@ -518,8 +544,11 @@ async def _remember_charge(
     user_id: str,
     attempt_id: str | None,
     key: str | None,
+    asset: str = COIN,
 ) -> None:
-    """Keep the charge under its task (refunds) and its attempt."""
+    """Keep a coin charge under its task (refunds) and its attempt."""
+    if asset != COIN:
+        return  # the task charge ledger counts coins
     from utils.billing import refunds
 
     if not (attempt_id and key):
@@ -696,13 +725,14 @@ async def get_quota_snapshot(
     *,
     workspace_id: str | None = None,
     client: httpx.AsyncClient | None = None,
+    asset: str = COIN,
 ) -> QuotaSchema:
     """
     Return the full quota snapshot (balance, overdue) from the finance API.
 
     Callers check ``Settings.finance_api_key`` first; this always calls finance.
     """
-    params: dict[str, str] = {"user_id": user_id, "asset": "coin"}
+    params: dict[str, str] = {"user_id": user_id, "asset": asset}
     if resource_variant:
         params["variant"] = resource_variant
     if workspace_id:

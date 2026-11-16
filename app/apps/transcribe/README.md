@@ -158,6 +158,11 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    `audio_format=auto`, `language_hints=["fa","en"]`. The server injects its
    own Soniox `api_key` and `client_reference_id` — do not send them.
 
+   The keyboard may add `"purpose": "dictation"` (never sent to the provider):
+   the session is then paid from the user's subscription when one applies
+   (see [Dictation subscription](#dictation-subscription)). Any other value
+   is ignored.
+
 2. Then stream **raw binary audio frames**. Optional text control messages:
    `{"type":"end"}`, `{"type":"finalize"}`, `{"type":"keepalive"}`.
 
@@ -169,6 +174,7 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    | `{"type":"final","text":...}` | finalized segment |
    | `{"type":"finished","final_audio_proc_ms":...,"total_audio_proc_ms":...}` | session end; includes `task_uid` / `file_url` when the recording was persisted |
    | `{"type":"error","detail":...}` | failure (bad config, buffer overflow, upstream) |
+   | `{"type":"session","billing":"subscription","seconds_left":N}` or `{"type":"session","billing":"coin","reason":...}` | first message, only for a session that sent `purpose: "dictation"`: how it is paid |
 
    Errors may also carry `code` (`provider_error`, `internal_error`,
    `audio_buffer_limit`, `invalid_control`) and `retryable`. A session that
@@ -176,7 +182,43 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    `retryable: true`, `task_uid`) and no `finished`; its recording and partial
    text are stored as an `error` task.
 
-   Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`.
+   Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`,
+   `4402` no coins (`error_code: "insufficient_quota"`). The coin check runs
+   at connect; a user without coins is refused when the config arrives,
+   unless the session is a subscription session.
+
+### Dictation subscription
+
+A subscription is saas enrollments of the asset `dictation_seconds`
+(`dictation_sub.py`). A session with `purpose: "dictation"` and no
+`attempt_id` is a *subscription session* when the user has seconds left and
+runs fewer than `DICTATION_SUB_MAX_SESSIONS` (2) subscription sessions at that
+moment. Every other session is a coin session, exactly as before; the
+`reason` in the `session` message says why: `attempt` (the config has an
+`attempt_id`: meeting live links stay on coins), `no_seconds`,
+`session_limit`, `unavailable` (saas or Mongo did not answer within 3 s, or
+billing is off).
+
+- **Seconds left** is the saas quota `leftover` of `dictation_seconds`, read
+  with the session's user and workspace like the coin quota. Credit
+  (`available` on a postpaid tenant) never counts.
+- **Session limit:** a lease per running session in the Mongo collection
+  `dictation_leases` (`{_id: "<user_id>:<slot>", user_id, slot, session_id,
+  lease_until}`), renewed every 30 s, removed when the audio ends, free again
+  90 s after a session died (TTL index on `lease_until`).
+- **Session end:** the seconds left are read again and
+  `min(duration, left)` is recorded as a usage of `dictation_seconds`
+  (`meta_data.billing = "subscription"`, idempotency key
+  `ai-toolkit:transcribe:<task_uid>:dictation_seconds`). Only the seconds
+  above that are priced in coins (`billing = "subscription_overflow"`, key
+  `...:dictation_overflow`). A 402 for the seconds (another session spent
+  them) is tried once more with what is left. When saas could not record the
+  seconds for another reason, no coins are charged for them (never twice).
+- **Logs:** `dictation_sub.session_started`, `dictation_sub.limit_reached`,
+  `dictation_sub.decide_failed`, `dictation_sub.metered`,
+  `dictation_sub.meter_failed`, `dictation_sub.lease_renew_failed`,
+  `dictation_sub.lease_lost`, `dictation_sub.lease_release_failed`. The
+  task's `meta_data.billing` is `subscription` for such a session.
 
 ### Providers and failover
 
