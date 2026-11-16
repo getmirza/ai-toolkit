@@ -135,10 +135,6 @@ class Settings(config.Settings):
     soniox_rt_max_buffer_bytes: int = int(
         os.getenv("SONIOX_RT_MAX_BUFFER_BYTES", str(50 * 1024 * 1024))
     )
-    # Keyboard subscription (``dictation_seconds``): most realtime dictation
-    # sessions one user may run on the subscription at the same time; a
-    # session above it runs on coins.
-    dictation_sub_max_sessions: int = int(os.getenv("DICTATION_SUB_MAX_SESSIONS", "2"))
     # Realtime STT breaker, latency rule. Mode off | shadow | enforce: shadow
     # only logs and counts sessions whose real stream backlog would trip it.
     stt_breaker_latency_mode: str = os.getenv("STT_BREAKER_LATENCY_MODE", "shadow")

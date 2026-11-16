@@ -189,97 +189,57 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
 
 ### Dictation subscription
 
-A subscription is saas enrollments of the asset `dictation_seconds`
-(`dictation_sub.py`). A session with `purpose: "dictation"` and without
-`attempt_mode: "segments"` is a *subscription session* when the user has
-seconds left and runs fewer than `DICTATION_SUB_MAX_SESSIONS` (2) subscription sessions at that
-moment. Every other session is a coin session, exactly as before; the
-`reason` in the `session` message says why: `attempt` (the config has
-`attempt_mode: "segments"`: meeting live links stay on coins), `no_seconds`,
-`session_limit`, `unavailable` (saas or Mongo did not answer within 3 s, or
-billing is off).
+The keyboard subscription is run by saas (the finance service); this service
+is a thin client of its *metered sessions* (`dictation_sub.py`, saas
+`apps/session`). saas holds every rule: who has `dictation_seconds`, the two
+sessions at the same time, one charge per dictation, the settling of sessions
+that never finished.
 
-- **Seconds left** is the saas quota `leftover` of `dictation_seconds`. It is
-  read the way saas spends it: the workspace's enrollments and then the
-  user's personal ones, added up (a personal workspace is read once). Credit
-  (`available` on a postpaid tenant) never counts. When some enrollments
-  show in both reads, saas refuses the sum (402) and the second try asks only
-  for what one read alone shows.
-- **Coins and debt:** overdue coin debt does not stop a subscription session
-  (intended: the user paid for these seconds); it stops only what is paid in
-  coins. A user *without coins* needs at least 5 s left to start one, and
-  the session ends when the audio reaches the seconds left: the text so far
-  is sent and kept, then the client gets `{"type":"error","error_code":
+- **Start.** A session with `purpose: "dictation"` and without
+  `attempt_mode: "segments"` opens a saas session: asset
+  `dictation_seconds`, fallback `coin` at the live price per second, and the
+  keyboard's `attempt_id` as the saas `operation_key`. The `session` message
+  tells the app the answer: `billing: "subscription"` with `seconds_left`, or
+  `billing: "coin"` with a `reason`: `no_seconds`, `session_limit`, `attempt`
+  (a meeting link: stays a coin session of this service), `unavailable` (saas
+  did not answer within 3 s, or billing is off: a coin session of this
+  service, as before).
+- **Who charges.** A session saas opened is charged by saas at its finish,
+  also when saas put it on coins (`fallback`). Every other session is charged
+  here exactly as before; a session without the purpose never touches any of
+  this.
+- **Heartbeat.** Every 30 s with the seconds of audio so far. Its answer can
+  move the session to coins (saas gave its slot to another session of the
+  user; the app gets a second `session` message with `billing: "coin"`,
+  `reason: "session_limit"`) or set a cap.
+- **Cap.** When nothing pays above the seconds left (no coins), saas answers
+  `cap_units`; the session ends when the audio reaches it: the text so far is
+  sent and kept, then the client gets `{"type":"error","error_code":
   "subscription_exhausted","retryable":false,"task_uid":...}` instead of
-  `finished`, with close code `4402`. A user with coins is not cut; the
-  audio above the seconds left is paid in coins.
-- **Session limit:** a lease per running session in the Mongo collection
-  `dictation_leases` (`{_id: "<user_id>:<slot>", user_id, slot, session_id,
-  lease_until, reserved}`), renewed every 30 s, removed when the audio ends, free again
-  90 s after a session died (TTL index on `lease_until`).
-- **Session end:** the seconds left are read again and
-  `min(duration, left)` is recorded as a usage of `dictation_seconds`
-  (`meta_data.billing = "subscription"`, idempotency key
-  `ai-toolkit:transcribe:<task_uid>:dictation_seconds`). Only the seconds
-  above that are priced in coins (`billing = "subscription_overflow"`, key
-  `...:dictation_overflow`). A 402 for the seconds (another session spent
-  them) is tried once more with what is left. When saas could not record the
-  seconds for another reason, no coins are charged for them (never twice).
-- **Attempts:** the keyboard's `attempt_id` (no mode) does not stop a
-  subscription session, and one attempt is charged once, in seconds and in
-  coins together (`utils/billing/attempt_seconds.py`, collection
-  `attempt_seconds`, kept 7 days like the coin ledger). A live link of an
-  attempt draws only the audio no earlier part has paid: a retry that replays
-  the whole dictation draws nothing more, a longer one draws the difference.
-  A coin part of the attempt (overflow, a live coin session, the batch
-  fallback) is priced only on the audio the seconds paid for do not cover
-  (usage `meta_data.attempt_seconds_covered`; only its transcription cost,
-  never a translation), then goes through the coin ledger as before.
-  An attempt takes at most 4 subscription live parts, like the coin ledger;
-  a part above that, after the 7-day window, or a coin part the coin ledger
-  no longer takes, is charged on its own in full, so an attempt id used
-  again is never free. An attempt without a seconds record is charged
-  exactly as before. A coin part that names no audio duration (chunked
-  batch) keeps its price.
-- **saas failures:** the read of the seconds left and the usage are each
-  tried 3 times at a session's end. Every subscription session has a claim
-  in `attempt_seconds` (its attempt's record, or a record of its own when it
-  has no attempt or the attempt takes no more parts). The amount is stored
-  on the claim (`asked`) *before* the usage is sent. A draw that still has
-  no outcome (a 5xx, a lost answer, a restart) stays *open*: live parts count
-  it as covered (never drawn twice), coin parts do not (never free). The
-  transcribe reconciler meters such a session again after 5 minutes
-  (`dictation_sub.reconcile_claims`: only due claims, oldest first, at most
-  8 tries with growing waits; then `dictation_sub.reconcile_gave_up`, an
-  error for a person). A replay sends exactly the `asked` amount under the
-  same idempotency key, whatever is left by then: saas may have recorded the
-  first request, and only a 402 says it did not. A 402 for seconds is
-  expected (another session spent them) and is not counted in
-  `mirza_toolkit_billing_meter_failures_total`.
-- **Two sessions without coins:** a session of a user without coins reserves
-  its seconds on its lease (`reserved`); another such session gets only the
-  seconds left minus what others reserved, and is refused under 5 s. What an
-  ended session used stays reserved until its usage is recorded (at most
-  10 minutes). Two that start at the same moment may both be refused, never
-  both get everything.
-- **Known limits:** seconds are not refunded (a failed live session is never
-  billed; a refunded coin part does not give seconds back). A coin part and
-  a seconds part of one attempt that end at the same moment are not
-  coordinated. When a draw had no outcome and the batch fallback of the same
-  attempt paid coins before the reconciler confirmed the seconds, that audio
-  is paid in both; nothing is given back by itself, and
-  `dictation_sub.paid_twice` (error) names the user and the seconds.
-- **Logs:** `dictation_sub.session_started`, `dictation_sub.limit_reached`,
-  `dictation_sub.decide_failed`, `dictation_sub.metered`,
-  `dictation_sub.meter_failed`, `dictation_sub.lease_renew_failed`,
-  `dictation_sub.lease_lost`, `dictation_sub.lease_release_failed`,
-  `billing.attempt_seconds_applied`, `billing.attempt_seconds_unreadable`,
-  `billing.attempt_seconds_no_duration`, `billing.attempt_seconds_closed`,
-  `dictation_sub.exhausted`, `dictation_sub.reconciled`,
-  `dictation_sub.reconcile_failed`, `dictation_sub.reconcile_gave_up`,
-  `dictation_sub.paid_twice`, `dictation_sub.draw_not_durable`,
-  `dictation_sub.no_free_seconds`. The
-  task's `meta_data.billing` is `subscription` for such a session.
+  `finished`, with close code `4402`.
+- **No coins.** The coin check still runs at connect. A user without coins is
+  refused when the config arrives (or after 10 s without one), unless saas
+  runs the session on the subscription.
+- **Finish.** One `finish` with the seconds used, under the key
+  `ai-toolkit:rt-session:<saas session id>`, tried 4 times with growing
+  waits. If it never arrives nothing is charged here: saas settles the
+  session from its last heartbeat. A failed live session is closed with
+  0 seconds.
+- **The file of a dictation.** A file charge with an `attempt_id` asks saas
+  whether it keeps that dictation as an operation
+  (`GET /operations/{attempt_id}/coverage`). If so, the usage is sent with
+  `operation_key`, `operation_asset`, `units` (the audio seconds) and
+  `units_amount` (the transcription cost) at its full price, and saas charges
+  only the audio not paid yet; this service's attempt ledger is not used for
+  it. Otherwise (an app without the subscription, saas not reachable) the
+  charge goes through the attempt ledger as before.
+- **Logs:** `dictation_sub.session_started`, `dictation_sub.open_failed`,
+  `dictation_sub.heartbeat_failed`, `dictation_sub.billing_changed`,
+  `dictation_sub.session_over`, `dictation_sub.exhausted`,
+  `dictation_sub.metered`, `dictation_sub.finish_retry`,
+  `dictation_sub.finish_failed` (error), `dictation_sub.close_failed`,
+  `billing.operation_unknown`, `billing.operation_covered`. The task's
+  `meta_data` has `saas_session_id` and `billing`.
 
 ### Providers and failover
 

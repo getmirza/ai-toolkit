@@ -43,9 +43,6 @@ METER_FAILURES = REGISTRY.register(
 # breaks matching against universal (variant=null) enrollments / quotas.
 _raw_resource_variant = getattr(Settings, "UFAAS_RESOURCE_VARIANT", None)
 resource_variant: str | None = _raw_resource_variant or None
-# The asset every price is in; other assets (``dictation_seconds``) are named
-# by their caller.
-COIN = "coin"
 DEFAULT_MARKUP = 1.2
 
 
@@ -313,6 +310,9 @@ async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
         yield client
 
 
+_OPERATION_FIELDS = {"operation_key", "operation_asset", "units", "units_amount"}
+
+
 def _task_idempotency_key(meta_data: dict | None) -> str | None:
     """``ai-toolkit:<service>:<task_uid>`` when the metadata names both."""
     if not meta_data:
@@ -324,78 +324,103 @@ def _task_idempotency_key(meta_data: dict | None) -> str | None:
     return None
 
 
-def _expected_refusal(exc: Exception, asset: str) -> bool:
+# The asset saas sessions of a keyboard dictation meter (its subscription).
+DICTATION_ASSET = "dictation_seconds"
+
+
+def _audio_seconds(meta: dict) -> float:
+    """Return the audio duration a charge names in its metadata, else 0."""
+    seconds = _as_float(meta.get("audio_duration_seconds"))
+    if seconds <= 0:
+        seconds = _as_float(meta.get("audio_duration_ms")) / 1000.0
+    return max(0.0, seconds)
+
+
+async def _saas_operation(
+    user_id: str, meta_data: dict | None, key: str | None
+) -> dict | None:
     """
-    Tell a 402 for another asset than coins: its caller expects and handles it.
+    Return the fields that make a charge a part of its saas operation.
 
-    Seconds of a subscription that another session spent first go to coins
-    (``dictation_sub``); that is not a usage saas failed to record.
+    A keyboard dictation whose live link saas ran (the keyboard subscription,
+    ``apps.transcribe.dictation_sub``) is a saas *operation* under its attempt
+    id: saas knows what its live links drew and paid. The file of the same
+    dictation is then charged as a part of that operation: saas charges only
+    the audio no part has paid yet, and this service's own attempt ledger is
+    not used (saas is the one ledger of that dictation).
+
+    None, and everything stays as before, for: a charge without an attempt
+    id, an idempotency key or an audio duration; a live session of this
+    service; a meeting attempt (``segments``); an attempt saas does not keep
+    (every dictation of an app that does not use the subscription); and when
+    saas cannot be asked.
     """
-    return (
-        asset != COIN
-        and isinstance(exc, httpx.HTTPStatusError)
-        and exc.response.status_code == 402
-    )
+    meta = meta_data or {}
+    if not key or meta.get("realtime") or "attempt_id" not in meta:
+        return None
+    attempt_id, _ = _attempt_of(meta_data)
+    units = _audio_seconds(meta)
+    if not attempt_id or meta.get("attempt_mode") == "segments" or units <= 0:
+        return None
+    try:
+        async with get_ufaas_client() as ufaas_client:
+            response = await ufaas_client.get(
+                f"/operations/{attempt_id}/coverage",
+                params={"asset": DICTATION_ASSET, "user_id": user_id},
+            )
+            response.raise_for_status()
+            kept = bool(response.json().get("exists"))
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "billing.operation_unknown attempt=%s task_uid=%s "
+            "(charged with this service's attempt ledger)",
+            attempt_id,
+            meta.get("task_uid"),
+            exc_info=True,
+        )
+        return None
+    if not kept:
+        return None
+    operation: dict[str, object] = {
+        "operation_key": attempt_id,
+        "operation_asset": DICTATION_ASSET,
+        "units": Decimal(str(round(units, 3))),
+    }
+    if meta.get("transcription_cost") is not None:
+        # Only the audio's price is lowered, not a translation in the charge.
+        operation["units_amount"] = Decimal(str(meta["transcription_cost"]))
+    return operation
 
 
-def _record_unless_expected(exc: Exception, asset: str, context: dict) -> None:
-    if not _expected_refusal(exc, asset):
-        _record_meter_failure(exc, **context)
+def _usage_of(body: dict, operation: dict | None, context: dict) -> UsageSchema:
+    """Read saas's answer; a part its operation covers in full is a zero usage."""
+    if operation is not None and body.get("uid") is None:
+        logging.getLogger(__name__).info(
+            "billing.operation_covered operation=%s task_uid=%s",
+            operation["operation_key"],
+            (context["meta_data"] or {}).get("task_uid"),
+        )
+        return _covered_usage(context["user_id"], context["workspace_id"])
+    return UsageSchema.model_validate(body)
 
 
-def _usage_request(context: dict, asset: str = COIN) -> UsageCreateSchema:
+def _usage_request(context: dict, operation: dict | None = None) -> UsageCreateSchema:
     """Build the usage body; a bad amount or user id is a counted failure."""
     try:
         return UsageCreateSchema(
             user_id=context["user_id"],
             workspace_id=context["workspace_id"],
-            asset=asset,
+            asset="coin",
             amount=Decimal(str(context["amount"])),
             variant=resource_variant,
             meta_data=context["meta_data"],
             idempotency_key=context["idempotency_key"],
+            **(operation or {}),
         )
     except Exception as exc:
         # Such a usage can never be recorded.
         _record_meter_failure(exc, reason="invalid", **context)
         raise
-
-
-def _log_metered(
-    usage: UsageSchema,
-    meta_data: dict | None,
-    user_id: str,
-    workspace_id: str | None,
-    idempotency_key: str | None,
-    asset: str,
-) -> None:
-    """Log a recorded usage and add it to the request's event log."""
-    meta = meta_data or {}
-    logging.getLogger(__name__).info(
-        "task.1_4.manual_verify metered service=%s amount=%s "
-        "user_id=%s workspace_id=%s usage_id=%s idempotency_key=%s asset=%s",
-        meta.get("service"),
-        usage.amount,
-        user_id,
-        workspace_id,
-        usage.uid,
-        idempotency_key,
-        asset,
-    )
-    detail = f"service={meta.get('service') or '-'}"
-    if asset != COIN:
-        detail += f" asset={asset} amount={usage.amount}"
-    _trace_event(
-        "billing.meter",
-        status="ok",
-        # "cost" is coins; another asset is named in the detail.
-        cost=float(usage.amount) if asset == COIN else 0.0,
-        refs=[
-            f"usage:{usage.uid}",
-            *([f"task:{meta['task_uid']}"] if meta.get("task_uid") else []),
-        ],
-        detail=detail,
-    )
 
 
 async def meter_cost(
@@ -405,7 +430,6 @@ async def meter_cost(
     *,
     workspace_id: str | None = None,
     idempotency_key: str | None = None,
-    asset: str = COIN,
 ) -> UsageSchema | None:
     """
     Record usage cost for a user.
@@ -418,8 +442,6 @@ async def meter_cost(
             shared quota pool instead of the user's personal balance,
             while user_id still records who incurred it.
         idempotency_key: Stable operation key used by Finance to make retries safe.
-        asset: What is spent; ``amount`` is in its unit. Only coins take part
-            in the attempt ledger and the task charge ledger (refunds).
 
     Returns:
         The created usage record schema.
@@ -430,9 +452,11 @@ async def meter_cost(
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
     idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
-    # One attempt is charged once (owner, 2026-11-12).
+    # One attempt is charged once (owner, 2026-11-12): by saas when it keeps
+    # the dictation as an operation, else by this service's attempt ledger.
+    operation = await _saas_operation(user_id, meta_data, idempotency_key)
     attempt_id, idempotency_key, amount, meta_data = await _attempt_part(
-        user_id, workspace_id, amount, meta_data, idempotency_key, asset
+        user_id, workspace_id, amount, meta_data, idempotency_key, operation
     )
     if amount <= 0 and attempt_id:
         # An earlier part of the attempt already paid for this one: nothing is
@@ -445,25 +469,52 @@ async def meter_cost(
         "meta_data": meta_data,
         "idempotency_key": idempotency_key,
     }
-    usage_schema = _usage_request(failure_context, asset)
+    usage_schema = _usage_request(failure_context, operation)
     async with get_ufaas_client() as ufaas_client:
         attempts = 3 if idempotency_key else 1
         for attempt in range(attempts):
             try:
                 usage_response = await ufaas_client.post(
-                    "/usages", json=usage_schema.model_dump(mode="json")
+                    "/usages",
+                    json=usage_schema.model_dump(
+                        mode="json",
+                        # Sent only for a part of an operation: every other
+                        # usage has the same body as before.
+                        exclude=None if operation else _OPERATION_FIELDS,
+                    ),
                 )
                 usage_response.raise_for_status()
-                usage = UsageSchema.model_validate(usage_response.json())
-                _log_metered(
-                    usage, meta_data, user_id, workspace_id, idempotency_key, asset
+                usage = _usage_of(usage_response.json(), operation, failure_context)
+                logging.getLogger(__name__).info(
+                    "task.1_4.manual_verify metered service=%s amount=%s "
+                    "user_id=%s workspace_id=%s usage_id=%s idempotency_key=%s",
+                    (meta_data or {}).get("service"),
+                    usage.amount,
+                    user_id,
+                    workspace_id,
+                    usage.uid,
+                    idempotency_key,
+                )
+                _trace_event(
+                    "billing.meter",
+                    status="ok",
+                    cost=float(usage.amount),
+                    refs=[
+                        f"usage:{usage.uid}",
+                        *(
+                            [f"task:{meta_data['task_uid']}"]
+                            if (meta_data or {}).get("task_uid")
+                            else []
+                        ),
+                    ],
+                    detail=f"service={(meta_data or {}).get('service') or '-'}",
                 )
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 retryable_status = not isinstance(exc, httpx.HTTPStatusError) or (
                     exc.response.status_code >= 500
                 )
                 if attempt + 1 >= attempts or not retryable_status:
-                    _record_unless_expected(exc, asset, failure_context)
+                    _record_meter_failure(exc, **failure_context)
                     await _release_refused(exc, attempt_id, user_id, idempotency_key)
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
@@ -478,7 +529,7 @@ async def meter_cost(
             else:
                 # Kept under its task, so a failed task gets it back.
                 await _remember_charge(
-                    usage, meta_data, user_id, attempt_id, idempotency_key, asset
+                    usage, meta_data, user_id, attempt_id, idempotency_key
                 )
                 return usage
     return None
@@ -490,17 +541,17 @@ async def _attempt_part(
     amount: float,
     meta_data: dict | None,
     key: str | None,
-    asset: str = COIN,
+    operation: dict | None = None,
 ) -> tuple[str | None, str | None, float, dict | None]:
     """
     Return ``(attempt_id, key, amount to charge now, metadata)``.
 
     Without an attempt id nothing changes. With one, only what this part
     costs above the attempt's earlier charges is charged; 0 means an earlier
-    part already paid for it. The attempt ledger counts coins: a usage of
-    another asset is never a part of an attempt.
+    part already paid for it. A part of a saas ``operation`` is not counted
+    here: saas is the ledger of that dictation and gets its full price.
     """
-    if asset != COIN:
+    if operation is not None:
         return None, key, amount, meta_data
     attempt_id, meta_data = _attempt_of(meta_data)
     if not attempt_id:
@@ -511,8 +562,6 @@ async def _attempt_part(
 
     key = key or f"ai-toolkit:attempt-part:{uuid4()}"
     meta = dict(meta_data or {})
-    price = amount
-    amount = await _without_covered_seconds(user_id, attempt_id, amount, meta)
     try:
         charge = await attempts.reserve(
             user_id=user_id,
@@ -533,94 +582,13 @@ async def _attempt_part(
         )
         raise
     if charge is None:
-        # The attempt is closed: this request is charged on its own, at its
-        # full price (it is not this dictation, so its seconds do not count).
+        # The attempt is closed: this request is charged on its own.
         meta["attempt_closed"] = True
-        for marker in ("attempt_seconds_covered", "attempt_price_before_seconds"):
-            meta.pop(marker, None)
-        return None, key, price, meta
+        return None, key, amount, meta
     if charge <= 0:
         _log_attempt_covered(attempt_id, amount, meta)
     meta["attempt_requested"] = amount
     return attempt_id, key, charge, meta
-
-
-# Set on the coins of a subscription session: priced on its overflow already.
-SUBSCRIPTION_OVERFLOW = "subscription_overflow"
-
-
-def _audio_seconds(meta: dict) -> float:
-    """Return the audio duration a charge names in its metadata, else 0."""
-    seconds = _as_float(meta.get("audio_duration_seconds"))
-    if seconds <= 0:
-        seconds = _as_float(meta.get("audio_duration_ms")) / 1000.0
-    return max(0.0, seconds)
-
-
-async def _without_covered_seconds(
-    user_id: str, attempt_id: str, amount: float, meta: dict
-) -> float:
-    """
-    Return the coin price of a part without the audio its attempt's seconds paid.
-
-    A keyboard dictation whose live link was a subscription session drew
-    ``dictation_seconds`` for its audio (``attempt_seconds``). A later coin
-    part of the same attempt (a live coin session, the batch fallback) is
-    priced only on the audio above that. An attempt without such a record,
-    which is every attempt of a user without a subscription, keeps its price.
-    """
-    from utils.billing import attempt_seconds, attempts
-
-    if meta.get("billing") == SUBSCRIPTION_OVERFLOW:
-        return amount
-    if meta.get("attempt_mode") == attempts.SEGMENTS:
-        return amount  # meeting live links are never subscription sessions
-    logger = logging.getLogger(__name__)
-    try:
-        # Only seconds saas recorded: a draw without an outcome is settled
-        # later (``dictation_sub.reconcile_claims``), which then counts the
-        # coins this part pays.
-        covered = await attempt_seconds.covered(
-            user_id, attempt_id, confirmed_only=True
-        )
-    except Exception:
-        logger.warning(
-            "billing.attempt_seconds_unreadable attempt=%s task_uid=%s "
-            "(priced without its seconds)",
-            attempt_id,
-            meta.get("task_uid"),
-            exc_info=True,
-        )
-        return amount
-    if not covered:
-        return amount
-    duration = _audio_seconds(meta)
-    if duration <= 0:
-        logger.warning(
-            "billing.attempt_seconds_no_duration attempt=%s task_uid=%s "
-            "covered_seconds=%g (priced without its seconds)",
-            attempt_id,
-            meta.get("task_uid"),
-            covered,
-        )
-        return amount
-    # Seconds pay audio: a translation in the same charge keeps its price.
-    audio_cost = min(amount, _as_float(meta.get("transcription_cost"), amount))
-    saved = audio_cost * min(covered, duration) / duration
-    reduced = round(max(0.0, amount - saved), 6)
-    meta["attempt_seconds_covered"] = round(min(covered, duration), 3)
-    meta["attempt_price_before_seconds"] = amount
-    logger.info(
-        "billing.attempt_seconds_applied attempt=%s task_uid=%s audio_seconds=%g "
-        "covered_seconds=%g price=%s price_now=%s",
-        attempt_id,
-        meta.get("task_uid"),
-        duration,
-        covered,
-        amount,
-        reduced,
-    )
-    return reduced
 
 
 def _covered_usage(user_id: str, workspace_id: str | None) -> UsageSchema:
@@ -646,11 +614,8 @@ async def _remember_charge(
     user_id: str,
     attempt_id: str | None,
     key: str | None,
-    asset: str = COIN,
 ) -> None:
-    """Keep a coin charge under its task (refunds) and its attempt."""
-    if asset != COIN:
-        return  # the task charge ledger counts coins
+    """Keep the charge under its task (refunds) and its attempt."""
     from utils.billing import refunds
 
     if not (attempt_id and key):
@@ -827,14 +792,13 @@ async def get_quota_snapshot(
     *,
     workspace_id: str | None = None,
     client: httpx.AsyncClient | None = None,
-    asset: str = COIN,
 ) -> QuotaSchema:
     """
     Return the full quota snapshot (balance, overdue) from the finance API.
 
     Callers check ``Settings.finance_api_key`` first; this always calls finance.
     """
-    params: dict[str, str] = {"user_id": user_id, "asset": asset}
+    params: dict[str, str] = {"user_id": user_id, "asset": "coin"}
     if resource_variant:
         params["variant"] = resource_variant
     if workspace_id:

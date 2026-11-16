@@ -704,8 +704,9 @@ async def meter_realtime_session(
     """
     Meter transcription cost; log failures without failing the session.
 
-    A subscription session (``subscription``) pays with its dictation seconds
-    first; see ``dictation_sub.meter_session``.
+    A session saas runs (``subscription``: a keyboard dictation) is not
+    charged here: its finish is sent to saas, which draws the user's dictation
+    seconds and charges the rest in coins (``dictation_sub``).
     """
     duration_s = _session_duration_seconds(
         audio_duration_ms,
@@ -728,12 +729,8 @@ async def meter_realtime_session(
     if priced_as != provider:
         meta_data["priced_as"] = priced_as
     if subscription is not None:
-        await dictation_sub.meter_session(
-            subscription,
-            duration_s=duration_s,
-            priced_as=priced_as,
-            meta_data=meta_data,
-            task_uid=task_uid,
+        await dictation_sub.finish_session(
+            subscription, duration_s, meta_data=meta_data, task_uid=task_uid
         )
         return
     amount = finance.estimate_transcribe_cost(
@@ -928,9 +925,9 @@ class _Session:
     # "segments": each live link of the attempt carries new audio (the Qalam
     # app's live text while recording), so they add up (owner, 2026-11-13).
     attempt_mode: str | None = None
-    # Set when the session is paid from the user's dictation subscription.
+    # Set when saas runs the session (a keyboard dictation): saas charges it.
     subscription: dictation_sub.Subscription | None = None
-    # A subscription session of a user without coins ends at this much audio.
+    # A session nothing pays above its seconds left ends at this much audio.
     audio_cap_ms: float | None = None
     first_audio_at: float | None = None
 
@@ -1011,8 +1008,7 @@ async def _open_session(
     session = _Session(
         websocket=websocket,
         user=user,
-        # A subscription session's lease already names it.
-        session_id=subscription.session_id if subscription else uuid.uuid4().hex[:16],
+        session_id=uuid.uuid4().hex[:16],
         soniox_config=soniox_config,
         audio_format=audio_format,
         sample_rate=sample_rate,
@@ -1031,8 +1027,7 @@ async def _open_session(
     )
     logger.info(
         "Realtime session start session=%s user=%s audio_format=%s sample_rate=%s "
-        "channels=%s save_audio=%s vocab_terms=%d attempt=%s attempt_mode=%s "
-        "billing=%s",
+        "channels=%s save_audio=%s vocab_terms=%d attempt=%s attempt_mode=%s",
         session.session_id,
         user.uid,
         audio_format,
@@ -1042,7 +1037,6 @@ async def _open_session(
         len(vocabulary),
         session.attempt_id or "-",
         session.attempt_mode or "-",
-        "subscription" if subscription else "coin",
     )
     return session
 
@@ -1119,10 +1113,12 @@ async def _on_client_audio(
         _request_end(session, queue)
         return
     queue.put_nowait(("audio", data))
-    if session.audio_cap_ms is None:
+    if session.subscription is None:
         return
     if session.first_audio_at is None:
         session.first_audio_at = time.monotonic()
+    if session.audio_cap_ms is None:
+        return
     if session.live_audio_ms() >= session.audio_cap_ms:
         # The seconds left are used and the user has no coins: end the
         # session as if the client had ended it; ``_finish_session`` says why.
@@ -1894,7 +1890,6 @@ async def _after_finish(
             attempt_mode=session.attempt_mode if session.attempt_id else None,
             subscription=session.subscription,
         )
-        await dictation_sub.release_hold(session.subscription)
         timing["meter_ms"] = _ms_since(started)
 
     try:
@@ -2037,7 +2032,7 @@ async def _finish_session(
                 if session.attempt_id and session.attempt_mode
                 else {}
             ),
-            **({"billing": "subscription"} if session.subscription else {}),
+            **_saas_session_meta(session),
         },
         upload_later=upload_later,
     )
@@ -2117,16 +2112,17 @@ async def _run_bridge(
             return
     if client_config is None:
         return
-    # A dictation session may be paid from the user's subscription; any other
-    # session, and any failure to decide, is a coin session.
-    # Without coins nothing pays the audio above the seconds left: such a
-    # session needs enough seconds no other session has reserved, and is cut
-    # when they are used (``Subscription.cap_seconds``).
+    # A keyboard dictation is run by saas, which knows the user's subscription
+    # (``dictation_sub``). Any other session, and any failure to open the saas
+    # session, is a coin session of this service, as before.
     decision = await dictation_sub.decide(
         str(user.uid),
         user.workspace_id,
         client_config,
         no_coins=no_coins is not None,
+        coin_per_second=finance.estimate_transcribe_cost(
+            minutes=1 / 60.0, provider=_price_provider("soniox")
+        ),
     )
     subscription = decision.subscription
     try:
@@ -2137,13 +2133,11 @@ async def _run_bridge(
             # gone is found by the session itself, as before.
             with contextlib.suppress(Exception):
                 await _send_json(websocket, message)
-        if subscription is None and no_coins is not None:
+        if no_coins is not None and (subscription is None or decision.refused):
             await _refuse_no_coins(websocket, no_coins)
             return
         session = await _open_session(websocket, user, client_config, subscription)
-        if subscription is not None and subscription.cap_seconds is not None:
-            # The session ends there (``_on_client_audio``).
-            session.audio_cap_ms = subscription.cap_seconds * 1000.0
+        _follow_saas_session(session)
         failure: RealtimeProviderError | None = None
         internal_error = False
         try:
@@ -2154,13 +2148,49 @@ async def _run_bridge(
                 "Realtime session internal error session=%s", session.session_id
             )
             internal_error = True
-        # The audio is over: another session of the user may start now. What
-        # this one will be charged stays reserved until it is metered.
-        billed = failure is None and not internal_error
-        await dictation_sub.end(
-            subscription,
-            used_seconds=session.live_audio_ms() / 1000.0 if billed else None,
-        )
+        # The audio is over. A session that is billed sends its finish to
+        # saas after its task is saved; a failed one is closed without units.
+        dictation_sub.stop(subscription)
+        if subscription is not None:
+            subscription.handed_over = failure is None and not internal_error
         await _finish_session(session, failure, internal_error)
     finally:
-        await dictation_sub.end(subscription)
+        dictation_sub.abandon(subscription)
+
+
+def _saas_session_meta(session: _Session) -> dict[str, Any]:
+    saas = session.subscription
+    if saas is None:
+        return {}
+    return {
+        "saas_session_id": saas.session_id,
+        "billing": "subscription" if saas.billing == "subscription" else "coin",
+    }
+
+
+def _follow_saas_session(session: _Session) -> None:
+    """Report the audio to saas while the session runs, and obey its answers."""
+    saas = session.subscription
+    if saas is None:
+        return
+
+    def apply_cap() -> None:
+        # With a cap the session ends there (``_on_client_audio``).
+        session.audio_cap_ms = (
+            None if saas.cap_seconds is None else saas.cap_seconds * 1000.0
+        )
+
+    async def changed(_: dictation_sub.Subscription) -> None:
+        # saas moved the session to coins (its slot was taken by another
+        # session of the user): the app is told, the cap is what saas says.
+        apply_cap()
+        if saas.billing != "subscription":
+            await _send_client(
+                session,
+                {"type": "session", "billing": "coin", "reason": saas.reason},
+            )
+
+    apply_cap()
+    saas.units = lambda: session.live_audio_ms() / 1000.0
+    saas.on_change = changed
+    dictation_sub.start_heartbeat(saas)

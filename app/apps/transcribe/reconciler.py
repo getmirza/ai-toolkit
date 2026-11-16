@@ -23,7 +23,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import diarizer, dictation_sub, download_retry, realtime, services
+from . import diarizer, download_retry, realtime, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -215,16 +215,6 @@ async def settle_parked_choices(*, now: datetime | None = None) -> dict[str, int
     return counts
 
 
-async def _settle_dictation_claims() -> None:
-    """Meter again the subscription draws that got no outcome. Never raises."""
-    try:
-        counts = await dictation_sub.reconcile_claims()
-        if any(counts.values()):
-            logger.warning("dictation_sub.reconcile_pass %s", counts)
-    except Exception:
-        logger.exception("Dictation subscription reconcile pass failed")
-
-
 async def run_transcribe_reconciler() -> None:
     """App lifespan worker: periodically settle stuck transcription tasks."""
     if not Settings.transcribe_reconcile_enabled:
@@ -250,7 +240,6 @@ async def run_transcribe_reconciler() -> None:
                 logger.warning("transcribe.speakers_settled count=%s", settled)
         except Exception:
             logger.exception("Transcribe speaker settle pass failed")
-        await _settle_dictation_claims()
         try:
             if lost := await realtime.settle_pending_audio():
                 logger.error("transcribe.realtime_audio_lost count=%s", lost)

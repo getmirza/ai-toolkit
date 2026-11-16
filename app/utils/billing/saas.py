@@ -89,6 +89,12 @@ class UsageCreateSchema(BaseModel):
     variant: str | None = None
     meta_data: dict | None = None
     idempotency_key: str | None = None
+    # A usage that is a part of a saas operation (a dictation whose live
+    # link saas ran): saas charges only the units no part has paid yet.
+    operation_key: str | None = None
+    operation_asset: str | None = None
+    units: Decimal | None = None
+    units_amount: Decimal | None = None
 
     @model_validator(mode="after")
     def validate_enrollment_id(self) -> Self:
