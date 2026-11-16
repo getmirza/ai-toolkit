@@ -194,3 +194,70 @@ class SourceText(BaseModel):
     total: int = 0
     offset: int = 0
     next_offset: int | None = None
+
+
+# ---- Asking (stage C) --------------------------------------------------------
+
+QUESTION_MAX_CHARS = 2_000
+CLIENT_TEXT_MAX_CHARS = 400_000
+
+
+class AskTurn(BaseModel):
+    """One earlier turn of the conversation, so a follow-up question makes sense."""
+
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=8_000)
+
+
+class AskSentence(BaseModel):
+    """A sentence of a file sent from the phone; ``start_ms`` when the recording has times."""
+
+    start_ms: int | None = None
+    text: str = Field(max_length=8_000)
+
+
+class AskRequest(BaseModel):
+    """
+    A question about one file or a whole library.
+
+    One file: ``source_id`` (in the account), or ``title`` with ``sentences``
+    (a file whose text is only on the phone). Neither: the whole library
+    (``library_id``, or every library).
+    """
+
+    question: str = Field(min_length=1, max_length=QUESTION_MAX_CHARS)
+    source_id: str | None = Field(default=None, max_length=64)
+    library_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=300)
+    sentences: list[AskSentence] | None = Field(default=None, max_length=20_000)
+    history: list[AskTurn] = Field(default_factory=list, max_length=20)
+
+
+class AskCitation(BaseModel):
+    """A piece of a file the answer used: [n] in the answer points here."""
+
+    n: int
+    source_id: str | None
+    title: str
+    start_ms: int | None = None
+    quote: str
+
+
+class AskSkipped(BaseModel):
+    """A file the question could not use, and why (pending, failed, missing, too_much)."""
+
+    source_id: str
+    title: str
+    reason: str
+
+
+class AskResponse(BaseModel):
+    """The answer, what it cites, and what was left out."""
+
+    answer: str
+    found: bool
+    citations: list[AskCitation]
+    files_used: int
+    skipped: list[AskSkipped]
+    skipped_count: int = 0
+    uid: str | None = None
