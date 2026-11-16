@@ -14,9 +14,11 @@ error here.
 
 The keyboard sends an ``attempt_id`` without a mode (one dictation: its live
 links and its batch fallback). Such a session may be a subscription session.
-The attempt ledger counts coins only: the seconds a link draws never enter
-it, so each live link of one dictation draws its own seconds, and only the
-coins of an attempt (the overflow here, a batch fallback) are charged once.
+One attempt is charged once: a later part of the same attempt draws only
+the audio no earlier part has claimed, and its coin parts (the overflow here,
+a live coin session, a batch fallback) are priced only on the audio the
+seconds do not cover (``utils.billing.attempt_seconds``). The coin ledger
+itself stays coin-only.
 
 Session end: the session's seconds are drawn from ``dictation_seconds`` up to
 what is left; only the seconds above that are priced in coins.
@@ -52,7 +54,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
 
 from server.config import Settings
-from utils.billing import finance
+from utils.billing import attempt_seconds, attempts, finance
 from utils.billing.attempts import SEGMENTS
 from utils.billing.saas import QuotaSchema
 
@@ -372,24 +374,32 @@ async def decide(
 # ------------------------------------------------------------ session end
 
 
-async def draw_seconds(
+@dataclass(frozen=True)
+class Drawn:
+    """
+    What a session's end drew from the subscription.
+
+    ``seconds`` were recorded for this session now. ``covered`` is how much of
+    the session's audio the subscription pays for: the same, or more when
+    earlier parts of the same attempt already drew seconds for this audio.
+    Only the audio above ``covered`` is priced in coins.
+    """
+
+    seconds: float
+    covered: float
+
+
+async def _draw(
     subscription: Subscription,
-    duration_s: float,
+    want_s: float,
     *,
     meta_data: dict[str, Any],
     idempotency_key: str,
 ) -> float:
-    """
-    Record up to ``duration_s`` seconds on the subscription; return how many.
-
-    The seconds left are read again, because other sessions may have spent
-    some. A 402 means another session spent them between the read and the
-    usage: read and try once more; after a second 402 nothing is drawn (0).
-    Any other failure raises: saas may or may not have recorded the usage.
-    """
+    """Record up to ``want_s`` seconds; a 402 is tried once more, then 0."""
     for tries_left in (1, 0):
         left = await seconds_left(subscription.user_id, subscription.workspace_id)
-        take = round(min(duration_s, left), _PRECISION)
+        take = round(min(want_s, left), _PRECISION)
         if take <= 0:
             return 0.0
         try:
@@ -411,3 +421,69 @@ async def draw_seconds(
         recorded = getattr(usage, "amount", None)
         return float(recorded) if recorded is not None else take
     return 0.0
+
+
+async def _coin_paid_seconds(
+    user_id: str, attempt_id: str, coin_per_second: float
+) -> float:
+    """Return the audio the attempt's coins paid, at this session's price."""
+    if coin_per_second <= 0:
+        return 0.0
+    ledger = await attempts.find(user_id, attempt_id)
+    charged = float((ledger or {}).get("charged") or 0.0)
+    return max(0.0, charged) / coin_per_second
+
+
+async def draw_seconds(
+    subscription: Subscription,
+    duration_s: float,
+    *,
+    meta_data: dict[str, Any],
+    idempotency_key: str,
+    attempt_id: str | None = None,
+    coin_per_second: float = 0.0,
+) -> Drawn:
+    """
+    Record up to ``duration_s`` seconds on the subscription.
+
+    The seconds left are read again, because other sessions may have spent
+    some. A 402 means another session spent them between the read and the
+    usage: read and try once more; after a second 402 nothing is drawn.
+    Any other failure raises: saas may or may not have recorded the usage.
+
+    With an ``attempt_id`` (a keyboard dictation: its live links replay the
+    same audio) only the audio no earlier part of the attempt has claimed is
+    drawn, so one attempt is charged once (``utils.billing.attempt_seconds``).
+    Audio that coins of the attempt already paid (an earlier live link that
+    ran on coins) is not drawn either; ``coin_per_second`` is this session's
+    coin price, to read the coin ledger's sum as seconds of audio.
+    """
+    if not attempt_id:
+        seconds = await _draw(
+            subscription,
+            duration_s,
+            meta_data=meta_data,
+            idempotency_key=idempotency_key,
+        )
+        return Drawn(seconds=seconds, covered=seconds)
+    user_id = subscription.user_id
+    part = await attempt_seconds.claim(user_id, attempt_id, idempotency_key, duration_s)
+    seconds = 0.0
+    if part.drawn is None and part.seconds > 0:
+        # If this raises, the claim stays without an outcome and counts as
+        # covered: the attempt may be charged too little, never twice.
+        others = await attempt_seconds.covered(
+            user_id, attempt_id, except_key=idempotency_key
+        )
+        paid = (others or 0.0) + await _coin_paid_seconds(
+            user_id, attempt_id, coin_per_second
+        )
+        seconds = await _draw(
+            subscription,
+            min(part.seconds, max(0.0, duration_s - paid)),
+            meta_data=meta_data,
+            idempotency_key=idempotency_key,
+        )
+        await attempt_seconds.set_drawn(user_id, attempt_id, idempotency_key, seconds)
+    covered = await attempt_seconds.covered(user_id, attempt_id)
+    return Drawn(seconds=seconds, covered=min(duration_s, covered or 0.0))

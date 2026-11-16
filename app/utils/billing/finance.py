@@ -492,6 +492,7 @@ async def _attempt_part(
 
     key = key or f"ai-toolkit:attempt-part:{uuid4()}"
     meta = dict(meta_data or {})
+    amount = await _without_covered_seconds(user_id, attempt_id, amount, meta)
     try:
         charge = await attempts.reserve(
             user_id=user_id,
@@ -519,6 +520,76 @@ async def _attempt_part(
         _log_attempt_covered(attempt_id, amount, meta)
     meta["attempt_requested"] = amount
     return attempt_id, key, charge, meta
+
+
+# Set on the coins of a subscription session: priced on its overflow already.
+SUBSCRIPTION_OVERFLOW = "subscription_overflow"
+
+
+def _audio_seconds(meta: dict) -> float:
+    """Return the audio duration a charge names in its metadata, else 0."""
+    seconds = _as_float(meta.get("audio_duration_seconds"))
+    if seconds <= 0:
+        seconds = _as_float(meta.get("audio_duration_ms")) / 1000.0
+    return max(0.0, seconds)
+
+
+async def _without_covered_seconds(
+    user_id: str, attempt_id: str, amount: float, meta: dict
+) -> float:
+    """
+    Return the coin price of a part without the audio its attempt's seconds paid.
+
+    A keyboard dictation whose live link was a subscription session drew
+    ``dictation_seconds`` for its audio (``attempt_seconds``). A later coin
+    part of the same attempt (a live coin session, the batch fallback) is
+    priced only on the audio above that. An attempt without such a record,
+    which is every attempt of a user without a subscription, keeps its price.
+    """
+    from utils.billing import attempt_seconds, attempts
+
+    if meta.get("billing") == SUBSCRIPTION_OVERFLOW:
+        return amount
+    if meta.get("attempt_mode") == attempts.SEGMENTS:
+        return amount  # meeting live links are never subscription sessions
+    logger = logging.getLogger(__name__)
+    try:
+        covered = await attempt_seconds.covered(user_id, attempt_id)
+    except Exception:
+        logger.warning(
+            "billing.attempt_seconds_unreadable attempt=%s task_uid=%s "
+            "(priced without its seconds)",
+            attempt_id,
+            meta.get("task_uid"),
+            exc_info=True,
+        )
+        return amount
+    if not covered:
+        return amount
+    duration = _audio_seconds(meta)
+    if duration <= 0:
+        logger.warning(
+            "billing.attempt_seconds_no_duration attempt=%s task_uid=%s "
+            "covered_seconds=%g (priced without its seconds)",
+            attempt_id,
+            meta.get("task_uid"),
+            covered,
+        )
+        return amount
+    reduced = round(amount * max(0.0, duration - covered) / duration, 6)
+    meta["attempt_seconds_covered"] = round(min(covered, duration), 3)
+    meta["attempt_price_before_seconds"] = amount
+    logger.info(
+        "billing.attempt_seconds_applied attempt=%s task_uid=%s audio_seconds=%g "
+        "covered_seconds=%g price=%s price_now=%s",
+        attempt_id,
+        meta.get("task_uid"),
+        duration,
+        covered,
+        amount,
+        reduced,
+    )
+    return reduced
 
 
 def _covered_usage(user_id: str, workspace_id: str | None) -> UsageSchema:

@@ -215,14 +215,22 @@ billing is off).
   them) is tried once more with what is left. When saas could not record the
   seconds for another reason, no coins are charged for them (never twice).
 - **Attempts:** the keyboard's `attempt_id` (no mode) does not stop a
-  subscription session. The attempt ledger counts coins only: the seconds
-  usage never enters it, so every live link of one dictation draws its own
-  seconds. The overflow coins and a batch fallback carry the attempt as
-  before and are charged once per attempt among themselves.
+  subscription session, and one attempt is charged once, in seconds and in
+  coins together (`utils/billing/attempt_seconds.py`, collection
+  `attempt_seconds`, kept 7 days like the coin ledger). A live link of an
+  attempt draws only the audio no earlier part has paid: a retry that replays
+  the whole dictation draws nothing more, a longer one draws the difference.
+  A coin part of the attempt (overflow, a live coin session, the batch
+  fallback) is priced only on the audio the seconds do not cover (usage
+  `meta_data.attempt_seconds_covered`), then goes through the coin ledger as
+  before. An attempt without a seconds record is charged exactly as before.
+  A coin part that names no audio duration (chunked batch) keeps its price.
 - **Logs:** `dictation_sub.session_started`, `dictation_sub.limit_reached`,
   `dictation_sub.decide_failed`, `dictation_sub.metered`,
   `dictation_sub.meter_failed`, `dictation_sub.lease_renew_failed`,
-  `dictation_sub.lease_lost`, `dictation_sub.lease_release_failed`. The
+  `dictation_sub.lease_lost`, `dictation_sub.lease_release_failed`,
+  `billing.attempt_seconds_applied`, `billing.attempt_seconds_unreadable`,
+  `billing.attempt_seconds_no_duration`. The
   task's `meta_data.billing` is `subscription` for such a session.
 
 ### Providers and failover

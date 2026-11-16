@@ -758,19 +758,25 @@ async def _meter_subscription_session(
     Draw the session from ``dictation_seconds``; price only the rest in coins.
 
     The two usages have their own idempotency keys, so a repeated metering of
-    one session charges nothing more. When saas could not record the seconds
-    (not a 402), it may still have them: nothing is charged in coins for
-    them, so a session may be charged too little, never twice.
+    one session charges nothing more. A session of an attempt (a keyboard
+    dictation) draws only the audio no earlier part of the attempt has paid.
+    When saas could not record the seconds (not a 402), it may still have
+    them: nothing is charged in coins for them, so a session may be charged
+    too little, never twice.
     """
     user_id = subscription.user_id
     session_id = subscription.session_id
     key = f"ai-toolkit:transcribe:{task_uid or f'session-{session_id}'}"
     try:
-        seconds = await dictation_sub.draw_seconds(
+        drawn = await dictation_sub.draw_seconds(
             subscription,
             duration_s,
             meta_data={**meta_data, "billing": "subscription"},
             idempotency_key=f"{key}:{dictation_sub.ASSET}",
+            attempt_id=clean_attempt_id(meta_data.get("attempt_id")),
+            coin_per_second=finance.estimate_transcribe_cost(
+                minutes=1 / 60.0, provider=priced_as
+            ),
         )
     except Exception as exc:
         logger.warning(
@@ -784,7 +790,9 @@ async def _meter_subscription_session(
         )
         finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
         return
-    overflow_s = round(max(0.0, duration_s - seconds), 3)
+    seconds = drawn.seconds
+    # Seconds that earlier parts of the same attempt drew count as well.
+    overflow_s = round(max(0.0, duration_s - drawn.covered), 3)
     coin_amount = (
         finance.estimate_transcribe_cost(minutes=overflow_s / 60.0, provider=priced_as)
         if overflow_s > 0
@@ -792,13 +800,15 @@ async def _meter_subscription_session(
     )
     logger.info(
         "dictation_sub.metered user=%s session=%s task_uid=%s seconds=%g "
-        "overflow_seconds=%g coin_amount=%g",
+        "overflow_seconds=%g coin_amount=%g covered_seconds=%g attempt=%s",
         user_id,
         session_id,
         task_uid,
         seconds,
         overflow_s,
         coin_amount,
+        drawn.covered,
+        meta_data.get("attempt_id") or "-",
     )
     if coin_amount <= 0:
         return
@@ -808,7 +818,7 @@ async def _meter_subscription_session(
             coin_amount,
             meta_data={
                 **meta_data,
-                "billing": "subscription_overflow",
+                "billing": finance.SUBSCRIPTION_OVERFLOW,
                 "overflow_seconds": overflow_s,
             },
             workspace_id=subscription.workspace_id,
