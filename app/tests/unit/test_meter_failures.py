@@ -255,19 +255,26 @@ async def test_live_transcription_is_refused_up_front_when_overdue() -> None:
     websocket.accept = AsyncMock()
     websocket.close = AsyncMock()
     websocket.send_text = AsyncMock()
+    # The refusal now waits for the session config: a dictation session may be
+    # paid from the user's subscription instead of coins (2026-11-16).
+    websocket.receive = AsyncMock(
+        return_value={"type": "websocket.receive", "text": '{"audio_format":"auto"}'}
+    )
     user = SimpleNamespace(uid="u1", tenant_id="t1", workspace_id=None)
-    bridge = AsyncMock()
+    open_session = AsyncMock()
     get = AsyncMock(return_value=_quota_response(overdue=True))
 
     with (
         saas(get=get),
         patch("apps.transcribe.realtime.authenticate_websocket", return_value=user),
         patch.object(realtime.Settings, "soniox_api_key", "key"),
-        patch("apps.transcribe.realtime._run_bridge", bridge),
+        patch("apps.transcribe.realtime._open_session", open_session),
     ):
         await realtime.handle_realtime_session(websocket)
 
-    bridge.assert_not_awaited()
+    # No session is opened and no provider is reached.
+    open_session.assert_not_awaited()
+    websocket.send_text.assert_awaited_once()
     websocket.close.assert_awaited_once_with(code=4402)
     assert "insufficient_quota" in websocket.send_text.await_args.args[0]
 

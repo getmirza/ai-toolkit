@@ -158,6 +158,11 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    `audio_format=auto`, `language_hints=["fa","en"]`. The server injects its
    own Soniox `api_key` and `client_reference_id` — do not send them.
 
+   The keyboard may add `"purpose": "dictation"` (never sent to the provider):
+   the session is then paid from the user's subscription when one applies
+   (see [Dictation subscription](#dictation-subscription)). Any other value
+   is ignored.
+
 2. Then stream **raw binary audio frames**. Optional text control messages:
    `{"type":"end"}`, `{"type":"finalize"}`, `{"type":"keepalive"}`.
 
@@ -169,6 +174,7 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    | `{"type":"final","text":...}` | finalized segment |
    | `{"type":"finished","final_audio_proc_ms":...,"total_audio_proc_ms":...}` | session end; includes `task_uid` / `file_url` when the recording was persisted |
    | `{"type":"error","detail":...}` | failure (bad config, buffer overflow, upstream) |
+   | `{"type":"session","billing":"subscription","seconds_left":N}` or `{"type":"session","billing":"coin","reason":...}` | first message, only for a session that sent `purpose: "dictation"`: how it is paid |
 
    Errors may also carry `code` (`provider_error`, `internal_error`,
    `audio_buffer_limit`, `invalid_control`) and `retryable`. A session that
@@ -176,7 +182,86 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    `retryable: true`, `task_uid`) and no `finished`; its recording and partial
    text are stored as an `error` task.
 
-   Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`.
+   Close codes: `4401` unauthorized, `4403` missing/invalid `SONIOX_API_KEY`,
+   `4402` no coins (`error_code: "insufficient_quota"`). The coin check runs
+   at connect; a user without coins is refused when the config arrives (or
+   after 10 s without one), unless the session is a subscription session.
+
+### Dictation subscription
+
+The keyboard subscription is run by saas (the finance service); this service
+is a thin client of its *metered sessions* (`dictation_sub.py`, saas
+`apps/session`). saas holds every rule: who has `dictation_seconds`, the two
+sessions at the same time, one charge per dictation, the settling of sessions
+that never finished.
+
+- **Start.** A session with `purpose: "dictation"` and without
+  `attempt_mode: "segments"` opens a saas session: asset
+  `dictation_seconds`, fallback `coin` at the live price per second, and the
+  keyboard's `attempt_id` as the saas `operation_key`. The `session` message
+  tells the app the answer: `billing: "subscription"` with `seconds_left`, or
+  `billing: "coin"` with a `reason`: `no_seconds`, `session_limit`, `attempt`
+  (a meeting link: stays a coin session of this service), `unavailable` (saas
+  did not answer within 3 s, or billing is off: a coin session of this
+  service, as before).
+- **Who charges.** A session saas opened is charged by saas at its finish,
+  also when saas put it on coins (`fallback`). Every other session is charged
+  here exactly as before; a session without the purpose never touches any of
+  this.
+- **Heartbeat.** The first after 5 s (so a short dictation has its seconds
+  on record at saas), then every 30 s, with the seconds of audio so far. Its
+  answer can move the session to coins (saas gave its slot to another session of the
+  user; the app gets a second `session` message with `billing: "coin"`,
+  `reason: "session_limit"`) or set a cap. When it says the session is over
+  on the server (its lease ran out and saas settled it), the session ends at
+  the next audio: `{"type":"error","error_code":"session_over",
+  "retryable":true}` instead of `finished`.
+- **Cap.** When nothing pays above the seconds left (no coins), saas answers
+  `cap_units`; the session ends when the audio reaches it: the text so far is
+  sent and kept, then the client gets `{"type":"error","error_code":
+  "subscription_exhausted","retryable":false,"task_uid":...}` instead of
+  `finished`, with close code `4402`.
+- **No coins.** The coin check still runs at connect. A user without coins is
+  refused when the config arrives (or after 10 s without one), unless saas
+  runs the session on the subscription.
+- **Finish.** One `finish` with the seconds used, under the key
+  `ai-toolkit:rt-session:<saas session id>`, tried again after 1, 3, 6, 12
+  and 25 s (about 50 s, inside saas's 90 s lease). If it never arrives it is
+  counted in `mirza_toolkit_billing_meter_failures_total` and nothing is
+  charged here: saas settles the session from its last heartbeat. A failed
+  live session is closed with 0 seconds, and so is a saas session whose open
+  answered after this service stopped waiting for it (3 s,
+  `DICTATION_SUB_OPEN_TIMEOUT_SECONDS`).
+- **One ledger per attempt.** An attempt is charged in exactly one place.
+  An attempt this service's coin ledger already holds (its first link was a
+  coin link here) stays there: a later declared dictation of it is a coin
+  session (`reason: "attempt"`) and saas is not told. An attempt saas keeps
+  as an operation goes to saas for every later part: a file charge, and the
+  coin link of a declared dictation that could not open its saas session,
+  are sent with `operation_key`, `operation_asset`, `units` (the audio
+  seconds) and `units_amount` (the transcription cost) at their full price,
+  and saas charges only the audio not paid yet. saas is asked with
+  `GET /operations/{attempt_id}/coverage`, 3 times; if it cannot answer, the
+  charge fails as a meter failure (it is not moved to this service's
+  ledger). Only saas's own "no such route" answer (404 with the JSON body
+  `{"detail":"Not Found"}`) means a saas without sessions: this service's
+  ledger, as before. Any other 404 (the proxy answers one in plain text
+  while saas restarts) is a failure like the rest. A live link without the
+  purpose (older apps) never asks.
+- **Deploy order:** deploy saas (with the metered sessions) first, then this
+  service. With an older saas this service still works: dictations run on
+  coins (`reason: "unavailable"`) and file charges use this service's
+  ledger.
+- **Not an operation part:** the chunked path of long files names no audio
+  duration on its charge, so it always goes through this service's ledger.
+- **Logs:** `dictation_sub.session_started`, `dictation_sub.open_failed`,
+  `dictation_sub.heartbeat_failed`, `dictation_sub.billing_changed`,
+  `dictation_sub.session_over`, `dictation_sub.exhausted`,
+  `dictation_sub.metered`, `dictation_sub.finish_retry`,
+  `dictation_sub.finish_failed` (error), `dictation_sub.close_failed`,
+  `dictation_sub.late_session_closed`,
+  `billing.operation_unknown`, `billing.operation_covered`. The task's
+  `meta_data` has `saas_session_id` and `billing`.
 
 ### Providers and failover
 

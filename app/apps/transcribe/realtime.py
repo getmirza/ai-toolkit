@@ -11,6 +11,7 @@ happens, the received recording and transcript are persisted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -40,7 +41,7 @@ from utils.lifecycle import wait_for_shutdown
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
 
-from . import live_speakers
+from . import dictation_sub, live_speakers
 from .circuit_breaker import PROVIDERS, BacklogMonitor, stt_circuit_breaker
 from .models import TranscribeTask
 from .speechmatics_rt import (
@@ -56,6 +57,14 @@ logger = logging.getLogger(__name__)
 SONIOX_WS_CLOSE_UNAUTHORIZED = 4401
 SONIOX_WS_CLOSE_FORBIDDEN = 4403
 SONIOX_WS_CLOSE_PAYMENT_REQUIRED = 4402
+# A user without coins is refused when the config arrives (a dictation may be
+# paid from a subscription instead); a client that sends none is refused
+# after this long.
+NO_COINS_CONFIG_TIMEOUT_SECONDS = 10.0
+SUBSCRIPTION_EXHAUSTED = "subscription_exhausted"
+# The saas session of a dictation is over on the server (its lease ran out).
+SESSION_OVER = "session_over"
+_PAYMENT_ENDS = (SUBSCRIPTION_EXHAUSTED, SESSION_OVER)
 
 # Provider must deliver its end-of-transcript this long after end of stream,
 # plus the audio it still had to process then (capped at the extra below).
@@ -693,18 +702,22 @@ async def meter_realtime_session(
     audio_duration_ms: float | None = None,
     attempt_id: str | None = None,
     attempt_mode: str | None = None,
+    subscription: dictation_sub.Subscription | None = None,
+    declared: bool = False,
 ) -> None:
-    """Meter transcription cost; log failures without failing the session."""
+    """
+    Meter transcription cost; log failures without failing the session.
+
+    A session saas runs (``subscription``: a keyboard dictation) is not
+    charged here: its finish is sent to saas, which draws the user's dictation
+    seconds and charges the rest in coins (``dictation_sub``).
+    """
     duration_s = _session_duration_seconds(
         audio_duration_ms,
         final_audio_proc_ms,
         total_audio_proc_ms,
     )
     priced_as = _price_provider(provider)
-    amount = finance.estimate_transcribe_cost(
-        minutes=duration_s / 60.0,
-        provider=priced_as,
-    )
     meta_data: dict[str, Any] = {
         "service": "transcribe",
         "provider": provider,
@@ -719,6 +732,19 @@ async def meter_realtime_session(
             meta_data["attempt_mode"] = attempt_mode
     if priced_as != provider:
         meta_data["priced_as"] = priced_as
+    if declared and attempt_id:
+        # A coin link of a dictation saas may keep as an operation: its
+        # charge asks saas (one ledger per attempt, see finance).
+        meta_data["purpose"] = dictation_sub.PURPOSE
+    if subscription is not None:
+        await dictation_sub.finish_session(
+            subscription, duration_s, meta_data=meta_data, task_uid=task_uid
+        )
+        return
+    amount = finance.estimate_transcribe_cost(
+        minutes=duration_s / 60.0,
+        provider=priced_as,
+    )
     try:
         await finance.meter_cost(
             user_id,
@@ -753,8 +779,12 @@ async def handle_realtime_session(websocket: WebSocket) -> None:
 
     await websocket.accept()
 
-    # The session is billed when it ends; refuse it up front when that bill
-    # could not be recorded (overdue debt, no coins or credit left).
+    # The session is billed when it ends; refuse it when that bill could not
+    # be recorded (overdue debt, no coins or credit left). A session with
+    # coins goes on exactly as before. One without coins is refused only after
+    # its config is read: a dictation session may be paid from the user's
+    # subscription instead (``_run_bridge``).
+    no_coins: exceptions.InsufficientFundsError | None = None
     try:
         await finance.check_quota(
             user.uid,
@@ -762,15 +792,10 @@ async def handle_realtime_session(websocket: WebSocket) -> None:
             workspace_id=user.workspace_id,
         )
     except exceptions.InsufficientFundsError as exc:
-        await _send_json(
-            websocket,
-            {"type": "error", "error_code": "insufficient_quota", "detail": exc.detail},
-        )
-        await websocket.close(code=SONIOX_WS_CLOSE_PAYMENT_REQUIRED)
-        return
+        no_coins = exc
 
     try:
-        await _run_bridge(websocket, user)
+        await _run_bridge(websocket, user, no_coins=no_coins)
     except WebSocketDisconnect:
         logger.info("Realtime client disconnected user=%s", user.uid)
     except Exception:
@@ -785,7 +810,30 @@ async def handle_realtime_session(websocket: WebSocket) -> None:
             logger.debug("Could not send error close to client", exc_info=True)
 
 
-async def _read_client_config(websocket: WebSocket) -> dict[str, Any] | None:
+async def _refuse_no_coins(
+    websocket: WebSocket, no_coins: exceptions.InsufficientFundsError
+) -> None:
+    await _send_json(
+        websocket,
+        {
+            "type": "error",
+            "error_code": "insufficient_quota",
+            "detail": no_coins.detail,
+        },
+    )
+    await websocket.close(code=SONIOX_WS_CLOSE_PAYMENT_REQUIRED)
+
+
+async def _read_client_config(
+    websocket: WebSocket,
+    no_coins: exceptions.InsufficientFundsError | None = None,
+) -> dict[str, Any] | None:
+    """
+    Return the session config, or None when the session is over.
+
+    A user without coins (``no_coins``) who sends no usable config gets the
+    coin refusal, as before, not a config error.
+    """
     # Handle case where initial audio bytes arrived before or instead of text frame
     while True:
         msg = await websocket.receive()
@@ -799,10 +847,16 @@ async def _read_client_config(websocket: WebSocket) -> dict[str, Any] | None:
     try:
         client_config = json.loads(raw_config)
     except json.JSONDecodeError:
+        if no_coins is not None:
+            await _refuse_no_coins(websocket, no_coins)
+            return None
         await _send_json(websocket, {"type": "error", "detail": "Invalid JSON config"})
         await websocket.close()
         return None
     if not isinstance(client_config, dict):
+        if no_coins is not None:
+            await _refuse_no_coins(websocket, no_coins)
+            return None
         await _send_json(
             websocket,
             {"type": "error", "detail": "Config must be a JSON object"},
@@ -879,6 +933,22 @@ class _Session:
     # "segments": each live link of the attempt carries new audio (the Qalam
     # app's live text while recording), so they add up (owner, 2026-11-13).
     attempt_mode: str | None = None
+    # Set when saas runs the session (a keyboard dictation): saas charges it.
+    subscription: dictation_sub.Subscription | None = None
+    # A session nothing pays above its seconds left ends at this much audio.
+    audio_cap_ms: float | None = None
+    # The client said ``purpose: "dictation"`` (and is no meeting link).
+    declared: bool = False
+    first_audio_at: float | None = None
+
+    def live_audio_ms(self) -> float:
+        """Audio so far: measured for raw audio, else the time since it began."""
+        received = self.received_ms()
+        if received is not None:
+            return received
+        if self.first_audio_at is None:
+            return 0.0
+        return (time.monotonic() - self.first_audio_at) * 1000.0
 
     def record_audio(self, data: bytes) -> None:
         """Keep a received frame; raise ``AudioBufferError`` past the save limit."""
@@ -921,7 +991,10 @@ def _first_language(hints: object) -> str:
 
 
 async def _open_session(
-    websocket: WebSocket, user: UserData, client_config: dict[str, Any]
+    websocket: WebSocket,
+    user: UserData,
+    client_config: dict[str, Any],
+    subscription: dictation_sub.Subscription | None = None,
 ) -> _Session:
     # Read before build_soniox_config filters the client config; never forwarded.
     save_audio = parse_save_audio(client_config)
@@ -960,6 +1033,7 @@ async def _open_session(
         frame_bytes=frame_bytes,
         attempt_id=clean_attempt_id(client_config.get("attempt_id")),
         attempt_mode=clean_attempt_mode(client_config.get("attempt_mode")),
+        subscription=subscription,
     )
     logger.info(
         "Realtime session start session=%s user=%s audio_format=%s sample_rate=%s "
@@ -993,11 +1067,14 @@ async def _send_client(session: _Session, payload: dict[str, Any]) -> None:
         )
 
 
-async def _close_client(session: _Session) -> None:
+async def _close_client(session: _Session, code: int | None = None) -> None:
     if session.client_gone:
         return
     try:
-        await session.websocket.close()
+        if code is None:
+            await session.websocket.close()
+        else:
+            await session.websocket.close(code=code)
     except Exception:
         logger.debug(
             "Realtime client already closed session=%s",
@@ -1046,6 +1123,24 @@ async def _on_client_audio(
         _request_end(session, queue)
         return
     queue.put_nowait(("audio", data))
+    if session.subscription is None:
+        return
+    if session.first_audio_at is None:
+        session.first_audio_at = time.monotonic()
+    if session.audio_cap_ms is None:
+        return
+    if session.live_audio_ms() >= session.audio_cap_ms:
+        # The seconds left are used and the user has no coins: end the
+        # session as if the client had ended it; ``_finish_session`` says why.
+        logger.info(
+            "dictation_sub.exhausted user=%s session=%s audio_ms=%d",
+            session.user.uid,
+            session.session_id,
+            session.live_audio_ms(),
+        )
+        over = session.subscription.over
+        session.end_reason = SESSION_OVER if over else SUBSCRIPTION_EXHAUSTED
+        _request_end(session, queue)
 
 
 async def _on_client_text(
@@ -1756,6 +1851,8 @@ async def run_after_finish_worker() -> None:
     if _AFTER_FINISH:
         logger.info("Waiting for %d realtime after-finish jobs", len(_AFTER_FINISH))
     await drain_after_finish()
+    # saas sessions that are being closed (failed or refused dictations).
+    await dictation_sub.drain()
 
 
 def _ms_since(start: float | None) -> int | None:
@@ -1804,6 +1901,8 @@ async def _after_finish(
             audio_duration_ms=duration_ms,
             attempt_id=session.attempt_id,
             attempt_mode=session.attempt_mode if session.attempt_id else None,
+            subscription=session.subscription,
+            declared=session.declared,
         )
         timing["meter_ms"] = _ms_since(started)
 
@@ -1854,6 +1953,25 @@ async def _send_failure(
         "retryable": True,
         "detail": GENERIC_FAILURE_DETAIL,
     }
+    if task is not None:
+        error["task_uid"] = str(task.uid)
+    await _send_client(session, error)
+
+
+async def _send_exhausted(session: _Session, task: TranscribeTask | None) -> None:
+    error: dict[str, Any] = {
+        "type": "error",
+        "error_code": SUBSCRIPTION_EXHAUSTED,
+        "retryable": False,
+        "detail": "The subscription has no seconds left and there are no coins.",
+    }
+    if session.end_reason == SESSION_OVER:
+        # A new dictation can start; this one was closed on the server.
+        error.update({
+            "error_code": SESSION_OVER,
+            "retryable": True,
+            "detail": "The session ended on the server; start a new one.",
+        })
     if task is not None:
         error["task_uid"] = str(task.uid)
     await _send_client(session, error)
@@ -1935,6 +2053,7 @@ async def _finish_session(
                 if session.attempt_id and session.attempt_mode
                 else {}
             ),
+            **_saas_session_meta(session),
         },
         upload_later=upload_later,
     )
@@ -1958,10 +2077,16 @@ async def _finish_session(
             task.uid if task is not None else None,
             get_trace_id(),
         )
+    close_code: int | None = None
     try:
         if not session.client_gone:
             if failed:
                 await _send_failure(session, provider, reason, internal_error, task)
+            elif session.end_reason in _PAYMENT_ENDS:
+                # The text so far was sent and is kept; the session ends here
+                # for payment, so the client gets the reason, not "finished".
+                await _send_exhausted(session, task)
+                close_code = SONIOX_WS_CLOSE_PAYMENT_REQUIRED
             else:
                 await _send_finished(
                     session,
@@ -1972,7 +2097,7 @@ async def _finish_session(
                     progress_total,
                 )
                 timing["end_to_finished_ms"] = _ms_since(session.end_requested_at)
-            await _close_client(session)
+            await _close_client(session, close_code)
     finally:
         # Failed sessions were never billed; that stays so.
         if not failed:
@@ -1991,19 +2116,103 @@ async def _finish_session(
             )
 
 
-async def _run_bridge(websocket: WebSocket, user: UserData) -> None:
-    client_config = await _read_client_config(websocket)
+async def _run_bridge(
+    websocket: WebSocket,
+    user: UserData,
+    *,
+    no_coins: exceptions.InsufficientFundsError | None = None,
+) -> None:
+    if no_coins is None:
+        client_config = await _read_client_config(websocket)
+    else:
+        try:
+            async with asyncio.timeout(NO_COINS_CONFIG_TIMEOUT_SECONDS):
+                client_config = await _read_client_config(websocket, no_coins)
+        except TimeoutError:
+            await _refuse_no_coins(websocket, no_coins)
+            return
     if client_config is None:
         return
-    session = await _open_session(websocket, user, client_config)
-    failure: RealtimeProviderError | None = None
-    internal_error = False
+    # A keyboard dictation is run by saas, which knows the user's subscription
+    # (``dictation_sub``). Any other session, and any failure to open the saas
+    # session, is a coin session of this service, as before.
+    decision = await dictation_sub.decide(
+        str(user.uid),
+        user.workspace_id,
+        client_config,
+        no_coins=no_coins is not None,
+        coin_per_second=finance.estimate_transcribe_cost(
+            minutes=1 / 60.0, provider=_price_provider("soniox")
+        ),
+    )
+    subscription = decision.subscription
     try:
-        failure = await _stream_with_failover(session)
-    except Exception:
-        # Our own bug: keep the recording and never charge it to a provider.
-        logger.exception(
-            "Realtime session internal error session=%s", session.session_id
+        message = decision.message()
+        if message is not None:
+            # Only for a client that declared a purpose; older apps and every
+            # other client never get this message. A client that is already
+            # gone is found by the session itself, as before.
+            with contextlib.suppress(Exception):
+                await _send_json(websocket, message)
+        if no_coins is not None and (subscription is None or decision.refused):
+            await _refuse_no_coins(websocket, no_coins)
+            return
+        session = await _open_session(websocket, user, client_config, subscription)
+        session.declared = decision.declared
+        _follow_saas_session(session)
+        failure: RealtimeProviderError | None = None
+        internal_error = False
+        try:
+            failure = await _stream_with_failover(session)
+        except Exception:
+            # Our own bug: keep the recording and never charge it to a provider.
+            logger.exception(
+                "Realtime session internal error session=%s", session.session_id
+            )
+            internal_error = True
+        # The audio is over. A session that is billed sends its finish to
+        # saas after its task is saved; a failed one is closed without units.
+        dictation_sub.stop(subscription)
+        if subscription is not None:
+            subscription.handed_over = failure is None and not internal_error
+        await _finish_session(session, failure, internal_error)
+    finally:
+        dictation_sub.abandon(subscription)
+
+
+def _saas_session_meta(session: _Session) -> dict[str, Any]:
+    saas = session.subscription
+    if saas is None:
+        return {}
+    return {
+        "saas_session_id": saas.session_id,
+        "billing": "subscription" if saas.billing == "subscription" else "coin",
+    }
+
+
+def _follow_saas_session(session: _Session) -> None:
+    """Report the audio to saas while the session runs, and obey its answers."""
+    saas = session.subscription
+    if saas is None:
+        return
+
+    def apply_cap() -> None:
+        # With a cap the session ends there (``_on_client_audio``).
+        session.audio_cap_ms = (
+            None if saas.cap_seconds is None else saas.cap_seconds * 1000.0
         )
-        internal_error = True
-    await _finish_session(session, failure, internal_error)
+
+    async def changed(_: dictation_sub.Subscription) -> None:
+        # saas moved the session to coins (its slot was taken by another
+        # session of the user): the app is told, the cap is what saas says.
+        apply_cap()
+        if saas.billing != "subscription":
+            await _send_client(
+                session,
+                {"type": "session", "billing": "coin", "reason": saas.reason},
+            )
+
+    apply_cap()
+    saas.units = lambda: session.live_audio_ms() / 1000.0
+    saas.on_change = changed
+    dictation_sub.start_heartbeat(saas)

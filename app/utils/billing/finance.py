@@ -310,6 +310,9 @@ async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
         yield client
 
 
+_OPERATION_FIELDS = {"operation_key", "operation_asset", "units", "units_amount"}
+
+
 def _task_idempotency_key(meta_data: dict | None) -> str | None:
     """``ai-toolkit:<service>:<task_uid>`` when the metadata names both."""
     if not meta_data:
@@ -321,7 +324,156 @@ def _task_idempotency_key(meta_data: dict | None) -> str | None:
     return None
 
 
-def _usage_request(context: dict) -> UsageCreateSchema:
+# The asset saas sessions of a keyboard dictation meter (its subscription).
+DICTATION_ASSET = "dictation_seconds"
+
+
+def _audio_seconds(meta: dict) -> float:
+    """Return the audio duration a charge names in its metadata, else 0."""
+    seconds = _as_float(meta.get("audio_duration_seconds"))
+    if seconds <= 0:
+        seconds = _as_float(meta.get("audio_duration_ms")) / 1000.0
+    return max(0.0, seconds)
+
+
+# A coverage question that fails is asked again after these waits, then the
+# charge fails (see ``_saas_operation``).
+COVERAGE_TRIES = 3
+COVERAGE_BACKOFF_SECONDS = 0.5
+
+
+def _no_such_route(response: httpx.Response) -> bool:
+    """
+    Tell FastAPI's own 404 for a route the app does not have.
+
+    That is exactly the JSON body ``{"detail": "Not Found"}``. The proxy in
+    front of saas also answers 404 (plain text) while saas is restarting, and
+    saas may already have charged this dictation's live link then: such a 404
+    is a failure, never "saas keeps no operations".
+    """
+    if response.status_code != 404:
+        return False
+    try:
+        return response.json() == {"detail": "Not Found"}
+    except ValueError:
+        return False
+
+
+async def _operation_kept(user_id: str, attempt_id: str) -> bool:
+    """
+    Ask saas whether it keeps the attempt as an operation.
+
+    Only saas's own "no such route" is the answer "this saas has no
+    sessions" (it is older than the sessions): see ``_no_such_route``. Any
+    other failure, also any other 404, is tried again, then raised.
+    """
+    for attempt in range(COVERAGE_TRIES):
+        try:
+            async with get_ufaas_client() as ufaas_client:
+                response = await ufaas_client.get(
+                    f"/operations/{attempt_id}/coverage",
+                    params={"asset": DICTATION_ASSET, "user_id": user_id},
+                )
+            if _no_such_route(response):
+                return False
+            response.raise_for_status()
+            return bool(response.json().get("exists"))
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            if attempt + 1 >= COVERAGE_TRIES:
+                raise
+            await asyncio.sleep(COVERAGE_BACKOFF_SECONDS * (attempt + 1))
+    return False  # pragma: no cover - the loop returns or raises
+
+
+async def _saas_operation(
+    user_id: str, workspace_id: str | None, meta_data: dict | None, key: str | None
+) -> dict | None:
+    """
+    Return the fields that make a charge a part of its saas operation.
+
+    One attempt has exactly one ledger:
+
+    - an attempt this service's coin ledger already holds (``attempts``)
+      stays there for all its later parts;
+    - an attempt saas keeps as an *operation* (a keyboard dictation whose
+      live link was a saas session, ``apps.transcribe.dictation_sub``) goes
+      to saas for every later part: the charge is sent at its full price with
+      the operation's fields, saas charges only the audio no part has paid
+      yet, and this service's ledger is not used.
+
+    saas is asked for a file charge of an attempt, and for the coin link of a
+    declared dictation (``purpose``). When saas cannot answer, the charge
+    fails as a meter failure (counted, logged, raised): charging it in this
+    service's ledger instead could make a second ledger for the attempt.
+
+    None, and everything stays as before, for: a charge without an attempt
+    id, an idempotency key or an audio duration; a live link that declared no
+    purpose (older apps); a meeting attempt (``segments``); an attempt in
+    this service's ledger; an attempt saas does not keep. The chunked path of
+    long files names no audio duration, so it is never an operation part.
+    """
+    meta = meta_data or {}
+    if not key or "attempt_id" not in meta:
+        return None
+    if meta.get("realtime") and meta.get("purpose") != "dictation":
+        return None
+    attempt_id, _ = _attempt_of(meta_data)
+    units = _audio_seconds(meta)
+    if not attempt_id or meta.get("attempt_mode") == "segments" or units <= 0:
+        return None
+    from utils.billing import attempts
+
+    if await attempts.find(user_id, attempt_id) is not None:
+        return None
+    try:
+        kept = await _operation_kept(user_id, attempt_id)
+    except Exception as exc:
+        _record_meter_failure(
+            exc,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            amount="?",
+            meta_data=meta_data,
+            idempotency_key=key,
+        )
+        raise
+    if not kept:
+        return None
+    operation: dict[str, object] = {
+        "operation_key": attempt_id,
+        "operation_asset": DICTATION_ASSET,
+        "units": Decimal(str(round(units, 3))),
+    }
+    if meta.get("transcription_cost") is not None:
+        # Only the audio's price is lowered, not a translation in the charge.
+        operation["units_amount"] = Decimal(str(meta["transcription_cost"]))
+    return operation
+
+
+# Metadata only this service reads; never sent to saas, so a usage that is
+# no part of an operation has the same body as before.
+_PRIVATE_META = ("transcription_cost", "purpose")
+
+
+def _public_meta(meta_data: dict | None) -> dict | None:
+    if not meta_data or not any(name in meta_data for name in _PRIVATE_META):
+        return meta_data
+    return {k: v for k, v in meta_data.items() if k not in _PRIVATE_META}
+
+
+def _usage_of(body: dict, operation: dict | None, context: dict) -> UsageSchema:
+    """Read saas's answer; a part its operation covers in full is a zero usage."""
+    if operation is not None and body.get("uid") is None:
+        logging.getLogger(__name__).info(
+            "billing.operation_covered operation=%s task_uid=%s",
+            operation["operation_key"],
+            (context["meta_data"] or {}).get("task_uid"),
+        )
+        return _covered_usage(context["user_id"], context["workspace_id"])
+    return UsageSchema.model_validate(body)
+
+
+def _usage_request(context: dict, operation: dict | None = None) -> UsageCreateSchema:
     """Build the usage body; a bad amount or user id is a counted failure."""
     try:
         return UsageCreateSchema(
@@ -332,6 +484,7 @@ def _usage_request(context: dict) -> UsageCreateSchema:
             variant=resource_variant,
             meta_data=context["meta_data"],
             idempotency_key=context["idempotency_key"],
+            **(operation or {}),
         )
     except Exception as exc:
         # Such a usage can never be recorded.
@@ -368,9 +521,12 @@ async def meter_cost(
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
     idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
-    # One attempt is charged once (owner, 2026-11-12).
+    # One attempt is charged once (owner, 2026-11-12): by saas when it keeps
+    # the dictation as an operation, else by this service's attempt ledger.
+    operation = await _saas_operation(user_id, workspace_id, meta_data, idempotency_key)
+    meta_data = _public_meta(meta_data)
     attempt_id, idempotency_key, amount, meta_data = await _attempt_part(
-        user_id, workspace_id, amount, meta_data, idempotency_key
+        user_id, workspace_id, amount, meta_data, idempotency_key, operation
     )
     if amount <= 0 and attempt_id:
         # An earlier part of the attempt already paid for this one: nothing is
@@ -383,16 +539,22 @@ async def meter_cost(
         "meta_data": meta_data,
         "idempotency_key": idempotency_key,
     }
-    usage_schema = _usage_request(failure_context)
+    usage_schema = _usage_request(failure_context, operation)
     async with get_ufaas_client() as ufaas_client:
         attempts = 3 if idempotency_key else 1
         for attempt in range(attempts):
             try:
                 usage_response = await ufaas_client.post(
-                    "/usages", json=usage_schema.model_dump(mode="json")
+                    "/usages",
+                    json=usage_schema.model_dump(
+                        mode="json",
+                        # Sent only for a part of an operation: every other
+                        # usage has the same body as before.
+                        exclude=None if operation else _OPERATION_FIELDS,
+                    ),
                 )
                 usage_response.raise_for_status()
-                usage = UsageSchema.model_validate(usage_response.json())
+                usage = _usage_of(usage_response.json(), operation, failure_context)
                 logging.getLogger(__name__).info(
                     "task.1_4.manual_verify metered service=%s amount=%s "
                     "user_id=%s workspace_id=%s usage_id=%s idempotency_key=%s",
@@ -449,14 +611,18 @@ async def _attempt_part(
     amount: float,
     meta_data: dict | None,
     key: str | None,
+    operation: dict | None = None,
 ) -> tuple[str | None, str | None, float, dict | None]:
     """
     Return ``(attempt_id, key, amount to charge now, metadata)``.
 
     Without an attempt id nothing changes. With one, only what this part
     costs above the attempt's earlier charges is charged; 0 means an earlier
-    part already paid for it.
+    part already paid for it. A part of a saas ``operation`` is not counted
+    here: saas is the ledger of that dictation and gets its full price.
     """
+    if operation is not None:
+        return None, key, amount, meta_data
     attempt_id, meta_data = _attempt_of(meta_data)
     if not attempt_id:
         return None, key, amount, meta_data
