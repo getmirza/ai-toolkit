@@ -1353,6 +1353,9 @@ async def process_transcription_webhook(
                 "model": task.model,
                 "job_id": task.transcription_job_id,
                 "audio_duration_ms": job_result.audio_duration_ms,
+                # The part of the charge that is for the audio (the rest is
+                # translation): subscription seconds lower only this part.
+                "transcription_cost": transcription_cost,
                 "task_uid": task.uid,
                 **batch_price.meter_meta(task),
                 **attempt_meta(task),

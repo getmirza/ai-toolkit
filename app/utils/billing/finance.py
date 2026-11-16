@@ -324,6 +324,25 @@ def _task_idempotency_key(meta_data: dict | None) -> str | None:
     return None
 
 
+def _expected_refusal(exc: Exception, asset: str) -> bool:
+    """
+    Tell a 402 for another asset than coins: its caller expects and handles it.
+
+    Seconds of a subscription that another session spent first go to coins
+    (``dictation_sub``); that is not a usage saas failed to record.
+    """
+    return (
+        asset != COIN
+        and isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code == 402
+    )
+
+
+def _record_unless_expected(exc: Exception, asset: str, context: dict) -> None:
+    if not _expected_refusal(exc, asset):
+        _record_meter_failure(exc, **context)
+
+
 def _usage_request(context: dict, asset: str = COIN) -> UsageCreateSchema:
     """Build the usage body; a bad amount or user id is a counted failure."""
     try:
@@ -444,7 +463,7 @@ async def meter_cost(
                     exc.response.status_code >= 500
                 )
                 if attempt + 1 >= attempts or not retryable_status:
-                    _record_meter_failure(exc, **failure_context)
+                    _record_unless_expected(exc, asset, failure_context)
                     await _release_refused(exc, attempt_id, user_id, idempotency_key)
                     raise
                 await asyncio.sleep(0.1 * (attempt + 1))
@@ -492,6 +511,7 @@ async def _attempt_part(
 
     key = key or f"ai-toolkit:attempt-part:{uuid4()}"
     meta = dict(meta_data or {})
+    price = amount
     amount = await _without_covered_seconds(user_id, attempt_id, amount, meta)
     try:
         charge = await attempts.reserve(
@@ -513,9 +533,12 @@ async def _attempt_part(
         )
         raise
     if charge is None:
-        # The attempt is closed: this request is charged on its own.
+        # The attempt is closed: this request is charged on its own, at its
+        # full price (it is not this dictation, so its seconds do not count).
         meta["attempt_closed"] = True
-        return None, key, amount, meta
+        for marker in ("attempt_seconds_covered", "attempt_price_before_seconds"):
+            meta.pop(marker, None)
+        return None, key, price, meta
     if charge <= 0:
         _log_attempt_covered(attempt_id, amount, meta)
     meta["attempt_requested"] = amount
@@ -554,7 +577,12 @@ async def _without_covered_seconds(
         return amount  # meeting live links are never subscription sessions
     logger = logging.getLogger(__name__)
     try:
-        covered = await attempt_seconds.covered(user_id, attempt_id)
+        # Only seconds saas recorded: a draw without an outcome is settled
+        # later (``dictation_sub.reconcile_claims``), which then counts the
+        # coins this part pays.
+        covered = await attempt_seconds.covered(
+            user_id, attempt_id, confirmed_only=True
+        )
     except Exception:
         logger.warning(
             "billing.attempt_seconds_unreadable attempt=%s task_uid=%s "
@@ -576,7 +604,10 @@ async def _without_covered_seconds(
             covered,
         )
         return amount
-    reduced = round(amount * max(0.0, duration - covered) / duration, 6)
+    # Seconds pay audio: a translation in the same charge keeps its price.
+    audio_cost = min(amount, _as_float(meta.get("transcription_cost"), amount))
+    saved = audio_cost * min(covered, duration) / duration
+    reduced = round(max(0.0, amount - saved), 6)
     meta["attempt_seconds_covered"] = round(min(covered, duration), 3)
     meta["attempt_price_before_seconds"] = amount
     logger.info(

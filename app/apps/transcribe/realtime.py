@@ -57,6 +57,11 @@ logger = logging.getLogger(__name__)
 SONIOX_WS_CLOSE_UNAUTHORIZED = 4401
 SONIOX_WS_CLOSE_FORBIDDEN = 4403
 SONIOX_WS_CLOSE_PAYMENT_REQUIRED = 4402
+# A user without coins is refused when the config arrives (a dictation may be
+# paid from a subscription instead); a client that sends none is refused
+# after this long.
+NO_COINS_CONFIG_TIMEOUT_SECONDS = 10.0
+SUBSCRIPTION_EXHAUSTED = "subscription_exhausted"
 
 # Provider must deliver its end-of-transcript this long after end of stream,
 # plus the audio it still had to process then (capped at the extra below).
@@ -700,7 +705,7 @@ async def meter_realtime_session(
     Meter transcription cost; log failures without failing the session.
 
     A subscription session (``subscription``) pays with its dictation seconds
-    first; see ``_meter_subscription_session``.
+    first; see ``dictation_sub.meter_session``.
     """
     duration_s = _session_duration_seconds(
         audio_duration_ms,
@@ -723,7 +728,7 @@ async def meter_realtime_session(
     if priced_as != provider:
         meta_data["priced_as"] = priced_as
     if subscription is not None:
-        await _meter_subscription_session(
+        await dictation_sub.meter_session(
             subscription,
             duration_s=duration_s,
             priced_as=priced_as,
@@ -743,98 +748,6 @@ async def meter_realtime_session(
             workspace_id=workspace_id,
         )
     except Exception as exc:
-        finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
-
-
-async def _meter_subscription_session(
-    subscription: dictation_sub.Subscription,
-    *,
-    duration_s: float,
-    priced_as: str,
-    meta_data: dict[str, Any],
-    task_uid: str | None,
-) -> None:
-    """
-    Draw the session from ``dictation_seconds``; price only the rest in coins.
-
-    The two usages have their own idempotency keys, so a repeated metering of
-    one session charges nothing more. A session of an attempt (a keyboard
-    dictation) draws only the audio no earlier part of the attempt has paid.
-    When saas could not record the seconds (not a 402), it may still have
-    them: nothing is charged in coins for them, so a session may be charged
-    too little, never twice.
-    """
-    user_id = subscription.user_id
-    session_id = subscription.session_id
-    key = f"ai-toolkit:transcribe:{task_uid or f'session-{session_id}'}"
-    try:
-        drawn = await dictation_sub.draw_seconds(
-            subscription,
-            duration_s,
-            meta_data={**meta_data, "billing": "subscription"},
-            idempotency_key=f"{key}:{dictation_sub.ASSET}",
-            attempt_id=clean_attempt_id(meta_data.get("attempt_id")),
-            coin_per_second=finance.estimate_transcribe_cost(
-                minutes=1 / 60.0, provider=priced_as
-            ),
-        )
-    except Exception as exc:
-        logger.warning(
-            "dictation_sub.meter_failed part=seconds user=%s session=%s task_uid=%s "
-            "seconds=%g error=%s",
-            user_id,
-            session_id,
-            task_uid,
-            duration_s,
-            type(exc).__name__,
-        )
-        finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
-        return
-    seconds = drawn.seconds
-    # Seconds that earlier parts of the same attempt drew count as well.
-    overflow_s = round(max(0.0, duration_s - drawn.covered), 3)
-    coin_amount = (
-        finance.estimate_transcribe_cost(minutes=overflow_s / 60.0, provider=priced_as)
-        if overflow_s > 0
-        else 0.0
-    )
-    logger.info(
-        "dictation_sub.metered user=%s session=%s task_uid=%s seconds=%g "
-        "overflow_seconds=%g coin_amount=%g covered_seconds=%g attempt=%s",
-        user_id,
-        session_id,
-        task_uid,
-        seconds,
-        overflow_s,
-        coin_amount,
-        drawn.covered,
-        meta_data.get("attempt_id") or "-",
-    )
-    if coin_amount <= 0:
-        return
-    try:
-        await finance.meter_cost(
-            user_id,
-            coin_amount,
-            meta_data={
-                **meta_data,
-                "billing": finance.SUBSCRIPTION_OVERFLOW,
-                "overflow_seconds": overflow_s,
-            },
-            workspace_id=subscription.workspace_id,
-            idempotency_key=f"{key}:dictation_overflow",
-        )
-    except Exception as exc:
-        logger.warning(
-            "dictation_sub.meter_failed part=overflow user=%s session=%s task_uid=%s "
-            "overflow_seconds=%g coin_amount=%g error=%s",
-            user_id,
-            session_id,
-            task_uid,
-            overflow_s,
-            coin_amount,
-            type(exc).__name__,
-        )
         finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
 
 
@@ -1017,6 +930,18 @@ class _Session:
     attempt_mode: str | None = None
     # Set when the session is paid from the user's dictation subscription.
     subscription: dictation_sub.Subscription | None = None
+    # A subscription session of a user without coins ends at this much audio.
+    audio_cap_ms: float | None = None
+    first_audio_at: float | None = None
+
+    def live_audio_ms(self) -> float:
+        """Audio so far: measured for raw audio, else the time since it began."""
+        received = self.received_ms()
+        if received is not None:
+            return received
+        if self.first_audio_at is None:
+            return 0.0
+        return (time.monotonic() - self.first_audio_at) * 1000.0
 
     def record_audio(self, data: bytes) -> None:
         """Keep a received frame; raise ``AudioBufferError`` past the save limit."""
@@ -1138,11 +1063,14 @@ async def _send_client(session: _Session, payload: dict[str, Any]) -> None:
         )
 
 
-async def _close_client(session: _Session) -> None:
+async def _close_client(session: _Session, code: int | None = None) -> None:
     if session.client_gone:
         return
     try:
-        await session.websocket.close()
+        if code is None:
+            await session.websocket.close()
+        else:
+            await session.websocket.close(code=code)
     except Exception:
         logger.debug(
             "Realtime client already closed session=%s",
@@ -1191,6 +1119,21 @@ async def _on_client_audio(
         _request_end(session, queue)
         return
     queue.put_nowait(("audio", data))
+    if session.audio_cap_ms is None:
+        return
+    if session.first_audio_at is None:
+        session.first_audio_at = time.monotonic()
+    if session.live_audio_ms() >= session.audio_cap_ms:
+        # The seconds left are used and the user has no coins: end the
+        # session as if the client had ended it; ``_finish_session`` says why.
+        logger.info(
+            "dictation_sub.exhausted user=%s session=%s audio_ms=%d",
+            session.user.uid,
+            session.session_id,
+            session.live_audio_ms(),
+        )
+        session.end_reason = SUBSCRIPTION_EXHAUSTED
+        _request_end(session, queue)
 
 
 async def _on_client_text(
@@ -2005,6 +1948,18 @@ async def _send_failure(
     await _send_client(session, error)
 
 
+async def _send_exhausted(session: _Session, task: TranscribeTask | None) -> None:
+    error: dict[str, Any] = {
+        "type": "error",
+        "error_code": SUBSCRIPTION_EXHAUSTED,
+        "retryable": False,
+        "detail": "The subscription has no seconds left and there are no coins.",
+    }
+    if task is not None:
+        error["task_uid"] = str(task.uid)
+    await _send_client(session, error)
+
+
 async def _send_finished(
     session: _Session,
     task: TranscribeTask | None,
@@ -2105,10 +2060,16 @@ async def _finish_session(
             task.uid if task is not None else None,
             get_trace_id(),
         )
+    close_code: int | None = None
     try:
         if not session.client_gone:
             if failed:
                 await _send_failure(session, provider, reason, internal_error, task)
+            elif session.end_reason == SUBSCRIPTION_EXHAUSTED:
+                # The text so far was sent and is kept; the session ends here
+                # for payment, so the client gets the reason, not "finished".
+                await _send_exhausted(session, task)
+                close_code = SONIOX_WS_CLOSE_PAYMENT_REQUIRED
             else:
                 await _send_finished(
                     session,
@@ -2119,7 +2080,7 @@ async def _finish_session(
                     progress_total,
                 )
                 timing["end_to_finished_ms"] = _ms_since(session.end_requested_at)
-            await _close_client(session)
+            await _close_client(session, close_code)
     finally:
         # Failed sessions were never billed; that stays so.
         if not failed:
@@ -2144,7 +2105,15 @@ async def _run_bridge(
     *,
     no_coins: exceptions.InsufficientFundsError | None = None,
 ) -> None:
-    client_config = await _read_client_config(websocket, no_coins)
+    if no_coins is None:
+        client_config = await _read_client_config(websocket)
+    else:
+        try:
+            async with asyncio.timeout(NO_COINS_CONFIG_TIMEOUT_SECONDS):
+                client_config = await _read_client_config(websocket, no_coins)
+        except TimeoutError:
+            await _refuse_no_coins(websocket, no_coins)
+            return
     if client_config is None:
         return
     # A dictation session may be paid from the user's subscription; any other
@@ -2152,6 +2121,15 @@ async def _run_bridge(
     decision = await dictation_sub.decide(
         str(user.uid), user.workspace_id, client_config
     )
+    if (
+        no_coins is not None
+        and decision.subscription is not None
+        and decision.subscription.seconds_left < dictation_sub.MIN_SECONDS_WITHOUT_COINS
+    ):
+        # Without coins nothing pays the audio above the seconds left; with
+        # this few there is no session worth starting.
+        await dictation_sub.end(decision.subscription)
+        decision = dictation_sub.Decision(declared=True, reason="no_seconds")
     subscription = decision.subscription
     try:
         message = decision.message()
@@ -2165,6 +2143,10 @@ async def _run_bridge(
             await _refuse_no_coins(websocket, no_coins)
             return
         session = await _open_session(websocket, user, client_config, subscription)
+        if subscription is not None and no_coins is not None:
+            # Nothing pays the audio above the seconds left: the session ends
+            # there (``_on_client_audio``).
+            session.audio_cap_ms = subscription.seconds_left * 1000.0
         failure: RealtimeProviderError | None = None
         internal_error = False
         try:

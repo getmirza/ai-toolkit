@@ -46,7 +46,13 @@ _real_sleep = asyncio.sleep
 
 
 class FakeSaas:
-    """saas quotas and usages: a usage above the balance is refused (402)."""
+    """
+    saas quotas and usages: a usage above the balance is refused (402).
+
+    Like saas, a workspace has its own pool, and a usage in a workspace takes
+    from that pool first and then from the user's personal one. A workspace
+    that is the user's own id is the personal pool.
+    """
 
     def __init__(self) -> None:
         self.balances: dict[tuple[str, str], Decimal] = {}
@@ -55,35 +61,61 @@ class FakeSaas:
         self.usages: dict[str, dict[str, Any]] = {}
         self.by_key: dict[str, str] = {}
         self.fail_quota: dict[str, Exception | int] = {}
+        # How many reads of an asset fail before they work again.
+        self.fail_quota_times: dict[str, int] = {}
         self.fail_usage: dict[str, int] = {}
+        self.fail_usage_times: dict[str, int] = {}
+        self.overdue: set[tuple[str, str]] = set()
+        # The personal read also returns the workspace's enrollments (a team
+        # pack this user bought): the two reads count the same seconds.
+        self.personal_read_includes_workspace = False
         # Runs before a usage is recorded (another session spending first).
         self.before_post: Any = None
 
-    def give(self, user_id: str, asset: str, amount: float) -> None:
-        self.balances[user_id, asset] = Decimal(str(amount))
+    def give(self, owner: str, asset: str, amount: float) -> None:
+        self.balances[owner, asset] = Decimal(str(amount))
 
-    def left(self, user_id: str, asset: str) -> float:
-        return float(self.balances.get((user_id, asset), Decimal(0)))
+    def left(self, owner: str, asset: str) -> float:
+        return float(self.balances.get((owner, asset), Decimal(0)))
+
+    @staticmethod
+    def _pools(user_id: str, workspace_id: str | None) -> list[str]:
+        if workspace_id and workspace_id != user_id:
+            return [workspace_id, user_id]
+        return [user_id]
+
+    def _quota_failure(self, asset: str) -> Exception | int | None:
+        if self.fail_quota_times.get(asset, 0) > 0:
+            self.fail_quota_times[asset] -= 1
+            return 503
+        return self.fail_quota.get(asset)
 
     async def get(self, path: str, params: dict[str, Any]) -> httpx.Response:
         request = httpx.Request("GET", f"https://saas.test{path}")
         self.gets.append(dict(params))
         asset = params["asset"]
-        failure = self.fail_quota.get(asset)
+        failure = self._quota_failure(asset)
         if isinstance(failure, Exception):
             raise failure
         if failure:
             return httpx.Response(failure, json={}, request=request)
-        left = self.balances.get((params["user_id"], asset), Decimal(0))
+        user_id = params["user_id"]
+        owner = self._pools(user_id, params.get("workspace_id"))[0]
+        left = self.balances.get((owner, asset), Decimal(0))
+        if self.personal_read_includes_workspace and owner == user_id:
+            left = sum(
+                (v for (o, a), v in self.balances.items() if a == asset), Decimal(0)
+            )
+        overdue = (owner, asset) in self.overdue
         return httpx.Response(
             200,
             json={
                 "asset": asset,
-                "quota": str(left),
-                "available": str(left),
+                "quota": "0" if overdue else str(left),
+                "available": "0" if overdue else str(left),
                 "leftover": str(left),
                 "billing_mode": "prepaid",
-                "overdue": False,
+                "overdue": overdue,
             },
             request=request,
         )
@@ -95,19 +127,32 @@ class FakeSaas:
             hook, self.before_post = self.before_post, None
             hook(json)
         asset = json["asset"]
+        if self.fail_usage_times.get(asset, 0) > 0:
+            self.fail_usage_times[asset] -= 1
+            return httpx.Response(503, json={}, request=request)
         if asset in self.fail_usage:
             return httpx.Response(self.fail_usage[asset], json={}, request=request)
         key = json.get("idempotency_key")
         if key and key in self.by_key:
             usage = self.usages[self.by_key[key]]
             return httpx.Response(200, json=usage, request=request)
-        owner = (json["user_id"], asset)
+        pools = [
+            (owner, asset)
+            for owner in self._pools(json["user_id"], json.get("workspace_id"))
+        ]
         amount = Decimal(str(json["amount"]))
-        if amount > self.balances.get(owner, Decimal(0)):
+        if amount > sum(
+            (self.balances.get(pool, Decimal(0)) for pool in pools), Decimal(0)
+        ):
             return httpx.Response(
                 402, json={"error_code": "insufficient_enrollment"}, request=request
             )
-        self.balances[owner] -= amount
+        rest = amount
+        for pool in pools:
+            take = min(rest, self.balances.get(pool, Decimal(0)))
+            if take > 0:
+                self.balances[pool] -= take
+                rest -= take
         uid = str(uuid4())
         usage = {**json, "uid": uid}
         self.usages[uid] = usage
@@ -138,6 +183,7 @@ def _module_loggers_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
         "apps.transcribe.realtime",
         "apps.transcribe.dictation_sub",
         "utils.billing.finance",
+        "utils.billing.attempt_seconds",
     ):
         monkeypatch.setattr(logging.getLogger(name), "disabled", False)
 
@@ -145,8 +191,12 @@ def _module_loggers_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def leases(db: None) -> Any:
     """Each test starts with no leases (the test database is shared)."""
+    from utils.billing import attempt_seconds
+
     collection = dictation_sub._leases()
     await collection.delete_many({})
+    # Open claims of other tests would be picked up by the reconcile pass.
+    await attempt_seconds._records().delete_many({})
     return collection
 
 
@@ -943,18 +993,21 @@ async def test_a_session_without_a_task_is_keyed_by_its_session(
     }
 
 
-async def test_the_workspace_of_the_session_is_the_one_read_and_charged(
+async def test_the_workspace_of_the_session_is_read_and_charged_first(
     saas: FakeSaas,
 ) -> None:
     user = a_user(workspace_id="team-1")
-    saas.give(user.uid, SECONDS, 100)
+    saas.give("team-1", SECONDS, 100)
 
     await meter(user, 5, subscription=a_subscription(user, 100))
 
-    [read] = [p for p in saas.gets if p["asset"] == SECONDS]
-    assert read["workspace_id"] == "team-1"
+    assert {p.get("workspace_id") for p in saas.gets if p["asset"] == SECONDS} == {
+        "team-1",
+        None,
+    }
     [usage] = saas.recorded(user.uid, SECONDS)
     assert usage["workspace_id"] == "team-1"
+    assert saas.left("team-1", SECONDS) == 95
 
 
 # --- finance: the asset is a parameter ---------------------------------------

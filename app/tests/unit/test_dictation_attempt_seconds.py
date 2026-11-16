@@ -162,14 +162,14 @@ async def test_two_parts_that_end_at_the_same_time_do_not_both_draw(
     saas: FakeSaas, payer: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     saas.give(payer.uid, SECONDS, 3600)
-    read = dictation_sub.seconds_left
+    read = dictation_sub.read_seconds
 
-    async def slow_read(user_id: str, workspace_id: str | None) -> float:
+    async def slow_read(user_id: str, workspace_id: str | None) -> object:
         # Both parts have their claim before either one draws.
         await asyncio.sleep(0.05)
         return await read(user_id, workspace_id)
 
-    monkeypatch.setattr(dictation_sub, "seconds_left", slow_read)
+    monkeypatch.setattr(dictation_sub, "read_seconds", slow_read)
 
     await asyncio.gather(*(live_part(payer, 25) for _ in range(4)))
 
@@ -461,11 +461,10 @@ async def test_seconds_with_an_unknown_outcome_are_never_charged_twice(
     saas.give(payer.uid, SECONDS, 3600)
     saas.fail_usage[SECONDS] = 503
 
-    # saas may have recorded the 25 s: nothing else is charged for them.
+    # saas may have recorded the 25 s: a replay draws nothing for them.
     task_uid = await live_part(payer, 25)
     del saas.fail_usage[SECONDS]
     await live_part(payer, 25)
-    await batch_part(payer, 25)
 
     assert saas.usages == {}
 
@@ -502,32 +501,38 @@ async def test_an_unreachable_seconds_record_charges_nothing_and_is_reported(
 # --- the record --------------------------------------------------------------
 
 
-async def test_claims_are_the_audio_above_every_earlier_claim(db: None) -> None:
+async def test_claims_are_the_audio_above_every_earlier_claim(leases: Any) -> None:
     user_id = a_user().uid
 
     sizes = [
         (await attempt_seconds.claim(user_id, "a", f"k-{n}", upto)).seconds
-        for n, upto in enumerate([10, 4, 25, 25, 31.5])
+        for n, upto in enumerate([10, 4, 25, 31.5])
     ]
 
-    assert sizes == [10, 0, 15, 0, 6.5]
-    # Claims without an outcome count as covered.
+    assert sizes == [10, 0, 15, 6.5]
+    # For live parts, claims without an outcome count as covered.
     assert await attempt_seconds.covered(user_id, "a") == pytest.approx(31.5)
+    # For coin parts, only what saas recorded counts.
+    assert await attempt_seconds.covered(user_id, "a", confirmed_only=True) == 0
     await attempt_seconds.set_drawn(user_id, "a", "k-0", 10)
     await attempt_seconds.set_drawn(user_id, "a", "k-2", 3)
     assert await attempt_seconds.covered(user_id, "a") == pytest.approx(10 + 3 + 6.5)
+    assert await attempt_seconds.covered(
+        user_id, "a", confirmed_only=True
+    ) == pytest.approx(13)
     again = await attempt_seconds.claim(user_id, "a", "k-2", 25)
     assert (again.seconds, again.drawn) == (15, 3)
     assert await attempt_seconds.covered(user_id, "missing") is None
 
 
-async def test_many_simultaneous_claims_share_the_audio_once(db: None) -> None:
+async def test_many_simultaneous_claims_share_the_audio_once(leases: Any) -> None:
     user_id = a_user().uid
 
     claims = await asyncio.gather(
         *(attempt_seconds.claim(user_id, "a", f"k-{n}", 25) for n in range(10))
     )
 
-    assert sorted(c.seconds for c in claims) == [0] * 9 + [25]
+    joined = [c for c in claims if c is not None]
+    assert sorted(c.seconds for c in joined) == [0, 0, 0, 25]
     record = await attempt_seconds.find(user_id, "a")
-    assert len(record["claims"]) == 10
+    assert len(record["claims"]) == attempt_seconds.MAX_CLAIMS

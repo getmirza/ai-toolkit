@@ -72,6 +72,18 @@ LEASE_SECONDS = 90.0
 DECIDE_TIMEOUT_SECONDS = 3.0
 # Freeing the lease must not hold up the end of a session.
 RELEASE_TIMEOUT_SECONDS = 2.0
+# A session's end reads the seconds left this many times before it gives up
+# (the usage itself is retried by ``finance.meter_cost``, under its key).
+READ_TRIES = 3
+READ_BACKOFF_SECONDS = 0.2
+# A user without coins needs at least this many seconds to start a
+# subscription session, and the session ends when the seconds are used.
+MIN_SECONDS_WITHOUT_COINS = 5.0
+# A claim of an attempt without an outcome is metered again after this long,
+# then with growing waits, at most RECONCILE_MAX_TRIES times.
+RECONCILE_AFTER = timedelta(minutes=5)
+RECONCILE_MAX_TRIES = 8
+RECONCILE_MAX_WAIT = timedelta(hours=6)
 # Seconds are metered to the millisecond; less than that is not a charge.
 _PRECISION = 3
 
@@ -262,12 +274,58 @@ def prepaid_seconds(snapshot: QuotaSchema) -> float:
     return left if math.isfinite(left) and left > 0 else 0.0
 
 
+@dataclass(frozen=True)
+class SecondsLeft:
+    """
+    The seconds a session can draw, read the way saas spends them.
+
+    A usage in a workspace takes from the workspace's enrollments first and
+    then from the user's personal ones (saas ``create_usage``), so both are
+    read. ``total`` is their sum. Some enrollments can show in both reads (a
+    team pack this user bought); ``sure`` is what one read alone shows, which
+    is never more than there is.
+    """
+
+    total: float
+    sure: float
+
+
+async def read_seconds(user_id: str, workspace_id: str | None) -> SecondsLeft:
+    """Read the ``dictation_seconds`` left in the workspace and personally."""
+    if not workspace_id or str(workspace_id) == str(user_id):
+        # A personal workspace is the user's own pool (saas maps it so).
+        own = prepaid_seconds(await finance.get_quota_snapshot(user_id, asset=ASSET))
+        return SecondsLeft(total=own, sure=own)
+    async with finance.get_ufaas_client() as client:
+        shared, own = await asyncio.gather(
+            finance.get_quota_snapshot(
+                user_id, workspace_id=workspace_id, asset=ASSET, client=client
+            ),
+            finance.get_quota_snapshot(user_id, asset=ASSET, client=client),
+        )
+    pools = (prepaid_seconds(shared), prepaid_seconds(own))
+    return SecondsLeft(total=sum(pools), sure=max(pools))
+
+
 async def seconds_left(user_id: str, workspace_id: str | None) -> float:
-    """Read the ``dictation_seconds`` left, scoped like the coin quota."""
-    snapshot = await finance.get_quota_snapshot(
-        user_id, workspace_id=workspace_id, asset=ASSET
-    )
-    return prepaid_seconds(snapshot)
+    """Return the ``dictation_seconds`` the user can draw in this workspace."""
+    return (await read_seconds(user_id, workspace_id)).total
+
+
+async def _read_seconds_again(user_id: str, workspace_id: str | None) -> SecondsLeft:
+    """Read at a session's end: a failed read is tried again, then raises."""
+    for attempt in range(READ_TRIES):
+        try:
+            return await read_seconds(user_id, workspace_id)
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            refused = (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code < 500
+            )
+            if refused or attempt + 1 >= READ_TRIES:
+                raise
+            await asyncio.sleep(READ_BACKOFF_SECONDS * (attempt + 1))
+    raise RuntimeError  # pragma: no cover - the loop returns or raises
 
 
 # ---------------------------------------------------------- session start
@@ -355,6 +413,8 @@ async def decide(
         return Decision(declared=True, reason="attempt")
     if not Settings.finance_api_key:
         return Decision(declared=True, reason="unavailable")
+    # Overdue coin debt does not stop a subscription session (intended: the
+    # user paid for these seconds); it only stops what is paid in coins.
     try:
         async with asyncio.timeout(DECIDE_TIMEOUT_SECONDS):
             subscription, reason = await _try_subscription(user_id, workspace_id)
@@ -396,10 +456,17 @@ async def _draw(
     meta_data: dict[str, Any],
     idempotency_key: str,
 ) -> float:
-    """Record up to ``want_s`` seconds; a 402 is tried once more, then 0."""
+    """
+    Record up to ``want_s`` seconds; a 402 is tried once more, then 0.
+
+    The second try asks only for what one read alone shows (``sure``): the
+    first amount may have counted the same enrollments twice.
+    """
     for tries_left in (1, 0):
-        left = await seconds_left(subscription.user_id, subscription.workspace_id)
-        take = round(min(want_s, left), _PRECISION)
+        left = await _read_seconds_again(
+            subscription.user_id, subscription.workspace_id
+        )
+        take = round(min(want_s, left.total if tries_left else left.sure), _PRECISION)
         if take <= 0:
             return 0.0
         try:
@@ -442,6 +509,7 @@ async def draw_seconds(
     idempotency_key: str,
     attempt_id: str | None = None,
     coin_per_second: float = 0.0,
+    replay: dict[str, Any] | None = None,
 ) -> Drawn:
     """
     Record up to ``duration_s`` seconds on the subscription.
@@ -458,7 +526,16 @@ async def draw_seconds(
     ran on coins) is not drawn either; ``coin_per_second`` is this session's
     coin price, to read the coin ledger's sum as seconds of audio.
     """
-    if not attempt_id:
+    user_id = subscription.user_id
+    part = (
+        await attempt_seconds.claim(
+            user_id, attempt_id, idempotency_key, duration_s, replay=replay
+        )
+        if attempt_id
+        else None
+    )
+    if not attempt_id or part is None:
+        # No attempt, or one that takes no more parts: drawn on its own.
         seconds = await _draw(
             subscription,
             duration_s,
@@ -466,24 +543,238 @@ async def draw_seconds(
             idempotency_key=idempotency_key,
         )
         return Drawn(seconds=seconds, covered=seconds)
-    user_id = subscription.user_id
-    part = await attempt_seconds.claim(user_id, attempt_id, idempotency_key, duration_s)
     seconds = 0.0
-    if part.drawn is None and part.seconds > 0:
-        # If this raises, the claim stays without an outcome and counts as
-        # covered: the attempt may be charged too little, never twice.
+    if part.drawn is None:
+        # If this raises, the claim stays open: other live parts count it as
+        # covered (never drawn twice), coin parts do not (never free), and
+        # ``reconcile_claims`` meters this part again.
         others = await attempt_seconds.covered(
             user_id, attempt_id, except_key=idempotency_key
         )
         paid = (others or 0.0) + await _coin_paid_seconds(
             user_id, attempt_id, coin_per_second
         )
-        seconds = await _draw(
-            subscription,
-            min(part.seconds, max(0.0, duration_s - paid)),
-            meta_data=meta_data,
-            idempotency_key=idempotency_key,
-        )
+        want = min(part.seconds, max(0.0, duration_s - paid))
+        if want > 0:
+            seconds = await _draw(
+                subscription,
+                want,
+                meta_data=meta_data,
+                idempotency_key=idempotency_key,
+            )
         await attempt_seconds.set_drawn(user_id, attempt_id, idempotency_key, seconds)
     covered = await attempt_seconds.covered(user_id, attempt_id)
     return Drawn(seconds=seconds, covered=min(duration_s, covered or 0.0))
+
+
+def replay_of(
+    subscription: Subscription,
+    *,
+    duration_s: float,
+    priced_as: str,
+    meta_data: dict[str, Any],
+    task_uid: str | None,
+) -> dict[str, Any]:
+    """Return what ``reconcile_claims`` needs to meter a session again."""
+    return {
+        "workspace_id": subscription.workspace_id,
+        "session_id": subscription.session_id,
+        "duration_s": float(duration_s),
+        "priced_as": priced_as,
+        "meta_data": dict(meta_data),
+        "task_uid": task_uid,
+    }
+
+
+async def meter_session(
+    subscription: Subscription,
+    *,
+    duration_s: float,
+    priced_as: str,
+    meta_data: dict[str, Any],
+    task_uid: str | None,
+) -> Drawn | None:
+    """
+    Draw the session from ``dictation_seconds``; price only the rest in coins.
+
+    The two usages have their own idempotency keys, so a repeated metering of
+    one session charges nothing more. A session of an attempt (a keyboard
+    dictation) draws only the audio no earlier part of the attempt has paid.
+
+    None: saas could not record the seconds (not a 402). It may still have
+    them, so nothing is charged in coins for them now; for an attempt the
+    claim stays open and ``reconcile_claims`` meters the session again.
+    Never raises.
+    """
+    user_id = subscription.user_id
+    session_id = subscription.session_id
+    key = f"ai-toolkit:transcribe:{task_uid or f'session-{session_id}'}"
+    try:
+        drawn = await draw_seconds(
+            subscription,
+            duration_s,
+            meta_data={**meta_data, "billing": "subscription"},
+            idempotency_key=f"{key}:{ASSET}",
+            attempt_id=attempts.clean_attempt_id(meta_data.get("attempt_id")),
+            coin_per_second=finance.estimate_transcribe_cost(
+                minutes=1 / 60.0, provider=priced_as
+            ),
+            replay=replay_of(
+                subscription,
+                duration_s=duration_s,
+                priced_as=priced_as,
+                meta_data=meta_data,
+                task_uid=task_uid,
+            ),
+        )
+    except Exception as exc:
+        logger.warning(
+            "dictation_sub.meter_failed part=seconds user=%s session=%s task_uid=%s "
+            "seconds=%g error=%s",
+            user_id,
+            session_id,
+            task_uid,
+            duration_s,
+            type(exc).__name__,
+        )
+        finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
+        return None
+    seconds = drawn.seconds
+    # Seconds that earlier parts of the same attempt drew count as well.
+    overflow_s = round(max(0.0, duration_s - drawn.covered), 3)
+    coin_amount = (
+        finance.estimate_transcribe_cost(minutes=overflow_s / 60.0, provider=priced_as)
+        if overflow_s > 0
+        else 0.0
+    )
+    logger.info(
+        "dictation_sub.metered user=%s session=%s task_uid=%s seconds=%g "
+        "overflow_seconds=%g coin_amount=%g covered_seconds=%g attempt=%s",
+        user_id,
+        session_id,
+        task_uid,
+        seconds,
+        overflow_s,
+        coin_amount,
+        drawn.covered,
+        meta_data.get("attempt_id") or "-",
+    )
+    if coin_amount <= 0:
+        return drawn
+    try:
+        await finance.meter_cost(
+            user_id,
+            coin_amount,
+            meta_data={
+                **meta_data,
+                "billing": finance.SUBSCRIPTION_OVERFLOW,
+                "overflow_seconds": overflow_s,
+            },
+            workspace_id=subscription.workspace_id,
+            idempotency_key=f"{key}:dictation_overflow",
+        )
+    except Exception as exc:
+        logger.warning(
+            "dictation_sub.meter_failed part=overflow user=%s session=%s task_uid=%s "
+            "overflow_seconds=%g coin_amount=%g error=%s",
+            user_id,
+            session_id,
+            task_uid,
+            overflow_s,
+            coin_amount,
+            type(exc).__name__,
+        )
+        finance.log_metering_failure(task_uid or user_id, exc, kind="realtime")
+    return drawn
+
+
+# -------------------------------------------------------------- reconcile
+
+
+async def _reconcile_claim(item: dict[str, Any], now: datetime) -> bool | None:
+    """Meter one open claim again; True settled, False failed, None not due."""
+    user_id, attempt_id, key = item["user_id"], item["attempt_id"], item["key"]
+    retry_at = item.get("retry_at")
+    if isinstance(retry_at, datetime):
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        if retry_at > now:
+            return None
+    replay = item.get("replay")
+    tries = int(item.get("tries") or 0) + 1
+    drawn: Drawn | None = None
+    if isinstance(replay, dict):
+        drawn = await meter_session(
+            Subscription(
+                user_id=user_id,
+                workspace_id=replay.get("workspace_id"),
+                session_id=str(replay.get("session_id") or "reconcile"),
+                slot="",
+                seconds_left=0.0,
+            ),
+            duration_s=float(replay.get("duration_s") or item.get("upto") or 0.0),
+            priced_as=str(replay.get("priced_as") or "soniox"),
+            meta_data=dict(replay.get("meta_data") or {}),
+            task_uid=replay.get("task_uid"),
+        )
+    if drawn is not None:
+        logger.info(
+            "dictation_sub.reconciled user=%s attempt=%s key=%s seconds=%g tries=%d",
+            user_id,
+            attempt_id,
+            key,
+            drawn.seconds,
+            tries,
+        )
+        return True
+    last = tries >= RECONCILE_MAX_TRIES or not isinstance(replay, dict)
+    wait = min(RECONCILE_AFTER * 2**tries, RECONCILE_MAX_WAIT)
+    await attempt_seconds.note_try(
+        user_id, attempt_id, key, retry_at=None if last else now + wait
+    )
+    logger.warning(
+        "dictation_sub.reconcile_failed user=%s attempt=%s key=%s tries=%d",
+        user_id,
+        attempt_id,
+        key,
+        tries,
+    )
+    if last:
+        # A person must look: the seconds of this part were never recorded.
+        logger.error(
+            "dictation_sub.reconcile_gave_up user=%s attempt=%s key=%s tries=%d",
+            user_id,
+            attempt_id,
+            key,
+            tries,
+        )
+    return False
+
+
+async def reconcile_claims(*, now: datetime | None = None) -> dict[str, int]:
+    """
+    Settle draws of attempts that got no outcome (a saas failure, a restart).
+
+    Each such part is metered again from what its claim kept, under the same
+    saas idempotency keys, so nothing is charged twice. Safe to run in every
+    worker. Returns how many were settled and how many failed again.
+    """
+    now = now or _now()
+    counts = {"settled": 0, "failed": 0}
+    for item in await attempt_seconds.stale(now - RECONCILE_AFTER):
+        try:
+            outcome = await _reconcile_claim(item, now)
+        except Exception:
+            logger.warning(
+                "dictation_sub.reconcile_failed user=%s attempt=%s key=%s",
+                item.get("user_id"),
+                item.get("attempt_id"),
+                item.get("key"),
+                exc_info=True,
+            )
+            outcome = False
+        if outcome is True:
+            counts["settled"] += 1
+        elif outcome is False:
+            counts["failed"] += 1
+    return counts
