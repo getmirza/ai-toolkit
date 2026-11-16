@@ -148,6 +148,36 @@ async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
         return response.json()
 
 
+async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
+    """
+    Return what the user has of the subscription, for the app.
+
+    saas answers (``GET /sessions/summary``): the seconds left, when the last
+    of them expire, and how many subscription dictations run now beside the
+    limit. Raises when saas cannot answer: the app must not show 0 hours to
+    someone who has paid.
+    """
+    params: dict[str, str] = {"user_id": user_id, "asset": ASSET}
+    if workspace_id:
+        params["workspace_id"] = workspace_id
+    if finance.resource_variant:
+        params["variant"] = finance.resource_variant
+    async with finance.get_ufaas_client() as client:
+        response = await client.get(
+            "/sessions/summary", params=params, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        data = response.json()
+    seconds = math.floor(_units(data.get("units_left")))
+    return {
+        "active": seconds > 0,
+        "seconds_left": seconds,
+        "expires_at": data.get("expire_at") if seconds > 0 else None,
+        "active_sessions": int(data.get("live_sessions") or 0),
+        "max_sessions": data.get("max_sessions"),
+    }
+
+
 # ---------------------------------------------------------- session start
 
 
