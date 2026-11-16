@@ -22,7 +22,7 @@ nothing is charged; the answer says it was not found.
 """
 
 # Persian words and letters are meant here, not look-alike Latin ones.
-# ruff: noqa: RUF001
+# ruff: file-ignore: RUF001
 
 from __future__ import annotations
 
@@ -90,7 +90,8 @@ _DIGITS = str.maketrans(
 )
 _ZWNJ = chr(0x200C)
 _SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")
-_STOP_WORDS = """
+_STOP_WORDS = tuple(
+    """
 ها های هایی ای ی و در به از که این آن را با برای تا یا هم اما اگر چه چی چرا
 چطور چگونه کی کجا است بود شد شده می نمی هست نیست باشد کرد کرده کنم کنی کند
 کنیم کنید کنند من تو او ما شما آنها ایشان یک دو هر همه بعد قبل روی زیر بین
@@ -98,6 +99,7 @@ _STOP_WORDS = """
 the a an of to in on for and or is are was were be been it this that with what
 who when where why how which do does did about from at by as
 """.split()
+)
 
 
 def normalise(text: str) -> str:
@@ -247,7 +249,7 @@ def clock(seconds: float) -> str:
 
 
 def passages_block(chosen: list[Passage]) -> str:
-    """Number the chosen pieces for the prompt: [n], title, moment, then text."""
+    """Write the chosen pieces for the prompt: [n], title, moment, then text."""
     lines = []
     for n, p in enumerate(chosen, 1):
         at = f" — {clock(p.start)}" if p.start is not None else ""
@@ -359,9 +361,7 @@ def file_text(source: Source, row: dict[str, Any]) -> FileText:
         sentences = [(float(s.get("start") or 0), s["text"]) for s in segments]
     else:
         sentences = plain_sentences(str(row.get("result") or ""))
-    return FileText(
-        title=source.title or "", source_id=source.uid, sentences=sentences
-    )
+    return FileText(title=source.title or "", source_id=source.uid, sentences=sentences)
 
 
 async def library_files(
