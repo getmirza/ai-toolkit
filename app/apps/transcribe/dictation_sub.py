@@ -29,28 +29,32 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from server.config import Settings
-from utils.billing import finance
+from utils.billing import attempts, finance
 from utils.billing.attempts import SEGMENTS, clean_attempt_id
 
 logger = logging.getLogger(__name__)
 
 ASSET = "dictation_seconds"
 PURPOSE = "dictation"
-# saas keeps a session's lease for 90 s; a heartbeat renews it.
+# saas keeps a session's lease for 90 s; a heartbeat renews it. The first one
+# comes early, so that a short dictation has its seconds on record at saas if
+# its finish is lost (saas then settles it from the last heartbeat).
 HEARTBEAT_SECONDS = 30.0
+FIRST_HEARTBEAT_SECONDS = 5.0
 # Opening the saas session may delay the start of a dictation by at most this
 # long; after it the session runs on coins, as before.
-OPEN_TIMEOUT_SECONDS = 3.0
+OPEN_TIMEOUT_SECONDS = float(os.getenv("DICTATION_SUB_OPEN_TIMEOUT_SECONDS", "3"))
 REQUEST_TIMEOUT_SECONDS = 10.0
-# A finish that fails is sent again this many times in all, with growing
-# waits; after that saas settles the session from its last heartbeat.
-FINISH_TRIES = 4
-FINISH_BACKOFF_SECONDS = 0.5
+# A finish that fails is sent again after these waits (seconds): about 50 s in
+# all, most of the 90 s lease, so a short saas restart is ridden out. After
+# that saas settles the session from its last heartbeat.
+FINISH_WAITS: tuple[float, ...] = (1.0, 3.0, 6.0, 12.0, 25.0)
 # The coin pre-check of a live session, as before: one minute.
 PRECHECK_SECONDS = 60
 # saas says why a session is not paid from the subscription; the app knows
@@ -82,6 +86,9 @@ class Subscription:
     # session); otherwise the session is closed with 0 seconds.
     handed_over: bool = False
     finished: bool = False
+    # True when saas says the session is over there (its lease ran out and it
+    # was settled): nothing pays audio from then on.
+    over: bool = False
     _beater: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
@@ -116,7 +123,7 @@ class Decision:
         return {"type": "session", "billing": "coin", "reason": self.reason}
 
 
-_BACKGROUND: set[asyncio.Task[None]] = set()
+_BACKGROUND: set[asyncio.Future[Any]] = set()
 
 
 def _in_background(work: Awaitable[None]) -> None:
@@ -129,6 +136,9 @@ async def drain() -> None:
     """Wait for sessions that are being closed (tests and shutdown)."""
     while _BACKGROUND:
         await asyncio.gather(*list(_BACKGROUND), return_exceptions=True)
+        # Awaiting finished work does not give the loop a turn; the callbacks
+        # that take it out of the set need one.
+        await asyncio.sleep(0)
 
 
 async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +177,48 @@ async def _open(
     return await _post("/sessions", body)
 
 
+async def _in_this_ledger(user_id: str, client_config: dict[str, Any]) -> bool:
+    """Tell whether the dictation's attempt is in this service's coin ledger."""
+    attempt_id = clean_attempt_id(client_config.get("attempt_id"))
+    if not attempt_id:
+        return False
+    try:
+        return await attempts.find(user_id, attempt_id) is not None
+    except Exception:
+        # The ledger cannot be read: the charge at the end decides (it reads
+        # the ledger again and fails loudly if it still cannot).
+        logger.warning(
+            "dictation_sub.ledger_unreadable user=%s", user_id, exc_info=True
+        )
+        return False
+
+
+def _close_late(
+    opening: asyncio.Future[dict[str, Any]], user_id: str, workspace_id: str | None
+) -> None:
+    """Close a saas session whose open returned after this service gave up."""
+    _BACKGROUND.discard(opening)
+    if opening.cancelled() or opening.exception() is not None:
+        return
+    opened = opening.result()
+    if opened.get("billing") == "refused" or not opened.get("session_id"):
+        return
+    logger.warning(
+        "dictation_sub.late_session_closed user=%s saas_session=%s",
+        user_id,
+        opened["session_id"],
+    )
+    abandon(
+        Subscription(
+            user_id=user_id,
+            workspace_id=workspace_id,
+            session_id=str(opened["session_id"]),
+            billing=str(opened.get("billing")),
+            seconds_left=0.0,
+        )
+    )
+
+
 def _units(value: object) -> float:
     try:
         number = float(value)  # type: ignore[arg-type]
@@ -202,12 +254,27 @@ async def decide(
         return Decision(declared=True, reason="attempt")
     if not Settings.finance_api_key or coin_per_second <= 0:
         return Decision(declared=True, reason="unavailable")
+    if await _in_this_ledger(user_id, client_config):
+        # One attempt has one ledger. This dictation's earlier link was a
+        # coin link of this service, so the attempt is in this service's
+        # ledger: every later part stays there, and saas is not told.
+        return Decision(declared=True, reason="attempt")
+    # The open is not cut when this service stops waiting for it: a request
+    # that saas still answers has made a session there (a slot, and for a
+    # user without coins reserved seconds). It is closed when it returns.
+    opening = asyncio.ensure_future(
+        _open(user_id, workspace_id, client_config, coin_per_second)
+    )
     try:
-        async with asyncio.timeout(OPEN_TIMEOUT_SECONDS):
-            opened = await _open(user_id, workspace_id, client_config, coin_per_second)
+        opened = await asyncio.wait_for(asyncio.shield(opening), OPEN_TIMEOUT_SECONDS)
         billing = opened["billing"]
         session_id = str(opened["session_id"])
     except Exception as exc:
+        if not opening.done():
+            _BACKGROUND.add(opening)
+            opening.add_done_callback(
+                lambda done: _close_late(done, user_id, workspace_id)
+            )
         logger.warning(
             "dictation_sub.open_failed user=%s error=%s; the session runs on coins",
             user_id,
@@ -260,6 +327,11 @@ async def _apply(subscription: Subscription, answer: dict[str, Any]) -> bool:
             subscription.session_id,
             answer.get("status"),
         )
+        # Nothing pays audio from now on: the bridge ends the session at the
+        # next audio, like at a cap.
+        subscription.over = True
+        subscription.cap_seconds = 0.0
+        await _changed(subscription)
         return False
     cap = answer.get("cap_units")
     cap_seconds = None if cap is None else _units(cap)
@@ -277,17 +349,24 @@ async def _apply(subscription: Subscription, answer: dict[str, Any]) -> bool:
     subscription.billing, subscription.cap_seconds = billing, cap_seconds
     if billing != "subscription":
         subscription.reason = "session_limit"
-    if subscription.on_change is not None:
-        try:
-            await subscription.on_change(subscription)
-        except Exception:
-            logger.warning("dictation_sub.change_not_applied", exc_info=True)
+    await _changed(subscription)
     return True
 
 
+async def _changed(subscription: Subscription) -> None:
+    if subscription.on_change is None:
+        return
+    try:
+        await subscription.on_change(subscription)
+    except Exception:
+        logger.warning("dictation_sub.change_not_applied", exc_info=True)
+
+
 async def _beat_until_cancelled(subscription: Subscription) -> None:
+    wait = min(FIRST_HEARTBEAT_SECONDS, HEARTBEAT_SECONDS)
     while True:
-        await asyncio.sleep(HEARTBEAT_SECONDS)
+        await asyncio.sleep(wait)
+        wait = HEARTBEAT_SECONDS
         used = subscription.units() if subscription.units is not None else 0.0
         try:
             answer = await _post(
@@ -326,19 +405,18 @@ def stop(subscription: Subscription | None) -> None:
 
 async def _finish(
     subscription: Subscription, seconds: float, meta_data: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Send the finish, again when it fails; None when it never arrived."""
+) -> dict[str, Any] | Exception:
+    """Send the finish, again when it fails; the last error when it never arrived."""
     body = {
         "units_used": round(max(0.0, seconds), 3),
         # Built from the saas session: the same for every try.
-        "idempotency_key": f"ai-toolkit:rt-session:{subscription.session_id}",
+        "idempotency_key": finish_key(subscription),
         "meta_data": meta_data,
     }
-    for attempt in range(FINISH_TRIES):
+    for attempt, wait in enumerate((*FINISH_WAITS, None)):
         try:
             return await _post(f"/sessions/{subscription.session_id}/finish", body)
         except Exception as exc:
-            last = attempt + 1 >= FINISH_TRIES
             logger.warning(
                 "dictation_sub.finish_retry user=%s saas_session=%s try=%d error=%s",
                 subscription.user_id,
@@ -346,10 +424,15 @@ async def _finish(
                 attempt + 1,
                 type(exc).__name__,
             )
-            if last:
-                return None
-            await asyncio.sleep(FINISH_BACKOFF_SECONDS * 2**attempt)
-    return None
+            if wait is None:
+                return exc
+            await asyncio.sleep(wait)
+    return RuntimeError("no finish was sent")  # pragma: no cover - never reached
+
+
+def finish_key(subscription: Subscription) -> str:
+    """Return the idempotency key of the session's finish."""
+    return f"ai-toolkit:rt-session:{subscription.session_id}"
 
 
 async def finish_session(
@@ -368,7 +451,16 @@ async def finish_session(
     stop(subscription)
     subscription.finished = True
     result = await _finish(subscription, seconds, meta_data)
-    if result is None:
+    if isinstance(result, Exception):
+        # Counted and logged with every other usage saas did not record.
+        finance._record_meter_failure(
+            result,
+            user_id=subscription.user_id,
+            workspace_id=subscription.workspace_id,
+            amount=round(seconds, 3),
+            meta_data=meta_data,
+            idempotency_key=finish_key(subscription),
+        )
         logger.error(
             "dictation_sub.finish_failed user=%s saas_session=%s task_uid=%s "
             "seconds=%g (saas settles it from its last heartbeat)",
@@ -407,7 +499,7 @@ def abandon(subscription: Subscription | None) -> None:
     subscription.finished = True
 
     async def close() -> None:
-        if await _finish(subscription, 0.0, None) is None:
+        if isinstance(await _finish(subscription, 0.0, None), Exception):
             logger.warning(
                 "dictation_sub.close_failed user=%s saas_session=%s",
                 subscription.user_id,

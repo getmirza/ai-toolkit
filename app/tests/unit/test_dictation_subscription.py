@@ -36,6 +36,8 @@ from utils.billing import attempts, finance
 pytestmark = pytest.mark.unit
 
 SECONDS = dictation_sub.ASSET
+# The real waits between the tries of a finish (tests shorten them).
+DEFAULT_FINISH_WAITS = getattr(dictation_sub, "FINISH_WAITS", ())
 # Soniox at the default price: 1 coin a minute with a 1.2 markup.
 PER_SECOND = 1.2 / 60
 DOWN = "saas is down"
@@ -71,6 +73,7 @@ class FakeSaas:
         self.finish_failures = 0
         self.operations: set[str] = set()
         self.coverage_fails = False
+        self.coverage_missing = False
         self.usage_answer: dict[str, object] | None = None
 
     def paths(self, method: str, suffix: str) -> list[dict[str, object]]:
@@ -109,6 +112,8 @@ class FakeSaas:
         if path.endswith("/coverage"):
             if self.coverage_fails:
                 raise httpx.ConnectError(DOWN)
+            if self.coverage_missing:
+                return self._answer(path, 404)
             key = path.split("/")[-2]
             return self._answer(
                 path, {"operation_key": key, "exists": key in self.operations}
@@ -197,7 +202,8 @@ def saas(monkeypatch: pytest.MonkeyPatch) -> FakeSaas:
             )
         ),
     )
-    monkeypatch.setattr(dictation_sub, "FINISH_BACKOFF_SECONDS", 0.001)
+    monkeypatch.setattr(dictation_sub, "FINISH_WAITS", (0.001, 0.001, 0.001))
+    monkeypatch.setattr(finance, "COVERAGE_BACKOFF_SECONDS", 0.001)
     return fake
 
 
@@ -744,7 +750,7 @@ async def test_a_finish_that_never_arrives_is_reported_and_charges_nothing_here(
     # The user has the text; saas settles the session from its last
     # heartbeat when its lease is over.
     assert client.of_type("finished")
-    assert len(live.saas.finishes) == dictation_sub.FINISH_TRIES
+    assert len(live.saas.finishes) == len(dictation_sub.FINISH_WAITS) + 1
     assert "dictation_sub.finish_failed" in caplog.text
     assert live.saas.usages == []
 
@@ -823,15 +829,16 @@ async def test_a_file_its_operation_covers_in_full_costs_nothing(
     assert float(usage.amount) == pytest.approx(0)
 
 
-@pytest.mark.parametrize("case", ["not-kept", "saas-down", "segments", "no-duration"])
+@pytest.mark.parametrize("case", ["not-kept", "no-route", "segments", "no-duration"])
 async def test_a_file_of_any_other_attempt_is_charged_as_before(
     saas: FakeSaas, db: None, case: str
 ) -> None:
     attempt = f"attempt-{uuid4()}"
     meta = file_meta(attempt)
-    if case == "saas-down":
+    if case == "no-route":
+        # saas without the sessions (not deployed yet) keeps no operations.
         saas.operations.add(attempt)
-        saas.coverage_fails = True
+        saas.coverage_missing = True
     if case == "segments":
         saas.operations.add(attempt)
         meta["attempt_mode"] = "segments"
@@ -855,3 +862,233 @@ async def test_a_charge_without_an_attempt_does_not_ask_saas_anything_more(
 
     assert [(m, path) for m, path, _ in saas.calls] == [("POST", "/usages")]
     assert "operation_key" not in saas.usages[0]
+
+
+# --- review of the thin client (2026-11-16) ----------------------------------
+
+
+def _failures() -> float:
+    return sum(
+        finance.METER_FAILURES.value(reason=reason)
+        for reason in finance.METER_FAILURE_REASONS
+    )
+
+
+async def test_a_saas_session_that_opens_after_the_timeout_is_closed(
+    live: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # saas answers after this service gave up waiting: the session exists
+    # there and would hold a slot (and reserved seconds) for 90 s.
+    live.saas.open_delay = 0.2
+    monkeypatch.setattr(dictation_sub, "OPEN_TIMEOUT_SECONDS", 0.01)
+    client = a_session(live, purpose="dictation")
+
+    await run(client)
+    await _real_sleep(0.3)
+    await dictation_sub.drain()
+
+    # The dictation ran on coins, as before ...
+    assert client.of_type("session")[0]["reason"] == "unavailable"
+    assert len(live.saas.usages) == 1
+    # ... and the late saas session was closed with 0 seconds.
+    [(_, path, closed)] = [c for c in live.saas.calls if c[1].endswith("/finish")]
+    assert closed["units_used"] == 0
+    assert path.startswith("/sessions/saas-")
+
+
+async def test_case_a_an_attempt_in_this_services_ledger_stays_there(
+    live: SimpleNamespace,
+) -> None:
+    # A: the first live link was a coin link of this service (an older app,
+    # or saas was not reachable). The attempt is in this service's ledger.
+    await run(a_session(live, 2, attempt_id="dictation-a"))
+    assert (await attempts.find(live.uid, "dictation-a"))["charged"] > 0
+    live.bridge.persist.return_value = (SimpleNamespace(uid="task-2"), None, None)
+
+    # The retry declares the purpose. It must not become a saas operation.
+    client = a_session(live, 2, purpose="dictation", attempt_id="dictation-a")
+    await run(client)
+
+    assert client.of_type("session") == [
+        {"type": "session", "billing": "coin", "reason": "attempt"}
+    ]
+    assert live.saas.opened == []
+    assert not any(path.endswith("/coverage") for _, path, _ in live.saas.calls)
+    ledger = await attempts.find(live.uid, "dictation-a")
+    assert len(ledger["parts"]) == 2
+    # One attempt, charged once: the replay of the same 2 s adds nothing.
+    assert len(live.saas.usages) == 1
+    # And its file stays in this ledger too, although saas would keep it.
+    live.saas.operations.add("dictation-a")
+    await finance.meter_cost(live.uid, 0.5, meta_data=file_meta("dictation-a"))
+    assert "operation_key" not in live.saas.usages[-1]
+
+
+async def test_case_b_a_coin_link_of_an_operation_saas_keeps_goes_to_saas(
+    live: SimpleNamespace,
+) -> None:
+    # B: saas keeps the dictation (an earlier link was a saas session). This
+    # link could not open its saas session and runs on coins here.
+    live.saas.operations.add("dictation-b")
+    live.saas.opens = 503
+    client = a_session(live, 2, purpose="dictation", attempt_id="dictation-b")
+
+    await run(client)
+
+    assert client.of_type("finished")
+    [usage] = live.saas.usages
+    # Its coin charge names the operation, at its full price: saas, the one
+    # ledger of this dictation, charges what is not paid yet.
+    assert usage["operation_key"] == "dictation-b"
+    assert usage["operation_asset"] == "dictation_seconds"
+    assert float(usage["units"]) == pytest.approx(2)
+    assert float(usage["amount"]) == pytest.approx(2 * PER_SECOND)
+    assert usage["idempotency_key"] == "ai-toolkit:transcribe:task-1"
+    assert await attempts.find(live.uid, "dictation-b") is None
+
+
+async def test_an_older_apps_live_link_never_asks_saas_about_operations(
+    live: SimpleNamespace,
+) -> None:
+    live.saas.operations.add("dictation-old")
+
+    await run(a_session(live, attempt_id="dictation-old"))
+
+    assert [(m, path) for m, path, _ in live.saas.calls] == [
+        ("GET", "/enrollments/quotas"),
+        ("POST", "/usages"),
+    ]
+    assert "operation_key" not in live.saas.usages[0]
+
+
+async def test_case_c_a_failed_coverage_question_is_a_meter_failure(
+    saas: FakeSaas, db: None
+) -> None:
+    # C: saas cannot say whether it keeps the dictation. Charging it in this
+    # service's ledger would make two ledgers for one attempt.
+    attempt = f"dictation-c-{uuid4()}"
+    saas.coverage_fails = True
+    before = _failures()
+
+    with pytest.raises(httpx.ConnectError):
+        await finance.meter_cost("user-1", 0.8, meta_data=file_meta(attempt))
+
+    # Asked 3 times, nothing charged anywhere, and counted as not recorded.
+    assert len([c for c in saas.calls if c[1].endswith("/coverage")]) == 3
+    assert saas.usages == []
+    assert await attempts.find("user-1", attempt) is None
+    assert _failures() == before + 1
+
+    # The same charge again, when saas answers: one ledger, charged once.
+    saas.coverage_fails = False
+    saas.operations.add(attempt)
+    await finance.meter_cost("user-1", 0.8, meta_data=file_meta(attempt))
+    assert saas.usages[-1]["operation_key"] == attempt
+
+
+async def test_a_finish_that_never_arrives_is_counted_as_a_meter_failure(
+    live: SimpleNamespace,
+) -> None:
+    live.saas.finish_failures = 99
+    before = _failures()
+
+    await run(a_session(live, purpose="dictation"))
+
+    assert _failures() == before + 1
+
+
+def test_the_finish_is_tried_for_most_of_the_saas_lease() -> None:
+    # saas keeps the session's lease for 90 s: the tries cover a short saas
+    # restart and end before the lease does.
+    assert 40 <= sum(DEFAULT_FINISH_WAITS) <= 60
+
+
+async def test_a_short_dictation_has_a_heartbeat_on_record(
+    live: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without one, saas would settle a session whose finish is lost at 0 s.
+    monkeypatch.setattr(dictation_sub, "FIRST_HEARTBEAT_SECONDS", 0.02)
+    monkeypatch.setattr(dictation_sub, "HEARTBEAT_SECONDS", 30.0)
+    live.bridge.providers[SONIOX_URL].append(
+        FakeProviderWs(soniox_script(finish_delay=0.2))
+    )
+    client = Client().config(**PCM_CONFIG, purpose="dictation")
+
+    await run(client.audio(*(frame(n) for n in range(10))).end())
+
+    assert [beat["units_used"] for beat in live.saas.heartbeats] == [1.0]
+    assert dictation_sub.FIRST_HEARTBEAT_SECONDS < dictation_sub.HEARTBEAT_SECONDS
+
+
+async def test_a_session_that_is_over_on_the_server_is_ended(
+    live: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its lease ran out and saas settled it: audio from now on is paid by
+    # nothing, so the session ends, like at a cap.
+    live.saas.beats = [{"status": "finished", "billing": "subscription"}]
+    monkeypatch.setattr(dictation_sub, "HEARTBEAT_SECONDS", 0.02)
+    monkeypatch.setattr(dictation_sub, "FIRST_HEARTBEAT_SECONDS", 0.02)
+    provider = FakeProviderWs(soniox_script())
+    live.bridge.providers[SONIOX_URL].append(provider)
+    client = Client().config(**PCM_CONFIG, purpose="dictation")
+    client.audio(*(frame(n) for n in range(5)))
+
+    async def more_audio() -> None:
+        await _real_sleep(0.15)
+        client.audio(*(frame(n) for n in range(20)))
+
+    feeding = asyncio.create_task(more_audio())
+    await run(client)
+    await feeding
+
+    [error] = client.of_type("error")
+    assert error["error_code"] == "session_over"
+    assert error["retryable"] is True
+    assert client.of_type("finished") == []
+    assert len(provider.audio()) == 6 * len(frame(0))
+    kept = live.bridge.persist.await_args.kwargs
+    assert kept["failure_reason"] is None
+    assert kept["session_meta"]["end_reason"] == "session_over"
+
+
+async def test_the_usage_of_a_file_without_an_operation_is_as_on_main(
+    saas: FakeSaas, db: None
+) -> None:
+    # The file charge names its transcription cost for operations only; a
+    # usage that is no part of an operation has the same body as before.
+    meta = file_meta(attempt=None, transcription_cost=0.5)
+
+    await finance.meter_cost("user-1", 0.8, meta_data=meta)
+
+    [sent] = saas.usages
+    assert "transcription_cost" not in sent["meta_data"]
+    assert set(sent) == {
+        "user_id",
+        "workspace_id",
+        "enrollment_id",
+        "asset",
+        "amount",
+        "variant",
+        "meta_data",
+        "idempotency_key",
+    }
+
+
+async def test_sessions_being_closed_are_waited_for_at_shutdown(
+    saas: FakeSaas,
+) -> None:
+    from utils import lifecycle
+
+    subscription = dictation_sub.Subscription(
+        user_id="user-1",
+        workspace_id=None,
+        session_id="saas-closing",
+        billing="subscription",
+        seconds_left=60,
+    )
+    dictation_sub.abandon(subscription)
+    lifecycle.request_shutdown()
+
+    await asyncio.wait_for(realtime.run_after_finish_worker(), timeout=5)
+
+    assert [f["units_used"] for f in saas.finishes] == [0]

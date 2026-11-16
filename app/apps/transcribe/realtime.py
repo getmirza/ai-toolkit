@@ -62,6 +62,9 @@ SONIOX_WS_CLOSE_PAYMENT_REQUIRED = 4402
 # after this long.
 NO_COINS_CONFIG_TIMEOUT_SECONDS = 10.0
 SUBSCRIPTION_EXHAUSTED = "subscription_exhausted"
+# The saas session of a dictation is over on the server (its lease ran out).
+SESSION_OVER = "session_over"
+_PAYMENT_ENDS = (SUBSCRIPTION_EXHAUSTED, SESSION_OVER)
 
 # Provider must deliver its end-of-transcript this long after end of stream,
 # plus the audio it still had to process then (capped at the extra below).
@@ -700,6 +703,7 @@ async def meter_realtime_session(
     attempt_id: str | None = None,
     attempt_mode: str | None = None,
     subscription: dictation_sub.Subscription | None = None,
+    declared: bool = False,
 ) -> None:
     """
     Meter transcription cost; log failures without failing the session.
@@ -728,6 +732,10 @@ async def meter_realtime_session(
             meta_data["attempt_mode"] = attempt_mode
     if priced_as != provider:
         meta_data["priced_as"] = priced_as
+    if declared and attempt_id:
+        # A coin link of a dictation saas may keep as an operation: its
+        # charge asks saas (one ledger per attempt, see finance).
+        meta_data["purpose"] = dictation_sub.PURPOSE
     if subscription is not None:
         await dictation_sub.finish_session(
             subscription, duration_s, meta_data=meta_data, task_uid=task_uid
@@ -929,6 +937,8 @@ class _Session:
     subscription: dictation_sub.Subscription | None = None
     # A session nothing pays above its seconds left ends at this much audio.
     audio_cap_ms: float | None = None
+    # The client said ``purpose: "dictation"`` (and is no meeting link).
+    declared: bool = False
     first_audio_at: float | None = None
 
     def live_audio_ms(self) -> float:
@@ -1128,7 +1138,8 @@ async def _on_client_audio(
             session.session_id,
             session.live_audio_ms(),
         )
-        session.end_reason = SUBSCRIPTION_EXHAUSTED
+        over = session.subscription.over
+        session.end_reason = SESSION_OVER if over else SUBSCRIPTION_EXHAUSTED
         _request_end(session, queue)
 
 
@@ -1840,6 +1851,8 @@ async def run_after_finish_worker() -> None:
     if _AFTER_FINISH:
         logger.info("Waiting for %d realtime after-finish jobs", len(_AFTER_FINISH))
     await drain_after_finish()
+    # saas sessions that are being closed (failed or refused dictations).
+    await dictation_sub.drain()
 
 
 def _ms_since(start: float | None) -> int | None:
@@ -1889,6 +1902,7 @@ async def _after_finish(
             attempt_id=session.attempt_id,
             attempt_mode=session.attempt_mode if session.attempt_id else None,
             subscription=session.subscription,
+            declared=session.declared,
         )
         timing["meter_ms"] = _ms_since(started)
 
@@ -1951,6 +1965,13 @@ async def _send_exhausted(session: _Session, task: TranscribeTask | None) -> Non
         "retryable": False,
         "detail": "The subscription has no seconds left and there are no coins.",
     }
+    if session.end_reason == SESSION_OVER:
+        # A new dictation can start; this one was closed on the server.
+        error.update({
+            "error_code": SESSION_OVER,
+            "retryable": True,
+            "detail": "The session ended on the server; start a new one.",
+        })
     if task is not None:
         error["task_uid"] = str(task.uid)
     await _send_client(session, error)
@@ -2061,7 +2082,7 @@ async def _finish_session(
         if not session.client_gone:
             if failed:
                 await _send_failure(session, provider, reason, internal_error, task)
-            elif session.end_reason == SUBSCRIPTION_EXHAUSTED:
+            elif session.end_reason in _PAYMENT_ENDS:
                 # The text so far was sent and is kept; the session ends here
                 # for payment, so the client gets the reason, not "finished".
                 await _send_exhausted(session, task)
@@ -2137,6 +2158,7 @@ async def _run_bridge(
             await _refuse_no_coins(websocket, no_coins)
             return
         session = await _open_session(websocket, user, client_config, subscription)
+        session.declared = decision.declared
         _follow_saas_session(session)
         failure: RealtimeProviderError | None = None
         internal_error = False

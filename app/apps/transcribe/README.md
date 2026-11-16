@@ -208,10 +208,14 @@ that never finished.
   also when saas put it on coins (`fallback`). Every other session is charged
   here exactly as before; a session without the purpose never touches any of
   this.
-- **Heartbeat.** Every 30 s with the seconds of audio so far. Its answer can
-  move the session to coins (saas gave its slot to another session of the
+- **Heartbeat.** The first after 5 s (so a short dictation has its seconds
+  on record at saas), then every 30 s, with the seconds of audio so far. Its
+  answer can move the session to coins (saas gave its slot to another session of the
   user; the app gets a second `session` message with `billing: "coin"`,
-  `reason: "session_limit"`) or set a cap.
+  `reason: "session_limit"`) or set a cap. When it says the session is over
+  on the server (its lease ran out and saas settled it), the session ends at
+  the next audio: `{"type":"error","error_code":"session_over",
+  "retryable":true}` instead of `finished`.
 - **Cap.** When nothing pays above the seconds left (no coins), saas answers
   `cap_units`; the session ends when the audio reaches it: the text so far is
   sent and kept, then the client gets `{"type":"error","error_code":
@@ -221,23 +225,34 @@ that never finished.
   refused when the config arrives (or after 10 s without one), unless saas
   runs the session on the subscription.
 - **Finish.** One `finish` with the seconds used, under the key
-  `ai-toolkit:rt-session:<saas session id>`, tried 4 times with growing
-  waits. If it never arrives nothing is charged here: saas settles the
-  session from its last heartbeat. A failed live session is closed with
-  0 seconds.
-- **The file of a dictation.** A file charge with an `attempt_id` asks saas
-  whether it keeps that dictation as an operation
-  (`GET /operations/{attempt_id}/coverage`). If so, the usage is sent with
-  `operation_key`, `operation_asset`, `units` (the audio seconds) and
-  `units_amount` (the transcription cost) at its full price, and saas charges
-  only the audio not paid yet; this service's attempt ledger is not used for
-  it. Otherwise (an app without the subscription, saas not reachable) the
-  charge goes through the attempt ledger as before.
+  `ai-toolkit:rt-session:<saas session id>`, tried again after 1, 3, 6, 12
+  and 25 s (about 50 s, inside saas's 90 s lease). If it never arrives it is
+  counted in `mirza_toolkit_billing_meter_failures_total` and nothing is
+  charged here: saas settles the session from its last heartbeat. A failed
+  live session is closed with 0 seconds, and so is a saas session whose open
+  answered after this service stopped waiting for it (3 s,
+  `DICTATION_SUB_OPEN_TIMEOUT_SECONDS`).
+- **One ledger per attempt.** An attempt is charged in exactly one place.
+  An attempt this service's coin ledger already holds (its first link was a
+  coin link here) stays there: a later declared dictation of it is a coin
+  session (`reason: "attempt"`) and saas is not told. An attempt saas keeps
+  as an operation goes to saas for every later part: a file charge, and the
+  coin link of a declared dictation that could not open its saas session,
+  are sent with `operation_key`, `operation_asset`, `units` (the audio
+  seconds) and `units_amount` (the transcription cost) at their full price,
+  and saas charges only the audio not paid yet. saas is asked with
+  `GET /operations/{attempt_id}/coverage`, 3 times; if it cannot answer, the
+  charge fails as a meter failure (it is not moved to this service's
+  ledger). A 404 means a saas without sessions: this service's ledger, as
+  before. A live link without the purpose (older apps) never asks.
+- **Not an operation part:** the chunked path of long files names no audio
+  duration on its charge, so it always goes through this service's ledger.
 - **Logs:** `dictation_sub.session_started`, `dictation_sub.open_failed`,
   `dictation_sub.heartbeat_failed`, `dictation_sub.billing_changed`,
   `dictation_sub.session_over`, `dictation_sub.exhausted`,
   `dictation_sub.metered`, `dictation_sub.finish_retry`,
   `dictation_sub.finish_failed` (error), `dictation_sub.close_failed`,
+  `dictation_sub.late_session_closed`,
   `billing.operation_unknown`, `billing.operation_covered`. The task's
   `meta_data` has `saas_session_id` and `billing`.
 
