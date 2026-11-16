@@ -21,9 +21,6 @@ When no piece shares a word with the question, the model is not called and
 nothing is charged; the answer says it was not found.
 """
 
-# Persian words and letters are meant here, not look-alike Latin ones.
-# ruff: file-ignore: RUF001
-
 from __future__ import annotations
 
 import hashlib
@@ -89,24 +86,23 @@ _DIGITS = str.maketrans(
     "0123456789" * 2,
 )
 _ZWNJ = chr(0x200C)
-_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")
-_STOP_WORDS = tuple(
-    """
+_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")  # noqa: RUF001
+_STOP_TEXT = """
 ها های هایی ای ی و در به از که این آن را با برای تا یا هم اما اگر چه چی چرا
 چطور چگونه کی کجا است بود شد شده می نمی هست نیست باشد کرد کرده کنم کنی کند
 کنیم کنید کنند من تو او ما شما آنها ایشان یک دو هر همه بعد قبل روی زیر بین
 درباره مورد چند خیلی فقط باید نباید گفت گفته دیگه دیگر بله نه آره
 the a an of to in on for and or is are was were be been it this that with what
 who when where why how which do does did about from at by as
-""".split()
-)
+"""  # noqa: RUF001
+_STOP_WORDS = _STOP_TEXT.split()
 
 
 def normalise(text: str) -> str:
     """Spell a word one way: Persian ye/kaf, no diacritics, Latin digits, lower."""
-    for arabic, persian in (("ي", "ی"), ("ى", "ی"), ("ك", "ک"), ("ة", "ه")):
+    for arabic, persian in (("ي", "ی"), ("ى", "ی"), ("ك", "ک"), ("ة", "ه")):  # noqa: RUF001
         text = text.replace(arabic, persian)
-    for variant, plain in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ؤ", "و")):
+    for variant, plain in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ؤ", "و")):  # noqa: RUF001
         text = text.replace(variant, plain)
     text = text.replace(_ZWNJ, " ")
     return _DIACRITICS.sub("", text).translate(_DIGITS).lower()
