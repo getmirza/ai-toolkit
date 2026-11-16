@@ -8,8 +8,15 @@ platform repository, step S2).
 A realtime session whose config says ``purpose: "dictation"`` is a
 *subscription session* when the user has seconds left and holds fewer than
 ``Settings.dictation_sub_max_sessions`` live leases. Every other session is a
-coin session, exactly as before: no purpose, a purpose with an ``attempt_id``
-(meeting live links), no seconds, the session limit, or any error here.
+coin session, exactly as before: no purpose, ``attempt_mode: "segments"``
+(the Qalam app's meeting live links), no seconds, the session limit, or any
+error here.
+
+The keyboard sends an ``attempt_id`` without a mode (one dictation: its live
+links and its batch fallback). Such a session may be a subscription session.
+The attempt ledger counts coins only: the seconds a link draws never enter
+it, so each live link of one dictation draws its own seconds, and only the
+coins of an attempt (the overflow here, a batch fallback) are charged once.
 
 Session end: the session's seconds are drawn from ``dictation_seconds`` up to
 what is left; only the seconds above that are priced in coins.
@@ -46,6 +53,7 @@ from pymongo.errors import DuplicateKeyError
 
 from server.config import Settings
 from utils.billing import finance
+from utils.billing.attempts import SEGMENTS
 from utils.billing.saas import QuotaSchema
 
 logger = logging.getLogger(__name__)
@@ -339,8 +347,9 @@ async def decide(
     if client_config.get("purpose") != PURPOSE:
         # No purpose, or one this server does not know: as before.
         return Decision()
-    if client_config.get("attempt_id") is not None:
-        # Meeting live links carry an attempt and stay on coins.
+    if client_config.get("attempt_mode") == SEGMENTS:
+        # A meeting's live links add up into one attempt with its file
+        # transcription; that sum is kept in coins, so they stay on coins.
         return Decision(declared=True, reason="attempt")
     if not Settings.finance_api_key:
         return Decision(declared=True, reason="unavailable")

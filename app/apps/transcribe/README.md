@@ -190,12 +190,12 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
 ### Dictation subscription
 
 A subscription is saas enrollments of the asset `dictation_seconds`
-(`dictation_sub.py`). A session with `purpose: "dictation"` and no
-`attempt_id` is a *subscription session* when the user has seconds left and
-runs fewer than `DICTATION_SUB_MAX_SESSIONS` (2) subscription sessions at that
+(`dictation_sub.py`). A session with `purpose: "dictation"` and without
+`attempt_mode: "segments"` is a *subscription session* when the user has
+seconds left and runs fewer than `DICTATION_SUB_MAX_SESSIONS` (2) subscription sessions at that
 moment. Every other session is a coin session, exactly as before; the
-`reason` in the `session` message says why: `attempt` (the config has an
-`attempt_id`: meeting live links stay on coins), `no_seconds`,
+`reason` in the `session` message says why: `attempt` (the config has
+`attempt_mode: "segments"`: meeting live links stay on coins), `no_seconds`,
 `session_limit`, `unavailable` (saas or Mongo did not answer within 3 s, or
 billing is off).
 
@@ -214,6 +214,11 @@ billing is off).
   `...:dictation_overflow`). A 402 for the seconds (another session spent
   them) is tried once more with what is left. When saas could not record the
   seconds for another reason, no coins are charged for them (never twice).
+- **Attempts:** the keyboard's `attempt_id` (no mode) does not stop a
+  subscription session. The attempt ledger counts coins only: the seconds
+  usage never enters it, so every live link of one dictation draws its own
+  seconds. The overflow coins and a batch fallback carry the attempt as
+  before and are charged once per attempt among themselves.
 - **Logs:** `dictation_sub.session_started`, `dictation_sub.limit_reached`,
   `dictation_sub.decide_failed`, `dictation_sub.metered`,
   `dictation_sub.meter_failed`, `dictation_sub.lease_renew_failed`,

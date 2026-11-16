@@ -406,7 +406,7 @@ async def test_a_slow_saas_while_deciding_is_a_coin_session(
     assert len(live.saas.recorded(live.uid, "coin")) == 1
 
 
-async def test_a_meeting_link_with_an_attempt_stays_on_coins(
+async def test_a_meeting_link_in_segments_mode_stays_on_coins(
     live: Any, leases: Any
 ) -> None:
     live.saas.give(live.uid, SECONDS, 3600)
@@ -424,7 +424,52 @@ async def test_a_meeting_link_with_an_attempt_stays_on_coins(
     assert live.saas.recorded(live.uid, SECONDS) == []
     [usage] = live.saas.recorded(live.uid, "coin")
     assert usage["meta_data"]["attempt_id"] == "meeting-1"
+    assert usage["meta_data"]["attempt_mode"] == "segments"
     assert await leases.count_documents({}) == 0
+
+
+async def test_a_keyboard_dictation_with_an_attempt_is_a_subscription_session(
+    live: Any, leases: Any
+) -> None:
+    # The keyboard names every dictation (attempt_id) and sends no mode.
+    from utils.billing import attempts
+
+    live.saas.give(live.uid, SECONDS, 3600)
+    client = a_session(live, purpose="dictation", attempt_id="dictation-1")
+
+    await run(client)
+
+    assert client.of_type("finished")
+    assert client.of_type("session") == [
+        {"type": "session", "billing": "subscription", "seconds_left": 3600}
+    ]
+    [usage] = live.saas.recorded(live.uid, SECONDS)
+    assert float(usage["amount"]) == pytest.approx(1.0)
+    assert usage["meta_data"]["attempt_id"] == "dictation-1"
+    assert live.saas.recorded(live.uid, "coin") == []
+    # Seconds never enter the attempt ledger: it counts coins.
+    assert await attempts._ledger().count_documents({"user_id": live.uid}) == 0
+    assert await leases.count_documents({"user_id": live.uid}) == 0
+
+
+async def test_a_keyboard_attempt_without_seconds_is_charged_as_before(
+    live: Any,
+) -> None:
+    from utils.billing import attempts
+
+    live.saas.give(live.uid, SECONDS, 0)
+    client = a_session(live, purpose="dictation", attempt_id="dictation-1")
+
+    await run(client)
+
+    assert client.of_type("session") == [
+        {"type": "session", "billing": "coin", "reason": "no_seconds"}
+    ]
+    [usage] = live.saas.recorded(live.uid, "coin")
+    assert float(usage["amount"]) == pytest.approx(1.0 * PER_SECOND)
+    ledger = await attempts._ledger().find_one({"user_id": live.uid})
+    assert ledger["attempt_id"] == "dictation-1"
+    assert ledger["charged"] == pytest.approx(1.0 * PER_SECOND)
 
 
 @pytest.mark.parametrize("purpose", ["meeting", "", 7, None, ["dictation"]])
@@ -479,7 +524,7 @@ async def test_a_subscription_session_is_not_refused_for_having_no_coins(
 @pytest.mark.parametrize(
     "config",
     [{}, {"purpose": "dictation"}, {"purpose": "dictation", "attempt_id": "a-1"}],
-    ids=["no-purpose", "no-seconds", "attempt"],
+    ids=["no-purpose", "no-seconds", "keyboard-attempt-no-seconds"],
 )
 async def test_no_coins_and_no_subscription_is_refused_as_before(
     live: Any, leases: Any, config: dict[str, object]
@@ -694,6 +739,55 @@ async def test_seconds_above_what_is_left_are_paid_in_coins(
     assert "seconds=10" in line
     assert "overflow_seconds=15" in line
     assert f"coin_amount={15 * PER_SECOND:g}" in line
+
+
+async def test_the_overflow_coins_of_a_keyboard_attempt_are_charged_once(
+    saas: FakeSaas,
+) -> None:
+    from utils.billing import attempts
+
+    user = a_user()
+    saas.give(user.uid, SECONDS, 10)
+    saas.give(user.uid, "coin", 100)
+
+    # The live link: 25 s, 10 s of them from the subscription.
+    await realtime.meter_realtime_session(
+        user_id=user.uid,
+        model="stt-rt",
+        final_audio_proc_ms=None,
+        total_audio_proc_ms=None,
+        task_uid=f"rt-{uuid4()}",
+        audio_duration_ms=25_000,
+        attempt_id="dictation-1",
+        subscription=a_subscription(user, 10),
+    )
+
+    [seconds] = saas.recorded(user.uid, SECONDS)
+    assert float(seconds["amount"]) == pytest.approx(10)
+    assert seconds["meta_data"]["attempt_id"] == "dictation-1"
+    [overflow] = saas.recorded(user.uid, "coin")
+    assert float(overflow["amount"]) == pytest.approx(15 * PER_SECOND)
+    assert overflow["meta_data"]["attempt_id"] == "dictation-1"
+    # Only the coins are in the attempt ledger.
+    ledger = await attempts._ledger().find_one({"user_id": user.uid})
+    assert ledger["charged"] == pytest.approx(15 * PER_SECOND)
+    assert len(ledger["parts"]) == 1
+
+    # The batch fallback of the same dictation (25 s) pays only what the
+    # attempt's coins do not cover yet, as before.
+    await finance.meter_cost(
+        user.uid,
+        finance.estimate_transcribe_cost(minutes=25 / 60),
+        meta_data={
+            "service": "transcribe",
+            "provider": "soniox",
+            "task_uid": f"batch-{uuid4()}",
+            "attempt_id": "dictation-1",
+        },
+    )
+
+    assert saas.total(user.uid, "coin") == pytest.approx(25 * PER_SECOND)
+    assert saas.total(user.uid, SECONDS) == pytest.approx(10)
 
 
 async def test_a_session_within_the_seconds_left_costs_no_coins(
