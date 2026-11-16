@@ -215,7 +215,7 @@ billing is off).
   audio above the seconds left is paid in coins.
 - **Session limit:** a lease per running session in the Mongo collection
   `dictation_leases` (`{_id: "<user_id>:<slot>", user_id, slot, session_id,
-  lease_until}`), renewed every 30 s, removed when the audio ends, free again
+  lease_until, reserved}`), renewed every 30 s, removed when the audio ends, free again
   90 s after a session died (TTL index on `lease_until`).
 - **Session end:** the seconds left are read again and
   `min(duration, left)` is recorded as a usage of `dictation_seconds`
@@ -242,21 +242,33 @@ billing is off).
   exactly as before. A coin part that names no audio duration (chunked
   batch) keeps its price.
 - **saas failures:** the read of the seconds left and the usage are each
-  tried 3 times at a session's end. A draw of an attempt that still has no
-  outcome (or a restart between the claim and the usage) stays *open*: live
-  parts count it as covered (never drawn twice), coin parts do not (never
-  free). The transcribe reconciler meters such a part again after 5 minutes
-  under the same idempotency keys (`dictation_sub.reconcile_claims`, at most
+  tried 3 times at a session's end. Every subscription session has a claim
+  in `attempt_seconds` (its attempt's record, or a record of its own when it
+  has no attempt or the attempt takes no more parts). The amount is stored
+  on the claim (`asked`) *before* the usage is sent. A draw that still has
+  no outcome (a 5xx, a lost answer, a restart) stays *open*: live parts count
+  it as covered (never drawn twice), coin parts do not (never free). The
+  transcribe reconciler meters such a session again after 5 minutes
+  (`dictation_sub.reconcile_claims`: only due claims, oldest first, at most
   8 tries with growing waits; then `dictation_sub.reconcile_gave_up`, an
-  error for a person). A 402 for seconds is expected (another session spent
-  them) and is not counted in `mirza_toolkit_billing_meter_failures_total`.
+  error for a person). A replay sends exactly the `asked` amount under the
+  same idempotency key, whatever is left by then: saas may have recorded the
+  first request, and only a 402 says it did not. A 402 for seconds is
+  expected (another session spent them) and is not counted in
+  `mirza_toolkit_billing_meter_failures_total`.
+- **Two sessions without coins:** a session of a user without coins reserves
+  its seconds on its lease (`reserved`); another such session gets only the
+  seconds left minus what others reserved, and is refused under 5 s. What an
+  ended session used stays reserved until its usage is recorded (at most
+  10 minutes). Two that start at the same moment may both be refused, never
+  both get everything.
 - **Known limits:** seconds are not refunded (a failed live session is never
   billed; a refunded coin part does not give seconds back). A coin part and
   a seconds part of one attempt that end at the same moment are not
-  coordinated. A subscription session *without* an attempt id whose draw
-  fails is logged and not settled later, like a coin session today. Two
-  sessions of a user without coins are each cut at the seconds left at their
-  start, so together they can run up to twice that.
+  coordinated. When a draw had no outcome and the batch fallback of the same
+  attempt paid coins before the reconciler confirmed the seconds, that audio
+  is paid in both; nothing is given back by itself, and
+  `dictation_sub.paid_twice` (error) names the user and the seconds.
 - **Logs:** `dictation_sub.session_started`, `dictation_sub.limit_reached`,
   `dictation_sub.decide_failed`, `dictation_sub.metered`,
   `dictation_sub.meter_failed`, `dictation_sub.lease_renew_failed`,
@@ -264,7 +276,9 @@ billing is off).
   `billing.attempt_seconds_applied`, `billing.attempt_seconds_unreadable`,
   `billing.attempt_seconds_no_duration`, `billing.attempt_seconds_closed`,
   `dictation_sub.exhausted`, `dictation_sub.reconciled`,
-  `dictation_sub.reconcile_failed`, `dictation_sub.reconcile_gave_up`. The
+  `dictation_sub.reconcile_failed`, `dictation_sub.reconcile_gave_up`,
+  `dictation_sub.paid_twice`, `dictation_sub.draw_not_durable`,
+  `dictation_sub.no_free_seconds`. The
   task's `meta_data.billing` is `subscription` for such a session.
 
 ### Providers and failover

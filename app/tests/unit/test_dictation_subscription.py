@@ -65,6 +65,9 @@ class FakeSaas:
         self.fail_quota_times: dict[str, int] = {}
         self.fail_usage: dict[str, int] = {}
         self.fail_usage_times: dict[str, int] = {}
+        # How many usages of an asset are recorded but answered with a 503
+        # (the response is lost on its way back).
+        self.lose_response_times: dict[str, int] = {}
         self.overdue: set[tuple[str, str]] = set()
         # The personal read also returns the workspace's enrollments (a team
         # pack this user bought): the two reads count the same seconds.
@@ -126,28 +129,42 @@ class FakeSaas:
         if self.before_post is not None:
             hook, self.before_post = self.before_post, None
             hook(json)
-        asset = json["asset"]
+        status, body = self._answer(json)
+        return httpx.Response(status, json=body, request=request)
+
+    def _refusal(self, asset: str) -> int | None:
         if self.fail_usage_times.get(asset, 0) > 0:
             self.fail_usage_times[asset] -= 1
-            return httpx.Response(503, json={}, request=request)
-        if asset in self.fail_usage:
-            return httpx.Response(self.fail_usage[asset], json={}, request=request)
+            return 503
+        return self.fail_usage.get(asset)
+
+    def _answer(self, json: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        asset = json["asset"]
+        if status := self._refusal(asset):
+            return status, {}
+        lost = self.lose_response_times.get(asset, 0) > 0
+        if lost:
+            self.lose_response_times[asset] -= 1
         key = json.get("idempotency_key")
-        if key and key in self.by_key:
-            usage = self.usages[self.by_key[key]]
-            return httpx.Response(200, json=usage, request=request)
+        usage = self.usages[self.by_key[key]] if key in self.by_key else None
+        if usage is None:
+            usage = self._record(json)
+        if usage is None:
+            return 402, {"error_code": "insufficient_enrollment"}
+        # A lost answer: the usage is recorded, the caller sees a 503.
+        return (503, {}) if lost else (200, usage)
+
+    def _record(self, json: dict[str, Any]) -> dict[str, Any] | None:
+        """Record the usage; None when the pools do not hold the amount."""
+        asset = json["asset"]
         pools = [
             (owner, asset)
             for owner in self._pools(json["user_id"], json.get("workspace_id"))
         ]
-        amount = Decimal(str(json["amount"]))
-        if amount > sum(
-            (self.balances.get(pool, Decimal(0)) for pool in pools), Decimal(0)
-        ):
-            return httpx.Response(
-                402, json={"error_code": "insufficient_enrollment"}, request=request
-            )
-        rest = amount
+        rest = Decimal(str(json["amount"]))
+        have = sum((self.balances.get(pool, Decimal(0)) for pool in pools), Decimal(0))
+        if rest > have:
+            return None
         for pool in pools:
             take = min(rest, self.balances.get(pool, Decimal(0)))
             if take > 0:
@@ -156,9 +173,9 @@ class FakeSaas:
         uid = str(uuid4())
         usage = {**json, "uid": uid}
         self.usages[uid] = usage
-        if key:
-            self.by_key[key] = uid
-        return httpx.Response(200, json=usage, request=request)
+        if json.get("idempotency_key"):
+            self.by_key[json["idempotency_key"]] = uid
+        return usage
 
     def recorded(self, user_id: str, asset: str) -> list[dict[str, Any]]:
         return [

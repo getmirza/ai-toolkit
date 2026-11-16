@@ -18,8 +18,9 @@ removed by a TTL index after the coin ledger's window)::
 
     {_id: "<user_id>:<attempt_id>", user_id, attempt_id, created_at,
      expires_at,
-     claims: [{key, upto, at, open, replay, drawn, drawn_at, tries,
-               retry_at, gave_up_at}]}
+     standalone, due_at,
+     claims: [{key, upto, at, open, due_at, replay, asked, asked_at, drawn,
+               drawn_at, tries, gave_up_at}]}
 
 ``claims`` is in arrival order; a part is added with one atomic ``$push``.
 A part's claim is the audio from the longest earlier ``upto`` to its own, so
@@ -37,6 +38,17 @@ is running, or its outcome is not known) the claim is ``open``:
 - ``dictation_sub.reconcile_claims`` meters the part again from ``replay``
   (under the same saas idempotency key) until it has an outcome.
 
+``asked`` is the amount sent to saas for the claim, stored before the usage
+is sent. Any later metering of the part (a retry, the reconcile pass) sends
+exactly that amount again under the same key, whatever the balance is then:
+saas may have recorded the first request although its answer was lost, and a
+balance of 0 does not say which. Only a 402 means nothing was drawn.
+
+A session that is no part of an attempt (no ``attempt_id``, or an attempt
+that takes no more parts) gets a record of its own with one claim
+(``standalone``, ``_id: "<user_id>::<key>"``), so its draw is settled the
+same way.
+
 An attempt takes at most ``MAX_CLAIMS`` parts, like the coin ledger's live
 links; a part above that, or after the window, is drawn on its own.
 
@@ -51,7 +63,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from pymongo.asynchronous.collection import AsyncCollection
@@ -62,6 +74,9 @@ from .attempts import MAX_PARTS, WINDOW
 logger = logging.getLogger(__name__)
 
 COLLECTION = "attempt_seconds"
+# A claim without an outcome is looked at again after this long (its
+# metering may still be running before that).
+SETTLE_AFTER = timedelta(minutes=5)
 # Most subscription live parts one dictation makes: the coin ledger's limit
 # for live links. A part above it is drawn on its own.
 MAX_CLAIMS = MAX_PARTS["realtime"]
@@ -80,6 +95,7 @@ class Claim:
 
     seconds: float
     drawn: float | None
+    asked: float | None = None
 
 
 def _now() -> datetime:
@@ -134,6 +150,8 @@ async def claim(
     upto: float,
     *,
     replay: dict[str, Any] | None = None,
+    due_at: datetime | None = None,
+    standalone: bool = False,
 ) -> Claim | None:
     """
     Claim the audio of a part up to ``upto`` seconds; return what is its own.
@@ -156,10 +174,18 @@ async def claim(
         f"claims.{MAX_CLAIMS - 1}": {"$exists": False},
         "expires_at": {"$gt": now},
     }
-    part: dict[str, Any] = {"key": key, "upto": float(upto), "at": now, "open": True}
+    due_at = due_at or now + SETTLE_AFTER
+    part: dict[str, Any] = {
+        "key": key,
+        "upto": float(upto),
+        "at": now,
+        "open": True,
+        "due_at": due_at,
+    }
     if replay is not None:
         part["replay"] = replay
-    add = {"$push": {"claims": part}}
+    # The record's ``due_at`` orders the reconcile pass (oldest first).
+    add = {"$push": {"claims": part}, "$min": {"due_at": due_at}}
     try:
         await records.update_one(
             absent,
@@ -170,6 +196,7 @@ async def claim(
                     "attempt_id": attempt_id,
                     "created_at": now,
                     "expires_at": now + WINDOW,
+                    "standalone": standalone,
                 },
             },
             upsert=True,
@@ -182,8 +209,12 @@ async def claim(
     doc = await records.find_one({"_id": doc_id})
     for item, size in _sized(doc):
         if item.get("key") == key:
-            drawn = item.get("drawn")
-            return Claim(seconds=size, drawn=None if drawn is None else float(drawn))
+            drawn, asked = item.get("drawn"), item.get("asked")
+            return Claim(
+                seconds=size,
+                drawn=None if drawn is None else float(drawn),
+                asked=None if asked is None else float(asked),
+            )
     logger.warning(
         "billing.attempt_seconds_closed attempt=%s user=%s parts=%d (drawn on its own)",
         attempt_id,
@@ -199,32 +230,67 @@ async def set_drawn(user_id: str, attempt_id: str, key: str, seconds: float) -> 
         {"_id": _doc_id(user_id, attempt_id), "claims.key": key},
         {
             "$set": {"claims.$.drawn": float(seconds), "claims.$.drawn_at": _now()},
-            "$unset": {"claims.$.open": "", "claims.$.replay": ""},
+            "$unset": {
+                "claims.$.open": "",
+                "claims.$.replay": "",
+                "claims.$.due_at": "",
+            },
         },
     )
 
 
-async def stale(older_than: datetime, limit: int = 50) -> list[dict[str, Any]]:
+async def set_asked(user_id: str, attempt_id: str, key: str, seconds: float) -> None:
     """
-    Return claims without an outcome that were made before ``older_than``.
+    Store the amount that is about to be asked from saas for the claim.
 
+    It is written BEFORE the usage is sent. A later metering of the same part
+    then asks saas for exactly this amount under the same key, whatever the
+    balance is by then: saas may have recorded the first request although its
+    answer never arrived, and only saas knows.
+    """
+    await _records().update_one(
+        {"_id": _doc_id(user_id, attempt_id), "claims.key": key},
+        {"$set": {"claims.$.asked": float(seconds), "claims.$.asked_at": _now()}},
+    )
+
+
+async def stale(now: datetime, limit: int = 50) -> list[dict[str, Any]]:
+    """
+    Return the claims without an outcome that are due at ``now``, oldest first.
+
+    Only due claims are read, so claims that wait for their next try (a long
+    saas outage leaves many) cannot keep newer ones from being looked at.
     Each item is the claim with its record's ``user_id`` and ``attempt_id``.
     """
     found: list[dict[str, Any]] = []
-    cursor = _records().find({"claims.open": True}).limit(limit)
+    cursor = (
+        _records()
+        .find({"claims": {"$elemMatch": {"open": True, "due_at": {"$lte": now}}}})
+        .sort("due_at", 1)
+        .limit(limit)
+    )
     async for doc in cursor:
         for item in doc.get("claims") or []:
-            at = item.get("at")
-            if isinstance(at, datetime) and at.tzinfo is None:
-                at = at.replace(tzinfo=UTC)
-            if item.get("open") and at is not None and at < older_than:
+            due = item.get("due_at")
+            if isinstance(due, datetime) and due.tzinfo is None:
+                due = due.replace(tzinfo=UTC)
+            if item.get("open") and due is not None and due <= now:
                 found.append({
                     **item,
-                    "at": at,
                     "user_id": doc.get("user_id"),
                     "attempt_id": doc.get("attempt_id"),
                 })
     return found
+
+
+def standalone_id(key: str) -> str:
+    """
+    Return the record name of a session that is no part of an attempt.
+
+    It starts with ``:``, which no client attempt id does, so it can never be
+    another session's or attempt's record.
+    """
+    return f":{key}"
 
 
 async def note_try(
@@ -239,10 +305,10 @@ async def note_try(
     if retry_at is None:
         # No longer looked at; the claim keeps counting as covered for live
         # parts, so nothing is drawn twice.
-        update["$unset"] = {"claims.$.open": ""}
+        update["$unset"] = {"claims.$.open": "", "claims.$.due_at": ""}
         update["$set"] = {"claims.$.gave_up_at": _now()}
     else:
-        update["$set"] = {"claims.$.retry_at": retry_at}
+        update["$set"] = {"claims.$.due_at": retry_at, "due_at": retry_at}
     await _records().update_one(
         {"_id": _doc_id(user_id, attempt_id), "claims.key": key}, update
     )
@@ -280,4 +346,4 @@ async def init_indexes() -> None:
     """Remove a record when its window is over; find claims without an outcome."""
     records = _records()
     await records.create_index("expires_at", expireAfterSeconds=0)
-    await records.create_index("claims.open", sparse=True)
+    await records.create_index("claims.due_at", sparse=True)

@@ -355,14 +355,56 @@ async def test_the_reconciler_charges_the_overflow_in_coins_too(
     assert coins(saas, payer) == pytest.approx(15 * PER_SECOND)
 
 
-async def test_the_reconciler_draws_nothing_for_audio_coins_paid_meanwhile(
-    saas: FakeSaas, payer: Any, fast_retries: None
+async def test_audio_paid_in_coins_while_a_draw_was_open_is_reported(
+    saas: FakeSaas, payer: Any, fast_retries: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     saas.give(payer.uid, SECONDS, 3600)
     saas.fail_usage[SECONDS] = 503
-    await live_part(payer, 25)
+    await live_part(payer, 25)  # 25 s asked; no answer
     del saas.fail_usage[SECONDS]
-    # The batch fallback paid the whole dictation in coins.
+    # The batch fallback pays its full price: the seconds are not confirmed.
+    await batch_part(payer, 25)
+
+    with caplog.at_level(logging.WARNING):
+        counts = await dictation_sub.reconcile_claims(now=await later())
+
+    # The replay must ask saas for the 25 s first asked (saas may have had
+    # them all along). Known limit: the audio is then paid in both, nothing
+    # is given back by itself, and a person is told.
+    assert counts == {"settled": 1, "failed": 0}
+    assert seconds_drawn(saas, payer) == pytest.approx(25)
+    assert coins(saas, payer) == pytest.approx(25 * PER_SECOND)
+    [line] = [r.getMessage() for r in caplog.records if "paid_twice" in r.message]
+    assert "twice_seconds=25" in line
+    assert r"seconds=25 " in line
+
+
+async def test_a_claim_never_asked_draws_nothing_for_audio_coins_paid_meanwhile(
+    saas: FakeSaas, payer: Any
+) -> None:
+    # The process stopped before anything was asked from saas.
+    saas.give(payer.uid, SECONDS, 3600)
+    subscription = a_subscription(payer)
+    meta = {
+        "service": "transcribe",
+        "realtime": True,
+        "task_uid": "rt-1",
+        "attempt_id": ATTEMPT,
+        "audio_duration_seconds": 25.0,
+    }
+    await attempt_seconds.claim(
+        payer.uid,
+        ATTEMPT,
+        "ai-toolkit:transcribe:rt-1:dictation_seconds",
+        25,
+        replay=dictation_sub.replay_of(
+            subscription,
+            duration_s=25,
+            priced_as="soniox",
+            meta_data=meta,
+            task_uid="rt-1",
+        ),
+    )
     await batch_part(payer, 25)
 
     counts = await dictation_sub.reconcile_claims(now=await later())
@@ -650,3 +692,365 @@ async def test_overdue_coin_debt_still_refuses_a_coin_session(live: Any) -> None
 
     assert client.sent[-1]["error_code"] == "insufficient_quota"
     assert client.close_code == realtime.SONIOX_WS_CLOSE_PAYMENT_REQUIRED
+
+
+# --- a replay asks saas for exactly what was asked ---------------------------
+
+
+async def test_a_usage_saas_recorded_but_did_not_confirm_is_not_paid_in_coins_too(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    # 60 s left, 60 s of audio. saas records the usage, the answer is lost.
+    saas.give(payer.uid, SECONDS, 60)
+    saas.lose_response_times[SECONDS] = 3
+    task_uid = await live_part(payer, 60)
+    assert seconds_drawn(saas, payer) == pytest.approx(60)
+    assert saas.left(payer.uid, SECONDS) == 0
+    assert coins(saas, payer) == 0
+
+    # The reconciler reads 0 s left. It must still ask saas, under the same
+    # key, and learn that the 60 s were drawn.
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    assert counts == {"settled": 1, "failed": 0}
+    assert coins(saas, payer) == 0
+    assert seconds_drawn(saas, payer) == pytest.approx(60)
+    record = await attempt_seconds.find(payer.uid, ATTEMPT)
+    assert record["claims"][0]["drawn"] == pytest.approx(60)
+    assert record["claims"][0]["asked"] == pytest.approx(60)
+    last = saas.posts[-1]
+    assert last["asset"] == SECONDS
+    assert float(last["amount"]) == pytest.approx(60)
+    assert last["idempotency_key"] == (
+        f"ai-toolkit:transcribe:{task_uid}:dictation_seconds"
+    )
+    # Its batch fallback is covered by those seconds.
+    await batch_part(payer, 60)
+    assert coins(saas, payer) == 0
+
+
+async def test_a_restart_after_the_usage_was_sent_is_not_paid_in_coins_too(
+    saas: FakeSaas, payer: Any
+) -> None:
+    # The process stopped after saas recorded the usage, before it was noted.
+    saas.give(payer.uid, SECONDS, 60)
+    key = "ai-toolkit:transcribe:rt-1:dictation_seconds"
+    meta = {
+        "service": "transcribe",
+        "realtime": True,
+        "task_uid": "rt-1",
+        "attempt_id": ATTEMPT,
+        "audio_duration_seconds": 60.0,
+    }
+    subscription = a_subscription(payer)
+    await attempt_seconds.claim(
+        payer.uid,
+        ATTEMPT,
+        key,
+        60,
+        replay=dictation_sub.replay_of(
+            subscription,
+            duration_s=60,
+            priced_as="soniox",
+            meta_data=meta,
+            task_uid="rt-1",
+        ),
+        due_at=datetime.now(UTC),
+    )
+    await attempt_seconds.set_asked(payer.uid, ATTEMPT, key, 60)
+    await saas.post(
+        "/usages",
+        {
+            "user_id": payer.uid,
+            "workspace_id": None,
+            "asset": SECONDS,
+            "amount": "60",
+            "idempotency_key": key,
+            "meta_data": meta,
+        },
+    )
+    assert saas.left(payer.uid, SECONDS) == 0
+
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    assert counts == {"settled": 1, "failed": 0}
+    assert seconds_drawn(saas, payer) == pytest.approx(60)
+    assert coins(saas, payer) == 0
+    record = await attempt_seconds.find(payer.uid, ATTEMPT)
+    assert record["claims"][0]["drawn"] == pytest.approx(60)
+
+
+async def test_a_replay_asks_for_the_first_amount_whatever_is_left_now(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    saas.give(payer.uid, SECONDS, 40)
+    saas.fail_usage[SECONDS] = 503
+    await live_part(payer, 60)  # asks for 40 s; saas does not answer
+    del saas.fail_usage[SECONDS]
+    saas.give(payer.uid, SECONDS, 3600)  # the user bought more meanwhile
+
+    await dictation_sub.reconcile_claims(now=await later())
+
+    # The 40 s first asked, not 60: the rest of that session is coins.
+    assert seconds_drawn(saas, payer) == pytest.approx(40)
+    assert coins(saas, payer) == pytest.approx(20 * PER_SECOND)
+
+
+async def test_a_replay_that_saas_refuses_draws_what_is_left_then_coins(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    saas.give(payer.uid, SECONDS, 60)
+    saas.fail_usage[SECONDS] = 503
+    await live_part(payer, 60)
+    del saas.fail_usage[SECONDS]
+    saas.give(payer.uid, SECONDS, 10)  # another session spent 50 s meanwhile
+
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    # A 402 is a sure "not recorded": the second try takes what is left.
+    assert counts == {"settled": 1, "failed": 0}
+    assert seconds_drawn(saas, payer) == pytest.approx(10)
+    assert coins(saas, payer) == pytest.approx(50 * PER_SECOND)
+
+
+# --- sessions without an attempt are settled too -----------------------------
+
+
+async def test_a_failed_draw_of_a_session_without_an_attempt_is_settled_later(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    saas.give(payer.uid, SECONDS, 40)
+    saas.fail_usage[SECONDS] = 503
+    task_uid = await live_part(payer, 60, attempt=None)
+    assert saas.usages == {}
+    del saas.fail_usage[SECONDS]
+
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    assert counts == {"settled": 1, "failed": 0}
+    [usage] = saas.recorded(payer.uid, SECONDS)
+    assert float(usage["amount"]) == pytest.approx(40)
+    assert usage["idempotency_key"] == (
+        f"ai-toolkit:transcribe:{task_uid}:dictation_seconds"
+    )
+    assert coins(saas, payer) == pytest.approx(20 * PER_SECOND)
+    # Once: another pass, and the same metering again, change nothing.
+    assert await dictation_sub.reconcile_claims(now=await later(60)) == {
+        "settled": 0,
+        "failed": 0,
+    }
+    await live_part(payer, 60, attempt=None, task_uid=task_uid)
+    assert seconds_drawn(saas, payer) == pytest.approx(40)
+    assert coins(saas, payer) == pytest.approx(20 * PER_SECOND)
+
+
+async def test_a_lost_answer_for_a_session_without_an_attempt_is_not_paid_twice(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    saas.give(payer.uid, SECONDS, 60)
+    saas.lose_response_times[SECONDS] = 3
+    await live_part(payer, 60, attempt=None)
+
+    await dictation_sub.reconcile_claims(now=await later())
+
+    assert seconds_drawn(saas, payer) == pytest.approx(60)
+    assert coins(saas, payer) == 0
+
+
+async def test_a_failed_draw_of_a_part_above_the_attempts_limit_is_settled_later(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    saas.give(payer.uid, SECONDS, 3600)
+    for _ in range(4):
+        await live_part(payer, 25)
+    saas.fail_usage[SECONDS] = 503
+    await live_part(payer, 30)  # the 5th part: on its own
+    del saas.fail_usage[SECONDS]
+    assert seconds_drawn(saas, payer) == pytest.approx(25)
+
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    assert counts == {"settled": 1, "failed": 0}
+    assert seconds_drawn(saas, payer) == pytest.approx(55)
+
+
+async def test_without_its_record_a_session_without_an_attempt_is_still_drawn(
+    saas: FakeSaas,
+    payer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    saas.give(payer.uid, SECONDS, 3600)
+
+    async def broken(*_: object, **__: object) -> None:
+        raise ConnectionError
+
+    monkeypatch.setattr(attempt_seconds, "claim", broken)
+    with caplog.at_level(logging.WARNING):
+        await live_part(payer, 25, attempt=None)
+
+    assert seconds_drawn(saas, payer) == pytest.approx(25)
+    assert "dictation_sub.draw_not_durable" in caplog.text
+
+
+# --- the reconciler is not starved -------------------------------------------
+
+
+async def test_claims_that_wait_for_their_next_try_do_not_hide_a_due_one(
+    saas: FakeSaas, payer: Any, fast_retries: None
+) -> None:
+    # A long outage left many open claims that are not due yet.
+    now = datetime.now(UTC)
+    for n in range(60):
+        await attempt_seconds.claim(
+            f"waiting-{n}", "a", "k", 10, due_at=now + timedelta(hours=5)
+        )
+    saas.give(payer.uid, SECONDS, 3600)
+    saas.fail_usage[SECONDS] = 503
+    await live_part(payer, 25)
+    del saas.fail_usage[SECONDS]
+
+    counts = await dictation_sub.reconcile_claims(now=await later())
+
+    assert counts == {"settled": 1, "failed": 0}
+    assert seconds_drawn(saas, payer) == pytest.approx(25)
+
+
+async def test_due_claims_are_taken_oldest_first(leases: Any) -> None:
+    now = datetime.now(UTC)
+    for n in (3, 1, 2):
+        await attempt_seconds.claim(
+            f"u-{n}", "a", "k", 10, due_at=now - timedelta(minutes=n)
+        )
+    await attempt_seconds.claim(
+        "u-later", "a", "k", 10, due_at=now + timedelta(hours=1)
+    )
+
+    due = await attempt_seconds.stale(now, limit=2)
+
+    assert [item["user_id"] for item in due] == ["u-3", "u-2"]
+
+
+# --- two sessions of a user without coins share the seconds left -------------
+
+
+async def test_a_second_session_without_coins_gets_only_the_seconds_not_reserved(
+    live: Any, leases: Any
+) -> None:
+    no_coins(live, 60)
+    # Another session of the user runs and may use up to 40 s.
+    await dictation_sub.take_lease(live.uid, "first", reserved=40)
+    provider = FakeProviderWs(soniox_script())
+    live.bridge.providers[SONIOX_URL].append(provider)
+    client = Client().config(**PCM_CONFIG, purpose="dictation")
+    client.audio(*(frame(n % 200) for n in range(300)))
+
+    await run(client)
+
+    # Cut at the 20 s that are not reserved, not at 60 s.
+    assert len(provider.audio()) == 200 * len(frame(0))
+    assert client.of_type("error")[0]["error_code"] == "subscription_exhausted"
+    assert live.saas.total(live.uid, SECONDS) == pytest.approx(20)
+
+
+async def test_a_second_session_without_coins_is_refused_when_too_little_is_free(
+    live: Any, leases: Any
+) -> None:
+    no_coins(live, 60)
+    await dictation_sub.take_lease(live.uid, "first", reserved=57)
+    client = Client().config(**PCM_CONFIG, purpose="dictation").audio(frame(1)).end()
+
+    await run(client)
+
+    assert [m["type"] for m in client.sent] == ["session", "error"]
+    assert client.sent[0]["reason"] == "no_seconds"
+    assert client.sent[1]["error_code"] == "insufficient_quota"
+    assert client.close_code == realtime.SONIOX_WS_CLOSE_PAYMENT_REQUIRED
+    # Only the running session's lease is left.
+    assert await leases.count_documents({"user_id": live.uid}) == 1
+
+
+async def test_a_running_session_with_coins_reserves_nothing(
+    live: Any, leases: Any
+) -> None:
+    no_coins(live, 60)
+    await dictation_sub.take_lease(live.uid, "first")
+    provider = FakeProviderWs(soniox_script())
+    live.bridge.providers[SONIOX_URL].append(provider)
+    client = Client().config(**PCM_CONFIG, purpose="dictation")
+
+    await run(client.audio(*(frame(n) for n in range(20))).end())
+
+    assert client.of_type("finished")
+
+
+async def test_a_session_without_coins_reserves_its_seconds_while_it_runs(
+    live: Any, leases: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_coins(live, 60)
+    seen: list[float] = []
+    stream = realtime._stream_with_failover
+
+    async def watching(session: Any) -> Any:
+        row = await leases.find_one({"user_id": live.uid})
+        seen.append(row["reserved"])
+        return await stream(session)
+
+    monkeypatch.setattr(realtime, "_stream_with_failover", watching)
+    live.bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+    client = Client().config(**PCM_CONFIG, purpose="dictation")
+
+    await run(client.audio(*(frame(n) for n in range(20))).end())
+
+    assert seen == [60]
+    assert client.of_type("finished")
+    # Its seconds are drawn: nothing stays reserved.
+    assert await dictation_sub.reserved_seconds(live.uid) == 0
+    assert live.saas.left(live.uid, SECONDS) == 58
+
+
+async def test_seconds_stay_reserved_until_the_ended_session_is_metered(
+    leases: Any, saas: FakeSaas
+) -> None:
+    user = a_user()
+    saas.give(user.uid, SECONDS, 60)
+    saas.give(user.uid, "coin", 0)
+    first = await dictation_sub.decide(
+        user.uid, None, {"purpose": "dictation"}, no_coins=True
+    )
+    assert first.subscription.cap_seconds == 60
+
+    # Its audio ended after 45 s; its usage is not recorded yet.
+    await dictation_sub.end(first.subscription, used_seconds=45)
+
+    assert await dictation_sub.live_leases(user.uid) == 0
+    assert await dictation_sub.reserved_seconds(user.uid) == 45
+    second = await dictation_sub.decide(
+        user.uid, None, {"purpose": "dictation"}, no_coins=True
+    )
+    assert second.subscription.cap_seconds == 15
+    await dictation_sub.end(second.subscription)
+
+    await dictation_sub.release_hold(first.subscription)
+    assert await dictation_sub.reserved_seconds(user.uid) == 0
+
+
+async def test_two_simultaneous_sessions_without_coins_never_get_more_than_is_left(
+    leases: Any, saas: FakeSaas
+) -> None:
+    user = a_user()
+    saas.give(user.uid, SECONDS, 60)
+
+    decisions = await asyncio.gather(
+        *(
+            dictation_sub.decide(
+                user.uid, None, {"purpose": "dictation"}, no_coins=True
+            )
+            for _ in range(2)
+        )
+    )
+
+    caps = [d.subscription.cap_seconds for d in decisions if d.subscription]
+    assert sum(caps) <= 60
+    for decision in decisions:
+        await dictation_sub.end(decision.subscription)

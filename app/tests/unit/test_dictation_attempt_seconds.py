@@ -219,7 +219,11 @@ async def test_parts_without_an_attempt_each_draw_their_seconds(
     await live_part(payer, 25, attempt=None)
 
     assert seconds_drawn(saas, payer) == pytest.approx(50)
-    assert await attempt_seconds._records().count_documents({"user_id": payer.uid}) == 0
+    # Each has its own record (so a failed draw is settled later), not a
+    # shared one.
+    records = await attempt_seconds._records().find({"user_id": payer.uid}).to_list()
+    assert len(records) == 2
+    assert all(r["standalone"] and len(r["claims"]) == 1 for r in records)
 
 
 # --- seconds and coins together ---------------------------------------------

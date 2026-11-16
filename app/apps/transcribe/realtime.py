@@ -1894,6 +1894,7 @@ async def _after_finish(
             attempt_mode=session.attempt_mode if session.attempt_id else None,
             subscription=session.subscription,
         )
+        await dictation_sub.release_hold(session.subscription)
         timing["meter_ms"] = _ms_since(started)
 
     try:
@@ -2118,18 +2119,15 @@ async def _run_bridge(
         return
     # A dictation session may be paid from the user's subscription; any other
     # session, and any failure to decide, is a coin session.
+    # Without coins nothing pays the audio above the seconds left: such a
+    # session needs enough seconds no other session has reserved, and is cut
+    # when they are used (``Subscription.cap_seconds``).
     decision = await dictation_sub.decide(
-        str(user.uid), user.workspace_id, client_config
+        str(user.uid),
+        user.workspace_id,
+        client_config,
+        no_coins=no_coins is not None,
     )
-    if (
-        no_coins is not None
-        and decision.subscription is not None
-        and decision.subscription.seconds_left < dictation_sub.MIN_SECONDS_WITHOUT_COINS
-    ):
-        # Without coins nothing pays the audio above the seconds left; with
-        # this few there is no session worth starting.
-        await dictation_sub.end(decision.subscription)
-        decision = dictation_sub.Decision(declared=True, reason="no_seconds")
     subscription = decision.subscription
     try:
         message = decision.message()
@@ -2143,10 +2141,9 @@ async def _run_bridge(
             await _refuse_no_coins(websocket, no_coins)
             return
         session = await _open_session(websocket, user, client_config, subscription)
-        if subscription is not None and no_coins is not None:
-            # Nothing pays the audio above the seconds left: the session ends
-            # there (``_on_client_audio``).
-            session.audio_cap_ms = subscription.seconds_left * 1000.0
+        if subscription is not None and subscription.cap_seconds is not None:
+            # The session ends there (``_on_client_audio``).
+            session.audio_cap_ms = subscription.cap_seconds * 1000.0
         failure: RealtimeProviderError | None = None
         internal_error = False
         try:
@@ -2157,8 +2154,13 @@ async def _run_bridge(
                 "Realtime session internal error session=%s", session.session_id
             )
             internal_error = True
-        # The audio is over: another session of the user may start now.
-        await dictation_sub.end(subscription)
+        # The audio is over: another session of the user may start now. What
+        # this one will be charged stays reserved until it is metered.
+        billed = failure is None and not internal_error
+        await dictation_sub.end(
+            subscription,
+            used_seconds=session.live_audio_ms() / 1000.0 if billed else None,
+        )
         await _finish_session(session, failure, internal_error)
     finally:
         await dictation_sub.end(subscription)
