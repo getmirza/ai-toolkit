@@ -29,6 +29,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -69,6 +70,7 @@ TURN_CHARS = 1_500
 NOT_FOUND = "[[NOT_FOUND]]"
 _FINISHED = {"completed", "done"}
 _FAILED = {"error"}
+_EPOCH = datetime.min.replace(tzinfo=UTC)
 _MODELS: dict[str, Any] = {"transcribe": TranscribeTask, "ocr": OcrTask}
 
 
@@ -76,26 +78,32 @@ _MODELS: dict[str, Any] = {"transcribe": TranscribeTask, "ocr": OcrTask}
 
 
 _DIACRITICS = re.compile(r"[ً-ٰٟـ]")
-_WORD = re.compile(r"[\w؀-ۿ]+", re.UNICODE)
-_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")
-_STOP_WORDS = (
-    """
-    ها های هایی ای ی و در به از که این آن را با برای تا یا هم اما اگر چه چی چرا چطور چگونه کی کجا
-    است بود شد شده می نمی هست نیست باشد کرد کرده کنم کنی کند کنیم کنید کنند
-    من تو او ما شما آنها ایشان یک دو هر همه بعد قبل روی زیر بین درباره مورد چند
-    خیلی فقط باید نباید گفت گفته دیگه دیگر بله نه آره
-    the a an of to in on for and or is are was were be been it this that with
-    what who when where why how which do does did about from at by as
-    """.split()
+_WORD = re.compile(r"[\w؀-ۿ]+")
+# Persian (U+06F0..) and Arabic (U+0660..) digits read as Latin ones.
+_DIGITS = str.maketrans(
+    "".join(chr(0x06F0 + i) for i in range(10))
+    + "".join(chr(0x0660 + i) for i in range(10)),
+    "0123456789" * 2,
 )
+_ZWNJ = chr(0x200C)
+_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")
+_STOP_WORDS = """
+ها های هایی ای ی و در به از که این آن را با برای تا یا هم اما اگر چه چی چرا
+چطور چگونه کی کجا است بود شد شده می نمی هست نیست باشد کرد کرده کنم کنی کند
+کنیم کنید کنند من تو او ما شما آنها ایشان یک دو هر همه بعد قبل روی زیر بین
+درباره مورد چند خیلی فقط باید نباید گفت گفته دیگه دیگر بله نه آره
+the a an of to in on for and or is are was were be been it this that with what
+who when where why how which do does did about from at by as
+""".split()
 
 
 def normalise(text: str) -> str:
-    """One spelling for the same word: Arabic ye/kaf, no diacritics, Latin digits, lower case."""
-    text = text.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک").replace("ة", "ه")
-    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ؤ", "و")
-    text = text.replace("‌", " ")
+    """Spell a word one way: Persian ye/kaf, no diacritics, Latin digits, lower."""
+    for arabic, persian in (("ي", "ی"), ("ى", "ی"), ("ك", "ک"), ("ة", "ه")):
+        text = text.replace(arabic, persian)
+    for variant, plain in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ؤ", "و")):
+        text = text.replace(variant, plain)
+    text = text.replace(_ZWNJ, " ")
     return _DIACRITICS.sub("", text).translate(_DIGITS).lower()
 
 
@@ -134,6 +142,8 @@ class FileText:
 
 @dataclass
 class Passage:
+    """A short piece of one file, with the moment it starts (None for a document)."""
+
     file: FileText
     start: float | None
     text: str
@@ -169,13 +179,15 @@ _SENTENCE_END = re.compile(r"(?<=[.!?؟!])\s+|\n+")
 
 
 def plain_sentences(text: str) -> list[tuple[float | None, str]]:
-    """A text without times, split into sentences (a document, a link)."""
+    """Split a text without times (a document, a link) into sentences."""
     return [(None, s) for s in _SENTENCE_END.split(text) if s.strip()]
 
 
-def rank(question: str, pieces: list[Passage], budget: int = CONTEXT_CHARS) -> list[Passage]:
+def rank(
+    question: str, pieces: list[Passage], budget: int = CONTEXT_CHARS
+) -> list[Passage]:
     """
-    The pieces most about the question (BM25), best first, within ``budget``.
+    Choose the pieces most about the question (BM25), best first, in ``budget``.
 
     A word of the question that is in a file's title counts for every piece of
     that file, so «جلسهٔ بودجه» finds the meeting named so. Pieces with no
@@ -220,10 +232,11 @@ def whole_or_ranked(question: str, pieces: list[Passage]) -> list[Passage]:
     return rank(question, pieces)
 
 
-# ---------------------------------------------------------------- the prompt and the answer
+# ---------------------------------------------------------------- prompt and answer
 
 
 def clock(seconds: float) -> str:
+    """Write seconds as 04:05, or 1:04:05 past an hour."""
     total = int(seconds)
     h, rest = divmod(total, 3600)
     m, s = divmod(rest, 60)
@@ -231,6 +244,7 @@ def clock(seconds: float) -> str:
 
 
 def passages_block(chosen: list[Passage]) -> str:
+    """Number the chosen pieces for the prompt: [n] «title» — moment, then the text."""
     lines = []
     for n, p in enumerate(chosen, 1):
         at = f" — {clock(p.start)}" if p.start is not None else ""
@@ -239,20 +253,22 @@ def passages_block(chosen: list[Passage]) -> str:
 
 
 def conversation_block(history: list[AskTurn]) -> str:
-    turns = history[-MAX_TURNS:]
-    return "\n".join(
-        f"{'Person' if t.role == 'user' else 'Assistant'}: {t.text.strip()[:TURN_CHARS]}"
-        for t in turns
-        if t.text.strip()
-    )
+    """Write the last few turns, shortened, so a follow-up question makes sense."""
+    lines = []
+    for turn in history[-MAX_TURNS:]:
+        text = turn.text.strip()[:TURN_CHARS]
+        if text:
+            lines.append(f"{'Person' if turn.role == 'user' else 'Assistant'}: {text}")
+    return "\n".join(lines)
 
 
-_CITE = re.compile(r"\[([0-9۰-۹٠-٩]{1,3})\]")
+# A cited number in Latin, Persian or Arabic digits: [3], [۳], [٣].
+_CITE = re.compile(r"\[(\d{1,3})\]")  # \d also matches Persian and Arabic digits
 
 
 def citations(answer: str, chosen: list[Passage]) -> tuple[str, list[AskCitation]]:
     """
-    The answer with its numbers made Latin, and the pieces it cited, in order.
+    Make the answer's numbers Latin and list the pieces it cited, in order.
 
     A number that is not one of the pieces is removed from the text: an answer
     never points at something that does not exist.
@@ -279,21 +295,29 @@ def citations(answer: str, chosen: list[Passage]) -> tuple[str, list[AskCitation
 
 
 def split_not_found(answer: str) -> tuple[bool, str]:
+    """Tell whether the files answered, and take the [[NOT_FOUND]] mark off."""
     text = answer.strip()
     if text.startswith(NOT_FOUND):
         return False, text[len(NOT_FOUND) :].strip()
     return True, text
 
 
-# ---------------------------------------------------------------- reading the account's files
+# ---------------------------------------------------------------- the account's files
 
 
-def _moment(row: dict[str, Any]) -> Any:
-    return row.get("updated_at") or row.get("created_at") or 0
+def _moment(row: dict[str, Any]) -> datetime:
+    value = row.get("updated_at") or row.get("created_at")
+    if not isinstance(value, datetime):
+        return _EPOCH
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 async def _ready_job(source: Source) -> tuple[str, dict[str, Any] | None]:
-    """The newest finished job with text, or why there is none: ready / pending / failed / missing."""
+    """
+    Find the newest finished job with text.
+
+    With none, say why: pending, failed or missing.
+    """
     rows: list[dict[str, Any]] = []
     for ref in source.task_refs:
         model = _MODELS.get(ref.kind)
@@ -308,7 +332,8 @@ async def _ready_job(source: Source) -> tuple[str, dict[str, Any] | None]:
         if row is not None:
             rows.append(row)
     ready = [
-        r for r in rows
+        r
+        for r in rows
         if r.get("task_status") in _FINISHED and (r.get("segments") or r.get("result"))
     ]
     if ready:
@@ -321,19 +346,30 @@ async def _ready_job(source: Source) -> tuple[str, dict[str, Any] | None]:
 
 
 def file_text(source: Source, row: dict[str, Any]) -> FileText:
-    segments = [s for s in row.get("segments") or [] if isinstance(s, dict) and isinstance(s.get("text"), str)]
+    """Read a job's text: its timed sentences, or its plain result split up."""
+    segments = [
+        s
+        for s in row.get("segments") or []
+        if isinstance(s, dict) and isinstance(s.get("text"), str)
+    ]
     if segments:
         sentences = [(float(s.get("start") or 0), s["text"]) for s in segments]
     else:
         sentences = plain_sentences(str(row.get("result") or ""))
-    return FileText(title=source.title or "", source_id=source.uid, sentences=sentences)
+    return FileText(
+        title=source.title or "", source_id=source.uid, sentences=sentences
+    )
 
 
 async def library_files(
     tenant_id: str, user_id: str, library_id: str | None
 ) -> tuple[list[FileText], list[AskSkipped], int]:
-    """The user's files with ready text (newest first), and the ones left out with why."""
-    query: dict[str, Any] = {"tenant_id": tenant_id, "user_id": user_id, "is_deleted": {"$ne": True}}
+    """Load the user's files with ready text, newest first; name the rest and why."""
+    query: dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": {"$ne": True},
+    }
     if library_id:
         query["library_id"] = library_id
     sources = await Source.find(query).sort("-updated_at").limit(MAX_SOURCES).to_list()
@@ -346,24 +382,45 @@ async def library_files(
         if row is None:
             skipped_count += 1
             if len(skipped) < MAX_SKIPPED_LISTED:
-                skipped.append(AskSkipped(source_id=source.uid, title=source.title or "", reason=state))
+                skipped.append(
+                    AskSkipped(
+                        source_id=source.uid, title=source.title or "", reason=state
+                    )
+                )
             continue
         file = file_text(source, row)
         size = sum(len(s) for _, s in file.sentences)
         if chars + size > MAX_LIBRARY_CHARS:
             skipped_count += 1
             if len(skipped) < MAX_SKIPPED_LISTED:
-                skipped.append(AskSkipped(source_id=source.uid, title=source.title or "", reason="too_much"))
+                skipped.append(
+                    AskSkipped(
+                        source_id=source.uid,
+                        title=source.title or "",
+                        reason="too_much",
+                    )
+                )
             continue
         chars += size
         files.append(file)
     return files, skipped, skipped_count
 
 
-def idempotency_key(user_id: str, question: str, chosen: list[Passage], history: list[AskTurn]) -> str:
-    """The same question on the same pieces (after a dropped connection) is answered and charged once."""
+def idempotency_key(
+    user_id: str, question: str, chosen: list[Passage], history: list[AskTurn]
+) -> str:
+    """
+    Key a question by user, words, conversation and pieces.
+
+    Asked again after a dropped connection, it is answered and charged once.
+    """
     digest = hashlib.sha256()
-    for part in (user_id, question.strip(), conversation_block(history), passages_block(chosen)):
+    for part in (
+        user_id,
+        question.strip(),
+        conversation_block(history),
+        passages_block(chosen),
+    ):
         digest.update(part.encode())
         digest.update(b"\x00")
     return digest.hexdigest()
@@ -381,16 +438,35 @@ def _say(question: str, fa: str, en: str) -> str:
 
 
 _NOT_READY = {
-    "pending": ("متن این پرونده هنوز آماده نیست؛ وقتی آمد دوباره بپرسید.", "This file's text is not ready yet; ask again once it is."),
-    "failed": ("متن این پرونده ساخته نشد، پس از آن نمی‌شود پرسید.", "This file's text could not be made, so it can't be asked."),
-    "missing": ("این پرونده متنی ندارد که از آن بپرسید.", "This file has no text to ask about."),
+    "pending": (
+        "متن این پرونده هنوز آماده نیست؛ وقتی آمد دوباره بپرسید.",
+        "This file's text is not ready yet; ask again once it is.",
+    ),
+    "failed": (
+        "متن این پرونده ساخته نشد، پس از آن نمی‌شود پرسید.",
+        "This file's text could not be made, so it can't be asked.",
+    ),
+    "missing": (
+        "این پرونده متنی ندارد که از آن بپرسید.",
+        "This file has no text to ask about.",
+    ),
 }
 
 
-def _no_charge(question: str, fa: str, en: str, **extra: Any) -> AskResponse:
+def _no_charge(
+    question: str,
+    fa: str,
+    en: str,
+    skipped: list[AskSkipped] | None = None,
+    skipped_count: int = 0,
+) -> AskResponse:
     return AskResponse(
-        answer=_say(question, fa, en), found=False, citations=[], files_used=extra.pop("files_used", 0),
-        skipped=extra.pop("skipped", []), skipped_count=extra.pop("skipped_count", 0),
+        answer=_say(question, fa, en),
+        found=False,
+        citations=[],
+        files_used=0,
+        skipped=skipped or [],
+        skipped_count=skipped_count,
     )
 
 
@@ -402,7 +478,7 @@ async def run(
     workspace_id: str | None,
     trace_id: str | None = None,
 ) -> AskResponse:
-    """Answer ``data.question`` from the user's files; charged only when the model is asked."""
+    """Answer ``data.question`` from the user's files; charge only a model call."""
     question = data.question.strip()
     skipped: list[AskSkipped] = []
     skipped_count = 0
@@ -421,29 +497,41 @@ async def run(
             size += len(s.text)
             if size > CLIENT_TEXT_MAX_CHARS:
                 break
-            kept.append((s.start_ms / 1000 if s.start_ms is not None else None, s.text))
-        files = [FileText(title=(data.title or "").strip(), source_id=None, sentences=kept)]
+            at = s.start_ms / 1000 if s.start_ms is not None else None
+            kept.append((at, s.text))
+        files = [
+            FileText(title=(data.title or "").strip(), source_id=None, sentences=kept)
+        ]
     else:
         scope = "library"
-        files, skipped, skipped_count = await library_files(tenant_id, user_id, data.library_id)
+        files, skipped, skipped_count = await library_files(
+            tenant_id, user_id, data.library_id
+        )
         if not files:
             return _no_charge(
                 question,
                 "هنوز پرونده‌ای با متن آماده در کتابخانه‌تان نیست.",
                 "Your library has no file with ready text yet.",
-                skipped=skipped, skipped_count=skipped_count,
+                skipped=skipped,
+                skipped_count=skipped_count,
             )
 
     pieces = passages(files)
     chosen = whole_or_ranked(question, pieces)
     used_files = len({id(p.file) for p in chosen})
     if not chosen:
-        logger.info("library_ask_no_match scope=%s files=%s trace=%s", scope, len(files), trace_id)
+        logger.info(
+            "library_ask_no_match scope=%s files=%s trace=%s",
+            scope,
+            len(files),
+            trace_id,
+        )
         return _no_charge(
             question,
             "در پرونده‌هایتان چیزی دربارهٔ این پیدا نکردم. با کلمه‌های دیگری بپرسید.",
             "I found nothing about this in your files. Try other words.",
-            skipped=skipped, skipped_count=skipped_count,
+            skipped=skipped,
+            skipped_count=skipped_count,
         )
 
     task = await PrompticTask.create_item({
@@ -469,21 +557,37 @@ async def run(
     completed = await process_promptic(task)
     if completed.task_status != TaskStatusEnum.completed or not completed.result:
         insufficient = completed.error == "insufficient_quota"
-        logger.warning("library_ask_failed scope=%s error=%s trace=%s", scope, completed.error, trace_id)
+        logger.warning(
+            "library_ask_failed scope=%s error=%s trace=%s",
+            scope,
+            completed.error,
+            trace_id,
+        )
         raise BaseHTTPException(
             status_code=402 if insufficient else 422,
             error_code="insufficient_quota" if insufficient else "ask_failed",
             detail=completed.error or "Ask failed",
             message={
-                "en": "Not enough credit" if insufficient else "The answer could not be made",
-                "fa": "اعتبار کافی نیست" if insufficient else "پاسخ ساخته نشد؛ دوباره بپرسید",
+                "en": "Not enough credit"
+                if insufficient
+                else "The answer could not be made",
+                "fa": "اعتبار کافی نیست"
+                if insufficient
+                else "پاسخ ساخته نشد؛ دوباره بپرسید",
             },
         )
     found, raw = split_not_found(str(completed.result))
     answer, cited = citations(raw, chosen)
     logger.info(
-        "library_ask_done scope=%s files=%s passages=%s cited=%s found=%s task=%s trace=%s",
-        scope, used_files, len(chosen), len(cited), found, completed.uid, trace_id,
+        "library_ask_done scope=%s files=%s passages=%s cited=%s found=%s "
+        "task=%s trace=%s",
+        scope,
+        used_files,
+        len(chosen),
+        len(cited),
+        found,
+        completed.uid,
+        trace_id,
     )
     return AskResponse(
         answer=answer,

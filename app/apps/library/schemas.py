@@ -210,7 +210,7 @@ class AskTurn(BaseModel):
 
 
 class AskSentence(BaseModel):
-    """A sentence of a file sent from the phone; ``start_ms`` when the recording has times."""
+    """A sentence sent from the phone; ``start_ms`` when the recording has times."""
 
     start_ms: int | None = None
     text: str = Field(max_length=8_000)
@@ -244,7 +244,7 @@ class AskCitation(BaseModel):
 
 
 class AskSkipped(BaseModel):
-    """A file the question could not use, and why (pending, failed, missing, too_much)."""
+    """A file the question could not use, and why: pending, failed, missing…"""
 
     source_id: str
     title: str
