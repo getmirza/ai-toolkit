@@ -244,7 +244,7 @@ class AskCitation(BaseModel):
 
 
 class AskSkipped(BaseModel):
-    """A file the question could not use, and why: pending, failed, missing…"""
+    """A file the question could not use, and why: pending, failed or missing."""
 
     source_id: str
     title: str

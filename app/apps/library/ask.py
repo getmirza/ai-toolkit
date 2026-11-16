@@ -21,6 +21,9 @@ When no piece shares a word with the question, the model is not called and
 nothing is charged; the answer says it was not found.
 """
 
+# Persian words and letters are meant here, not look-alike Latin ones.
+# ruff: noqa: RUF001
+
 from __future__ import annotations
 
 import hashlib
@@ -119,7 +122,7 @@ def _stem(word: str) -> str:
 
 
 def words(text: str) -> list[str]:
-    """The words that carry meaning, normalised and lightly stemmed."""
+    """List the words that carry meaning, normalised and lightly stemmed."""
     return [
         _stem(w)
         for w in _WORD.findall(normalise(text))
@@ -244,7 +247,7 @@ def clock(seconds: float) -> str:
 
 
 def passages_block(chosen: list[Passage]) -> str:
-    """Number the chosen pieces for the prompt: [n] «title» — moment, then the text."""
+    """Number the chosen pieces for the prompt: [n], title, moment, then text."""
     lines = []
     for n, p in enumerate(chosen, 1):
         at = f" — {clock(p.start)}" if p.start is not None else ""
@@ -517,7 +520,11 @@ async def run(
             )
 
     pieces = passages(files)
-    chosen = whole_or_ranked(question, pieces)
+    # One file may go whole (a question like "summarise it" shares no word);
+    # a library question only ever uses pieces that share a word with it.
+    chosen = (
+        whole_or_ranked(question, pieces) if scope == "file" else rank(question, pieces)
+    )
     used_files = len({id(p.file) for p in chosen})
     if not chosen:
         logger.info(
