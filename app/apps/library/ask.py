@@ -86,7 +86,7 @@ _DIGITS = str.maketrans(
     "0123456789" * 2,
 )
 _ZWNJ = chr(0x200C)
-_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")  # noqa: RUF001
+_SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ات", "ان")  # ruff: ignore[ambiguous-unicode-character-string]
 _STOP_TEXT = """
 ها های هایی ای ی و در به از که این آن را با برای تا یا هم اما اگر چه چی چرا
 چطور چگونه کی کجا است بود شد شده می نمی هست نیست باشد کرد کرده کنم کنی کند
@@ -94,15 +94,15 @@ _STOP_TEXT = """
 درباره مورد چند خیلی فقط باید نباید گفت گفته دیگه دیگر بله نه آره
 the a an of to in on for and or is are was were be been it this that with what
 who when where why how which do does did about from at by as
-"""  # noqa: RUF001
+"""  # ruff: ignore[ambiguous-unicode-character-string]
 _STOP_WORDS = _STOP_TEXT.split()
 
 
 def normalise(text: str) -> str:
     """Spell a word one way: Persian ye/kaf, no diacritics, Latin digits, lower."""
-    for arabic, persian in (("ي", "ی"), ("ى", "ی"), ("ك", "ک"), ("ة", "ه")):  # noqa: RUF001
+    for arabic, persian in (("ي", "ی"), ("ى", "ی"), ("ك", "ک"), ("ة", "ه")):  # ruff: ignore[ambiguous-unicode-character-string]
         text = text.replace(arabic, persian)
-    for variant, plain in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ؤ", "و")):  # noqa: RUF001
+    for variant, plain in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ؤ", "و")):  # ruff: ignore[ambiguous-unicode-character-string]
         text = text.replace(variant, plain)
     text = text.replace(_ZWNJ, " ")
     return _DIACRITICS.sub("", text).translate(_DIGITS).lower()
