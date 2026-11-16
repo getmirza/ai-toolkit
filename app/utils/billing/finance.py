@@ -342,12 +342,30 @@ COVERAGE_TRIES = 3
 COVERAGE_BACKOFF_SECONDS = 0.5
 
 
+def _no_such_route(response: httpx.Response) -> bool:
+    """
+    Tell FastAPI's own 404 for a route the app does not have.
+
+    That is exactly the JSON body ``{"detail": "Not Found"}``. The proxy in
+    front of saas also answers 404 (plain text) while saas is restarting, and
+    saas may already have charged this dictation's live link then: such a 404
+    is a failure, never "saas keeps no operations".
+    """
+    if response.status_code != 404:
+        return False
+    try:
+        return response.json() == {"detail": "Not Found"}
+    except ValueError:
+        return False
+
+
 async def _operation_kept(user_id: str, attempt_id: str) -> bool:
     """
     Ask saas whether it keeps the attempt as an operation.
 
-    A 404 is an answer: this saas has no operations (the sessions are not
-    deployed there). Any other failure is tried again, then raised.
+    Only saas's own "no such route" is the answer "this saas has no
+    sessions" (it is older than the sessions): see ``_no_such_route``. Any
+    other failure, also any other 404, is tried again, then raised.
     """
     for attempt in range(COVERAGE_TRIES):
         try:
@@ -356,7 +374,7 @@ async def _operation_kept(user_id: str, attempt_id: str) -> bool:
                     f"/operations/{attempt_id}/coverage",
                     params={"asset": DICTATION_ASSET, "user_id": user_id},
                 )
-            if response.status_code == 404:
+            if _no_such_route(response):
                 return False
             response.raise_for_status()
             return bool(response.json().get("exists"))

@@ -74,6 +74,8 @@ class FakeSaas:
         self.operations: set[str] = set()
         self.coverage_fails = False
         self.coverage_missing = False
+        # A 404 that is not saas's own (the proxy, while saas restarts).
+        self.coverage_404: httpx.Response | None = None
         self.usage_answer: dict[str, object] | None = None
 
     def paths(self, method: str, suffix: str) -> list[dict[str, object]]:
@@ -112,8 +114,15 @@ class FakeSaas:
         if path.endswith("/coverage"):
             if self.coverage_fails:
                 raise httpx.ConnectError(DOWN)
+            request = httpx.Request("GET", f"https://saas.test{path}")
+            if self.coverage_404 is not None:
+                self.coverage_404.request = request
+                return self.coverage_404
             if self.coverage_missing:
-                return self._answer(path, 404)
+                # FastAPI's own answer for a route it does not have.
+                return httpx.Response(
+                    404, json={"detail": "Not Found"}, request=request
+                )
             key = path.split("/")[-2]
             return self._answer(
                 path, {"operation_key": key, "exists": key in self.operations}
@@ -1092,3 +1101,55 @@ async def test_sessions_being_closed_are_waited_for_at_shutdown(
     await asyncio.wait_for(realtime.run_after_finish_worker(), timeout=5)
 
     assert [f["units_used"] for f in saas.finishes] == [0]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(404, text="404 page not found"),
+        httpx.Response(404, json={"detail": "Operation not found"}),
+        httpx.Response(404, json=["Not Found"]),
+        httpx.Response(404, content=b""),
+    ],
+    ids=["proxy-text", "another-detail", "not-an-object", "empty"],
+)
+async def test_a_404_that_is_not_saas_saying_it_has_no_sessions_is_a_failure(
+    saas: FakeSaas, db: None, answer: httpx.Response
+) -> None:
+    # The proxy answers 404 in plain text while the saas router is absent (a
+    # restart). saas may already have charged the live link of this
+    # dictation: the file must not go to this service's ledger.
+    attempt = f"dictation-404-{uuid4()}"
+    saas.operations.add(attempt)
+    saas.coverage_404 = answer
+    before = _failures()
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await finance.meter_cost("user-1", 0.8, meta_data=file_meta(attempt))
+
+    assert len([c for c in saas.calls if c[1].endswith("/coverage")]) == 3
+    assert saas.usages == []
+    assert await attempts.find("user-1", attempt) is None
+    assert _failures() == before + 1
+
+    # saas is back: the same charge is a part of its operation.
+    saas.coverage_404 = None
+    await finance.meter_cost("user-1", 0.8, meta_data=file_meta(attempt))
+    assert saas.usages[-1]["operation_key"] == attempt
+
+
+async def test_fastapis_own_404_means_a_saas_without_sessions(
+    saas: FakeSaas, db: None
+) -> None:
+    # A saas that does not have the sessions yet: this service's ledger, as
+    # before, after one question.
+    attempt = f"dictation-old-saas-{uuid4()}"
+    saas.coverage_missing = True
+    before = _failures()
+
+    await finance.meter_cost("user-1", 0.8, meta_data=file_meta(attempt))
+
+    assert len([c for c in saas.calls if c[1].endswith("/coverage")]) == 1
+    assert "operation_key" not in saas.usages[0]
+    assert (await attempts.find("user-1", attempt))["charged"] == pytest.approx(0.8)
+    assert _failures() == before

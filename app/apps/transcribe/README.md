@@ -243,8 +243,15 @@ that never finished.
   and saas charges only the audio not paid yet. saas is asked with
   `GET /operations/{attempt_id}/coverage`, 3 times; if it cannot answer, the
   charge fails as a meter failure (it is not moved to this service's
-  ledger). A 404 means a saas without sessions: this service's ledger, as
-  before. A live link without the purpose (older apps) never asks.
+  ledger). Only saas's own "no such route" answer (404 with the JSON body
+  `{"detail":"Not Found"}`) means a saas without sessions: this service's
+  ledger, as before. Any other 404 (the proxy answers one in plain text
+  while saas restarts) is a failure like the rest. A live link without the
+  purpose (older apps) never asks.
+- **Deploy order:** deploy saas (with the metered sessions) first, then this
+  service. With an older saas this service still works: dictations run on
+  coins (`reason: "unavailable"`) and file charges use this service's
+  ledger.
 - **Not an operation part:** the chunked path of long files names no audio
   duration on its charge, so it always goes through this service's ledger.
 - **Logs:** `dictation_sub.session_started`, `dictation_sub.open_failed`,
