@@ -12,10 +12,10 @@ PHOTO = "https://getmirza.ir/api/media/v1/f/01a1e873/avatar.jpg"
 
 
 class USSO:
-    """A fake USSO profiles API that records what it was asked."""
+    """A fake USSO profiles API, like the real one: a profile's uid is its user's id."""
 
     def __init__(self, profiles: list[dict], status: int = 200):
-        self.profiles = profiles
+        self.profiles = {p["uid"]: p for p in profiles}
         self.status = status
         self.calls: list[tuple[str, str, dict | None, str | None]] = []
 
@@ -30,15 +30,10 @@ class USSO:
         if self.status != 200:
             return httpx.Response(self.status, json={"detail": "no"})
         if request.method == "GET":
-            uid = request.url.params.get("user_id")
-            return httpx.Response(
-                200,
-                json={
-                    "items": [p for p in self.profiles if p["user_id"] == uid],
-                    "total": 1,
-                },
-            )
-        return httpx.Response(200, json={"uid": "p1"})
+            uid = request.url.path.rsplit("/", 1)[-1]
+            found = self.profiles.get(uid)
+            return httpx.Response(200, json=found) if found else httpx.Response(404)
+        return httpx.Response(200, json={"uid": "x"})
 
 
 @pytest.fixture(autouse=True)
@@ -50,7 +45,7 @@ def key(monkeypatch):
 async def test_the_photo_is_set_and_the_rest_of_the_profile_is_kept():
     usso = USSO([
         {
-            "uid": "p1",
+            "uid": "u1",
             "user_id": "u1",
             "profile_data": {
                 "first_name": "مهدی",
@@ -64,7 +59,7 @@ async def test_the_photo_is_set_and_the_rest_of_the_profile_is_kept():
         == PHOTO
     )
     method, path, body, api_key = usso.calls[-1]
-    assert (method, path, api_key) == ("PATCH", "/api/sso/v1/profiles/p1", "test-key")
+    assert (method, path, api_key) == ("PATCH", "/api/sso/v1/profiles/u1", "test-key")
     # Name and saved prompts go back unchanged; a field USSO would refuse is left out.
     assert body == {
         "profile_data": {
@@ -85,34 +80,12 @@ async def test_a_user_without_a_profile_gets_one():
     )
 
 
-async def test_a_profile_of_another_user_in_the_answer_is_never_changed():
-    # A USSO that ignores the user_id filter must not make us overwrite someone else's profile.
-    usso = USSO([
-        {"uid": "p9", "user_id": "someone-else", "profile_data": {}},
-        {"uid": "p8", "user_id": "u4", "profile_data": {}},
-    ])
-    usso.__class__ = type(
-        "Unfiltered",
-        (USSO,),
-        {
-            "__call__": lambda self, r: (
-                self.calls.append((
-                    r.method,
-                    r.url.path,
-                    json.loads(r.content) if r.content else None,
-                    None,
-                ))
-                or httpx.Response(
-                    200,
-                    json={"items": self.profiles}
-                    if r.method == "GET"
-                    else {"uid": "p8"},
-                )
-            )
-        },
-    )
-    await profile_photo.set_profile_photo("u4", PHOTO, httpx.MockTransport(usso))
-    assert usso.calls[-1][1] == "/api/sso/v1/profiles/p8"
+async def test_a_profile_of_another_user_is_never_changed():
+    # If USSO ever answered with someone else's profile, nothing is written.
+    usso = USSO([{"uid": "u4", "user_id": "someone-else", "profile_data": {}}])
+    with pytest.raises(BaseHTTPException):
+        await profile_photo.set_profile_photo("u4", PHOTO, httpx.MockTransport(usso))
+    assert [c[0] for c in usso.calls] == ["GET"]
 
 
 @pytest.mark.parametrize(
@@ -147,12 +120,19 @@ async def test_a_usso_refusal_is_a_clear_error_not_a_sign_out():
 
 
 async def test_the_photo_is_read_back_only_for_this_user():
-    usso = USSO([{"uid": "p1", "user_id": "u1", "profile_data": {"avatar_url": PHOTO}}])
+    usso = USSO([
+        {"uid": "u1", "user_id": "u1", "profile_data": {"avatar_url": PHOTO}},
+        {"uid": "u3", "user_id": "other", "profile_data": {"avatar_url": PHOTO}},
+    ])
     assert (
         await profile_photo.get_profile_photo("u1", httpx.MockTransport(usso)) == PHOTO
     )
     assert (
         await profile_photo.get_profile_photo("u2", httpx.MockTransport(usso)) is None
+    )
+    # A profile that says it belongs to someone else is not shown.
+    assert (
+        await profile_photo.get_profile_photo("u3", httpx.MockTransport(usso)) is None
     )
 
 

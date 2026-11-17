@@ -46,6 +46,19 @@ def check_photo_url(url: str) -> str:
     return url
 
 
+class ForeignProfileError(httpx.HTTPError):
+    """USSO answered with a profile of another user."""
+
+    def __init__(self) -> None:
+        """Say whose profile it was not."""
+        super().__init__("profile belongs to another user")
+
+
+def _check_owner(profile: dict, user_id: str) -> None:
+    if profile.get("user_id") != user_id:
+        raise ForeignProfileError
+
+
 def merged_profile_data(stored: dict | None, avatar_url: str) -> dict:
     """Return the stored data with the new photo, keeping fields USSO accepts."""
     data = {
@@ -75,29 +88,25 @@ async def set_profile_photo(
     headers = {"x-api-key": key}
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as http:
-            found = await http.get(base, params={"user_id": user_id}, headers=headers)
-            found.raise_for_status()
-            items = [
-                p
-                for p in (found.json().get("items") or [])
-                if p.get("user_id") == user_id
-            ]
-            if items:
-                profile = items[0]
-                body = {
-                    "profile_data": merged_profile_data(
-                        profile.get("profile_data"), url
-                    )
-                }
-                res = await http.patch(
-                    f"{base}/{profile['uid']}", json=body, headers=headers
-                )
-            else:
+            # A profile's uid is its user's id (as in USSO's /profiles/mine); the
+            # list's user_id filter is not applied by USSO, so it is not used.
+            found = await http.get(f"{base}/{user_id}", headers=headers)
+            if found.status_code == 404:
                 res = await http.post(
                     base,
                     json={"user_id": user_id, "profile_data": {"avatar_url": url}},
                     headers=headers,
                 )
+            else:
+                found.raise_for_status()
+                profile = found.json()
+                _check_owner(profile, user_id)
+                body = {
+                    "profile_data": merged_profile_data(
+                        profile.get("profile_data"), url
+                    )
+                }
+                res = await http.patch(f"{base}/{user_id}", json=body, headers=headers)
             res.raise_for_status()
     except httpx.HTTPStatusError as e:
         logger.exception(
@@ -127,7 +136,7 @@ async def set_profile_photo(
 async def get_profile_photo(
     user_id: str, transport: httpx.AsyncBaseTransport | None = None
 ) -> str | None:
-    """Return the photo on the user's profile, or None (no key, no photo, USSO down)."""
+    """Return the photo on the user's profile, or None (no key or photo, USSO down)."""
     key = os.getenv("USSO_PROFILE_API_KEY")
     if not key:
         return None
@@ -135,16 +144,16 @@ async def get_profile_photo(
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as http:
             res = await http.get(
-                f"{base}/api/sso/v1/profiles",
-                params={"user_id": user_id},
-                headers={"x-api-key": key},
+                f"{base}/api/sso/v1/profiles/{user_id}", headers={"x-api-key": key}
             )
+            if res.status_code == 404:
+                return None
             res.raise_for_status()
     except httpx.HTTPError:
         logger.warning("profile_photo: could not read the photo of user %s", user_id)
         return None
-    for p in res.json().get("items") or []:
-        if p.get("user_id") == user_id:
-            url = (p.get("profile_data") or {}).get("avatar_url")
-            return url if isinstance(url, str) and url.startswith("https://") else None
-    return None
+    p = res.json()
+    if p.get("user_id") != user_id:
+        return None
+    url = (p.get("profile_data") or {}).get("avatar_url")
+    return url if isinstance(url, str) and url.startswith("https://") else None
