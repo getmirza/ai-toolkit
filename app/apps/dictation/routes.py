@@ -309,6 +309,37 @@ async def set_profile_photo(data: ProfilePhotoRequest, user: UserData = Depends(
     return {"avatar_url": url}
 
 
+@router.get("/subscription")
+async def get_subscription(user: UserData = Depends(auth)) -> dict[str, Any]:
+    """
+    Return the keyboard subscription: seconds left, their end, live dictations.
+
+    ``active_sessions`` of ``max_sessions`` subscription dictations run now;
+    one more runs on coins (``session_limit``). 503 when the finance service
+    does not answer: the app keeps what it showed before.
+    """
+    from apps.transcribe import dictation_sub
+
+    user_id = require_user_id(user)
+    try:
+        return await dictation_sub.summary(user_id, _workspace_id(user))
+    except Exception as error:
+        logger.warning(
+            "dictation_sub.summary_failed user=%s error=%s",
+            user_id,
+            type(error).__name__,
+        )
+        raise BaseHTTPException(
+            status_code=503,
+            error_code="subscription_unavailable",
+            detail="The subscription cannot be read now",
+            message={
+                "en": "Your subscription cannot be read now. Try again soon.",
+                "fa": "اکنون اشتراک شما خوانده نمی‌شود. کمی بعد دوباره امتحان کنید.",
+            },
+        ) from error
+
+
 @router.get("/wallet")
 async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
     """Return detailed user balance, prepaid coins, headroom, and debt info."""
