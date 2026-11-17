@@ -292,6 +292,14 @@ async def get_dictation_history(
     return items[:limit]
 
 
+@router.get("/profile/photo")
+async def get_profile_photo(user: UserData = Depends(auth)) -> dict[str, str | None]:
+    """The photo on the user's profile (null when none), for the apps' account page."""
+    from . import profile_photo
+
+    return {"avatar_url": await profile_photo.get_profile_photo(require_user_id(user))}
+
+
 @router.post("/profile/photo")
 async def set_profile_photo(data: ProfilePhotoRequest, user: UserData = Depends(auth)) -> dict[str, str]:
     """Put a photo uploaded to Mirza's file service on the user's profile (the apps can't, see profile_photo)."""

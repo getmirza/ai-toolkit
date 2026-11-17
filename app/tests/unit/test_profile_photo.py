@@ -144,3 +144,20 @@ async def test_a_usso_refusal_is_a_clear_error_not_a_sign_out():
             "u1", PHOTO, httpx.MockTransport(USSO([], status=403))
         )
     assert e.value.status_code == 502
+
+
+async def test_the_photo_is_read_back_only_for_this_user():
+    usso = USSO([{"uid": "p1", "user_id": "u1", "profile_data": {"avatar_url": PHOTO}}])
+    assert (
+        await profile_photo.get_profile_photo("u1", httpx.MockTransport(usso)) == PHOTO
+    )
+    assert (
+        await profile_photo.get_profile_photo("u2", httpx.MockTransport(usso)) is None
+    )
+
+
+async def test_reading_the_photo_never_fails_the_page():
+    usso = USSO([], status=500)
+    assert (
+        await profile_photo.get_profile_photo("u1", httpx.MockTransport(usso)) is None
+    )

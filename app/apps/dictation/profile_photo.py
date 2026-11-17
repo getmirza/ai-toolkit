@@ -122,3 +122,29 @@ async def set_profile_photo(
         ) from e
     logger.info("profile_photo: set for user %s", user_id)
     return url
+
+
+async def get_profile_photo(
+    user_id: str, transport: httpx.AsyncBaseTransport | None = None
+) -> str | None:
+    """Return the photo on the user's profile, or None (no key, no photo, USSO down)."""
+    key = os.getenv("USSO_PROFILE_API_KEY")
+    if not key:
+        return None
+    base = (os.getenv("USSO_BASE_URL") or "https://sso.getmirza.ir").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as http:
+            res = await http.get(
+                f"{base}/api/sso/v1/profiles",
+                params={"user_id": user_id},
+                headers={"x-api-key": key},
+            )
+            res.raise_for_status()
+    except httpx.HTTPError:
+        logger.warning("profile_photo: could not read the photo of user %s", user_id)
+        return None
+    for p in res.json().get("items") or []:
+        if p.get("user_id") == user_id:
+            url = (p.get("profile_data") or {}).get("avatar_url")
+            return url if isinstance(url, str) and url.startswith("https://") else None
+    return None
