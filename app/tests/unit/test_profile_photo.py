@@ -33,7 +33,9 @@ class USSO:
             uid = request.url.path.rsplit("/", 1)[-1]
             found = self.profiles.get(uid)
             return httpx.Response(200, json=found) if found else httpx.Response(404)
-        return httpx.Response(200, json={"uid": "x"})
+        # USSO answers a PATCH with the profile it wrote, for the user in the path.
+        uid = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={"uid": uid, "user_id": uid, **(body or {})})
 
 
 @pytest.fixture(autouse=True)
@@ -70,13 +72,15 @@ async def test_the_photo_is_set_and_the_rest_of_the_profile_is_kept():
     }
 
 
-async def test_a_user_without_a_profile_gets_one():
+async def test_a_user_without_a_profile_gets_one_through_patch_never_post():
+    # USSO's PATCH makes a missing profile for that user; a POST with the service key
+    # would give the profile to the key's own user.
     usso = USSO([])
     await profile_photo.set_profile_photo("u2", PHOTO, httpx.MockTransport(usso))
-    assert usso.calls[-1][:3] == (
-        "POST",
-        "/api/sso/v1/profiles",
-        {"user_id": "u2", "profile_data": {"avatar_url": PHOTO}},
+    assert [c[0] for c in usso.calls] == ["GET", "PATCH"]
+    assert usso.calls[-1][1:3] == (
+        "/api/sso/v1/profiles/u2",
+        {"profile_data": {"avatar_url": PHOTO}},
     )
 
 
@@ -86,6 +90,37 @@ async def test_a_profile_of_another_user_is_never_changed():
     with pytest.raises(BaseHTTPException):
         await profile_photo.set_profile_photo("u4", PHOTO, httpx.MockTransport(usso))
     assert [c[0] for c in usso.calls] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://getmirza.ir/api/media/v1/../../dashboard/x.jpg",
+        "https://getmirza.ir/api/media/v1/f/%2e%2e/%2e%2e/x.jpg",
+        "https://getmirza.ir/api/media/v1/f/01a1e873/..",
+        "https://getmirza.ir/api/media/v1/f/01a1e873/a.jpg?x=1",
+        "https://getmirza.ir/api/media/v1/f/01a1e873/a.jpg#x",
+        "https://getmirza.ir/api/media/v1/f/01a1e873/a\\b.jpg",
+        "https://getmirza.ir.evil.example/api/media/v1/f/01a1e873/a.jpg",
+        "https://getmirza.ir/api/media/v1/f/01a1e873/sub/a.jpg",
+    ],
+)
+async def test_a_crafted_address_is_refused(url):
+    with pytest.raises(BaseHTTPException) as e:
+        await profile_photo.set_profile_photo("u1", url, httpx.MockTransport(USSO([])))
+    assert e.value.status_code == 400
+
+
+async def test_an_answer_that_is_not_json_is_a_clear_error_not_a_crash():
+    def broken(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>")
+
+    with pytest.raises(BaseHTTPException) as e:
+        await profile_photo.set_profile_photo("u1", PHOTO, httpx.MockTransport(broken))
+    assert e.value.status_code == 503
+    assert (
+        await profile_photo.get_profile_photo("u1", httpx.MockTransport(broken)) is None
+    )
 
 
 @pytest.mark.parametrize(

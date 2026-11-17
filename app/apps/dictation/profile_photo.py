@@ -14,6 +14,8 @@ the rest are read first and sent back with the new ``avatar_url``.
 
 import logging
 import os
+import re
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -25,6 +27,8 @@ logger = logging.getLogger(__name__)
 # The fields USSO's ProfileDataUpdateSchema accepts (extra="forbid" there).
 PROFILE_FIELDS = ("first_name", "last_name", "avatar_url", "meta_data")
 TIMEOUT = httpx.Timeout(15.0)
+# <file id>/<file name> after the media base path; the name may not hide a path.
+MEDIA_FILE = r"/f/[0-9A-Za-z-]{8,64}/(?!\.{1,2}$)[^/\\%?#]{1,255}"
 
 
 def _error(status: int, code: str, en: str, fa: str) -> BaseHTTPException:
@@ -34,9 +38,24 @@ def _error(status: int, code: str, en: str, fa: str) -> BaseHTTPException:
 
 
 def check_photo_url(url: str) -> str:
-    """Only a file on Mirza's own file service may become a profile photo."""
-    base = Settings.media_public_base_url.rstrip("/") + "/"
-    if not isinstance(url, str) or not url.startswith(base) or len(url) > 2048:
+    """
+    Only a file on Mirza's own file service may become a profile photo.
+
+    The address must be exactly ``https://<media host>/api/media/v1/f/<id>/<name>``
+    (the form the file service returns): no query or fragment, no ``..``, no
+    escapes or backslashes that a client could turn into another path.
+    """
+    base = urlsplit(Settings.media_public_base_url)
+    parts = urlsplit(url) if isinstance(url, str) and len(url) <= 2048 else None
+    ok = (
+        parts is not None
+        and parts.scheme == "https"
+        and parts.netloc == base.netloc
+        and not parts.query
+        and not parts.fragment
+        and re.fullmatch(re.escape(base.path.rstrip("/")) + MEDIA_FILE, parts.path)
+    )
+    if not ok:
         raise _error(
             400,
             "photo_url_not_ours",
@@ -92,28 +111,24 @@ async def set_profile_photo(
             # list's user_id filter is not applied by USSO, so it is not used.
             found = await http.get(f"{base}/{user_id}", headers=headers)
             if found.status_code == 404:
-                res = await http.post(
-                    base,
-                    json={"user_id": user_id, "profile_data": {"avatar_url": url}},
-                    headers=headers,
-                )
+                # No profile yet: USSO's PATCH makes it for this user (never
+                # POST: USSO gives a created profile to the key's own user).
+                stored: dict = {}
             else:
                 found.raise_for_status()
                 profile = found.json()
                 _check_owner(profile, user_id)
-                body = {
-                    "profile_data": merged_profile_data(
-                        profile.get("profile_data"), url
-                    )
-                }
-                res = await http.patch(f"{base}/{user_id}", json=body, headers=headers)
+                stored = profile.get("profile_data") or {}
+            body = {"profile_data": merged_profile_data(stored, url)}
+            res = await http.patch(f"{base}/{user_id}", json=body, headers=headers)
             res.raise_for_status()
+            _check_owner(res.json(), user_id)
     except httpx.HTTPStatusError as e:
+        # Status only: USSO's error text can echo the profile (name, prompts).
         logger.exception(
-            "profile_photo: USSO answered %s for user %s: %s",
+            "profile_photo: USSO answered %s for user %s",
             e.response.status_code,
             user_id,
-            e.response.text[:300],
         )
         raise _error(
             502,
@@ -121,7 +136,8 @@ async def set_profile_photo(
             "The photo couldn't be saved on your profile.",
             "عکس روی پروفایل ذخیره نشد.",
         ) from e
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ValueError) as e:
+        # ValueError: an answer that is not JSON.
         logger.exception("profile_photo: USSO not reachable for user %s", user_id)
         raise _error(
             503,
@@ -149,10 +165,12 @@ async def get_profile_photo(
             if res.status_code == 404:
                 return None
             res.raise_for_status()
-    except httpx.HTTPError:
+            p = res.json()
+    except (httpx.HTTPError, ValueError):
         logger.warning("profile_photo: could not read the photo of user %s", user_id)
         return None
-    p = res.json()
+    if not isinstance(p, dict):
+        return None
     if p.get("user_id") != user_id:
         return None
     url = (p.get("profile_data") or {}).get("avatar_url")
