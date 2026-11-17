@@ -21,6 +21,7 @@ from .schemas import (
     FeedbackRequest,
     MeetingProcessRequest,
     MeetingProcessResponse,
+    ProfilePhotoRequest,
     TitleRequest,
     TitleResponse,
     VocabularyUpdate,
@@ -289,6 +290,15 @@ async def get_dictation_history(
     # Sort all merged results newest-first
     items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
     return items[:limit]
+
+
+@router.post("/profile/photo")
+async def set_profile_photo(data: ProfilePhotoRequest, user: UserData = Depends(auth)) -> dict[str, str]:
+    """Put a photo uploaded to Mirza's file service on the user's profile (the apps can't, see profile_photo)."""
+    from . import profile_photo
+
+    url = await profile_photo.set_profile_photo(require_user_id(user), data.url)
+    return {"avatar_url": url}
 
 
 @router.get("/wallet")

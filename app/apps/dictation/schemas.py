@@ -155,3 +155,9 @@ class FeedbackRequest(BaseModel):
 
     rating: Literal["good", "bad"]
     note: str | None = Field(default=None, max_length=1000)
+
+
+class ProfilePhotoRequest(BaseModel):
+    """A photo already uploaded to Mirza's file service, to become the account's profile photo."""
+
+    url: str = Field(..., max_length=2048)
