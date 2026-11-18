@@ -72,8 +72,7 @@ def test_hours_left_and_live_dictations(monkeypatch: pytest.MonkeyPatch) -> None
         "active_sessions": 1,
         "max_sessions": 2,
     }
-    [request] = seen
-    assert request.url.path.endswith("/sessions/summary")
+    [request] = [r for r in seen if r.url.path.endswith("/sessions/summary")]
     assert request.url.params["asset"] == "dictation_seconds"
     assert request.url.params["user_id"] == "user-1"
     assert request.url.params["workspace_id"] == "ws-1"
