@@ -30,6 +30,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -155,14 +156,22 @@ async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
 # saas keeps it to one per user by the idempotency key.
 TRIAL_SECONDS = 3600
 TRIAL_DAYS = 7
-TRIAL_TIMEOUT_SECONDS = 2.0
+# The grant may delay a dictation's start by at most this long (once per user).
+TRIAL_TIMEOUT_SECONDS = 1.0
+# After a failed grant the user is not asked for again for this long, so a
+# slow or refusing saas does not slow every dictation.
+TRIAL_RETRY_SECONDS = 60.0
 # Users whose trial saas has (granted now or before): not asked again here.
 _TRIAL_DONE: set[str] = set()
+# Users whose last grant failed, with when it may be tried again (monotonic).
+_TRIAL_RETRY_AT: dict[str, float] = {}
 
 
 async def ensure_trial(user_id: str) -> None:
     """Give the user their one free trial if saas has none yet. Never raises."""
     if user_id in _TRIAL_DONE or not Settings.finance_api_key:
+        return
+    if time.monotonic() < _TRIAL_RETRY_AT.get(user_id, 0.0):
         return
     body: dict[str, Any] = {
         "user_id": user_id,
@@ -184,14 +193,20 @@ async def ensure_trial(user_id: str) -> None:
         if response.status_code != 409:
             response.raise_for_status()
     except Exception as error:
-        # Tried again on the next request; the dictation goes on as before.
-        logger.warning(
-            "dictation_sub.trial_failed user=%s error=%s",
+        # Tried again after a while; the dictation goes on as before. A 4xx
+        # (403, 422) is a fault here that needs a person: logged as an error.
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        log = logger.error if status and 400 <= status < 500 else logger.warning
+        log(
+            "dictation_sub.trial_failed user=%s status=%s error=%s",
             user_id,
+            status,
             type(error).__name__,
         )
+        _TRIAL_RETRY_AT[user_id] = time.monotonic() + TRIAL_RETRY_SECONDS
         return
     _TRIAL_DONE.add(user_id)
+    _TRIAL_RETRY_AT.pop(user_id, None)
     logger.info("dictation_sub.trial user=%s status=%s", user_id, response.status_code)
 
 

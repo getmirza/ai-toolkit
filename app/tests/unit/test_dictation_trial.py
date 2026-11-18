@@ -26,6 +26,7 @@ SUMMARY = {
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dictation_sub, "_TRIAL_DONE", set())
+    monkeypatch.setattr(dictation_sub, "_TRIAL_RETRY_AT", {})
     monkeypatch.setattr(finance.Settings, "finance_api_key", "test-key")
     monkeypatch.setattr(finance, "resource_variant", None, raising=False)
 
@@ -87,15 +88,20 @@ async def test_asked_once_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [g["user_id"] for g in _grants(seen)] == ["user-1", "user-2"]
 
 
-async def test_saas_down_does_not_break_the_summary_and_is_tried_again(
+async def test_saas_down_does_not_break_the_summary_and_waits_before_trying_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen = _saas(monkeypatch, lambda: httpx.Response(502, text="bad gateway"))
+    now = [1000.0]
+    monkeypatch.setattr(dictation_sub.time, "monotonic", lambda: now[0])
 
     answer = await dictation_sub.summary("user-1", None)
     await dictation_sub.summary("user-1", None)
-
     assert answer["seconds_left"] == 3600
+    assert len(_grants(seen)) == 1
+
+    now[0] += dictation_sub.TRIAL_RETRY_SECONDS + 1
+    await dictation_sub.summary("user-1", None)
     assert len(_grants(seen)) == 2
 
 
