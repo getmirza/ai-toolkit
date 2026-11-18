@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
 Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
-# What a client may claim on create; the server keeps the rest (backfill, telegram, bale) for itself.
+# What a client may claim on create; backfill, telegram and bale stay server-only.
 ClientOrigin = Literal["app", "web", "api", "metafeed"]
 SourceState = Literal[
     "local_only",  # only on the phone
