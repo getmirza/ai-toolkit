@@ -53,6 +53,7 @@ class Source(TenantUserEntity):
     duration_ms: int | None = None
     language: str | None = None
     media_ref: str | None = None
+    url: str | None = None
     task_refs: list[TaskRef] = Field(default_factory=list)
     trace_id: str | None = None
     deleted_at: datetime | None = None
