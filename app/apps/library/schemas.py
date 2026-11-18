@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
-Origin = Literal["app", "telegram", "bale", "web", "api", "backfill"]
+Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
 SourceState = Literal[
     "local_only",  # only on the phone
     "uploading",
@@ -36,6 +37,8 @@ Title = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 LibraryName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)
 ]
+
+LINK_URL_MAX_CHARS = 2000
 
 MAIN_LIBRARY_NAME = "کتابخانهٔ اصلی"
 CHANGES_DEFAULT_LIMIT = 100
@@ -89,6 +92,20 @@ class SourceUpsert(BaseModel):
     state: SourceState | None = None
     media_ref: str | None = Field(default=None, max_length=500)
     task_refs: list[TaskRef] | None = Field(default=None, max_length=20)
+    url: str | None = Field(default=None, max_length=LINK_URL_MAX_CHARS)
+    # Used only when the source is made; an update never changes the origin.
+    origin: Origin | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _http_url_only(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            msg = "url must be an http or https address"
+            raise ValueError(msg)
+        return value
 
 
 class SourceView(BaseModel):
@@ -105,6 +122,7 @@ class SourceView(BaseModel):
     language: str | None
     media_ref: str | None
     task_refs: list[TaskRef]
+    url: str | None = None
     created_at: datetime
     updated_at: datetime
     deleted: bool

@@ -151,6 +151,7 @@ def source_view(source: Source) -> SourceView:
         language=source.language,
         media_ref=source.media_ref,
         task_refs=source.task_refs,
+        url=source.url,
         created_at=source.created_at,
         updated_at=source.updated_at,
         deleted=source.is_deleted,
@@ -201,13 +202,14 @@ async def _create_source(
         user_id=user_id,
         library_id=library.uid,
         kind=data.kind or "recording",
-        origin="app",
+        origin=data.origin or "app",
         client_ref=client_ref,
         title=data.title or "",
         state=data.state or "local_only",
         duration_ms=data.duration_ms,
         language=data.language,
         media_ref=data.media_ref,
+        url=data.url,
         task_refs=data.task_refs or [],
         trace_id=trace_id,
     )
@@ -224,7 +226,15 @@ async def _create_source(
     return source, True
 
 
-_PLAIN_FIELDS = ("kind", "title", "state", "duration_ms", "language", "media_ref")
+_PLAIN_FIELDS = (
+    "kind",
+    "title",
+    "state",
+    "duration_ms",
+    "language",
+    "media_ref",
+    "url",
+)
 
 
 async def _update_source(

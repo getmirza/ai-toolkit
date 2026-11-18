@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
 from usso import UserData
 
@@ -151,6 +152,85 @@ class TestUpsert:
         with pytest.raises(BaseHTTPException):
             await services.upsert_by_ref(*who, r, SourceUpsert(library_id="x"))
         assert await Source.find({"user_id": who[1], "client_ref": r}).count() == 0
+
+
+class TestLinkUrlAndOrigin:
+    async def test_a_link_keeps_its_url_and_origin(
+        self, db: None, who: tuple[str, str]
+    ):
+        source, _ = await services.upsert_by_ref(
+            *who,
+            ref(60),
+            SourceUpsert(
+                kind="link", url="https://example.com/a?b=1", origin="metafeed"
+            ),
+        )
+        view = services.source_view(source)
+        assert view.url == "https://example.com/a?b=1"
+        assert view.origin == "metafeed"
+
+    async def test_update_without_url_keeps_the_url(
+        self, db: None, who: tuple[str, str]
+    ):
+        r = ref(61)
+        await services.upsert_by_ref(
+            *who, r, SourceUpsert(kind="link", url="http://example.com/x")
+        )
+        changed, _ = await services.upsert_by_ref(*who, r, SourceUpsert(title="نو"))
+        assert changed.url == "http://example.com/x"
+        assert changed.title == "نو"
+
+    async def test_update_can_change_the_url(self, db: None, who: tuple[str, str]):
+        r = ref(62)
+        await services.upsert_by_ref(*who, r, SourceUpsert(url="https://a.example/"))
+        changed, _ = await services.upsert_by_ref(
+            *who, r, SourceUpsert(url="https://b.example/")
+        )
+        assert changed.url == "https://b.example/"
+
+    async def test_update_never_changes_the_origin(
+        self, db: None, who: tuple[str, str]
+    ):
+        r = ref(63)
+        await services.upsert_by_ref(*who, r, SourceUpsert(origin="metafeed"))
+        changed, _ = await services.upsert_by_ref(*who, r, SourceUpsert(origin="web"))
+        assert changed.origin == "metafeed"
+
+    async def test_origin_stays_app_when_not_sent(self, db: None, who: tuple[str, str]):
+        source, _ = await services.upsert_by_ref(*who, ref(64), SourceUpsert())
+        assert source.origin == "app"
+        assert source.url is None
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "ftp://example.com/f",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "example.com",
+            "https://",
+            "https://example.com/" + "a" * 2000,
+        ],
+    )
+    def test_bad_urls_are_refused(self, bad: str):
+        with pytest.raises(ValidationError):
+            SourceUpsert(url=bad)
+
+    def test_a_url_of_2000_characters_is_fine(self):
+        url = "https://example.com/" + "a" * (2000 - len("https://example.com/"))
+        assert SourceUpsert(url=url).url == url
+
+    async def test_a_bad_url_is_422_over_http(self, client: httpx.AsyncClient):
+        fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(
+            sub="u-422", tenant_id="t-422"
+        )
+        try:
+            response = await client.put(
+                f"/library/sources/by-ref/{ref(65)}", json={"url": "ftp://x.example/"}
+            )
+        finally:
+            fastapi_app.dependency_overrides.pop(routes.auth, None)
+        assert response.status_code == 422
 
 
 class TestChanges:
