@@ -216,6 +216,23 @@ class TestLinkUrlAndOrigin:
         with pytest.raises(ValidationError):
             SourceUpsert(url=bad)
 
+    @pytest.mark.parametrize("bad", ["backfill", "telegram", "bale"])
+    def test_server_only_origins_are_refused(self, bad: str):
+        with pytest.raises(ValidationError):
+            SourceUpsert(origin=bad)  # type: ignore[arg-type]
+
+    async def test_backfill_origin_is_422_over_http(self, client: httpx.AsyncClient):
+        fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(
+            sub="u-o422", tenant_id="t-o422"
+        )
+        try:
+            response = await client.put(
+                f"/library/sources/by-ref/{ref(66)}", json={"origin": "backfill"}
+            )
+        finally:
+            fastapi_app.dependency_overrides.pop(routes.auth, None)
+        assert response.status_code == 422
+
     def test_a_url_of_2000_characters_is_fine(self):
         url = "https://example.com/" + "a" * (2000 - len("https://example.com/"))
         assert SourceUpsert(url=url).url == url

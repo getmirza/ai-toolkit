@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
 Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
+# What a client may claim on create; the server keeps the rest (backfill, telegram, bale) for itself.
+ClientOrigin = Literal["app", "web", "api", "metafeed"]
 SourceState = Literal[
     "local_only",  # only on the phone
     "uploading",
@@ -94,7 +96,7 @@ class SourceUpsert(BaseModel):
     task_refs: list[TaskRef] | None = Field(default=None, max_length=20)
     url: str | None = Field(default=None, max_length=LINK_URL_MAX_CHARS)
     # Used only when the source is made; an update never changes the origin.
-    origin: Origin | None = None
+    origin: ClientOrigin | None = None
 
     @field_validator("url")
     @classmethod
