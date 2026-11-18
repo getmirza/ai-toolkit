@@ -148,6 +148,53 @@ async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
         return response.json()
 
 
+# ---------------------------------------------------------- free trial
+
+# Every user gets one free week of the smallest package (owner, 2026-11-18):
+# the first time their app asks for the subscription or starts a dictation.
+# saas keeps it to one per user by the idempotency key.
+TRIAL_SECONDS = 3600
+TRIAL_DAYS = 7
+TRIAL_TIMEOUT_SECONDS = 2.0
+# Users whose trial saas has (granted now or before): not asked again here.
+_TRIAL_DONE: set[str] = set()
+
+
+async def ensure_trial(user_id: str) -> None:
+    """Give the user their one free trial if saas has none yet. Never raises."""
+    if user_id in _TRIAL_DONE or not Settings.finance_api_key:
+        return
+    body: dict[str, Any] = {
+        "user_id": user_id,
+        "bundles": [{"asset": ASSET, "quota": TRIAL_SECONDS, "unit": "second"}],
+        "duration": TRIAL_DAYS,
+        "status": "active",
+        "acquisition_type": "promotion",
+        "meta_data": {"reason": "dictation_trial"},
+        "idempotency_key": f"trial:{ASSET}:{user_id}",
+    }
+    if finance.resource_variant:
+        body["variant"] = finance.resource_variant
+    try:
+        async with finance.get_ufaas_client() as client:
+            response = await client.post(
+                "/enrollments", json=body, timeout=TRIAL_TIMEOUT_SECONDS
+            )
+        # 409: saas has this user's trial with other terms (an older one).
+        if response.status_code != 409:
+            response.raise_for_status()
+    except Exception as error:
+        # Tried again on the next request; the dictation goes on as before.
+        logger.warning(
+            "dictation_sub.trial_failed user=%s error=%s",
+            user_id,
+            type(error).__name__,
+        )
+        return
+    _TRIAL_DONE.add(user_id)
+    logger.info("dictation_sub.trial user=%s status=%s", user_id, response.status_code)
+
+
 async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
     """
     Return what the user has of the subscription, for the app.
@@ -157,6 +204,7 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
     limit. Raises when saas cannot answer: the app must not show 0 hours to
     someone who has paid.
     """
+    await ensure_trial(user_id)
     params: dict[str, str] = {"user_id": user_id, "asset": ASSET}
     if workspace_id:
         params["workspace_id"] = workspace_id
@@ -289,6 +337,7 @@ async def decide(
         # coin link of this service, so the attempt is in this service's
         # ledger: every later part stays there, and saas is not told.
         return Decision(declared=True, reason="attempt")
+    await ensure_trial(user_id)
     # The open is not cut when this service stops waiting for it: a request
     # that saas still answers has made a session there (a slot, and for a
     # user without coins reserved seconds). It is closed when it returns.
