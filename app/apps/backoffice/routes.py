@@ -336,7 +336,10 @@ async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, 
 
 async def _listening_evidence(run_id: str, sample_id: str) -> prejudgment.Evidence:
     return await asyncio.to_thread(
-        listening.assistant_evidence, Settings.backoffice_listening_dir, run_id, sample_id
+        listening.assistant_evidence,
+        Settings.backoffice_listening_dir,
+        run_id,
+        sample_id,
     )
 
 

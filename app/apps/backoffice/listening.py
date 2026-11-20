@@ -149,10 +149,16 @@ async def save_rating(
     raise HTTPException(status.HTTP_409_CONFLICT, "rating is being saved, retry")
 
 
-def assistant_evidence(configured: str | None, run_id: str, sample_id: str) -> prejudgment.Evidence:
+def assistant_evidence(
+    configured: str | None, run_id: str, sample_id: str
+) -> prejudgment.Evidence:
     """Load only the listed blind recording and its reference text."""
     sample = next(
-        (s for s in read_samples(configured, run_id) or [] if s["sample_id"] == sample_id),
+        (
+            s
+            for s in read_samples(configured, run_id) or []
+            if s["sample_id"] == sample_id
+        ),
         None,
     )
     path = audio_path(configured, run_id, sample_id)
@@ -170,9 +176,15 @@ def assistant_evidence(configured: str | None, run_id: str, sample_id: str) -> p
         fingerprint,
         [sample_id],
         [
-            prejudgment.text(f"Blind ID: {sample_id}\nReference text: {sample['text']}"),
-            {"type": "input_audio", "input_audio": {
-                "data": base64.b64encode(payload).decode(), "format": "mp3"
-            }},
+            prejudgment.text(
+                f"Blind ID: {sample_id}\nReference text: {sample['text']}"
+            ),
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": base64.b64encode(payload).decode(),
+                    "format": "mp3",
+                },
+            },
         ],
     )

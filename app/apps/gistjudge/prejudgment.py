@@ -1,3 +1,4 @@
+# ruff: file-ignore[ambiguous-unicode-character-string]
 """Blinded OCR and summary evidence for assistant proposals."""
 
 from apps.backoffice.prejudgment import Evidence, Finding, Proposal, images, text
@@ -12,7 +13,7 @@ _BASELINE = {
         "نمودار و ردیف‌های بخش میانی را از ناحیه‌های مستقل استخراج کن.",
     ),
     "6afaffb87e823867340af6f0-b": (
-        "مقادیر نمودار درست‌اند، اما ردیف‌های بخش میانی جدول قابل نمایش نیستند و نشانگر تصویر وارد متن شده است.",
+        "مقادیر نمودار درست‌اند، اما جدول بخش میانی خراب است و نشانگر تصویر در متن است.",
         "جدول بخش میانی را از جفت‌های حوزه و پیامد بساز و نشانگر داخلی را حذف کن.",
     ),
     "6afaffb97e823867340af700-a": (
@@ -20,7 +21,7 @@ _BASELINE = {
         "هر دو ردیف و شش خانهٔ نمودار را مستقل از متن بخوان.",
     ),
     "6afaffb97e823867340af71d-a": (
-        "شش رابطه حفظ شده‌اند، اما مختصات تصویر در متن دیده می‌شوند و مقادیر نمودار فقط در بازسازی تصویری‌اند.",
+        "شش رابطه حفظ شده‌اند، مختصات در متن و مقادیر نمودار فقط در تصویرند.",
         "مختصات را از متن حذف کن و مقادیر نمودار را در متن هم حفظ کن.",
     ),
 }
@@ -52,8 +53,8 @@ def build(
     ):
         seed = Proposal(
             summary=(
-                "هر هشت خروجی برای بازسازی صفحه مردودند. عنوان و سه ستون را جدا بخوانید. "
-                "ردیف امروز یک پرداخت و پنج مورد رایگان دارد و ردیف جست‌وجو با مدل زبانی شش پرداخت. "
+                "هر هشت خروجی مردودند. عنوان و سه ستون را جدا بخوانید. "
+                "امروز یک پرداخت و پنج رایگان دارد. جست‌وجو با مدل زبانی شش پرداخت."
                 "شش حوزه را با پیامد متناظر و چهار پیشنهاد را همراه توضیحشان حفظ کنید. "
                 "متن و بازسازی تصویری را جداگانه بررسی کنید."
             ),
@@ -67,7 +68,7 @@ def build(
     content = []
     if kind == "ocr" and not source.images:
         seed = Proposal(
-            summary="تصویر مرجع در دسترس نیست و کیفیت استخراج و بازسازی را نمی‌توان سنجید.",
+            summary="بدون تصویر مرجع، کیفیت استخراج و بازسازی نامشخص است.",
             findings=[
                 Finding(
                     id=key,
@@ -78,8 +79,18 @@ def build(
                 for key in ids
             ],
         )
-    if len(ids) <= 32 and len(media) <= 60 and sum(map(len, media)) <= 18_000_000 and total_text <= 120_000:
+    if (
+        len(ids) <= 32
+        and len(media) <= 60
+        and sum(map(len, media)) <= 18_000_000
+        and total_text <= 120_000
+    ):
         content = [text(f"Original source:\n{source.text}"), *images(source.images)]
         for item in candidates:
-            content.extend([text(f"Blind output {item.id}:\n{item.text}"), *images(item.images)])
-    return Evidence(kind, batch, source.sid, ranking.candidate_set(pairs), ids, content, seed)
+            content.extend([
+                text(f"Blind output {item.id}:\n{item.text}"),
+                *images(item.images),
+            ])
+    return Evidence(
+        kind, batch, source.sid, ranking.candidate_set(pairs), ids, content, seed
+    )

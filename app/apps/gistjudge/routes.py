@@ -237,11 +237,16 @@ async def _sample_pairs(batch: str, sid: str) -> list[GistPair]:
 
 async def _assistant_evidence(batch: str, sid: str) -> assistant.Evidence:
     entry = await _batch(batch)
-    source_row = await GistSource.find_one(GistSource.batch == batch, GistSource.sid == sid)
+    source_row = await GistSource.find_one(
+        GistSource.batch == batch, GistSource.sid == sid
+    )
     if source_row is None:
         services.raise_not_found(f"text {sid}")
     return prejudgment.build(
-        cast("BatchKind", entry.kind), batch, source_row, await _sample_pairs(batch, sid)
+        cast("BatchKind", entry.kind),
+        batch,
+        source_row,
+        await _sample_pairs(batch, sid),
     )
 
 
@@ -250,7 +255,9 @@ async def read_prejudgment(
     batch: str, sid: str, uid: str = Depends(judge_id)
 ) -> assistant.PrejudgmentView | None:
     """Read the current proposal without starting model work."""
-    return await assistant.get_proposal(await _assistant_evidence(batch, sid), uid, False)
+    return await assistant.get_proposal(
+        await _assistant_evidence(batch, sid), uid, False
+    )
 
 
 @router.post("/batches/{batch}/sources/{sid}/prejudgment")
@@ -258,12 +265,18 @@ async def generate_prejudgment(
     batch: str, sid: str, uid: str = Depends(judge_id)
 ) -> assistant.PrejudgmentView | None:
     """Generate or reuse the assistant proposal for this sample."""
-    return await assistant.get_proposal(await _assistant_evidence(batch, sid), uid, True)
+    return await assistant.get_proposal(
+        await _assistant_evidence(batch, sid), uid, True
+    )
 
 
 @router.put("/batches/{batch}/sources/{sid}/prejudgment/{version}")
 async def save_prejudgment_review(
-    batch: str, sid: str, version: str, data: assistant.ReviewIn, uid: str = Depends(judge_id)
+    batch: str,
+    sid: str,
+    version: str,
+    data: assistant.ReviewIn,
+    uid: str = Depends(judge_id),
 ) -> assistant.ReviewIn:
     """Confirm or correct the proposal without changing any vote."""
     return await assistant.review_proposal(

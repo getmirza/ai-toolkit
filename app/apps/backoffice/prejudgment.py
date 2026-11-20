@@ -65,7 +65,10 @@ class AssistantProposal(BaseEntity):
         name = "backoffice_assistant_proposals"
         indexes: ClassVar[list[IndexModel]] = [
             *BaseEntity.Settings.indexes,
-            IndexModel([("kind", 1), ("case_id", 1), ("sample_id", 1), ("version", 1)], unique=True),
+            IndexModel(
+                [("kind", 1), ("case_id", 1), ("sample_id", 1), ("version", 1)],
+                unique=True,
+            ),
         ]
 
 
@@ -99,6 +102,7 @@ class Evidence:
         content: list[dict],
         seed: Proposal | None = None,
     ) -> None:
+        """Bind the cache identity to the evidence revision."""
         self.key = {
             "kind": kind,
             "case_id": case_id,
@@ -117,9 +121,20 @@ async def _generate(evidence: Evidence) -> Proposal:
         raise HTTPException(422, "این نمونه برای پیش‌داوری خودکار بیش از حد بزرگ است.")
     kind = evidence.key["kind"]
     rubric = {
-        "ocr": "Compare original pages, extracted text and reconstruction images separately. Check reading order, tables, diagrams, numbers, and omissions.",
-        "gist": "Check the source against each summary for faithfulness, essential coverage, coherence and concision.",
-        "listening": "Listen to the attached audio. Assess naturalness, intelligibility and fidelity to the reference. If audio is unavailable or you cannot assess it, return uncertain, never guess.",
+        "ocr": (
+            "Compare original pages, extracted text and reconstruction images "
+            "separately. Check reading order, tables, diagrams, numbers, and "
+            "omissions."
+        ),
+        "gist": (
+            "Check the source against each summary for faithfulness, essential "
+            "coverage, coherence and concision."
+        ),
+        "listening": (
+            "Listen to the attached audio. Assess naturalness, intelligibility "
+            "and fidelity to the reference. If audio is unavailable or you "
+            "cannot assess it, return uncertain, never guess."
+        ),
     }[kind]
     model = Settings.ocr_page_models[:1]
     if not model:
@@ -151,12 +166,12 @@ async def _generate(evidence: Evidence) -> Proposal:
         if content.startswith("```") and content.endswith("```"):
             content = content.split("\n", 1)[1].rsplit("```", 1)[0]
         proposal = Proposal.model_validate_json(content)
-        if sorted(f.id for f in proposal.findings) != sorted(evidence.ids):
-            raise ValueError("incomplete or duplicate findings")
-        return proposal
     except Exception as exc:
         logger.warning("prejudgment_failed kind=%s error=%s", kind, type(exc).__name__)
         raise HTTPException(503, "پیش‌داوری آماده نشد. دوباره تلاش کنید.") from None
+    if sorted(f.id for f in proposal.findings) != sorted(evidence.ids):
+        raise HTTPException(503, "پیش‌داوری همهٔ خروجی‌ها را پوشش نداد.")  # ruff: ignore[ambiguous-unicode-character-string]
+    return proposal
 
 
 async def get_proposal(
@@ -172,14 +187,21 @@ async def get_proposal(
             if row is None:
                 proposal = await _generate(evidence)
                 try:
-                    row = await AssistantProposal(**evidence.key, proposal=proposal).insert()
+                    row = await AssistantProposal(
+                        **evidence.key, proposal=proposal
+                    ).insert()
                 except DuplicateKeyError:
                     row = await AssistantProposal.find_one(evidence.key)
     if row is None:
         return None
-    saved = await AssistantReview.find_one({"proposal_uid": str(row.uid), "judge_id": uid})
+    saved = await AssistantReview.find_one({
+        "proposal_uid": str(row.uid),
+        "judge_id": uid,
+    })
     return PrejudgmentView(
-        version=row.version, proposal=row.proposal, review=saved.review if saved else None
+        version=row.version,
+        proposal=row.proposal,
+        review=saved.review if saved else None,
     )
 
 
@@ -202,9 +224,10 @@ async def review_proposal(
                 await AssistantReview(**key, review=review).insert()
             else:
                 await saved.set({"review": review.model_dump()})
-            return review
         except DuplicateKeyError:
             continue
+        else:
+            return review
     raise HTTPException(409, "ذخیره هم‌زمان انجام شد. دوباره تلاش کنید.")
 
 
