@@ -1565,13 +1565,12 @@ async def test_stream_model_missing_from_the_catalog_fails_over(routes) -> None:
 
 
 @pytest.mark.unit
-def test_cleanup_chain_starts_with_fast_groq_and_falls_back_to_the_old_first() -> None:
-    # Owner 2026-11-15 (card 97): dictation cleanup is 10x faster on Groq
-    # qwen3.8-27b (median 0.18 s vs 2.0 s). Groq allows 8000 tokens a minute,
-    # so the previous first model must stay right behind it.
+def test_cleanup_chain_has_no_model_that_returns_the_text_unchanged() -> None:
+    # Owner 2026-11-20: Groq qwen3.8-27b, first from 2026-11-15, changed almost
+    # nothing (similarity 0.97 vs 0.59 for gpt-6-luna on real dictations).
     chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
-    assert chain[0] == "direct:groq/qwen/qwen3.8-27b"
-    assert chain[1] == "codex/gpt-6-luna"
+    assert "direct:groq/qwen/qwen3.8-27b" not in chain
+    assert chain[0] == "codex/gpt-6-luna"
 
 
 @pytest.mark.unit
