@@ -238,12 +238,16 @@ class RankingIn(BaseModel):
 
 
 class RankingCandidate(BaseModel):
+    """One candidate with a blind identifier."""
+
     id: str
     text: str
     images: list[str]
 
 
 class RankingView(BaseModel):
+    """Candidates and the current judge’s saved ranks."""
+
     candidate_set: str
     candidates: list[RankingCandidate]
     ranks: dict[str, int]

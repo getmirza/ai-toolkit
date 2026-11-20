@@ -6,6 +6,7 @@ Mounted at ``/backoffice/compare``. Every route needs a judge (see
 system name; ``/results`` and ``/export`` answer 409 before that.
 """
 
+from collections import defaultdict
 from datetime import datetime
 from typing import Any, cast
 
@@ -72,7 +73,7 @@ async def me(user: UserData = Depends(auth)) -> MeView:
 
 
 async def _progress(
-    batch: str, uid: str, pairs: list[GistPair]
+    batch: str, uid: str, pairs: list[GistPair], rankings: list[GistRanking] | None = None
 ) -> dict[str, dict[str, Any]]:
     legacy = await services.judgments_for(batch, uid)
     rows = services.judgment_rows({
@@ -82,19 +83,23 @@ async def _progress(
         and (legacy[p.pair].sid, legacy[p.pair].a_system, legacy[p.pair].b_system)
         == (p.sid, p.a_system, p.b_system)
     })
-    return {
-        **rows,
-        **await ranking.ranked_rows(batch, uid, pairs),
-    }
+    if rankings is None:
+        rankings = await GistRanking.find(
+            GistRanking.batch == batch, GistRanking.judge_user_id == uid
+        ).to_list()
+    return {**rows, **ranking.ranked_rows(pairs, rankings)}
 
 
 @router.get("/batches", response_model=list[BatchSummary])
 async def list_batches(uid: str = Depends(judge_id)) -> list[BatchSummary]:
     """All batches with this judge's progress."""
     out: list[BatchSummary] = []
+    rankings_by_batch: dict[str, list[GistRanking]] = defaultdict(list)
+    for saved in await GistRanking.find(GistRanking.judge_user_id == uid).to_list():
+        rankings_by_batch[saved.batch].append(saved)
     for b in await GistBatch.find_all().sort("-created_at").to_list():
         pairs = await GistPair.find(GistPair.batch == b.batch).to_list()
-        judged = await _progress(b.batch, uid, pairs)
+        judged = await _progress(b.batch, uid, pairs, rankings_by_batch[b.batch])
         n_pairs = len(pairs)
         samples = {p.sid for p in pairs}
         pending = {p.sid for p in pairs if p.pair not in judged}
@@ -227,7 +232,10 @@ async def _sample_pairs(batch: str, sid: str) -> list[GistPair]:
 
 
 @router.get("/batches/{batch}/sources/{sid}/ranking", response_model=RankingView)
-async def get_ranking(batch: str, sid: str, uid: str = Depends(judge_id)) -> RankingView:
+async def get_ranking(
+    batch: str, sid: str, uid: str = Depends(judge_id)
+) -> RankingView:
+    """Return blinded candidates and the judge’s current ranks."""
     await _batch(batch)
     pairs = await _sample_pairs(batch, sid)
     version = ranking.candidate_set(pairs)
@@ -252,6 +260,7 @@ async def get_ranking(batch: str, sid: str, uid: str = Depends(judge_id)) -> Ran
 async def put_ranking(
     batch: str, sid: str, data: RankingIn, uid: str = Depends(judge_id)
 ) -> RankingIn:
+    """Atomically replace the judge’s ranking for a current sample."""
     await _batch(batch)
     pairs = await _sample_pairs(batch, sid)
     if data.candidate_set != ranking.candidate_set(pairs):

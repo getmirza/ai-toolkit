@@ -124,11 +124,17 @@ class GistRanking(BaseEntity):
     ranks: dict[str, int]
 
     class Settings:
+        """Unique ranking per judge and sample."""
+
         name = "gist_rankings"
         indexes: ClassVar[list[IndexModel]] = [
             *BaseEntity.Settings.indexes,
             IndexModel(
-                [("batch", ASCENDING), ("judge_user_id", ASCENDING), ("sid", ASCENDING)],
+                [
+                    ("judge_user_id", ASCENDING),
+                    ("batch", ASCENDING),
+                    ("sid", ASCENDING),
+                ],
                 unique=True,
             ),
         ]

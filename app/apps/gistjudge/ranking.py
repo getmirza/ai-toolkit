@@ -16,18 +16,23 @@ def candidate_sides(pairs: list[GistPair]) -> dict[str, tuple[str, str, list[str
 
 
 def candidate_set(pairs: list[GistPair]) -> str:
+    """Fingerprint the imported sample version."""
     ids = sorted(str(pair.id) for pair in pairs)
     return sha256(",".join(ids).encode()).hexdigest()
 
 
 def candidates(pairs: list[GistPair]) -> list[RankingCandidate]:
+    """Expose texts and images without system identities."""
     return [
         RankingCandidate(id=key, text=text, images=images)
         for key, text, images in candidate_sides(pairs).values()
     ]
 
 
-def pair_verdicts(pairs: list[GistPair], ranks: dict[str, int]) -> dict[str, dict[str, str]]:
+def pair_verdicts(
+    pairs: list[GistPair], ranks: dict[str, int]
+) -> dict[str, dict[str, str]]:
+    """Map each key pair to its verdict using the sample ranks."""
     result = {}
     for pair in pairs:
         a, b = ranks[pair.a_system], ranks[pair.b_system]
@@ -36,13 +41,13 @@ def pair_verdicts(pairs: list[GistPair], ranks: dict[str, int]) -> dict[str, dic
     return result
 
 
-async def ranked_rows(batch: str, uid: str, pairs: list[GistPair]) -> dict[str, dict[str, str]]:
+def ranked_rows(
+    pairs: list[GistPair], rankings: list[GistRanking]
+) -> dict[str, dict[str, str]]:
+    """Project current rankings into score rows for this batch."""
     by_sample: dict[str, list[GistPair]] = {}
     for pair in pairs:
         by_sample.setdefault(pair.sid, []).append(pair)
-    rankings = await GistRanking.find(
-        GistRanking.batch == batch, GistRanking.judge_user_id == uid
-    ).to_list()
     rows = {}
     for ranking in rankings:
         group = by_sample.get(ranking.sid, [])
