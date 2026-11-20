@@ -3,11 +3,13 @@
 import itertools
 import random
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 
 import pytest
 from usso import UserData
 
 from apps.gistjudge import routes, services
+from apps.gistjudge.ranking import pair_verdicts
 from apps.gistjudge.schemas import BatchBundle
 from server.config import Settings
 from server.server import app as fastapi_app
@@ -239,7 +241,10 @@ class TestJudgingFlow:
         )
         assert row["judged"] == 12 and row["complete"]
 
-        # complete -> results available even before reveal; compare with the lab algorithm
+        # Completion and submission are separate actions.
+        assert (await client.get(f"{BASE}/batches/flow1/results")).status_code == 409
+        assert (await client.post(f"{BASE}/batches/flow1/reveal")).status_code == 200
+        # Compare with the lab algorithm.
         res = (await client.get(f"{BASE}/batches/flow1/results")).json()
         human = {
             pid: {
@@ -309,7 +314,7 @@ class TestJudgingFlow:
         )
         assert row["judged"] == 12 and row["revealed"]
 
-    async def test_partial_batch_reveal_lists_unscored(self, client, as_judge):
+    async def test_partial_batch_cannot_be_submitted(self, client, as_judge):
         bundle = make_bundle("flow2")
         assert (
             await client.post(f"{BASE}/batches/import", json=bundle)
@@ -317,15 +322,44 @@ class TestJudgingFlow:
         await client.put(
             f"{BASE}/batches/flow2/pairs/P02/judgment", json={"verdict": "tie"}
         )
+        assert (await client.post(f"{BASE}/batches/flow2/reveal")).status_code == 409
         assert (await client.get(f"{BASE}/batches/flow2/results")).status_code == 409
-        await client.post(f"{BASE}/batches/flow2/reveal")
-        res = (await client.get(f"{BASE}/batches/flow2/results")).json()
-        assert (
-            res["n_scored"] == 1
-            and len(res["unscored"]) == 11
-            and "P02" not in res["unscored"]
-        )
-        assert all(res["record"][s]["win_rate"] is None for s in SYSTEMS)
+
+    async def test_sample_ranking_updates_progress_and_score(self, client, as_judge):
+        base = f"{BASE}/batches/ranked"
+        bundle = make_bundle("ranked")
+        assert (await client.post(f"{BASE}/batches/import", json=bundle)).status_code == 200
+
+        for sid in SIDS:
+            url = f"{base}/sources/{sid}/ranking"
+            response = await client.get(url)
+            assert response.status_code == 200, response.text
+            sample = response.json()
+            assert len(sample["candidates"]) == 3 and sample["ranks"] == {}
+            assert all(set(c) == {"id", "text", "images"} for c in sample["candidates"])
+            candidate_ids = [c["id"] for c in sample["candidates"]]
+            assert all(system not in candidate_ids for system in SYSTEMS)
+            payload = {
+                "candidate_set": sample["candidate_set"],
+                "ranks": dict(zip(candidate_ids, [1, 2, 2], strict=True)),
+            }
+            incomplete = {**payload, "ranks": {candidate_ids[0]: 1}}
+            assert (await client.put(url, json=incomplete)).status_code == 422
+            stale = {**payload, "candidate_set": "stale"}
+            assert (await client.put(url, json=stale)).status_code == 409
+            for _ in range(2):
+                saved = await client.put(url, json=payload)
+                assert saved.status_code == 200, saved.text
+            assert (await client.get(url)).json()["ranks"] == payload["ranks"]
+
+        detail = (await client.get(base)).json()
+        assert detail["complete"]
+        assert all(t["judged"] == t["pairs"] for t in detail["texts"])
+        assert (await client.get(f"{base}/results")).status_code == 409
+        assert (await client.post(f"{base}/reveal")).status_code == 200
+        result = (await client.get(f"{base}/results")).json()
+        assert result["n_scored"] == 12
+        assert sum(row["verdict"] == "tie" for row in result["rows"]) == 4
 
     async def test_missing_things_are_404(self, client, as_judge):
         assert (await client.get(f"{BASE}/batches/nope")).status_code == 404
@@ -478,6 +512,7 @@ class TestOcrBatch:
                 json={"verdict": "A", "dimension": dim},
             )
             assert r.status_code == 200
+        assert (await client.post(f"{BASE}/batches/ocr3/reveal")).status_code == 200
         res = (await client.get(f"{BASE}/batches/ocr3/results")).json()
         assert res["kind"] == "ocr"
         assert res["dimensions"]["el_prod"] == {"structure": 1}
@@ -547,10 +582,6 @@ class TestOcrBatch:
 
 
 def test_ranking_converts_order_and_ties_to_pair_verdicts():
-    from types import SimpleNamespace
-
-    from apps.gistjudge.ranking import pair_verdicts
-
     pairs = [
         SimpleNamespace(pair="1", a_system="alpha", b_system="beta"),
         SimpleNamespace(pair="2", a_system="gamma", b_system="alpha"),

@@ -1,0 +1,51 @@
+"""Blind sample rankings and their projection into the existing scorecard."""
+
+from hashlib import sha256
+
+from .models import GistPair, GistRanking
+from .schemas import RankingCandidate
+
+
+def candidate_sides(pairs: list[GistPair]) -> dict[str, tuple[str, str, list[str]]]:
+    """Use the first stored occurrence of each system as its blind identifier."""
+    sides: dict[str, tuple[str, str, list[str]]] = {}
+    for pair in sorted(pairs, key=lambda p: p.pair):
+        sides.setdefault(pair.a_system, (f"{pair.id}-a", pair.a_text, pair.a_images))
+        sides.setdefault(pair.b_system, (f"{pair.id}-b", pair.b_text, pair.b_images))
+    return sides
+
+
+def candidate_set(pairs: list[GistPair]) -> str:
+    ids = sorted(str(pair.id) for pair in pairs)
+    return sha256(",".join(ids).encode()).hexdigest()
+
+
+def candidates(pairs: list[GistPair]) -> list[RankingCandidate]:
+    return [
+        RankingCandidate(id=key, text=text, images=images)
+        for key, text, images in candidate_sides(pairs).values()
+    ]
+
+
+def pair_verdicts(pairs: list[GistPair], ranks: dict[str, int]) -> dict[str, dict[str, str]]:
+    result = {}
+    for pair in pairs:
+        a, b = ranks[pair.a_system], ranks[pair.b_system]
+        verdict = "tie" if a == b else "A" if a < b else "B"
+        result[pair.pair] = {"verdict": verdict}
+    return result
+
+
+async def ranked_rows(batch: str, uid: str, pairs: list[GistPair]) -> dict[str, dict[str, str]]:
+    by_sample: dict[str, list[GistPair]] = {}
+    for pair in pairs:
+        by_sample.setdefault(pair.sid, []).append(pair)
+    rankings = await GistRanking.find(
+        GistRanking.batch == batch, GistRanking.judge_user_id == uid
+    ).to_list()
+    rows = {}
+    for ranking in rankings:
+        group = by_sample.get(ranking.sid, [])
+        if group and ranking.candidate_set == candidate_set(group):
+            rows.update(pair_verdicts(group, ranking.ranks))
+    return rows

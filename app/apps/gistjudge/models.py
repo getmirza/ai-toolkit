@@ -112,3 +112,23 @@ class GistJudgment(BaseEntity):
             ),
             IndexModel([("batch", ASCENDING), ("judge_user_id", ASCENDING)]),
         ]
+
+
+class GistRanking(BaseEntity):
+    """One atomic ranking per judge and source."""
+
+    batch: str
+    sid: str
+    judge_user_id: str
+    candidate_set: str
+    ranks: dict[str, int]
+
+    class Settings:
+        name = "gist_rankings"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel(
+                [("batch", ASCENDING), ("judge_user_id", ASCENDING), ("sid", ASCENDING)],
+                unique=True,
+            ),
+        ]
