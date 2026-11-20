@@ -325,10 +325,65 @@ class TestJudgingFlow:
         assert (await client.post(f"{BASE}/batches/flow2/reveal")).status_code == 409
         assert (await client.get(f"{BASE}/batches/flow2/results")).status_code == 409
 
+    async def test_assistant_review_does_not_change_votes(
+        self, client, as_judge, monkeypatch
+    ):
+        from apps.backoffice import prejudgment
+
+        async def provider(body, **kwargs):
+            import json
+
+            ids = json.loads(body["messages"][0]["content"].split("Exact IDs: ")[1])
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({
+                                "summary": "پیشنهاد",
+                                "findings": [
+                                    {
+                                        "id": key,
+                                        "verdict": "reject",
+                                        "evidence": "شاهد",
+                                        "improvement": "اصلاح",
+                                    }
+                                    for key in ids
+                                ],
+                            })
+                        }
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        assert (
+            await client.post(f"{BASE}/batches/import", json=make_bundle("assistant"))
+        ).status_code == 200
+        batch = f"{BASE}/batches/assistant"
+        path = f"{batch}/sources/{SIDS[0]}/prejudgment"
+        assert (await client.get(path)).json() is None
+        generated = await client.post(path)
+        assert generated.status_code == 200, generated.text
+        draft = generated.json()
+        assert len(draft["proposal"]["findings"]) == 3
+        review_path = f"{path}/{draft['version']}"
+        assert (
+            await client.put(f"{path}/stale", json={"decision": "confirmed"})
+        ).status_code == 409
+        assert (
+            await client.put(review_path, json={"decision": "confirmed"})
+        ).status_code == 200
+        revision = {"decision": "revised", "note": "شاهد تکمیلی"}
+        assert (await client.put(review_path, json=revision)).status_code == 200
+        assert (await client.get(path)).json()["review"] == revision
+        assert not (await client.get(batch)).json()["complete"]
+
     async def test_sample_ranking_updates_progress_and_score(self, client, as_judge):
         base = f"{BASE}/batches/ranked"
         bundle = make_bundle("ranked")
-        assert (await client.post(f"{BASE}/batches/import", json=bundle)).status_code == 200
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
 
         for sid in SIDS:
             url = f"{base}/sources/{sid}/ranking"
@@ -457,6 +512,58 @@ class TestOcrBatch:
         for forbidden in (*OCR_SYSTEMS, *OCR_SYSTEMS.values(), "a_system", "b_system"):
             assert forbidden not in seen
         assert (await client.get(f"{BASE}/batches/ocr1/results")).status_code == 409
+
+    async def test_ocr_prejudgment_needs_the_original_page(
+        self, client, as_judge, monkeypatch
+    ):
+        from apps.backoffice import prejudgment
+
+        async def provider(body, **kwargs):
+            pytest.fail("no model call without the original page")
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        bundle = make_ocr_bundle("ocrnopage")
+        bundle["sources"][0].update(images=[], text="متن بدون تصویر")
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+        path = f"{BASE}/batches/ocrnopage/sources/page_a/prejudgment"
+        assert (await client.post(path)).status_code == 422
+        assert (await client.get(path)).status_code == 422
+
+    async def test_prejudgment_survives_a_busy_model(
+        self, client, as_judge, monkeypatch
+    ):
+        import json
+
+        from apps.backoffice import prejudgment
+        from utils.integrations.openrouter import OpenRouterRetryableError
+
+        calls = []
+
+        async def provider(body, **kwargs):
+            calls.append(kwargs["fallback_models"])
+            if len(calls) == 1:
+                raise OpenRouterRetryableError(503, "high demand")
+            ids = json.loads(body["messages"][0]["content"].split("Exact IDs: ")[1])
+            findings = [
+                {"id": i, "verdict": "uncertain", "evidence": "ش", "improvement": "ا"}
+                for i in ids
+            ]
+            content = json.dumps({"summary": "خلاصه", "findings": findings})
+            return {"choices": [{"message": {"content": content}}]}
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        monkeypatch.setattr(prejudgment, "RETRY_DELAY", 0)
+        assert (
+            await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocrbusy"))
+        ).status_code == 200
+        path = f"{BASE}/batches/ocrbusy/sources/page_a/prejudgment"
+        r = await client.post(path)
+        assert r.status_code == 200, r.text
+        assert len(calls) == 2
+        # images and text can be judged by any OCR page model, not only the first
+        assert len(calls[0]) > 1
 
     async def test_ocr_axes_only_on_ocr_batches(self, client, as_judge):
         await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr2"))

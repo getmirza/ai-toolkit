@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 
 from server.config import Settings
 
-from . import benchmarks, listening, tasks, users
+from . import benchmarks, listening, prejudgment, tasks, users
 from .access import Admin, require_backoffice
 from .audit import access_log, record
 from .models import BackofficeAudit
@@ -332,6 +332,46 @@ async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, 
         )
         log["rows"] = len(items)
     return {"run_id": run_id, "total": len(items), "done": done, "samples": items}
+
+
+async def _listening_evidence(run_id: str, sample_id: str) -> prejudgment.Evidence:
+    return await asyncio.to_thread(
+        listening.assistant_evidence,
+        Settings.backoffice_listening_dir,
+        run_id,
+        sample_id,
+    )
+
+
+@router.get("/listening/{run_id}/prejudgment/{sample_id}")
+async def listening_prejudgment(
+    run_id: str, sample_id: str, admin: Admin = Depends(LISTEN_AUDIO)
+) -> prejudgment.PrejudgmentView | None:
+    """Read the signed-in judge's draft review and the shared proposal."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.get_proposal(evidence, admin.user_id, False)
+
+
+@router.post("/listening/{run_id}/prejudgment/{sample_id}")
+async def generate_listening_prejudgment(
+    run_id: str, sample_id: str, admin: Admin = Depends(LISTEN_RATE)
+) -> prejudgment.PrejudgmentView | None:
+    """Generate a draft based on the actual recording and reference."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.get_proposal(evidence, admin.user_id, True)
+
+
+@router.put("/listening/{run_id}/prejudgment/{sample_id}/{version}")
+async def save_listening_prejudgment(
+    run_id: str,
+    sample_id: str,
+    version: str,
+    data: prejudgment.ReviewIn,
+    admin: Admin = Depends(LISTEN_RATE),
+) -> prejudgment.ReviewIn:
+    """Save a private confirmation or correction separately from scores."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.review_proposal(evidence, admin.user_id, version, data)
 
 
 @router.get("/listening/{run_id}/audio/{sample_id}")

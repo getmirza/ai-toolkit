@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import itertools
 import logging
 import re
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, status
 from pymongo.errors import DuplicateKeyError
 
+from . import prejudgment
 from .models import BackofficeListeningRating
 
 logger = logging.getLogger(__name__)
@@ -144,3 +147,44 @@ async def save_rating(
             # Two saves of the same sample raced; the second one now updates.
             continue
     raise HTTPException(status.HTTP_409_CONFLICT, "rating is being saved, retry")
+
+
+def assistant_evidence(
+    configured: str | None, run_id: str, sample_id: str
+) -> prejudgment.Evidence:
+    """Load only the listed blind recording and its reference text."""
+    sample = next(
+        (
+            s
+            for s in read_samples(configured, run_id) or []
+            if s["sample_id"] == sample_id
+        ),
+        None,
+    )
+    path = audio_path(configured, run_id, sample_id)
+    if sample is None or path is None:
+        raise HTTPException(404, "sample not found")
+    with path.open("rb") as audio:
+        payload = audio.read(8_000_001)
+    if len(payload) > 8_000_000:
+        raise HTTPException(422, "فایل صوتی برای پیش‌داوری بیش از حد بزرگ است.")
+    fingerprint = sha256(payload + b"\x00" + sample["text"].encode()).hexdigest()
+    return prejudgment.Evidence(
+        "listening",
+        run_id,
+        sample_id,
+        fingerprint,
+        [sample_id],
+        [
+            prejudgment.text(
+                f"Blind ID: {sample_id}\nReference text: {sample['text']}"
+            ),
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": base64.b64encode(payload).decode(),
+                    "format": "mp3",
+                },
+            },
+        ],
+    )
