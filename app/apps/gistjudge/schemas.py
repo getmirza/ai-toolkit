@@ -246,7 +246,7 @@ class RankingCandidate(BaseModel):
 
 
 class RankingView(BaseModel):
-    """Candidates and the current judge’s saved ranks."""
+    """Candidates and the current judge's saved ranks."""
 
     candidate_set: str
     candidates: list[RankingCandidate]

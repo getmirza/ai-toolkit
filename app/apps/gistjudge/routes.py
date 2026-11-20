@@ -73,7 +73,10 @@ async def me(user: UserData = Depends(auth)) -> MeView:
 
 
 async def _progress(
-    batch: str, uid: str, pairs: list[GistPair], rankings: list[GistRanking] | None = None
+    batch: str,
+    uid: str,
+    pairs: list[GistPair],
+    rankings: list[GistRanking] | None = None,
 ) -> dict[str, dict[str, Any]]:
     legacy = await services.judgments_for(batch, uid)
     rows = services.judgment_rows({
@@ -235,7 +238,7 @@ async def _sample_pairs(batch: str, sid: str) -> list[GistPair]:
 async def get_ranking(
     batch: str, sid: str, uid: str = Depends(judge_id)
 ) -> RankingView:
-    """Return blinded candidates and the judge’s current ranks."""
+    """Return blinded candidates and the judge's current ranks."""
     await _batch(batch)
     pairs = await _sample_pairs(batch, sid)
     version = ranking.candidate_set(pairs)
@@ -260,7 +263,7 @@ async def get_ranking(
 async def put_ranking(
     batch: str, sid: str, data: RankingIn, uid: str = Depends(judge_id)
 ) -> RankingIn:
-    """Atomically replace the judge’s ranking for a current sample."""
+    """Atomically replace the judge's ranking for a current sample."""
     await _batch(batch)
     pairs = await _sample_pairs(batch, sid)
     if data.candidate_set != ranking.candidate_set(pairs):
