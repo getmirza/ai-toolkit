@@ -519,7 +519,7 @@ class TestOcrBatch:
         from apps.backoffice import prejudgment
 
         async def provider(body, **kwargs):
-            raise AssertionError("no model call without the original page")
+            pytest.fail("no model call without the original page")
 
         monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
         bundle = make_ocr_bundle("ocrnopage")
