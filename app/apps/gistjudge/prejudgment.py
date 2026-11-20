@@ -1,4 +1,3 @@
-# ruff: file-ignore[ambiguous-unicode-character-string]
 """Blinded OCR and summary evidence for assistant proposals."""
 
 from fastapi import HTTPException
