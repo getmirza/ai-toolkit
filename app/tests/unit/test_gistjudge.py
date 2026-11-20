@@ -513,6 +513,24 @@ class TestOcrBatch:
             assert forbidden not in seen
         assert (await client.get(f"{BASE}/batches/ocr1/results")).status_code == 409
 
+    async def test_ocr_prejudgment_needs_the_original_page(
+        self, client, as_judge, monkeypatch
+    ):
+        from apps.backoffice import prejudgment
+
+        async def provider(body, **kwargs):
+            raise AssertionError("no model call without the original page")
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        bundle = make_ocr_bundle("ocrnopage")
+        bundle["sources"][0].update(images=[], text="متن بدون تصویر")
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+        path = f"{BASE}/batches/ocrnopage/sources/page_a/prejudgment"
+        assert (await client.post(path)).status_code == 422
+        assert (await client.get(path)).status_code == 422
+
     async def test_ocr_axes_only_on_ocr_batches(self, client, as_judge):
         await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr2"))
         await client.post(f"{BASE}/batches/import", json=make_bundle("gist2"))

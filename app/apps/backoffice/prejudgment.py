@@ -100,7 +100,6 @@ class Evidence:
         fingerprint: str,
         ids: list[str],
         content: list[dict],
-        seed: Proposal | None = None,
     ) -> None:
         """Bind the cache identity to the evidence revision."""
         self.key = {
@@ -111,12 +110,9 @@ class Evidence:
         }
         self.ids = ids
         self.content = content
-        self.seed = seed
 
 
 async def _generate(evidence: Evidence) -> Proposal:
-    if evidence.seed:
-        return evidence.seed
     if not evidence.content:
         raise HTTPException(422, "این نمونه برای پیش‌داوری خودکار بیش از حد بزرگ است.")
     kind = evidence.key["kind"]
