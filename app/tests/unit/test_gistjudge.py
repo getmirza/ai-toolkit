@@ -531,6 +531,40 @@ class TestOcrBatch:
         assert (await client.post(path)).status_code == 422
         assert (await client.get(path)).status_code == 422
 
+    async def test_prejudgment_survives_a_busy_model(
+        self, client, as_judge, monkeypatch
+    ):
+        import json
+
+        from apps.backoffice import prejudgment
+        from utils.integrations.openrouter import OpenRouterRetryableError
+
+        calls = []
+
+        async def provider(body, **kwargs):
+            calls.append(kwargs["fallback_models"])
+            if len(calls) == 1:
+                raise OpenRouterRetryableError(503, "high demand")
+            ids = json.loads(body["messages"][0]["content"].split("Exact IDs: ")[1])
+            findings = [
+                {"id": i, "verdict": "uncertain", "evidence": "ش", "improvement": "ا"}
+                for i in ids
+            ]
+            content = json.dumps({"summary": "خلاصه", "findings": findings})
+            return {"choices": [{"message": {"content": content}}]}
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        monkeypatch.setattr(prejudgment, "RETRY_DELAY", 0)
+        assert (
+            await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocrbusy"))
+        ).status_code == 200
+        path = f"{BASE}/batches/ocrbusy/sources/page_a/prejudgment"
+        r = await client.post(path)
+        assert r.status_code == 200, r.text
+        assert len(calls) == 2
+        # images and text can be judged by any OCR page model, not only the first
+        assert len(calls[0]) > 1
+
     async def test_ocr_axes_only_on_ocr_batches(self, client, as_judge):
         await client.post(f"{BASE}/batches/import", json=make_ocr_bundle("ocr2"))
         await client.post(f"{BASE}/batches/import", json=make_bundle("gist2"))
