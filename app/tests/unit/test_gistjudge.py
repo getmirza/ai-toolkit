@@ -544,3 +544,20 @@ class TestOcrBatch:
         bundle["sources"][0]["text"] = ""
         r = await client.post(f"{BASE}/batches/import", json=bundle)
         assert r.status_code == 422
+
+
+def test_ranking_converts_order_and_ties_to_pair_verdicts():
+    from types import SimpleNamespace
+
+    from apps.gistjudge.ranking import pair_verdicts
+
+    pairs = [
+        SimpleNamespace(pair="1", a_system="alpha", b_system="beta"),
+        SimpleNamespace(pair="2", a_system="gamma", b_system="alpha"),
+        SimpleNamespace(pair="3", a_system="beta", b_system="delta"),
+    ]
+    assert pair_verdicts(pairs, {"alpha": 1, "beta": 2, "gamma": 2, "delta": 2}) == {
+        "1": {"verdict": "A"},
+        "2": {"verdict": "B"},
+        "3": {"verdict": "tie"},
+    }
