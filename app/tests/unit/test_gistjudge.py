@@ -325,6 +325,38 @@ class TestJudgingFlow:
         assert (await client.post(f"{BASE}/batches/flow2/reveal")).status_code == 409
         assert (await client.get(f"{BASE}/batches/flow2/results")).status_code == 409
 
+    async def test_assistant_review_does_not_change_votes(self, client, as_judge, monkeypatch):
+        from apps.backoffice import prejudgment
+
+        async def provider(body, **kwargs):
+            import json
+
+            ids = json.loads(body["messages"][0]["content"].split("Exact IDs: ")[1])
+            return {"choices": [{"message": {"content": json.dumps({
+                "summary": "پیشنهاد",
+                "findings": [
+                    {"id": key, "verdict": "reject", "evidence": "شاهد", "improvement": "اصلاح"}
+                    for key in ids
+                ],
+            })}}]}
+
+        monkeypatch.setattr(prejudgment, "complete_chat_json", provider)
+        assert (await client.post(f"{BASE}/batches/import", json=make_bundle("assistant"))).status_code == 200
+        batch = f"{BASE}/batches/assistant"
+        path = f"{batch}/sources/{SIDS[0]}/prejudgment"
+        assert (await client.get(path)).json() is None
+        generated = await client.post(path)
+        assert generated.status_code == 200, generated.text
+        draft = generated.json()
+        assert len(draft["proposal"]["findings"]) == 3
+        review_path = f"{path}/{draft['version']}"
+        assert (await client.put(f"{path}/stale", json={"decision": "confirmed"})).status_code == 409
+        assert (await client.put(review_path, json={"decision": "confirmed"})).status_code == 200
+        revision = {"decision": "revised", "note": "شاهد تکمیلی"}
+        assert (await client.put(review_path, json=revision)).status_code == 200
+        assert (await client.get(path)).json()["review"] == revision
+        assert not (await client.get(batch)).json()["complete"]
+
     async def test_sample_ranking_updates_progress_and_score(self, client, as_judge):
         base = f"{BASE}/batches/ranked"
         bundle = make_bundle("ranked")
