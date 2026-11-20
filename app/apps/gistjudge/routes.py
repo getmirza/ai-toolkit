@@ -6,18 +6,20 @@ Mounted at ``/backoffice/compare``. Every route needs a judge (see
 system name; ``/results`` and ``/export`` answer 409 before that.
 """
 
+from collections import defaultdict
 from datetime import datetime
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, Query
+from beanie.odm.utils.dump import get_dict
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi_mongo_base.utils import timezone
 from usso import UserData
 
 from utils.auth import require_user_id
 from utils.usso import get_usso
 
-from . import services
-from .models import GistBatch, GistJudgment, GistPair, GistSource
+from . import ranking, services
+from .models import GistBatch, GistJudgment, GistPair, GistRanking, GistSource
 from .schemas import (
     BatchBundle,
     BatchDetail,
@@ -29,6 +31,8 @@ from .schemas import (
     JudgmentView,
     MeView,
     PairView,
+    RankingIn,
+    RankingView,
     SourceView,
     TextProgress,
     Verdict,
@@ -68,20 +72,47 @@ async def me(user: UserData = Depends(auth)) -> MeView:
     return MeView(user_id=require_user_id(user), allowed=services.is_judge(user))
 
 
+async def _progress(
+    batch: str,
+    uid: str,
+    pairs: list[GistPair],
+    rankings: list[GistRanking] | None = None,
+) -> dict[str, dict[str, Any]]:
+    legacy = await services.judgments_for(batch, uid)
+    rows = services.judgment_rows({
+        p.pair: legacy[p.pair]
+        for p in pairs
+        if p.pair in legacy
+        and (legacy[p.pair].sid, legacy[p.pair].a_system, legacy[p.pair].b_system)
+        == (p.sid, p.a_system, p.b_system)
+    })
+    if rankings is None:
+        rankings = await GistRanking.find(
+            GistRanking.batch == batch, GistRanking.judge_user_id == uid
+        ).to_list()
+    return {**rows, **ranking.ranked_rows(pairs, rankings)}
+
+
 @router.get("/batches", response_model=list[BatchSummary])
 async def list_batches(uid: str = Depends(judge_id)) -> list[BatchSummary]:
     """All batches with this judge's progress."""
     out: list[BatchSummary] = []
+    rankings_by_batch: dict[str, list[GistRanking]] = defaultdict(list)
+    for saved in await GistRanking.find(GistRanking.judge_user_id == uid).to_list():
+        rankings_by_batch[saved.batch].append(saved)
     for b in await GistBatch.find_all().sort("-created_at").to_list():
         pairs = await GistPair.find(GistPair.batch == b.batch).to_list()
-        judged = await services.judgments_for(b.batch, uid)
+        judged = await _progress(b.batch, uid, pairs, rankings_by_batch[b.batch])
         n_pairs = len(pairs)
+        samples = {p.sid for p in pairs}
+        pending = {p.sid for p in pairs if p.pair not in judged}
         out.append(
             BatchSummary(
                 batch=b.batch,
                 kind=cast("BatchKind", b.kind),
                 created=b.created,
-                n_texts=len({p.sid for p in pairs}),
+                n_texts=len(samples),
+                n_judged_texts=len(samples - pending),
                 n_pairs=n_pairs,
                 judged=len(judged),
                 revealed=services.is_revealed(b),
@@ -113,7 +144,10 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
     b = await _batch(batch)
     sources = await GistSource.find(GistSource.batch == batch).sort("sid").to_list()
     pairs = await GistPair.find(GistPair.batch == batch).sort("pair").to_list()
-    judged = await services.judgments_for(batch, uid)
+    judged = await _progress(batch, uid, pairs)
+    by_sample: dict[str, list[str]] = {}
+    for p in pairs:
+        by_sample.setdefault(p.sid, []).append(p.pair)
     texts = [
         TextProgress(
             sid=s.sid,
@@ -121,10 +155,11 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
             lang=s.lang,
             words=s.words,
             n_images=len(s.images),
-            pairs=[p.pair for p in pairs if p.sid == s.sid],
-            judged=[p.pair for p in pairs if p.sid == s.sid and p.pair in judged],
+            pairs=by_sample[s.sid],
+            judged=[pair for pair in by_sample[s.sid] if pair in judged],
         )
         for s in sources
+        if s.sid in by_sample
     ]
     return BatchDetail(
         batch=b.batch,
@@ -192,11 +227,79 @@ async def put_judgment(
     return _judgment_view(await services.save_judgment(p, data, judge_user_id=uid))
 
 
+async def _sample_pairs(batch: str, sid: str) -> list[GistPair]:
+    pairs = await GistPair.find(GistPair.batch == batch, GistPair.sid == sid).to_list()
+    if not pairs:
+        services.raise_not_found(f"sample {sid}")
+    return pairs
+
+
+@router.get("/batches/{batch}/sources/{sid}/ranking", response_model=RankingView)
+async def get_ranking(
+    batch: str, sid: str, uid: str = Depends(judge_id)
+) -> RankingView:
+    """Return blinded candidates and the judge's current ranks."""
+    await _batch(batch)
+    pairs = await _sample_pairs(batch, sid)
+    version = ranking.candidate_set(pairs)
+    saved = await GistRanking.find_one(
+        GistRanking.batch == batch,
+        GistRanking.sid == sid,
+        GistRanking.judge_user_id == uid,
+    )
+    ranks = saved.ranks if saved and saved.candidate_set == version else {}
+    return RankingView(
+        candidate_set=version,
+        candidates=ranking.candidates(pairs),
+        ranks={
+            blind_id: ranks[system]
+            for system, (blind_id, _, _) in ranking.candidate_sides(pairs).items()
+            if system in ranks
+        },
+    )
+
+
+@router.put("/batches/{batch}/sources/{sid}/ranking", response_model=RankingIn)
+async def put_ranking(
+    batch: str, sid: str, data: RankingIn, uid: str = Depends(judge_id)
+) -> RankingIn:
+    """Atomically replace the judge's ranking for a current sample."""
+    await _batch(batch)
+    pairs = await _sample_pairs(batch, sid)
+    if data.candidate_set != ranking.candidate_set(pairs):
+        raise HTTPException(409, "The sample changed. Reload the ranking.")
+    sides = ranking.candidate_sides(pairs)
+    if data.ranks.keys() != {side[0] for side in sides.values()} or any(
+        not 1 <= rank <= len(sides) for rank in data.ranks.values()
+    ):
+        raise HTTPException(422, "Provide a valid rank for every candidate.")
+    key = {"batch": batch, "sid": sid, "judge_user_id": uid}
+    payload = GistRanking(
+        **key,
+        candidate_set=data.candidate_set,
+        ranks={system: data.ranks[side[0]] for system, side in sides.items()},
+    )
+    await GistRanking.get_pymongo_collection().update_one(
+        key,
+        {
+            "$set": {"ranks": payload.ranks, "candidate_set": payload.candidate_set},
+            "$setOnInsert": get_dict(
+                payload, to_db=True, exclude={"ranks", "candidate_set", "revision_id"}
+            ),
+        },
+        upsert=True,
+    )
+    return data
+
+
 @router.post("/batches/{batch}/reveal")
 async def reveal(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
     """Unblind a batch: from now on results and export name the systems."""
     b = await _batch(batch)
     if not services.is_revealed(b):
+        pairs = await GistPair.find(GistPair.batch == batch).to_list()
+        if not pairs or len(await _progress(batch, uid, pairs)) != len(pairs):
+            services.raise_still_blind()
         b.revealed_at = datetime.now(timezone.tz)
         b.revealed_by = uid
         await b.save()
@@ -206,14 +309,13 @@ async def reveal(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
 async def _unblinded(batch: str, uid: str) -> tuple[GistBatch, dict[str, Any]]:
     b = await _batch(batch)
     pairs = await GistPair.find(GistPair.batch == batch).to_list()
-    judged = await services.judgments_for(batch, uid)
-    complete = len(pairs) > 0 and len(judged) >= len(pairs)
-    if not services.is_revealed(b) and not complete:
+    judged = await _progress(batch, uid, pairs)
+    if not services.is_revealed(b):
         services.raise_still_blind()
     sources = await GistSource.find(GistSource.batch == batch).to_list()
     result = services.score(
         services.key_rows(pairs),
-        services.judgment_rows(judged),
+        judged,
         list(b.systems),
         {s.sid: s.family for s in sources},
     )

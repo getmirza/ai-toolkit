@@ -136,6 +136,7 @@ class BatchSummary(BaseModel):
     batch: str
     kind: BatchKind = "gist"
     created: str
+    n_judged_texts: int = 0
     n_texts: int
     n_pairs: int
     judged: int
@@ -227,3 +228,26 @@ class MeView(BaseModel):
 
     user_id: str
     allowed: bool
+
+
+class RankingIn(BaseModel):
+    """Shared ranks represent ties. Lower ranks are better."""
+
+    candidate_set: str
+    ranks: dict[str, int]
+
+
+class RankingCandidate(BaseModel):
+    """One candidate with a blind identifier."""
+
+    id: str
+    text: str
+    images: list[str]
+
+
+class RankingView(BaseModel):
+    """Candidates and the current judge's saved ranks."""
+
+    candidate_set: str
+    candidates: list[RankingCandidate]
+    ranks: dict[str, int]
