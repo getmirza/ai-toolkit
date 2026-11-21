@@ -46,7 +46,9 @@ def _short_hash(image: str) -> str:
 
 def addresses(base: str, images: list[str]) -> list[str]:
     """One address per picture; ``v`` changes whenever the picture changes."""
-    return [f"{base}/images/{n}?v={_short_hash(image)}" for n, image in enumerate(images)]
+    return [
+        f"{base}/images/{n}?v={_short_hash(image)}" for n, image in enumerate(images)
+    ]
 
 
 def picture(images: list[str], n: int) -> Response:
