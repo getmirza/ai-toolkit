@@ -293,7 +293,7 @@ class TestProblems:
         self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def broken(*_: object, **__: object) -> dict:
-            raise RuntimeError("provider down")
+            raise ConnectionError
 
         monkeypatch.setattr(problems, "complete_chat_json", broken)
         monkeypatch.setattr(Settings, "ocr_page_models", ["model-a"])

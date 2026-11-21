@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -30,7 +30,8 @@ from server.config import Settings
 from utils.integrations.openrouter import complete_chat_json
 
 from . import listening
-from .prejudgment import AssistantProposal, AssistantReview
+from .models import BackofficeListeningRating
+from .prejudgment import AssistantProposal, AssistantReview, ReviewIn
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,38 @@ async def _reviews(uid: str, proposals: Iterable[AssistantProposal]) -> dict:
 
 
 # ----------------------------------------------------------------------------
+# shared
+
+Place = Callable[[str], dict[str, Any]]
+
+
+def _fixed(place: dict[str, Any]) -> Place:
+    """The same system placement for every finding (one recording = one system)."""
+    return lambda _finding_id: place
+
+
+def _assistant_items(
+    kind: str, case: str, sid: str, context: str, proposal: AssistantProposal, place: Place
+) -> list[dict[str, Any]]:
+    """The assistant's rejected or uncertain findings of one proposal."""
+    return [
+        _item(
+            f"{kind}:{case}:{sid}:{finding.id}:{proposal.version[-12:]}",
+            kind,
+            case,
+            sid,
+            context,
+            "assistant",
+            finding.evidence,
+            fix=finding.improvement,
+            **place(finding.id),
+        )
+        for finding in proposal.proposal.findings
+        if finding.verdict != "acceptable"
+    ]
+
+
+# ----------------------------------------------------------------------------
 # listening
 
 
@@ -167,9 +200,9 @@ def _engines(run_id: str) -> dict[str, str] | None:
     }
 
 
-def _score_text(row: Any) -> str | None:
-    if row.verdict == "reject":
-        return "مردود"
+def _judge_text(row: BackofficeListeningRating) -> str | None:
+    """The judge's note, rejection or low scores of one recording; None if fine."""
+    note = (row.note or "").strip()
     low = [
         f"{label} {score}"
         for label, score in (
@@ -178,7 +211,53 @@ def _score_text(row: Any) -> str | None:
         )
         if score is not None and score <= LOW_SCORE
     ]
-    return f"نمرهٔ پایین: {'، '.join(low)}" if low else None
+    score = "مردود" if row.verdict == "reject" else None
+    if score is None and low:
+        score = f"نمرهٔ پایین: {'، '.join(low)}"
+    if note and score:
+        return f"{note} ({score})"
+    return note or score
+
+
+async def _listening_run(
+    run_id: str,
+    samples: list[dict[str, str]],
+    rows: list[BackofficeListeningRating],
+    finished: bool,
+    proposals: dict[tuple, AssistantProposal],
+) -> list[dict[str, Any]]:
+    engines = await asyncio.to_thread(_engines, run_id) if finished else None
+
+    def place(sid: str) -> dict[str, Any]:
+        if engines and sid in engines:
+            return {"system": engines[sid]}
+        return {"hidden": not finished}
+
+    text_of = {s["sample_id"]: s["text"] for s in samples}
+    items = [
+        _item(
+            f"listening:{run_id}:{row.sample_id}:judge",
+            "listening",
+            run_id,
+            row.sample_id,
+            text_of[row.sample_id],
+            "judge",
+            text,
+            **place(row.sample_id),
+        )
+        for row in rows
+        if row.run_id == run_id
+        and row.sample_id in text_of
+        and (text := _judge_text(row))
+    ]
+    for (case, sid), proposal in proposals.items():
+        if case == run_id and sid in text_of:
+            items.extend(
+                _assistant_items(
+                    "listening", run_id, sid, text_of[sid], proposal, _fixed(place(sid))
+                )
+            )
+    return items
 
 
 async def _listening(uid: str) -> list[dict[str, Any]]:
@@ -191,56 +270,7 @@ async def _listening(uid: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for run_id, samples in runs.items():
         finished = done[run_id] >= len(samples)
-        engines = await asyncio.to_thread(_engines, run_id) if finished else None
-        text_of = {s["sample_id"]: s["text"] for s in samples}
-        mine = {r.sample_id: r for r in rows if r.run_id == run_id}
-
-        def who(sid: str, engines=engines, finished=finished) -> dict[str, Any]:
-            if engines and sid in engines:
-                return {"system": engines[sid]}
-            return {"hidden": not finished}
-
-        for sid, row in mine.items():
-            if sid not in text_of:
-                continue
-            score = _score_text(row)
-            note = (row.note or "").strip()
-            if not note and not score:
-                continue
-            text = note or score or ""
-            if note and score:
-                text = f"{note} ({score})"
-            items.append(
-                _item(
-                    f"listening:{run_id}:{sid}:judge",
-                    "listening",
-                    run_id,
-                    sid,
-                    text_of[sid],
-                    "judge",
-                    text,
-                    **who(sid),
-                )
-            )
-        for (case, sid), proposal in proposals.items():
-            if case != run_id or sid not in text_of:
-                continue
-            for finding in proposal.proposal.findings:
-                if finding.verdict == "acceptable":
-                    continue
-                items.append(
-                    _item(
-                        f"listening:{run_id}:{sid}:assistant:{proposal.version[-12:]}",
-                        "listening",
-                        run_id,
-                        sid,
-                        text_of[sid],
-                        "assistant",
-                        finding.evidence,
-                        fix=finding.improvement,
-                        **who(sid),
-                    )
-                )
+        items.extend(await _listening_run(run_id, samples, rows, finished, proposals))
     return items
 
 
@@ -262,8 +292,92 @@ def _blind_systems(pairs: list[GistPair]) -> dict[str, dict[str, str]]:
     }
 
 
+def _system_place(batch: GistBatch) -> Callable[[str | None], dict[str, Any]]:
+    """Name a system only once the batch is revealed (judging finished)."""
+
+    def place(system: str | None) -> dict[str, Any]:
+        if system is None:
+            return {}
+        if batch.revealed_at is None:
+            return {"hidden": True}
+        return {"system": system, "system_label": batch.systems.get(system)}
+
+    return place
+
+
+def _by_blind_id(
+    place: Callable[[str | None], dict[str, Any]], ids: dict[str, str]
+) -> Place:
+    return lambda finding_id: place(ids.get(finding_id))
+
+
+async def _judge_items(
+    kind: str, uid: str, batch: GistBatch
+) -> list[dict[str, Any]]:
+    """«همه مردودند» samples and pair-judging reasons of this judge."""
+    name, place = batch.batch, _system_place(batch)
+    rejected = await GistRanking.find({
+        "batch": name,
+        "judge_user_id": uid,
+        "none_acceptable": True,
+    }).to_list()
+    items = [
+        _item(
+            f"{kind}:{name}:{row.sid}:none",
+            kind,
+            name,
+            row.sid,
+            row.sid,
+            "judge",
+            "هیچ نسخه‌ای قابل قبول نبود («همه مردودند»).",
+        )
+        for row in rejected
+    ]
+    judgments = await GistJudgment.find({
+        "batch": name,
+        "judge_user_id": uid,
+        "reason": {"$nin": [None, ""]},
+    }).to_list()
+    # A reason explains why the other version won, so it belongs to the loser.
+    items.extend(
+        _item(
+            f"{kind}:{name}:{j.pair}:reason:{system}",
+            kind,
+            name,
+            j.sid,
+            j.sid,
+            "judge",
+            j.reason,
+            **place(system),
+        )
+        for j in judgments
+        for system in {"A": [j.b_system], "B": [j.a_system]}.get(
+            j.verdict, [j.a_system, j.b_system]
+        )
+    )
+    return items
+
+
+def _review_item(
+    kind: str, name: str, sid: str, proposal: AssistantProposal, review: ReviewIn | None
+) -> list[dict[str, Any]]:
+    """The judge's correction of a proposal, when there is one."""
+    if review is None or review.decision != "revised" or not review.note.strip():
+        return []
+    return [
+        _item(
+            f"{kind}:{name}:{sid}:review:{proposal.version[-12:]}",
+            kind,
+            name,
+            sid,
+            sid,
+            "judge",
+            review.note.strip(),
+        )
+    ]
+
+
 async def _batches(kind: str, uid: str) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
     # Summary batches stored before the kind field existed have none.
     same_kind: dict[str, Any] = {"kind": kind}
     if kind == "gist":
@@ -271,91 +385,19 @@ async def _batches(kind: str, uid: str) -> list[dict[str, Any]]:
     batches = await GistBatch.find(same_kind).to_list()
     proposals = _latest(await AssistantProposal.find({"kind": kind}).to_list())
     reviews = await _reviews(uid, proposals.values())
+    items: list[dict[str, Any]] = []
     for batch in batches:
-        name = batch.batch
-        revealed = batch.revealed_at is not None
-        pairs = await GistPair.find({"batch": name}).to_list()
-        blind = _blind_systems(pairs)
-
-        def who(system: str | None, batch=batch, revealed=revealed) -> dict[str, Any]:
-            if system is None:
-                return {}
-            if not revealed:
-                return {"hidden": True}
-            return {"system": system, "system_label": batch.systems.get(system)}
-
-        rankings = await GistRanking.find({
-            "batch": name,
-            "judge_user_id": uid,
-            "none_acceptable": True,
-        }).to_list()
-        for row in rankings:
-            items.append(
-                _item(
-                    f"{kind}:{name}:{row.sid}:none",
-                    kind,
-                    name,
-                    row.sid,
-                    row.sid,
-                    "judge",
-                    "هیچ نسخه‌ای قابل قبول نبود («همه مردودند»).",
-                )
-            )
-        judgments = await GistJudgment.find({
-            "batch": name,
-            "judge_user_id": uid,
-            "reason": {"$nin": [None, ""]},
-        }).to_list()
-        for j in judgments:
-            losers = {"A": [j.b_system], "B": [j.a_system]}.get(
-                j.verdict, [j.a_system, j.b_system]
-            )
-            for system in losers:
-                items.append(
-                    _item(
-                        f"{kind}:{name}:{j.pair}:reason:{system}",
-                        kind,
-                        name,
-                        j.sid,
-                        j.sid,
-                        "judge",
-                        j.reason,
-                        **who(system),
-                    )
-                )
+        items.extend(await _judge_items(kind, uid, batch))
+        blind = _blind_systems(await GistPair.find({"batch": batch.batch}).to_list())
+        place = _system_place(batch)
         for (case, sid), proposal in proposals.items():
-            if case != name:
+            if case != batch.batch:
                 continue
-            ids = blind.get(sid, {})
-            for finding in proposal.proposal.findings:
-                if finding.verdict == "acceptable":
-                    continue
-                items.append(
-                    _item(
-                        f"{kind}:{name}:{sid}:{finding.id}:{proposal.version[-12:]}",
-                        kind,
-                        name,
-                        sid,
-                        sid,
-                        "assistant",
-                        finding.evidence,
-                        fix=finding.improvement,
-                        **who(ids.get(finding.id)),
-                    )
-                )
-            review = reviews.get(str(proposal.uid))
-            if review and review.decision == "revised" and review.note.strip():
-                items.append(
-                    _item(
-                        f"{kind}:{name}:{sid}:review:{proposal.version[-12:]}",
-                        kind,
-                        name,
-                        sid,
-                        sid,
-                        "judge",
-                        review.note.strip(),
-                    )
-                )
+            by_id = _by_blind_id(place, blind.get(sid, {}))
+            items.extend(_assistant_items(kind, case, sid, sid, proposal, by_id))
+            items.extend(
+                _review_item(kind, case, sid, proposal, reviews.get(str(proposal.uid)))
+            )
     return items
 
 
