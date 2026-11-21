@@ -50,7 +50,9 @@ async def seeded(
     keys.mkdir(parents=True)
     (keys / "key.json").write_text(json.dumps(KEY), encoding="utf-8")
     monkeypatch.setattr(Settings, "backoffice_listening_dir", str(tmp_path / "audio"))
-    monkeypatch.setattr(Settings, "backoffice_listening_key_dir", str(tmp_path / "keys"))
+    monkeypatch.setattr(
+        Settings, "backoffice_listening_key_dir", str(tmp_path / "keys")
+    )
     yield
     for collection, field in (
         ("gist_batches", "batch"),
@@ -73,9 +75,13 @@ def _rate(client: httpx.AsyncClient, sid: str, **body: object):
 
 async def _seed_ocr(judge: str) -> dict[str, str]:
     """One OCR sample, three systems; returns blind id → system."""
-    await GistBatch(batch=BATCH, kind="ocr", systems={"S1": "page@x", "S2": "native@y"}).insert()
+    await GistBatch(
+        batch=BATCH, kind="ocr", systems={"S1": "page@x", "S2": "native@y"}
+    ).insert()
     pairs = [
-        GistPair(batch=BATCH, pair=p, sid="p1", a_system=a, b_system=b, a_text="", b_text="")
+        GistPair(
+            batch=BATCH, pair=p, sid="p1", a_system=a, b_system=b, a_text="", b_text=""
+        )
         for p, a, b in (("P1", "S1", "S2"), ("P2", "S1", "S3"), ("P3", "S2", "S3"))
     ]
     for pair in pairs:
@@ -86,22 +92,50 @@ async def _seed_ocr(judge: str) -> dict[str, str]:
         f"{pairs[1].id}-b": "S3",
     }
     await GistRanking(
-        batch=BATCH, sid="p1", judge_user_id=judge, candidate_set=candidate_set(pairs),
-        ranks={}, none_acceptable=True,
+        batch=BATCH,
+        sid="p1",
+        judge_user_id=judge,
+        candidate_set=candidate_set(pairs),
+        ranks={},
+        none_acceptable=True,
     ).insert()
     await GistJudgment(
-        batch=BATCH, pair="P1", sid="p1", judge_user_id=judge, a_system="S1",
-        b_system="S2", verdict="A", reason="شماره صفحه اشتباه خوانده شده",
+        batch=BATCH,
+        pair="P1",
+        sid="p1",
+        judge_user_id=judge,
+        a_system="S1",
+        b_system="S2",
+        verdict="A",
+        reason="شماره صفحه اشتباه خوانده شده",
     ).insert()
     by_system = {v: k for k, v in blind.items()}
     await AssistantProposal(
-        kind="ocr", case_id=BATCH, sample_id="p1", version="1-abc",
+        kind="ocr",
+        case_id=BATCH,
+        sample_id="p1",
+        version="1-abc",
         proposal=Proposal.model_validate({
             "summary": "خلاصه",
             "findings": [
-                {"id": by_system["S1"], "verdict": "acceptable", "evidence": "خوب", "improvement": "-"},
-                {"id": by_system["S2"], "verdict": "reject", "evidence": "جدول خراب است", "improvement": "جدول را بازسازی کن"},
-                {"id": by_system["S3"], "verdict": "uncertain", "evidence": "عدد مبهم", "improvement": "بررسی شود"},
+                {
+                    "id": by_system["S1"],
+                    "verdict": "acceptable",
+                    "evidence": "خوب",
+                    "improvement": "-",
+                },
+                {
+                    "id": by_system["S2"],
+                    "verdict": "reject",
+                    "evidence": "جدول خراب است",
+                    "improvement": "جدول را بازسازی کن",
+                },
+                {
+                    "id": by_system["S3"],
+                    "verdict": "uncertain",
+                    "evidence": "عدد مبهم",
+                    "improvement": "بررسی شود",
+                },
             ],
         }),
     ).insert()
@@ -114,7 +148,9 @@ class TestProblems:
         self, client: httpx.AsyncClient
     ) -> None:
         with as_caller(human(UPDATE_SCOPE, READ_SCOPE)):
-            await _rate(client, "S001", naturalness=4, intelligibility=1, note="عدد را نخواند")
+            await _rate(
+                client, "S001", naturalness=4, intelligibility=1, note="عدد را نخواند"
+            )
             await _rate(client, "S002", verdict="reject")
             body = (await client.get("/backoffice/problems/listening")).json()
             assert body["categories"] == problems.CATEGORIES["listening"]
@@ -124,7 +160,9 @@ class TestProblems:
             assert items["S002"]["text"] == "مردود"
             assert items["S001"]["context"] == "قیمت ۱۲۵ هزار تومان است."
             assert all(i["hidden"] and i["system"] is None for i in items.values())
-            assert all(i["status"] == "open" and i["origin"] == "judge" for i in items.values())
+            assert all(
+                i["status"] == "open" and i["origin"] == "judge" for i in items.values()
+            )
 
             await _rate(client, "S003", verdict="good")
             after = (await client.get("/backoffice/problems/listening")).json()["items"]
@@ -158,7 +196,10 @@ class TestProblems:
             )
             items = (await client.get("/backoffice/problems/ocr")).json()["items"]
         by_text = {i["text"]: i for i in items}
-        assert (by_text["جدول خراب است"]["system"], by_text["جدول خراب است"]["system_label"]) == ("S2", "native@y")
+        assert (
+            by_text["جدول خراب است"]["system"],
+            by_text["جدول خراب است"]["system_label"],
+        ) == ("S2", "native@y")
         assert by_text["عدد مبهم"]["system"] == "S3"
         # The pair reason belongs to the version that lost the pair.
         assert by_text["شماره صفحه اشتباه خوانده شده"]["system"] == "S2"
@@ -169,16 +210,30 @@ class TestProblems:
     ) -> None:
         with as_caller(human(UPDATE_SCOPE, READ_SCOPE)):
             await _rate(client, "S002", verdict="reject")
-            key = (await client.get("/backoffice/problems/listening")).json()["items"][0]["key"]
+            key = (await client.get("/backoffice/problems/listening")).json()["items"][
+                0
+            ]["key"]
             url = "/backoffice/problems/listening/state"
-            assert (await client.put(url, json={"key": key, "status": "resolved"})).status_code == 200
-            typed = await client.put(url, json={"key": key, "category": "تلفظ عدد و تاریخ"})
+            assert (
+                await client.put(url, json={"key": key, "status": "resolved"})
+            ).status_code == 200
+            typed = await client.put(
+                url, json={"key": key, "category": "تلفظ عدد و تاریخ"}
+            )
             assert typed.status_code == 200
             bad_type = await client.put(url, json={"key": key, "category": "جدول"})
-            unknown = await client.put(url, json={"key": "listening:pb-run:S009:judge", "status": "open"})
+            unknown = await client.put(
+                url, json={"key": "listening:pb-run:S009:judge", "status": "open"}
+            )
             empty = await client.put(url, json={"key": key})
-            item = (await client.get("/backoffice/problems/listening")).json()["items"][0]
-        assert (bad_type.status_code, unknown.status_code, empty.status_code) == (422, 404, 422)
+            item = (await client.get("/backoffice/problems/listening")).json()["items"][
+                0
+            ]
+        assert (bad_type.status_code, unknown.status_code, empty.status_code) == (
+            422,
+            404,
+            422,
+        )
         assert (item["status"], item["category"], item["category_by"]) == (
             "resolved",
             "تلفظ عدد و تاریخ",
@@ -205,8 +260,17 @@ class TestProblems:
             rows = json.loads(body["messages"][1]["content"])
             asked.append(body)
             picks = ["تلفظ عدد و تاریخ", "نوع ساختگی"]
-            content = {"items": [{"key": r["key"], "category": c} for r, c in zip(rows, picks, strict=False)]}
-            return {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
+            content = {
+                "items": [
+                    {"key": r["key"], "category": c}
+                    for r, c in zip(rows, picks, strict=False)
+                ]
+            }
+            return {
+                "choices": [
+                    {"message": {"content": json.dumps(content, ensure_ascii=False)}}
+                ]
+            }
 
         monkeypatch.setattr(problems, "complete_chat_json", answer)
         monkeypatch.setattr(Settings, "ocr_page_models", ["model-a"])

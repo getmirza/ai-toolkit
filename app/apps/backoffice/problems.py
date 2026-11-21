@@ -141,9 +141,10 @@ def _latest(proposals: Iterable[AssistantProposal]) -> dict[tuple, AssistantProp
 
 async def _reviews(uid: str, proposals: Iterable[AssistantProposal]) -> dict:
     uids = [str(p.uid) for p in proposals]
-    rows = await AssistantReview.find(
-        {"judge_id": uid, "proposal_uid": {"$in": uids}}
-    ).to_list()
+    rows = await AssistantReview.find({
+        "judge_id": uid,
+        "proposal_uid": {"$in": uids},
+    }).to_list()
     return {row.proposal_uid: row.review for row in rows}
 
 
@@ -161,7 +162,9 @@ def _engines(run_id: str) -> dict[str, str] | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return {sid: str(v.get("engine", "")) for sid, v in data.items() if isinstance(v, dict)}
+    return {
+        sid: str(v.get("engine", "")) for sid, v in data.items() if isinstance(v, dict)
+    }
 
 
 def _score_text(row: Any) -> str | None:
@@ -184,9 +187,7 @@ async def _listening(uid: str) -> list[dict[str, Any]]:
     )
     rows = await listening.my_ratings(uid)
     done = listening.progress(rows, list(runs))
-    proposals = _latest(
-        await AssistantProposal.find({"kind": "listening"}).to_list()
-    )
+    proposals = _latest(await AssistantProposal.find({"kind": "listening"}).to_list())
     items: list[dict[str, Any]] = []
     for run_id, samples in runs.items():
         finished = done[run_id] >= len(samples)
@@ -253,7 +254,10 @@ def _blind_systems(pairs: list[GistPair]) -> dict[str, dict[str, str]]:
     for pair in pairs:
         by_sample.setdefault(pair.sid, []).append(pair)
     return {
-        sid: {blind: system for system, (blind, _, _) in ranking.candidate_sides(group).items()}
+        sid: {
+            blind: system
+            for system, (blind, _, _) in ranking.candidate_sides(group).items()
+        }
         for sid, group in by_sample.items()
     }
 
@@ -280,9 +284,11 @@ async def _batches(kind: str, uid: str) -> list[dict[str, Any]]:
                 return {"hidden": True}
             return {"system": system, "system_label": batch.systems.get(system)}
 
-        rankings = await GistRanking.find(
-            {"batch": name, "judge_user_id": uid, "none_acceptable": True}
-        ).to_list()
+        rankings = await GistRanking.find({
+            "batch": name,
+            "judge_user_id": uid,
+            "none_acceptable": True,
+        }).to_list()
         for row in rankings:
             items.append(
                 _item(
@@ -295,9 +301,11 @@ async def _batches(kind: str, uid: str) -> list[dict[str, Any]]:
                     "هیچ نسخه‌ای قابل قبول نبود («همه مردودند»).",
                 )
             )
-        judgments = await GistJudgment.find(
-            {"batch": name, "judge_user_id": uid, "reason": {"$nin": [None, ""]}}
-        ).to_list()
+        judgments = await GistJudgment.find({
+            "batch": name,
+            "judge_user_id": uid,
+            "reason": {"$nin": [None, ""]},
+        }).to_list()
         for j in judgments:
             losers = {"A": [j.b_system], "B": [j.a_system]}.get(
                 j.verdict, [j.a_system, j.b_system]
@@ -360,9 +368,9 @@ async def collect(kind: Kind, uid: str) -> list[dict[str, Any]]:
     items = await (_listening(uid) if kind == "listening" else _batches(kind, uid))
     states = {
         s.key: s
-        for s in await ProblemState.find(
-            {"key": {"$in": [i["key"] for i in items]}}
-        ).to_list()
+        for s in await ProblemState.find({
+            "key": {"$in": [i["key"] for i in items]}
+        }).to_list()
     }
     for item in items:
         state = states.get(item["key"])
@@ -435,22 +443,34 @@ async def categorize(kind: Kind, uid: str) -> int:
     }
     try:
         async with asyncio.timeout(100):
-            data = await complete_chat_json(body, fallback_models=models, http_timeout=60)
+            data = await complete_chat_json(
+                body, fallback_models=models, http_timeout=60
+            )
         content = data["choices"][0]["message"]["content"].strip()
         if content.startswith("```") and content.endswith("```"):
             content = content.split("\n", 1)[1].rsplit("```", 1)[0]
         answer = json.loads(content)["items"]
     except Exception as exc:
-        logger.warning("problems_categorize_failed kind=%s error=%s", kind, type(exc).__name__)
-        raise HTTPException(503, "دسته‌بندی خودکار انجام نشد. دوباره تلاش کنید.") from None
+        logger.warning(
+            "problems_categorize_failed kind=%s error=%s", kind, type(exc).__name__
+        )
+        raise HTTPException(
+            503, "دسته‌بندی خودکار انجام نشد. دوباره تلاش کنید."
+        ) from None
     keys = {i["key"] for i in items}
     saved = 0
     for row in answer:
         key, category = row.get("key"), row.get("category")
         if key in keys and category in CATEGORIES[kind]:
-            changes = {"category": category, "category_by": "assistant", "updated_by": uid}
+            changes = {
+                "category": category,
+                "category_by": "assistant",
+                "updated_by": uid,
+            }
             await _upsert(kind, key, changes)
             keys.discard(key)
             saved += 1
-    logger.info("problems_categorized kind=%s asked=%d saved=%d", kind, len(items), saved)
+    logger.info(
+        "problems_categorized kind=%s asked=%d saved=%d", kind, len(items), saved
+    )
     return saved
