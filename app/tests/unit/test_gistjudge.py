@@ -564,6 +564,65 @@ class TestOcrBatch:
             assert forbidden not in seen
         assert (await client.get(f"{BASE}/batches/ocr1/results")).status_code == 409
 
+    async def test_pictures_can_come_one_by_one_for_the_browser_to_keep(
+        self, client, as_judge
+    ):
+        import base64
+
+        assert (
+            await client.post(
+                f"{BASE}/batches/import", json=make_ocr_bundle("ocrfiles")
+            )
+        ).status_code == 200
+        base = f"{BASE}/batches/ocrfiles/sources/page_a"
+
+        # Default answer is unchanged: pictures inside the JSON.
+        assert (await client.get(base)).json()["images"] == [PIXEL, PIXEL]
+        inline = (await client.get(f"{base}/ranking")).json()["candidates"]
+        assert sorted(len(c["images"]) for c in inline) == [1, 2]
+        assert all(i == PIXEL for c in inline for i in c["images"])
+
+        src = (await client.get(base, params={"inline_images": "false"})).json()
+        ranked = (
+            await client.get(f"{base}/ranking", params={"inline_images": "false"})
+        ).json()
+        addresses = src["images"] + [i for c in ranked["candidates"] for i in c["images"]]
+        assert len(addresses) == 5
+        assert src["images"][0].startswith(f"{base}/images/0?v=")
+        for address in addresses:
+            picture = await client.get(address)
+            assert picture.status_code == 200, address
+            assert picture.headers["content-type"] == "image/jpeg"
+            assert "immutable" in picture.headers["cache-control"]
+            assert picture.content == base64.b64decode(PIXEL.split(",", 1)[1])
+
+        # Addresses stay blind, and wrong addresses are not found.
+        for forbidden in (*OCR_SYSTEMS, *OCR_SYSTEMS.values()):
+            assert forbidden not in str(addresses)
+        candidate = ranked["candidates"][0]["id"]
+        for missing in (
+            f"{base}/images/2",
+            f"{base}/images/-1",
+            f"{base}/candidates/{candidate}/images/9",
+            f"{base}/candidates/not-an-id-a/images/0",
+            f"{base}/candidates/{candidate[:-1]}c/images/0",
+            f"{BASE}/batches/ocrfiles/sources/page_b/candidates/{candidate}/images/0",
+        ):
+            assert (await client.get(missing)).status_code == 404, missing
+
+    async def test_pictures_need_a_judge(self, client, as_judge):
+        assert (
+            await client.post(
+                f"{BASE}/batches/import", json=make_ocr_bundle("ocrclosed")
+            )
+        ).status_code == 200
+        url = f"{BASE}/batches/ocrclosed/sources/page_a/images/0"
+        assert (await client.get(url)).status_code == 200
+        fastapi_app.dependency_overrides[routes.auth] = lambda: UserData(
+            sub=OTHER, tenant_id="t1"
+        )
+        assert (await client.get(url)).status_code == 403
+
     async def test_ocr_prejudgment_needs_the_original_page(
         self, client, as_judge, monkeypatch
     ):
