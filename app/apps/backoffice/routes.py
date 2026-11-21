@@ -324,12 +324,10 @@ async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, 
                 "naturalness": row.naturalness if row else None,
                 "intelligibility": row.intelligibility if row else None,
                 "note": row.note if row else None,
+                "verdict": row.verdict if row else None,
+                "best": bool(row and row.best),
             })
-        done = sum(
-            1
-            for i in items
-            if i["naturalness"] is not None and i["intelligibility"] is not None
-        )
+        done = sum(1 for s in samples if listening.is_done(mine.get(s["sample_id"])))
         log["rows"] = len(items)
     return {"run_id": run_id, "total": len(items), "done": done, "samples": items}
 
@@ -413,6 +411,8 @@ async def rate_listening(
             naturalness=data.naturalness,
             intelligibility=data.intelligibility,
             note=data.note,
+            verdict=data.verdict,
+            best=data.best,
         )
         log["rows"] = 1
     return {
@@ -420,6 +420,8 @@ async def rate_listening(
         "naturalness": row.naturalness,
         "intelligibility": row.intelligibility,
         "note": row.note,
+        "verdict": row.verdict,
+        "best": row.best,
     }
 
 
@@ -439,6 +441,8 @@ async def export_listening(run_id: str, admin: Admin = Depends(READ)) -> Respons
             "naturalness_1_to_5",
             "intelligibility_1_to_5",
             "notes",
+            "verdict",
+            "best",
         ])
         for sample in samples:
             row = mine.get(sample["sample_id"])
@@ -447,6 +451,8 @@ async def export_listening(run_id: str, admin: Admin = Depends(READ)) -> Respons
                 row.naturalness if row and row.naturalness is not None else "",
                 row.intelligibility if row and row.intelligibility is not None else "",
                 row.note if row and row.note else "",
+                row.verdict if row and row.verdict else "",
+                "1" if row and row.best else "",
             ])
         log["rows"] = len(samples)
     return Response(

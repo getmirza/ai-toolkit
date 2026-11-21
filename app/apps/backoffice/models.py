@@ -59,6 +59,9 @@ class BackofficeListeningRating(BaseEntity):
     naturalness: int | None = None
     intelligibility: int | None = None
     note: str | None = None
+    # One-click comparison verdict (good / ok / reject) and «best of this sentence».
+    verdict: str | None = None
+    best: bool = False
 
     class Settings:
         """One row per admin, run and sample."""

@@ -95,8 +95,13 @@ def audio_path(configured: str | None, run_id: str, sample_id: str) -> Path | No
     return path
 
 
-def _is_done(row: BackofficeListeningRating) -> bool:
-    return row.naturalness is not None and row.intelligibility is not None
+def is_done(row: BackofficeListeningRating | None) -> bool:
+    """Tell whether a sample has a verdict or, the older way, both scores."""
+    if row is None:
+        return False
+    return row.verdict is not None or (
+        row.naturalness is not None and row.intelligibility is not None
+    )
 
 
 async def my_ratings(admin_user_id: str, run_id: str | None = None) -> list[Any]:
@@ -111,7 +116,7 @@ def progress(rows: list[Any], run_ids: list[str]) -> dict[str, int]:
     """Count the fully scored samples per run."""
     done = dict.fromkeys(run_ids, 0)
     for row in rows:
-        if row.run_id in done and _is_done(row):
+        if row.run_id in done and is_done(row):
             done[row.run_id] += 1
     return done
 
@@ -124,6 +129,8 @@ async def save_rating(
     naturalness: int | None,
     intelligibility: int | None,
     note: str | None,
+    verdict: str | None = None,
+    best: bool = False,
 ) -> BackofficeListeningRating:
     """Replace the caller's scores for one sample (insert on first save)."""
     where = {
@@ -141,6 +148,8 @@ async def save_rating(
         row.naturalness = naturalness
         row.intelligibility = intelligibility
         row.note = note or None
+        row.verdict = verdict
+        row.best = best
         try:
             return await row.insert() if is_new else await row.save()
         except DuplicateKeyError:

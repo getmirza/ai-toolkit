@@ -136,3 +136,5 @@ class ListeningRatingIn(BaseModel):
     note: (
         Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None
     ) = None
+    verdict: Literal["good", "ok", "reject"] | None = None
+    best: bool = False
