@@ -96,7 +96,7 @@ def audio_path(configured: str | None, run_id: str, sample_id: str) -> Path | No
 
 
 def is_done(row: BackofficeListeningRating | None) -> bool:
-    """A sample is done with a one-click verdict, or (older way) both scores."""
+    """Tell whether a sample has a verdict or, the older way, both scores."""
     if row is None:
         return False
     return row.verdict is not None or (
