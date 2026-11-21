@@ -206,7 +206,12 @@ class TestRatings:
         with as_caller(human(UPDATE_SCOPE, READ_SCOPE)):
             await _put(client, "S001", naturalness=2, intelligibility=3)
             saved = await _put(
-                client, "S001", naturalness=2, intelligibility=3, verdict="good", best=True
+                client,
+                "S001",
+                naturalness=2,
+                intelligibility=3,
+                verdict="good",
+                best=True,
             )
             await _put(client, "S002", verdict="reject")
             body = (await client.get(f"/backoffice/listening/{RUN}")).json()
