@@ -249,13 +249,17 @@ class TestUserDetail:
         await seed_task("OcrTask", user, status="error")
         await seed_task("TranscribeTask", user)
         await seed_task("TranscribeTask", user)
+        # Lack of credit is a task but not a failure.
+        await seed_task(
+            "OcrTask", user, status="error", task_report="insufficient_quota:1:9"
+        )
         with as_caller(human(READ_SCOPE)):
             response = await client.get(f"/backoffice/users/{user}")
         body = response.json()
         assert response.status_code == 200
-        assert body["task_count"] == 3
+        assert body["task_count"] == 4
         assert body["failed_count"] == 1
-        assert body["by_type"] == {"ocr": 1, "transcribe": 2}
+        assert body["by_type"] == {"ocr": 2, "transcribe": 2}
         assert body["coins_used"] == pytest.approx(2.0)
         assert body["finance"]["balance"] == pytest.approx(5.0)
         assert len(body["recent_tasks"]) == 3

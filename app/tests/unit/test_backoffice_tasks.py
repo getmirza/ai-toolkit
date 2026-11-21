@@ -417,3 +417,86 @@ class TestAggregateHelper:
 
         rows = await aggregate(_SyncAggregateCollection(), [], 10)  # type: ignore[arg-type]
         assert rows == [{"_id": "error", "n": 1}]
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestUnfundedState:
+    """Tasks stopped for lack of credit are their own state, not failures."""
+
+    async def test_row_shows_unfunded_and_keeps_the_reason(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        ocr = await seed_task(
+            "OcrTask", user, status="error", task_report="insufficient_quota:100:909"
+        )
+        stt = await seed_task(
+            "TranscribeTask", user, status="error", error="insufficient_quota"
+        )
+        declined = await seed_task(
+            "TranscribeTask", user, status="error", error="free_choice_declined"
+        )
+        broken = await seed_task(
+            "OcrTask", user, status="error", task_report="interrupted_repeatedly"
+        )
+        with as_caller(human(READ_SCOPE)):
+            response = await client.get("/backoffice/tasks", params={"user_id": user})
+        rows = {row["uid"]: row for row in response.json()["items"]}
+        assert rows[ocr]["status"] == "unfunded"
+        assert rows[ocr]["error"] == "insufficient_quota:100:909"
+        assert rows[stt]["status"] == "unfunded"
+        assert rows[declined]["status"] == "unfunded"
+        assert rows[broken]["status"] == "error"
+
+    async def test_quota_text_in_task_report_does_not_hide_a_real_error(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        # The row shows ``error`` first, so the rule reads ``error`` first too.
+        user = new_user()
+        uid = await seed_task(
+            "OcrTask",
+            user,
+            status="error",
+            error="Document Intelligence pipeline failed",
+            task_report="insufficient_quota:1:2",
+        )
+        with as_caller(human(READ_SCOPE)):
+            unfunded = await _uids(client, user_id=user, status="unfunded")
+            failed = await _uids(client, user_id=user, status="error")
+        assert unfunded == []
+        assert failed == [uid]
+
+    async def test_status_filter_separates_unfunded_from_error(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        user = new_user()
+        unfunded = await seed_task(
+            "OcrTask", user, status="error", task_report="insufficient_quota:5:9"
+        )
+        broken = await seed_task("OcrTask", user, status="error", task_report="boom")
+        no_text = await seed_task("WebpageTask", user, status="error")
+        await seed_task("OcrTask", user)
+        with as_caller(human(READ_SCOPE)):
+            by_unfunded = await _uids(client, user_id=user, status="unfunded")
+            by_error = await _uids(client, user_id=user, status="error")
+        assert by_unfunded == [unfunded]
+        assert sorted(by_error) == sorted([broken, no_text])
+
+    async def test_summary_counts_unfunded_apart_from_failures(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with as_caller(human(READ_SCOPE)):
+            before = (await client.get("/backoffice/summary")).json()
+            user = new_user()
+            await seed_task(
+                "OcrTask", user, status="error", task_report="insufficient_quota:1:9"
+            )
+            await seed_task("OcrTask", user, status="error", task_report="boom")
+            tasks._summary_cache.clear()
+            after = (await client.get("/backoffice/summary")).json()
+        day_before = before["tasks"]["24h"].get("ocr", {})
+        day_after = after["tasks"]["24h"]["ocr"]
+        assert day_after["error"] == day_before.get("error", 0) + 1
+        assert day_after["unfunded"] == day_before.get("unfunded", 0) + 1
+        assert after["failures_24h"] == before["failures_24h"] + 1
+        assert after["unfunded_24h"] == before["unfunded_24h"] + 1
