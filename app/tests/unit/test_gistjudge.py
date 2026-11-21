@@ -454,10 +454,18 @@ class TestJudgingFlow:
 
         texts = {t["sid"]: t for t in (await client.get(base)).json()["texts"]}
         assert all(texts[sid]["judged"] == texts[sid]["pairs"] for sid in SIDS[:2])
+        for sid in SIDS[2:]:
+            rest = f"{base}/sources/{sid}/ranking"
+            view = (await client.get(rest)).json()
+            ids = [c["id"] for c in view["candidates"]]
+            ranks = dict(zip(ids, [1, 2, 3], strict=True))
+            body = {"candidate_set": view["candidate_set"], "ranks": ranks}
+            assert (await client.put(rest, json=body)).status_code == 200
         assert (await client.post(f"{base}/reveal")).status_code == 200
         rows = (await client.get(f"{base}/results")).json()["rows"]
         assert {r["verdict"] for r in rows if r["sid"] in SIDS[:2]} == {"both_bad"}
-        assert len(rows) == 6
+        assert "both_bad" not in {r["verdict"] for r in rows if r["sid"] in SIDS[2:]}
+        assert len(rows) == 12
 
     async def test_missing_things_are_404(self, client, as_judge):
         assert (await client.get(f"{BASE}/batches/nope")).status_code == 404
