@@ -198,6 +198,34 @@ class TestRatings:
         assert body["done"] == 1
         assert body["total"] == 3
 
+    async def test_one_click_verdict_counts_as_done_and_keeps_old_scores(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        with as_caller(human(UPDATE_SCOPE, READ_SCOPE)):
+            await _put(client, "S001", naturalness=2, intelligibility=3)
+            saved = await _put(
+                client, "S001", naturalness=2, intelligibility=3, verdict="good", best=True
+            )
+            await _put(client, "S002", verdict="reject")
+            body = (await client.get(f"/backoffice/listening/{RUN}")).json()
+            progress = (await client.get("/backoffice/listening")).json()
+        assert saved.json()["verdict"] == "good" and saved.json()["best"] is True
+        first, second, third = body["samples"]
+        assert (first["naturalness"], first["intelligibility"]) == (2, 3)
+        assert (first["verdict"], first["best"]) == ("good", True)
+        assert (second["verdict"], second["best"]) == ("reject", False)
+        assert (third["verdict"], third["best"]) == (None, False)
+        assert body["done"] == 2
+        assert progress["items"][0]["done"] == 2
+
+    @pytest.mark.parametrize("verdict", ["great", "", 1])
+    async def test_unknown_verdict_is_422(
+        self, client: httpx.AsyncClient, verdict: object
+    ) -> None:
+        with as_caller(human(UPDATE_SCOPE)):
+            response = await _put(client, "S001", verdict=verdict)
+        assert response.status_code == 422
+
     async def test_rating_twice_keeps_one_row_with_latest_values(
         self, client: httpx.AsyncClient
     ) -> None:
@@ -277,6 +305,7 @@ class TestExport:
             await _put(
                 client, "S002", naturalness=3, intelligibility=4, note='a,"b"\nc'
             )
+            await _put(client, "S003", verdict="ok", best=True)
             response = await client.get(f"/backoffice/listening/{RUN}/export")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/csv")
@@ -288,11 +317,13 @@ class TestExport:
             "naturalness_1_to_5",
             "intelligibility_1_to_5",
             "notes",
+            "verdict",
+            "best",
         ]
         assert rows[1:] == [
-            ["S001", "", "", ""],
-            ["S002", "3", "4", 'a,"b"\nc'],
-            ["S003", "", "", ""],
+            ["S001", "", "", "", "", ""],
+            ["S002", "3", "4", 'a,"b"\nc', "", ""],
+            ["S003", "", "", "", "ok", "1"],
         ]
         assert "engine" not in response.text
 
