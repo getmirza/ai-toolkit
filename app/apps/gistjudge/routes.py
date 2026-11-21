@@ -10,8 +10,10 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, cast
 
+from beanie import PydanticObjectId
 from beanie.odm.utils.dump import get_dict
-from fastapi import APIRouter, Depends, HTTPException, Query
+from bson import ObjectId
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi_mongo_base.utils import timezone
 from usso import UserData
 
@@ -19,7 +21,7 @@ from apps.backoffice import prejudgment as assistant
 from utils.auth import require_user_id
 from utils.usso import get_usso
 
-from . import prejudgment, ranking, services
+from . import images, prejudgment, ranking, services
 from .models import GistBatch, GistJudgment, GistPair, GistRanking, GistSource
 from .schemas import (
     BatchBundle,
@@ -172,13 +174,27 @@ async def batch_detail(batch: str, uid: str = Depends(judge_id)) -> BatchDetail:
     )
 
 
-@router.get("/batches/{batch}/sources/{sid}", response_model=SourceView)
-async def source(batch: str, sid: str, uid: str = Depends(judge_id)) -> SourceView:
-    """Full source text plus reference summaries."""
-    b = await _batch(batch)
+async def _source(batch: str, sid: str) -> GistSource:
     s = await GistSource.find_one(GistSource.batch == batch, GistSource.sid == sid)
     if s is None:
         services.raise_not_found(f"text {sid}")
+    return s
+
+
+@router.get("/batches/{batch}/sources/{sid}", response_model=SourceView)
+async def source(
+    batch: str,
+    sid: str,
+    inline_images: bool = True,
+    uid: str = Depends(judge_id),
+) -> SourceView:
+    """
+    Return the full source text plus reference summaries.
+
+    ``inline_images=false`` gives picture addresses instead of the pictures.
+    """
+    b = await _batch(batch)
+    s = await _source(batch, sid)
     return SourceView(
         sid=s.sid,
         kind=cast("BatchKind", b.kind),
@@ -186,9 +202,38 @@ async def source(batch: str, sid: str, uid: str = Depends(judge_id)) -> SourceVi
         lang=s.lang,
         words=s.words,
         text=s.text,
-        images=s.images,
+        images=s.images
+        if inline_images
+        else images.addresses(images.source_base(batch, sid), s.images),
         reference_summaries=s.reference_summaries,
     )
+
+
+@router.get("/batches/{batch}/sources/{sid}/images/{n}")
+async def source_image(
+    batch: str, sid: str, n: int, uid: str = Depends(judge_id)
+) -> Response:
+    """Return one page picture of the original."""
+    await _batch(batch)
+    return images.picture((await _source(batch, sid)).images, n)
+
+
+@router.get("/batches/{batch}/sources/{sid}/candidates/{candidate}/images/{n}")
+async def candidate_image(
+    batch: str, sid: str, candidate: str, n: int, uid: str = Depends(judge_id)
+) -> Response:
+    """Return one rebuilt page picture of a blind candidate (``<pair id>-a|b``)."""
+    pair_id, _, side = candidate.rpartition("-")
+    if side not in {"a", "b"} or not ObjectId.is_valid(pair_id):
+        services.raise_not_found(f"candidate {candidate}")
+    p = await GistPair.find_one(
+        GistPair.id == PydanticObjectId(pair_id),
+        GistPair.batch == batch,
+        GistPair.sid == sid,
+    )
+    if p is None:
+        services.raise_not_found(f"candidate {candidate}")
+    return images.picture(p.a_images if side == "a" else p.b_images, n)
 
 
 @router.get("/batches/{batch}/pairs/{pair}", response_model=PairView)
@@ -286,9 +331,16 @@ async def save_prejudgment_review(
 
 @router.get("/batches/{batch}/sources/{sid}/ranking", response_model=RankingView)
 async def get_ranking(
-    batch: str, sid: str, uid: str = Depends(judge_id)
+    batch: str,
+    sid: str,
+    inline_images: bool = True,
+    uid: str = Depends(judge_id),
 ) -> RankingView:
-    """Return blinded candidates and the judge's current ranks."""
+    """
+    Return blinded candidates and the judge's current ranks.
+
+    ``inline_images=false`` gives picture addresses instead of the pictures.
+    """
     await _batch(batch)
     pairs = await _sample_pairs(batch, sid)
     version = ranking.candidate_set(pairs)
@@ -301,7 +353,18 @@ async def get_ranking(
     ranks = current.ranks if current else {}
     return RankingView(
         candidate_set=version,
-        candidates=ranking.candidates(pairs),
+        candidates=ranking.candidates(pairs)
+        if inline_images
+        else [
+            c.model_copy(
+                update={
+                    "images": images.addresses(
+                        images.candidate_base(batch, sid, c.id), c.images
+                    )
+                }
+            )
+            for c in ranking.candidates(pairs)
+        ],
         ranks={
             blind_id: ranks[system]
             for system, (blind_id, _, _) in ranking.candidate_sides(pairs).items()
