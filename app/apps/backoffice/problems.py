@@ -156,7 +156,7 @@ Place = Callable[[str], dict[str, Any]]
 
 
 def _fixed(place: dict[str, Any]) -> Place:
-    """The same system placement for every finding (one recording = one system)."""
+    """Place every finding of one recording on the same system."""
     return lambda _finding_id: place
 
 
@@ -168,7 +168,7 @@ def _assistant_items(
     proposal: AssistantProposal,
     place: Place,
 ) -> list[dict[str, Any]]:
-    """The assistant's rejected or uncertain findings of one proposal."""
+    """List the assistant's rejected or uncertain findings of one proposal."""
     return [
         _item(
             f"{kind}:{case}:{sid}:{finding.id}:{proposal.version[-12:]}",
@@ -206,7 +206,7 @@ def _engines(run_id: str) -> dict[str, str] | None:
 
 
 def _judge_text(row: BackofficeListeningRating) -> str | None:
-    """The judge's note, rejection or low scores of one recording; None if fine."""
+    """Describe the judge's note, rejection or low scores; None if fine."""
     note = (row.note or "").strip()
     low = [
         f"{label} {score}"
@@ -364,7 +364,7 @@ async def _judge_items(kind: str, uid: str, batch: GistBatch) -> list[dict[str, 
 def _review_item(
     kind: str, name: str, sid: str, proposal: AssistantProposal, review: ReviewIn | None
 ) -> list[dict[str, Any]]:
-    """The judge's correction of a proposal, when there is one."""
+    """List the judge's correction of a proposal, when there is one."""
     if review is None or review.decision != "revised" or not review.note.strip():
         return []
     return [
