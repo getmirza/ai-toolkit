@@ -197,6 +197,10 @@ async def import_bundle(
         existing.kind = bundle.kind
         existing.created = bundle.created
         existing.systems = dict(bundle.systems)
+        existing.system_info = {
+            k: v.model_dump() for k, v in bundle.system_info.items()
+        }
+        existing.machine_judge = bundle.machine_judge
         existing.imported_by = user_id
         batch = await existing.save()
     else:
@@ -205,6 +209,8 @@ async def import_bundle(
             kind=bundle.kind,
             created=bundle.created,
             systems=dict(bundle.systems),
+            system_info={k: v.model_dump() for k, v in bundle.system_info.items()},
+            machine_judge=bundle.machine_judge,
             imported_by=user_id,
         ).insert()
     for s in bundle.sources:
@@ -217,6 +223,10 @@ async def import_bundle(
             text=s.text,
             images=list(s.images),
             reference_summaries=list(s.reference_summaries),
+            machine_scores={
+                system: score.model_dump(exclude_none=True)
+                for system, score in bundle.machine_scores.get(s.id, {}).items()
+            },
         ).insert()
     for p in bundle.pairs:
         a_text, a_images = candidate_parts(bundle.candidates[p.A][p.sid])

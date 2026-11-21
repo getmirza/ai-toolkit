@@ -25,6 +25,8 @@ class GistBatch(BaseEntity):
     imported_by: str = ""
     revealed_at: datetime | None = None
     revealed_by: str | None = None
+    system_info: dict[str, dict[str, str]] = Field(default_factory=dict)
+    machine_judge: str = ""
 
     class Settings:
         """One document per batch."""
@@ -47,6 +49,8 @@ class GistSource(BaseEntity):
     text: str = ""
     images: list[str] = Field(default_factory=list)
     reference_summaries: list[str] = Field(default_factory=list)
+    # system -> draft machine score (MachineScore fields)
+    machine_scores: dict[str, dict] = Field(default_factory=dict)
 
     class Settings:
         """One document per batch and text."""
@@ -135,6 +139,34 @@ class GistRanking(BaseEntity):
                     ("judge_user_id", ASCENDING),
                     ("batch", ASCENDING),
                     ("sid", ASCENDING),
+                ],
+                unique=True,
+            ),
+        ]
+
+
+class GistFeedback(BaseEntity):
+    """A judge's edited summary and note for one system's output on one text."""
+
+    batch: str
+    sid: str
+    system: str
+    judge_user_id: str
+    edited_text: str = ""
+    note: str = ""
+
+    class Settings:
+        """One document per judge, text and system."""
+
+        name = "gist_feedback"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("batch", ASCENDING),
+                    ("sid", ASCENDING),
+                    ("system", ASCENDING),
+                    ("judge_user_id", ASCENDING),
                 ],
                 unique=True,
             ),
