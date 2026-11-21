@@ -811,3 +811,92 @@ def test_ranking_converts_order_and_ties_to_pair_verdicts():
         "2": {"verdict": "B"},
         "3": {"verdict": "tie"},
     }
+
+
+@pytest.mark.unit
+class TestShowcase:
+    """Named results, machine scores and edits open per text once it is ranked."""
+
+    async def test_text_opens_after_ranking_with_scores_and_feedback(
+        self, client, as_judge
+    ):
+        base = f"{BASE}/batches/show"
+        bundle = make_bundle("show")
+        bundle["system_info"] = {
+            "prod": {"model": "codex/gpt-6.1-sol", "public": "Vectara 6.5%"}
+        }
+        bundle["machine_judge"] = "cx/gpt-6.2-astra"
+        bundle["machine_scores"] = {
+            "arg_1": {
+                "prod": {"coverage": 8, "faithfulness": 9, "clarity": 7, "overall": 8},
+                "loop": {"overall": 6, "note": "نکتهٔ اصلی جا افتاده"},
+            }
+        }
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+
+        # Blind until the caller ranks the text: no names, no scores, no edits.
+        text_url = f"{base}/sources/arg_1/showcase"
+        assert (await client.get(text_url)).status_code == 409
+        feedback_url = f"{base}/sources/arg_1/feedback/prod"
+        assert (await client.put(feedback_url, json={"note": "x"})).status_code == 409
+        board = (await client.get(f"{base}/showcase")).json()
+        assert board["systems"] == [] and not any(t["open"] for t in board["texts"])
+        assert "prod" not in str(board) and "gpt-6.1" not in str(board)
+
+        sample = (await client.get(f"{base}/sources/arg_1/ranking")).json()
+        ids = [c["id"] for c in sample["candidates"]]
+        ranks = dict(zip(ids, [1, 2, 3], strict=True))
+        await client.put(
+            f"{base}/sources/arg_1/ranking",
+            json={"candidate_set": sample["candidate_set"], "ranks": ranks},
+        )
+        side_of = {c["text"]: c["id"] for c in sample["candidates"]}
+
+        view = (await client.get(text_url)).json()
+        assert view["machine_judge"] == "cx/gpt-6.2-astra"
+        rows = {row["system"]: row for row in view["rows"]}
+        assert set(rows) == set(SYSTEMS)
+        prod = rows["prod"]
+        assert prod["label"] == "prod_lang" and prod["model"] == "codex/gpt-6.1-sol"
+        assert prod["public"] == "Vectara 6.5%" and prod["machine"]["overall"] == 8
+        assert rows["hier"]["machine"] is None
+        assert prod["my_rank"] == ranks[side_of[prod["text"]]]
+        assert [r["my_rank"] for r in view["rows"]] == [1, 2, 3]
+
+        saved = await client.put(
+            feedback_url, json={"edited_text": "خلاصهٔ اصلاح‌شده", "note": "عدد غلط"}
+        )
+        assert saved.status_code == 200, saved.text
+        again = (await client.get(text_url)).json()
+        prod = next(r for r in again["rows"] if r["system"] == "prod")
+        assert prod["feedback"]["edited_text"] == "خلاصهٔ اصلاح‌شده"
+        assert prod["feedback"]["note"] == "عدد غلط"
+        assert "**" not in prod["text"]  # the original stays as served
+        assert (
+            await client.put(f"{base}/sources/arg_1/feedback/ghost", json={"note": "x"})
+        ).status_code == 404
+
+        board = (await client.get(f"{base}/showcase")).json()
+        assert [t["sid"] for t in board["texts"] if t["open"]] == ["arg_1"]
+        by_system = {row["system"]: row for row in board["systems"]}
+        assert by_system["prod"]["n_texts"] == 1
+        assert by_system["prod"]["machine_overall"] == 8
+        assert by_system["hier"]["machine_overall"] is None
+        assert by_system["prod"]["avg_rank"] == prod["my_rank"]
+        assert sum(row["wins"] for row in board["systems"]) == 1
+
+    def test_machine_score_out_of_range_is_rejected(self):
+        bundle = make_bundle()
+        bundle["machine_scores"] = {"arg_1": {"prod": {"overall": 11}}}
+        with pytest.raises(Exception, match="less than or equal"):
+            BatchBundle(**bundle)
+
+    def test_machine_score_can_be_a_mean_of_judges(self):
+        bundle = make_bundle()
+        bundle["machine_scores"] = {
+            "arg_1": {"prod": {"overall": 8.5, "coverage": 9.0}}
+        }
+        parsed = BatchBundle(**bundle)
+        assert parsed.machine_scores["arg_1"]["prod"].overall == pytest.approx(8.5)

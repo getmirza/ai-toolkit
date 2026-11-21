@@ -197,6 +197,34 @@ class BundlePair(BaseModel):
     B: str
 
 
+class MachineScore(BaseModel):
+    """
+    A draft machine score, 1-10 (a mean of judges may be fractional).
+
+    A human ranking confirms or overrides it.
+    """
+
+    coverage: float | None = Field(default=None, ge=1, le=10)
+    faithfulness: float | None = Field(default=None, ge=1, le=10)
+    clarity: float | None = Field(default=None, ge=1, le=10)
+    overall: float | None = Field(default=None, ge=1, le=10)
+    note: str = Field(default="", max_length=MAX_REASON_CHARS)
+
+
+class SystemInfo(BaseModel):
+    """What a system is, shown only once its text is open to the viewer."""
+
+    model: str = Field(default="", max_length=120)
+    public: str = Field(default="", max_length=300)
+
+
+class FeedbackIn(BaseModel):
+    """A judge's edited version of one summary and a note on it."""
+
+    edited_text: str = Field(default="", max_length=MAX_TEXT_CHARS)
+    note: str = Field(default="", max_length=MAX_REASON_CHARS)
+
+
 class BatchBundle(BaseModel):
     """
     Everything needed to serve a batch: sources, candidates and the key.
@@ -212,6 +240,10 @@ class BatchBundle(BaseModel):
     # system -> source id -> text (old format) or {text, images}
     candidates: dict[str, dict[str, str | BundleCandidate]]
     pairs: list[BundlePair]
+    system_info: dict[str, SystemInfo] = Field(default_factory=dict)
+    machine_judge: str = Field(default="", max_length=120)
+    # source id -> system -> draft score
+    machine_scores: dict[str, dict[str, MachineScore]] = Field(default_factory=dict)
 
 
 class ImportResult(BaseModel):

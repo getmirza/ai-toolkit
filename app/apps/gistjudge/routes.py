@@ -22,13 +22,21 @@ from utils.auth import require_user_id
 from utils.usso import get_usso
 
 from . import images, prejudgment, ranking, services
-from .models import GistBatch, GistJudgment, GistPair, GistRanking, GistSource
+from .models import (
+    GistBatch,
+    GistFeedback,
+    GistJudgment,
+    GistPair,
+    GistRanking,
+    GistSource,
+)
 from .schemas import (
     BatchBundle,
     BatchDetail,
     BatchKind,
     BatchSummary,
     Dimension,
+    FeedbackIn,
     ImportResult,
     JudgmentIn,
     JudgmentView,
@@ -487,4 +495,184 @@ async def export(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
             for r in result["rows"]
         ],
         "unscored": result["unscored"],
+    }
+
+
+# ----------------------------------------------------------------------------
+# showcase: a text opens (names, machine scores, edits) once the caller ranked it
+
+
+async def _my_rankings(batch: str, uid: str) -> dict[str, GistRanking]:
+    """Return the caller's current rankings of a batch, keyed by text."""
+    pairs = await GistPair.find(GistPair.batch == batch).to_list()
+    by_sid: dict[str, list[GistPair]] = defaultdict(list)
+    for pair in pairs:
+        by_sid[pair.sid].append(pair)
+    rows = await GistRanking.find(
+        GistRanking.batch == batch, GistRanking.judge_user_id == uid
+    ).to_list()
+    return {
+        r.sid: r
+        for r in rows
+        if r.sid in by_sid and r.candidate_set == ranking.candidate_set(by_sid[r.sid])
+    }
+
+
+async def _open_text(
+    batch: str, sid: str, uid: str
+) -> tuple[GistBatch, GistRanking | None]:
+    """Refuse (409) a text the caller has not ranked, unless the batch is revealed."""
+    b = await _batch(batch)
+    mine = (await _my_rankings(batch, uid)).get(sid)
+    if mine is None and not services.is_revealed(b):
+        services.raise_still_blind()
+    return b, mine
+
+
+@router.get("/batches/{batch}/sources/{sid}/showcase")
+async def text_showcase(
+    batch: str, sid: str, uid: str = Depends(judge_id)
+) -> dict[str, Any]:
+    """One text: every system's output, named and scored, with the caller's edits."""
+    b, mine = await _open_text(batch, sid, uid)
+    source = await GistSource.find_one(GistSource.batch == batch, GistSource.sid == sid)
+    if source is None:
+        services.raise_not_found(f"text {sid}")
+    sides = ranking.candidate_sides(await _sample_pairs(batch, sid))
+    feedback = {
+        f.system: f
+        for f in await GistFeedback.find(
+            GistFeedback.batch == batch,
+            GistFeedback.sid == sid,
+            GistFeedback.judge_user_id == uid,
+        ).to_list()
+    }
+    rows = []
+    for system, (_, text, pictures) in sides.items():
+        info = b.system_info.get(system, {})
+        note = feedback.get(system)
+        rows.append({
+            "system": system,
+            "label": b.systems.get(system, system),
+            "model": info.get("model", ""),
+            "public": info.get("public", ""),
+            "text": text,
+            "images": pictures,
+            "machine": source.machine_scores.get(system),
+            "my_rank": mine.ranks.get(system) if mine else None,
+            "feedback": {
+                "edited_text": note.edited_text,
+                "note": note.note,
+                "updated_at": note.updated_at.isoformat(),
+            }
+            if note
+            else None,
+        })
+    rows.sort(
+        key=lambda r: (
+            r["my_rank"] or 99,
+            -((r["machine"] or {}).get("overall") or 0),
+        )
+    )
+    return {
+        "batch": batch,
+        "sid": sid,
+        "family": source.family,
+        "words": source.words,
+        "text": source.text,
+        "reference_summaries": source.reference_summaries,
+        "machine_judge": b.machine_judge,
+        "none_acceptable": bool(mine and mine.none_acceptable),
+        "rows": rows,
+    }
+
+
+@router.put("/batches/{batch}/sources/{sid}/feedback/{system}")
+async def put_feedback(
+    batch: str, sid: str, system: str, data: FeedbackIn, uid: str = Depends(judge_id)
+) -> FeedbackIn:
+    """Save the caller's edited summary and note for one output of an open text."""
+    b, _ = await _open_text(batch, sid, uid)
+    if system not in b.systems:
+        services.raise_not_found(f"system {system}")
+    key = {"batch": batch, "sid": sid, "system": system, "judge_user_id": uid}
+    payload = GistFeedback(**key, **data.model_dump())
+    saved = {"edited_text", "note"}
+    await GistFeedback.get_pymongo_collection().update_one(
+        key,
+        {
+            "$set": {**data.model_dump(), "updated_at": datetime.now(timezone.tz)},
+            "$setOnInsert": get_dict(
+                payload, to_db=True, exclude={*saved, "updated_at", "revision_id"}
+            ),
+        },
+        upsert=True,
+    )
+    return data
+
+
+def _mean(values: list[float]) -> float | None:
+    return round(sum(values) / len(values), 2) if values else None
+
+
+@router.get("/batches/{batch}/showcase")
+async def batch_showcase(batch: str, uid: str = Depends(judge_id)) -> dict[str, Any]:
+    """Scoreboard over the texts open to the caller; closed texts add nothing."""
+    b = await _batch(batch)
+    mine = await _my_rankings(batch, uid)
+    revealed = services.is_revealed(b)
+    sources = await GistSource.find(GistSource.batch == batch).to_list()
+    texts = sorted(
+        (
+            {
+                "sid": s.sid,
+                "family": s.family,
+                "words": s.words,
+                "open": revealed or s.sid in mine,
+            }
+            for s in sources
+        ),
+        key=lambda t: t["sid"],
+    )
+    open_sources = [s for s in sources if revealed or s.sid in mine]
+    systems = []
+    if open_sources:
+        for system, label in b.systems.items():
+            info = b.system_info.get(system, {})
+            scores = [
+                s.machine_scores[system]
+                for s in open_sources
+                if system in s.machine_scores
+            ]
+            ranks = [
+                mine[s.sid].ranks[system]
+                for s in open_sources
+                if s.sid in mine and system in mine[s.sid].ranks
+            ]
+            systems.append({
+                "system": system,
+                "label": label,
+                "model": info.get("model", ""),
+                "public": info.get("public", ""),
+                "n_texts": len(open_sources),
+                "machine_overall": _mean([
+                    x["overall"] for x in scores if x.get("overall")
+                ]),
+                "machine_coverage": _mean([
+                    x["coverage"] for x in scores if x.get("coverage")
+                ]),
+                "machine_faithfulness": _mean([
+                    x["faithfulness"] for x in scores if x.get("faithfulness")
+                ]),
+                "avg_rank": _mean(ranks),
+                "wins": sum(rank == 1 for rank in ranks),
+            })
+        systems.sort(key=lambda r: (r["avg_rank"] or 99, -(r["machine_overall"] or 0)))
+    return {
+        "batch": batch,
+        "created": b.created,
+        "machine_judge": b.machine_judge,
+        "revealed": revealed,
+        "texts": texts,
+        "systems": systems,
     }
