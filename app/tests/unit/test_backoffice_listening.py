@@ -99,6 +99,8 @@ class TestReading:
             "naturalness",
             "intelligibility",
             "note",
+            "verdict",
+            "best",
         }
         assert "engine" not in response.text
         assert "secret" not in response.text
