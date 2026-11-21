@@ -61,6 +61,43 @@ def sources_for(task_type: str | None) -> list[Source]:
     return [s for s in SOURCES if task_type is None or s.type == task_type]
 
 
+# Tasks stopped because the user had too little credit. They stay stored as
+# task_status "error" (mirza-bot reads that status to send its top-up
+# message), but the back-office shows them as their own state, "unfunded", so
+# they never mix with operational failures. ``free_choice_declined`` = the
+# user had too little credit and declined the free option.
+UNFUNDED = "unfunded"
+_UNFUNDED_TEXT = re.compile(r"^(insufficient_quota|free_choice_declined$)")
+# The reason shown in a row is ``error`` first, then ``task_report`` (see
+# tasks._row); the Mongo form below reads them in the same order.
+_UNFUNDED_REASON = [
+    {"error": {"$regex": _UNFUNDED_TEXT.pattern}},
+    {"error": {"$in": [None, ""]}, "task_report": {"$regex": _UNFUNDED_TEXT.pattern}},
+]
+
+
+def is_unfunded(doc: dict[str, Any]) -> bool:
+    """True for an error task whose reason is lack of credit."""
+    if doc.get("task_status") != "error":
+        return False
+    reason = doc.get("error") or doc.get("task_report")
+    return isinstance(reason, str) and _UNFUNDED_TEXT.match(reason) is not None
+
+
+def shown_status(doc: dict[str, Any]) -> str | None:
+    """Status shown in the back-office: ``unfunded`` split out of ``error``."""
+    return UNFUNDED if is_unfunded(doc) else doc.get("task_status")
+
+
+def status_query(status: str) -> dict[str, Any]:
+    """Mongo filter that matches exactly the rows ``shown_status`` gives."""
+    if status == UNFUNDED:
+        return {"task_status": "error", "$and": [{"$or": _UNFUNDED_REASON}]}
+    if status == "error":
+        return {"task_status": "error", "$nor": _UNFUNDED_REASON}
+    return {"task_status": status}
+
+
 def collection(name: str) -> AsyncCollection[dict[str, Any]]:
     """Return a raw async collection by name, bypassing Beanie query helpers."""
     database = TranscribeTask.get_pymongo_collection().database
