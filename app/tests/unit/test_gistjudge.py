@@ -586,7 +586,9 @@ class TestOcrBatch:
         ranked = (
             await client.get(f"{base}/ranking", params={"inline_images": "false"})
         ).json()
-        addresses = src["images"] + [i for c in ranked["candidates"] for i in c["images"]]
+        addresses = src["images"] + [
+            i for c in ranked["candidates"] for i in c["images"]
+        ]
         assert len(addresses) == 5
         assert src["images"][0].startswith(f"{base}/images/0?v=")
         for address in addresses:
