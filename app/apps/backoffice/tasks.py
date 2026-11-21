@@ -13,6 +13,7 @@ from .sources import (
     CHANNELS,
     SOURCES,
     TEXT_LIMIT,
+    UNFUNDED,
     Source,
     aggregate,
     channel_of,
@@ -21,7 +22,9 @@ from .sources import (
     collection,
     public_url,
     short_error,
+    shown_status,
     sources_for,
+    status_query,
     utc,
 )
 
@@ -96,7 +99,7 @@ def _query(
     if flt.user_id:
         query["user_id"] = flt.user_id
     if flt.status:
-        query["task_status"] = flt.status
+        query.update(status_query(flt.status))
     if flt.channel:
         query.update(channel_query(flt.channel))
     created: dict[str, datetime] = {}
@@ -147,12 +150,12 @@ def cost_of(charges: list[dict[str, Any]]) -> tuple[float, bool]:
 def _row(
     task_type: str, doc: dict[str, Any], charges: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    status = doc.get("task_status")
+    status = shown_status(doc)
     finished, duration = _times(doc)
     provider, model = _provider_model(doc)
     cost, refunded = cost_of(charges)
     error = None
-    if status == "error":
+    if status in ("error", UNFUNDED):
         error = short_error(doc.get("error") or doc.get("task_report"))
     return {
         "type": task_type,
@@ -423,6 +426,16 @@ async def _summary(now: datetime) -> dict[str, Any]:
             for row in rows:
                 status = str(row["_id"])
                 by_type[status] = by_type.get(status, 0) + row["n"]
+            # Lack of credit is stored as "error": move it to its own count.
+            unfunded = await aggregate(
+                coll,
+                [{"$match": {**match, **status_query(UNFUNDED)}}, {"$count": "n"}],
+                1,
+            )
+            if unfunded:
+                n = unfunded[0]["n"]
+                by_type["error"] = by_type.get("error", 0) - n
+                by_type[UNFUNDED] = by_type.get(UNFUNDED, 0) + n
     cost: dict[str, float] = {}
     for name, since in windows.items():
         total = await aggregate(
@@ -441,6 +454,9 @@ async def _summary(now: datetime) -> dict[str, Any]:
         "active_30d": len(active["30d"]),
         "tasks": tasks,
         "failures_24h": sum(counts.get("error", 0) for counts in tasks["24h"].values()),
+        "unfunded_24h": sum(
+            counts.get(UNFUNDED, 0) for counts in tasks["24h"].values()
+        ),
         "cost": cost,
         "channels": list(CHANNELS),
     }
