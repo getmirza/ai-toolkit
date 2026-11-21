@@ -161,7 +161,12 @@ def _fixed(place: dict[str, Any]) -> Place:
 
 
 def _assistant_items(
-    kind: str, case: str, sid: str, context: str, proposal: AssistantProposal, place: Place
+    kind: str,
+    case: str,
+    sid: str,
+    context: str,
+    proposal: AssistantProposal,
+    place: Place,
 ) -> list[dict[str, Any]]:
     """The assistant's rejected or uncertain findings of one proposal."""
     return [
@@ -311,9 +316,7 @@ def _by_blind_id(
     return lambda finding_id: place(ids.get(finding_id))
 
 
-async def _judge_items(
-    kind: str, uid: str, batch: GistBatch
-) -> list[dict[str, Any]]:
+async def _judge_items(kind: str, uid: str, batch: GistBatch) -> list[dict[str, Any]]:
     """«همه مردودند» samples and pair-judging reasons of this judge."""
     name, place = batch.batch, _system_place(batch)
     rejected = await GistRanking.find({
