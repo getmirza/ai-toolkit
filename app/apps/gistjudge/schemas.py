@@ -231,10 +231,16 @@ class MeView(BaseModel):
 
 
 class RankingIn(BaseModel):
-    """Shared ranks represent ties. Lower ranks are better."""
+    """
+    Shared ranks represent ties. Lower ranks are better.
+
+    ``none_acceptable`` rejects every candidate; ranks are then optional, and
+    when given they still have to cover every candidate.
+    """
 
     candidate_set: str
     ranks: dict[str, int]
+    none_acceptable: bool = False
 
 
 class RankingCandidate(BaseModel):
@@ -251,3 +257,4 @@ class RankingView(BaseModel):
     candidate_set: str
     candidates: list[RankingCandidate]
     ranks: dict[str, int]
+    none_acceptable: bool = False

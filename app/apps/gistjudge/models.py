@@ -122,6 +122,7 @@ class GistRanking(BaseEntity):
     judge_user_id: str
     candidate_set: str
     ranks: dict[str, int]
+    none_acceptable: bool = False
 
     class Settings:
         """Unique ranking per judge and sample."""

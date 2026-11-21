@@ -416,6 +416,57 @@ class TestJudgingFlow:
         assert result["n_scored"] == 12
         assert sum(row["verdict"] == "tie" for row in result["rows"]) == 4
 
+    async def test_sample_with_no_acceptable_output(self, client, as_judge):
+        base = f"{BASE}/batches/rejected"
+        bundle = make_bundle("rejected")
+        assert (
+            await client.post(f"{BASE}/batches/import", json=bundle)
+        ).status_code == 200
+        first, second = SIDS[:2]
+        url = f"{base}/sources/{first}/ranking"
+        sample = (await client.get(url)).json()
+        assert sample["none_acceptable"] is False
+        rejected = {
+            "candidate_set": sample["candidate_set"],
+            "ranks": {},
+            "none_acceptable": True,
+        }
+        assert (await client.put(url, json=rejected)).status_code == 200
+        assert (await client.get(url)).json() | {"candidates": []} == {
+            **rejected,
+            "candidates": [],
+        }
+        unranked = {**rejected, "none_acceptable": False}
+        assert (await client.put(url, json=unranked)).status_code == 422
+        partial = {**rejected, "ranks": {sample["candidates"][0]["id"]: 1}}
+        assert (await client.put(url, json=partial)).status_code == 422
+
+        other = f"{base}/sources/{second}/ranking"
+        view = (await client.get(other)).json()
+        ids = [c["id"] for c in view["candidates"]]
+        ranked = {
+            "candidate_set": view["candidate_set"],
+            "ranks": dict(zip(ids, [1, 2, 3], strict=True)),
+            "none_acceptable": True,
+        }
+        assert (await client.put(other, json=ranked)).status_code == 200
+        assert (await client.get(other)).json()["ranks"] == ranked["ranks"]
+
+        texts = {t["sid"]: t for t in (await client.get(base)).json()["texts"]}
+        assert all(texts[sid]["judged"] == texts[sid]["pairs"] for sid in SIDS[:2])
+        for sid in SIDS[2:]:
+            rest = f"{base}/sources/{sid}/ranking"
+            view = (await client.get(rest)).json()
+            ids = [c["id"] for c in view["candidates"]]
+            ranks = dict(zip(ids, [1, 2, 3], strict=True))
+            body = {"candidate_set": view["candidate_set"], "ranks": ranks}
+            assert (await client.put(rest, json=body)).status_code == 200
+        assert (await client.post(f"{base}/reveal")).status_code == 200
+        rows = (await client.get(f"{base}/results")).json()["rows"]
+        assert {r["verdict"] for r in rows if r["sid"] in SIDS[:2]} == {"both_bad"}
+        assert "both_bad" not in {r["verdict"] for r in rows if r["sid"] in SIDS[2:]}
+        assert len(rows) == 12
+
     async def test_missing_things_are_404(self, client, as_judge):
         assert (await client.get(f"{BASE}/batches/nope")).status_code == 404
         bundle = make_bundle("flow3")
