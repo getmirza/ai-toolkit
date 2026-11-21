@@ -297,7 +297,8 @@ async def get_ranking(
         GistRanking.sid == sid,
         GistRanking.judge_user_id == uid,
     )
-    ranks = saved.ranks if saved and saved.candidate_set == version else {}
+    current = saved if saved and saved.candidate_set == version else None
+    ranks = current.ranks if current else {}
     return RankingView(
         candidate_set=version,
         candidates=ranking.candidates(pairs),
@@ -306,6 +307,7 @@ async def get_ranking(
             for system, (blind_id, _, _) in ranking.candidate_sides(pairs).items()
             if system in ranks
         },
+        none_acceptable=bool(current and current.none_acceptable),
     )
 
 
@@ -319,22 +321,30 @@ async def put_ranking(
     if data.candidate_set != ranking.candidate_set(pairs):
         raise HTTPException(409, "The sample changed. Reload the ranking.")
     sides = ranking.candidate_sides(pairs)
-    if data.ranks.keys() != {side[0] for side in sides.values()} or any(
-        not 1 <= rank <= len(sides) for rank in data.ranks.values()
+    rejected_unranked = data.none_acceptable and not data.ranks
+    if not rejected_unranked and (
+        data.ranks.keys() != {side[0] for side in sides.values()}
+        or any(not 1 <= rank <= len(sides) for rank in data.ranks.values())
     ):
         raise HTTPException(422, "Provide a valid rank for every candidate.")
     key = {"batch": batch, "sid": sid, "judge_user_id": uid}
     payload = GistRanking(
         **key,
         candidate_set=data.candidate_set,
-        ranks={system: data.ranks[side[0]] for system, side in sides.items()},
+        ranks={
+            system: data.ranks[side[0]]
+            for system, side in sides.items()
+            if side[0] in data.ranks
+        },
+        none_acceptable=data.none_acceptable,
     )
+    saved = {"ranks", "candidate_set", "none_acceptable"}
     await GistRanking.get_pymongo_collection().update_one(
         key,
         {
-            "$set": {"ranks": payload.ranks, "candidate_set": payload.candidate_set},
+            "$set": {field: getattr(payload, field) for field in saved},
             "$setOnInsert": get_dict(
-                payload, to_db=True, exclude={"ranks", "candidate_set", "revision_id"}
+                payload, to_db=True, exclude={*saved, "revision_id"}
             ),
         },
         upsert=True,

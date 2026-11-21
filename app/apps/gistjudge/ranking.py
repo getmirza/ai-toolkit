@@ -51,6 +51,10 @@ def ranked_rows(
     rows = {}
     for ranking in rankings:
         group = by_sample.get(ranking.sid, [])
-        if group and ranking.candidate_set == candidate_set(group):
+        if not group or ranking.candidate_set != candidate_set(group):
+            continue
+        if ranking.none_acceptable:
+            rows.update({pair.pair: {"verdict": "both_bad"} for pair in group})
+        else:
             rows.update(pair_verdicts(group, ranking.ranks))
     return rows
