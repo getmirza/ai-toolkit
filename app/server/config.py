@@ -66,6 +66,11 @@ class Settings(config.Settings):
     # Blind listening runs: <dir>/<run_id>/listening_form.csv + <sample_id>.mp3.
     # Unset = the listening pages are off. Never holds an engine key file.
     backoffice_listening_dir: str | None = os.getenv("BACKOFFICE_LISTENING_DIR")
+    # Engine keys of those runs: <dir>/<run_id>/key.json, kept apart from the audio.
+    # Read only for the problems page, and only for a run the judge has finished.
+    backoffice_listening_key_dir: str | None = os.getenv(
+        "BACKOFFICE_LISTENING_KEY_DIR"
+    )
     # The one tenant the back-office may read. Unset = fail closed (no access).
     backoffice_tenant_id: str | None = os.getenv("BACKOFFICE_TENANT_ID")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")

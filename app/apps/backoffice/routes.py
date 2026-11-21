@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 
 from server.config import Settings
 
-from . import benchmarks, listening, prejudgment, tasks, users
+from . import benchmarks, listening, prejudgment, problems, tasks, users
 from .access import Admin, require_backoffice
 from .audit import access_log, record
 from .models import BackofficeAudit
@@ -463,3 +463,40 @@ async def export_listening(run_id: str, admin: Admin = Depends(READ)) -> Respons
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.get("/problems/{kind}")
+async def list_problems(
+    kind: problems.Kind, admin: Admin = Depends(LISTEN_AUDIO)
+) -> dict[str, Any]:
+    """Problems found while judging one kind, with their triage state."""
+    with access_log("problems.list", admin) as log:
+        items = await problems.collect(kind, admin.user_id)
+        log["rows"] = len(items)
+    return {"kind": kind, "categories": problems.CATEGORIES[kind], "items": items}
+
+
+@router.put("/problems/{kind}/state")
+async def set_problem_state(
+    kind: problems.Kind,
+    data: problems.ProblemStateIn,
+    admin: Admin = Depends(LISTEN_RATE),
+) -> dict[str, Any]:
+    """Mark one problem open or resolved, or set its type."""
+    with access_log("problems.state", admin) as log:
+        await record(admin, "problem_state", f"problems:{kind}:{data.key}")
+        saved = await problems.save_state(kind, admin.user_id, data)
+        log["rows"] = 1
+    return saved
+
+
+@router.post("/problems/{kind}/categorize")
+async def categorize_problems(
+    kind: problems.Kind, admin: Admin = Depends(LISTEN_RATE)
+) -> dict[str, int]:
+    """Let the assistant set the type of every problem that has none yet."""
+    with access_log("problems.categorize", admin) as log:
+        await record(admin, "problems_categorize", f"problems:{kind}")
+        saved = await problems.categorize(kind, admin.user_id)
+        log["rows"] = saved
+    return {"categorized": saved}
