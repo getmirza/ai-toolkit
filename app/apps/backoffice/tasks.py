@@ -22,8 +22,8 @@ from .sources import (
     collection,
     public_url,
     short_error,
-    sources_for,
     shown_status,
+    sources_for,
     status_query,
     utc,
 )

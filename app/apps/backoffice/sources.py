@@ -77,7 +77,7 @@ _UNFUNDED_REASON = [
 
 
 def is_unfunded(doc: dict[str, Any]) -> bool:
-    """True for an error task whose reason is lack of credit."""
+    """Tell whether an error task stopped for lack of credit."""
     if doc.get("task_status") != "error":
         return False
     reason = doc.get("error") or doc.get("task_report")

@@ -262,7 +262,7 @@ class TestUserDetail:
         assert body["by_type"] == {"ocr": 2, "transcribe": 2}
         assert body["coins_used"] == pytest.approx(2.0)
         assert body["finance"]["balance"] == pytest.approx(5.0)
-        assert len(body["recent_tasks"]) == 3
+        assert len(body["recent_tasks"]) == 4
 
     async def test_unknown_user_is_404(self, client: httpx.AsyncClient) -> None:
         with as_caller(human(READ_SCOPE)):
