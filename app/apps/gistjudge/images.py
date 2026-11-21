@@ -1,4 +1,5 @@
-"""Page pictures served one by one, so the browser can keep them.
+"""
+Page pictures served one by one, so the browser can keep them.
 
 Batches store pictures as data URLs. Sent inside the sample JSON they made one
 OCR sample about 1.6 MB, downloaded again on every visit. With
@@ -19,7 +20,8 @@ from fastapi import Response
 
 from . import services
 
-# private: only this judge's browser keeps it; immutable: the address changes with the picture.
+# private: only this judge's browser keeps it.
+# immutable: the address changes whenever the picture does.
 CACHE_CONTROL = "private, max-age=604800, immutable"
 _DATA_URL = re.compile(r"^data:(image/(?:jpeg|png|webp));base64,(.+)$", re.DOTALL)
 
@@ -38,16 +40,17 @@ def candidate_base(batch: str, sid: str, candidate: str) -> str:
     return f"{source_base(batch, sid)}/candidates/{_seg(candidate)}"
 
 
+def _short_hash(image: str) -> str:
+    return sha1(image.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
 def addresses(base: str, images: list[str]) -> list[str]:
     """One address per picture; ``v`` changes whenever the picture changes."""
-    return [
-        f"{base}/images/{n}?v={sha1(image.encode(), usedforsecurity=False).hexdigest()[:12]}"
-        for n, image in enumerate(images)
-    ]
+    return [f"{base}/images/{n}?v={_short_hash(image)}" for n, image in enumerate(images)]
 
 
 def picture(images: list[str], n: int) -> Response:
-    """The n-th picture as image bytes; 404 when it is missing or not a picture."""
+    """Return the n-th picture as image bytes; 404 when missing or not a picture."""
     match = _DATA_URL.match(images[n]) if 0 <= n < len(images) else None
     if match is None:
         services.raise_not_found(f"image {n}")

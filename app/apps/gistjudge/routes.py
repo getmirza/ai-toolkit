@@ -188,7 +188,8 @@ async def source(
     inline_images: bool = True,
     uid: str = Depends(judge_id),
 ) -> SourceView:
-    """Return the full source text plus reference summaries.
+    """
+    Return the full source text plus reference summaries.
 
     ``inline_images=false`` gives picture addresses instead of the pictures.
     """
@@ -335,7 +336,8 @@ async def get_ranking(
     inline_images: bool = True,
     uid: str = Depends(judge_id),
 ) -> RankingView:
-    """Return blinded candidates and the judge's current ranks.
+    """
+    Return blinded candidates and the judge's current ranks.
 
     ``inline_images=false`` gives picture addresses instead of the pictures.
     """
