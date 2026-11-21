@@ -895,6 +895,8 @@ class TestShowcase:
 
     def test_machine_score_can_be_a_mean_of_judges(self):
         bundle = make_bundle()
-        bundle["machine_scores"] = {"arg_1": {"prod": {"overall": 8.5, "coverage": 9.0}}}
+        bundle["machine_scores"] = {
+            "arg_1": {"prod": {"overall": 8.5, "coverage": 9.0}}
+        }
         parsed = BatchBundle(**bundle)
-        assert parsed.machine_scores["arg_1"]["prod"].overall == 8.5
+        assert parsed.machine_scores["arg_1"]["prod"].overall == pytest.approx(8.5)

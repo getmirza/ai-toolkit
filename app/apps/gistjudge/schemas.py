@@ -198,7 +198,11 @@ class BundlePair(BaseModel):
 
 
 class MachineScore(BaseModel):
-    """A draft machine score (1-10, may be a mean of judges); a human ranking confirms or overrides it."""
+    """
+    A draft machine score, 1-10 (a mean of judges may be fractional).
+
+    A human ranking confirms or overrides it.
+    """
 
     coverage: float | None = Field(default=None, ge=1, le=10)
     faithfulness: float | None = Field(default=None, ge=1, le=10)

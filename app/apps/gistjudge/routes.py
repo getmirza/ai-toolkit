@@ -548,7 +548,7 @@ async def text_showcase(
         ).to_list()
     }
     rows = []
-    for system, (_, text, images) in sides.items():
+    for system, (_, text, pictures) in sides.items():
         info = b.system_info.get(system, {})
         note = feedback.get(system)
         rows.append({
@@ -557,7 +557,7 @@ async def text_showcase(
             "model": info.get("model", ""),
             "public": info.get("public", ""),
             "text": text,
-            "images": images,
+            "images": pictures,
             "machine": source.machine_scores.get(system),
             "my_rank": mine.ranks.get(system) if mine else None,
             "feedback": {
