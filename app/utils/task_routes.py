@@ -222,6 +222,9 @@ async def create_and_start_task(
         if earlier is None:
             raise
         return _replay(request, earlier, fingerprint, key)
+    from apps.library import hooks as library_hooks
+
+    await library_hooks.attach_link_task(item)
     from utils import content_cache
 
     if await content_cache.reuse_or_register(item, refresh=refresh):

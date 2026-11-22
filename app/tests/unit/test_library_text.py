@@ -14,6 +14,8 @@ from apps.library.models import Source
 from apps.library.schemas import SourceUpsert, TaskRef
 from apps.ocr.models import OcrTask
 from apps.transcribe.models import TranscribeTask
+from apps.webpage.models import WebpageTask
+from apps.youtube.models import YoutubeTranscriptTask
 from server.server import app as fastapi_app
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
@@ -110,6 +112,38 @@ class TestChoosingTheJob:
         assert page.mode == "text"
         assert page.text == "صفحه یک\n\nصفحه دو"
         assert page.total == len("صفحه یک\n\nصفحه دو")
+
+    @pytest.mark.parametrize(
+        ("model", "task_kind", "fields"),
+        [
+            (YoutubeTranscriptTask, "youtube", {"video_id": "dQw4w9WgXcQ"}),
+            (WebpageTask, "webpage", {"url": "https://example.com/page"}),
+        ],
+    )
+    async def test_link_task_text_is_read_from_its_job(
+        self,
+        db: None,
+        who: tuple[str, str],
+        model: Any,
+        task_kind: str,
+        fields: dict[str, object],
+    ):
+        uid = await job(model, who, result="متن پیوند", **fields)
+        src = await source_for(
+            who,
+            TaskRef(kind=task_kind, uid=uid),  # type: ignore[arg-type]
+            kind="link",
+        )
+
+        page = await text.read_text(*who, src.uid)
+
+        assert (page.text_state, page.mode, page.text) == (
+            "ready",
+            "text",
+            "متن پیوند",
+        )
+        assert page.job is not None
+        assert (page.job.kind, page.job.uid) == (task_kind, uid)
 
     async def test_newest_finished_job_wins(self, db: None, who: tuple[str, str]):
         old = await job(

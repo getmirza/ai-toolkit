@@ -15,17 +15,27 @@ from __future__ import annotations
 
 import logging
 from typing import Literal, Protocol
+from urllib.parse import urlsplit
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from pydantic import TypeAdapter, ValidationError
 
 from . import services
 from .models import Source
-from .schemas import ClientRef, SourceUpsert, TaskRef
+from .schemas import (
+    LINK_URL_MAX_CHARS,
+    ClientRef,
+    ForwardFrom,
+    Origin,
+    SourceKind,
+    SourceUpsert,
+    TaskRef,
+)
 
 logger = logging.getLogger(__name__)
 
-TaskKind = Literal["transcribe", "ocr"]
+TaskKind = Literal["transcribe", "ocr", "youtube", "webpage"]
+LinkTaskKind = Literal["youtube", "webpage"]
 
 
 class Job(Protocol):
@@ -38,9 +48,16 @@ class Job(Protocol):
 
 
 _CLIENT_REF = TypeAdapter(ClientRef)
-_KIND_OF: dict[str, Literal["recording", "document"]] = {
+_FORWARD_FROM = TypeAdapter(ForwardFrom)
+_KIND_OF: dict[TaskKind, SourceKind] = {
     "transcribe": "recording",
     "ocr": "document",
+    "youtube": "link",
+    "webpage": "link",
+}
+_LINK_TASK_KIND: dict[str, LinkTaskKind] = {
+    "YoutubeTranscriptTask": "youtube",
+    "WebpageTask": "webpage",
 }
 # A media address is short; an inline payload never belongs in the library.
 _MAX_MEDIA_REF = 500
@@ -81,6 +98,66 @@ def _duration_ms(task: Job) -> int | None:
     return None
 
 
+def _valid_url(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > LINK_URL_MAX_CHARS:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return value
+
+
+def _source_url(kind: TaskKind, task: Job) -> str | None:
+    if source_url := _valid_url(_meta(task).get("source_url")):
+        return source_url
+    if kind == "youtube":
+        video_id = getattr(task, "video_id", None)
+        if isinstance(video_id, str) and video_id:
+            return f"https://www.youtube.com/watch?v={video_id}"
+    if kind == "webpage":
+        return _valid_url(getattr(task, "url", None))
+    return None
+
+
+def _forward_from(task: Job) -> ForwardFrom | None:
+    raw = _meta(task).get("forward_from")
+    if raw is None:
+        return None
+    try:
+        return _FORWARD_FROM.validate_python(raw)
+    except ValidationError:
+        return None
+
+
+def _origin(task: Job) -> Origin | None:
+    meta = _meta(task)
+    platform = meta.get("platform")
+    if meta.get("source") != "mirza-bot":
+        return None
+    if platform == "telegram":
+        return "telegram"
+    if platform == "bale":
+        return "bale"
+    return None
+
+
+def _title(task: Job) -> str | None:
+    meta = _meta(task)
+    for key in ("title", "file_name_hint", "file_name", "name"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:200]
+    provider_meta = getattr(task, "provider_meta", None)
+    if isinstance(provider_meta, dict):
+        value = provider_meta.get("title")
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:200]
+    return None
+
+
 async def attach_task(kind: TaskKind, task: Job) -> None:
     """Join a new job to the library; never raises."""
     try:
@@ -89,10 +166,21 @@ async def attach_task(kind: TaskKind, task: Job) -> None:
         logger.exception("library attach failed task=%s", getattr(task, "uid", "?"))
 
 
+async def attach_link_task(task: Job) -> None:
+    """Attach a supported link task at the shared task-creation boundary."""
+    kind = _LINK_TASK_KIND.get(type(task).__name__)
+    if kind is not None:
+        await attach_task(kind, task)
+
+
 async def _attach(kind: TaskKind, task: Job) -> None:
     meta = _meta(task)
     client_ref = client_ref_of(task)
-    if client_ref is None or meta.get("mode") == "process_only":
+    if (
+        client_ref is None
+        or meta.get("mode") == "process_only"
+        or meta.get("realtime") is True
+    ):
         return
     tenant_id = getattr(task, "tenant_id", None)
     user_id = getattr(task, "user_id", None)
@@ -104,20 +192,25 @@ async def _attach(kind: TaskKind, task: Job) -> None:
         "user_id": user_id,
         "client_ref": client_ref,
     })
-    # A resend of the same recording is one more job on the same source.
-    refs = [*(existing.task_refs if existing else []), ref]
-    refs = list({(r.kind, r.uid): r for r in refs}.values())
+    source_url = _source_url(kind, task)
     data = SourceUpsert(
-        kind=None if existing else _KIND_OF[kind],
+        kind="link" if source_url else (None if existing else _KIND_OF[kind]),
         library_id=_text(task, "library_id"),
+        title=_title(task),
         duration_ms=_duration_ms(task),
         media_ref=_media_ref(task),
-        state="text_pending",
-        task_refs=refs,
+        url=source_url,
+        forward_from=_forward_from(task),
+        state=None if existing and existing.state == "text_ready" else "text_pending",
     )
     try:
-        await services.upsert_by_ref(
-            tenant_id, user_id, client_ref, data, trace_id=_text(task, "trace_id")
+        source, _ = await services.upsert_by_ref(
+            tenant_id,
+            user_id,
+            client_ref,
+            data,
+            trace_id=_text(task, "trace_id"),
+            origin=_origin(task),
         )
     except BaseHTTPException as error:
         # An unknown or archived library: the recording still goes to the main one.
@@ -129,9 +222,18 @@ async def _attach(kind: TaskKind, task: Job) -> None:
             error.status_code,
         )
         data.library_id = None
-        await services.upsert_by_ref(
-            tenant_id, user_id, client_ref, data, trace_id=_text(task, "trace_id")
+        source, _ = await services.upsert_by_ref(
+            tenant_id,
+            user_id,
+            client_ref,
+            data,
+            trace_id=_text(task, "trace_id"),
+            origin=_origin(task),
         )
+    await Source.get_pymongo_collection().update_one(
+        {"uid": source.uid},
+        {"$addToSet": {"task_refs": ref.model_dump()}},
+    )
 
 
 async def settle_task(
@@ -144,6 +246,24 @@ async def settle_task(
         logger.exception("library settle failed task=%s", getattr(task, "uid", "?"))
 
 
+async def settle_link_task(task: Job) -> None:
+    """Settle a supported terminal link task; never raises through its hook."""
+    kind = _LINK_TASK_KIND.get(type(task).__name__)
+    if kind is None:
+        return
+    status = getattr(task, "task_status", None)
+    status_value = getattr(status, "value", status)
+    ok = status_value == "completed"
+    reason = None
+    if not ok:
+        for key in ("failure_code", "task_report", "result"):
+            value = getattr(task, key, None)
+            if isinstance(value, str) and value:
+                reason = value
+                break
+    await settle_task(kind, task, ok=ok, reason=reason)
+
+
 async def _settle(kind: TaskKind, task: Job, *, ok: bool, reason: str | None) -> None:
     source = await Source.find_one({
         "tenant_id": getattr(task, "tenant_id", None),
@@ -153,10 +273,16 @@ async def _settle(kind: TaskKind, task: Job, *, ok: bool, reason: str | None) ->
     if source is None:
         return
     wanted = "text_ready" if ok else "failed"
-    if source.state == wanted:
+    title = _title(task)
+    title_changed = bool(title and not source.title)
+    if title_changed:
+        source.title = title or ""
+    if source.state == wanted and not title_changed:
         return
     # Another job of the same source may have given a text already: keep it.
     if not ok and source.state == "text_ready":
+        if title_changed:
+            await source.save()
         return
     source.state = wanted
     await source.save()

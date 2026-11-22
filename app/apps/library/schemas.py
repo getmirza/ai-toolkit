@@ -6,7 +6,13 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
 Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
@@ -48,10 +54,26 @@ CHANGES_MAX_LIMIT = 500
 
 
 class TaskRef(BaseModel):
-    """A transcription or OCR job that made (part of) a source's text."""
+    """A job that made (part of) a source's text."""
 
-    kind: Literal["transcribe", "ocr", "link"]
+    kind: Literal["transcribe", "ocr", "youtube", "webpage", "link"]
     uid: str = Field(max_length=64)
+
+
+class ForwardFrom(BaseModel):
+    """Original channel or sender identity for forwarded messenger content."""
+
+    kind: Literal["channel", "user", "hidden"]
+    id: str | None = Field(default=None, max_length=128)
+    username: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def _no_third_person_identity(self) -> ForwardFrom:
+        """Keep nothing about a person who forwarded-from: only that it was one."""
+        if self.kind in {"user", "hidden"}:
+            self.id = self.username = self.title = None
+        return self
 
 
 class LibraryCreate(BaseModel):
@@ -95,6 +117,7 @@ class SourceUpsert(BaseModel):
     media_ref: str | None = Field(default=None, max_length=500)
     task_refs: list[TaskRef] | None = Field(default=None, max_length=20)
     url: str | None = Field(default=None, max_length=LINK_URL_MAX_CHARS)
+    forward_from: ForwardFrom | None = None
     # Used only when the source is made; an update never changes the origin.
     origin: ClientOrigin | None = None
 
@@ -125,6 +148,7 @@ class SourceView(BaseModel):
     media_ref: str | None
     task_refs: list[TaskRef]
     url: str | None = None
+    forward_from: ForwardFrom | None = None
     created_at: datetime
     updated_at: datetime
     deleted: bool
@@ -185,7 +209,7 @@ class SpeakerView(BaseModel):
     seconds: float
 
 
-JobKind = Literal["transcribe", "ocr"]
+JobKind = Literal["transcribe", "ocr", "youtube", "webpage"]
 
 
 class TextJob(BaseModel):

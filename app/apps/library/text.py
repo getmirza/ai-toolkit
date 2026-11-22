@@ -16,6 +16,8 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.ocr.models import OcrTask
 from apps.transcribe.models import TranscribeTask
+from apps.webpage.models import WebpageTask
+from apps.youtube.models import YoutubeTranscriptTask
 
 from . import services
 from .models import Source
@@ -40,7 +42,12 @@ _MAX_REASON = 120
 _EPOCH = datetime.min.replace(tzinfo=UTC)
 
 # (kind in task_refs) -> the collection that holds that kind of job
-_MODELS: dict[JobKind, Any] = {"transcribe": TranscribeTask, "ocr": OcrTask}
+_MODELS: dict[JobKind, Any] = {
+    "transcribe": TranscribeTask,
+    "ocr": OcrTask,
+    "youtube": YoutubeTranscriptTask,
+    "webpage": WebpageTask,
+}
 
 
 def _moment(row: dict[str, Any]) -> datetime:
