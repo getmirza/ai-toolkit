@@ -24,9 +24,8 @@ from apps.texttospeech.audio_format import (
     encode_tts_audio,
     is_gemini_tts_model,
 )
-from apps.transcribe import free_engine, model_names
+from apps.transcribe import free_engine, model_names, soniox_files
 from apps.transcribe import services as transcribe_services
-from apps.transcribe import soniox_files
 from server.config import Settings
 from utils.billing import finance
 
@@ -69,18 +68,47 @@ def _language_hints(language: str | None) -> list:
     return hints
 
 
+_FIRST_POLL_SECONDS = 0.25
+
+
 async def _poll_transcription(job_id: str) -> object:
-    """Poll Soniox until the job completes or fails."""
+    """
+    Poll Soniox until the job completes or fails.
+
+    The first checks are quick and then back off to the configured interval. A
+    5-second dictation is ready about 2 s after upload; a fixed 10 s interval
+    made it wait 12.7 s instead of 2.8 s (measured 2026-11-22). Long files still
+    end at the configured interval, and the time limit stays 120 intervals.
+    """
     soniox = transcribe_services.get_soniox_client()
-    poll_interval = Settings.transcribe_poll_interval_seconds
-    for _ in range(120):
+    ceiling = Settings.transcribe_poll_interval_seconds
+    budget = 120 * ceiling
+    delay = min(_FIRST_POLL_SECONDS, ceiling)
+    waited = 0.0
+    for _ in range(10_000):
         job_result = await soniox.get_transcription_job_async(job_id)
         if job_result.status == TranscriptionJobStatus.COMPLETED:
             return job_result
         if job_result.status == TranscriptionJobStatus.ERROR:
             raise openai_error(502, "upstream_error", "Transcription job failed")
-        await asyncio.sleep(poll_interval)
+        if waited >= budget:
+            break
+        await asyncio.sleep(delay)
+        waited += delay
+        delay = min(delay * 2, ceiling)
     raise openai_error(504, "timeout", "Transcription timed out")
+
+
+def _reject_realtime_soniox(provider: str, source_model: str, requested: str) -> None:
+    """Soniox serves realtime models only over its streaming socket, not for files."""
+    if provider == "soniox" and "-rt-" in source_model:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            f"{requested} is a realtime model; use the realtime WebSocket, "
+            "or soniox/stt-async-v5 for file transcription",
+            param="model",
+        )
 
 
 async def create_speech(
@@ -516,6 +544,7 @@ async def create_transcription(
     requested_model, mirza_name = _split_mirza_name(model)
     provider, source_model = _provider_model(requested_model)
     await _require_transcription_model(provider, requested_model, mirza_name)
+    _reject_realtime_soniox(provider, source_model, requested_model)
 
     duration_seconds = await _probe_audio_duration(content, filename)
     estimated_minutes = max(duration_seconds / 60.0, 1.0 / 60.0)
