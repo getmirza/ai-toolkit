@@ -81,6 +81,7 @@ _MEDIA_REF_MAX = 500
 _TITLE_MAX = 200
 _ROLLBACK_CHUNK = 500
 _SHORT_ID = 7
+_SHORT_BOT_VOICE_SECONDS = 120
 
 
 @dataclass
@@ -305,6 +306,25 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _is_short_bot_voice(doc: dict[str, Any]) -> bool:
+    """Skip legacy short personal bot voices that predate ``mode=process_only``."""
+    meta = doc.get("meta_data")
+    if not isinstance(meta, dict) or meta.get("source") != "mirza-bot":
+        return False
+    if meta.get("content_type") not in {"voice", "audio"}:
+        return False
+    if meta.get("forward_from") or meta.get("forwarded"):
+        return False
+    duration = doc.get("audio_duration_seconds")
+    if duration is None or isinstance(duration, bool):
+        duration = meta.get("audio_duration_seconds")
+    return (
+        isinstance(duration, int | float)
+        and not isinstance(duration, bool)
+        and 0 <= duration < _SHORT_BOT_VOICE_SECONDS
+    )
+
+
 def _usable(doc: dict[str, Any], report: BackfillReport) -> bool:
     """Say whether a job can become a source; count the reason when it cannot."""
     if doc.get("is_deleted"):
@@ -313,10 +333,13 @@ def _usable(doc: dict[str, Any], report: BackfillReport) -> bool:
         report.skipped_no_user += 1
     elif not _text(doc.get("uid")):
         report.skipped_invalid += 1
-    elif isinstance(doc.get("meta_data"), dict) and (
-        doc["meta_data"].get("mode") == "process_only"
-        or doc["meta_data"].get("realtime") is True
-    ):
+    elif (
+        isinstance(doc.get("meta_data"), dict)
+        and (
+            doc["meta_data"].get("mode") == "process_only"
+            or doc["meta_data"].get("realtime") is True
+        )
+    ) or _is_short_bot_voice(doc):
         report.skipped_process_only += 1
     else:
         return True
