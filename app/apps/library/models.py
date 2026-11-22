@@ -13,6 +13,9 @@ from .schemas import (
     EventType,
     ForwardFrom,
     Origin,
+    ProfileLlm,
+    ProfileSource,
+    ProfileTopic,
     SourceKind,
     SourceState,
     TaskRef,
@@ -111,4 +114,59 @@ class SourceEvent(TenantUserEntity):
         indexes: ClassVar[list[IndexModel]] = [
             *TenantUserEntity.Settings.indexes,
             IndexModel([("source_id", ASCENDING), ("at", ASCENDING)]),
+        ]
+
+
+class LibraryProfile(TenantUserEntity):
+    """
+    What a user is interested in, built from their library (one per user).
+
+    Holds labels, handles, counts and source uids only: never a transcript,
+    an excerpt or any other raw text of the user's content.
+    """
+
+    content_inputs: int = 0
+    distinct_days: int = 0
+    last_input_at: datetime | None = None
+    sources: list[ProfileSource] = Field(default_factory=list)
+    youtube_video_ids: list[str] = Field(default_factory=list)
+    topics: list[ProfileTopic] = Field(default_factory=list)
+    language: str | None = None
+    built_at: datetime
+    built_from_count: int = 0
+    version: int = 1
+    llm: ProfileLlm | None = None
+
+    class Settings:
+        """One profile per user."""
+
+        name = "library_profiles"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [("tenant_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+                name="profile_owner",
+            ),
+        ]
+
+
+class ProfileLlmCall(TenantUserEntity):
+    """One model call made to build a profile: who, which model, what it cost."""
+
+    run_id: str
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    ok: bool = True
+    error: str | None = None
+
+    class Settings:
+        """Read the bill of a run."""
+
+        name = "library_profile_llm_calls"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel([("run_id", ASCENDING)]),
         ]

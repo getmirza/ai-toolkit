@@ -305,3 +305,36 @@ class AskResponse(BaseModel):
     skipped: list[AskSkipped]
     skipped_count: int = 0
     uid: str | None = None
+
+
+ProfileSourceType = Literal[
+    "youtube_channel", "x_account", "domain", "telegram_channel", "bale_channel"
+]
+
+
+class ProfileSource(BaseModel):
+    """One real origin of the user's content: a channel, an account or a site."""
+
+    type: ProfileSourceType
+    handle: str | None = Field(default=None, max_length=200)
+    name: str | None = Field(default=None, max_length=300)
+    count: int = 0
+    last_seen_at: datetime | None = None
+    evidence: list[str] = Field(default_factory=list)
+
+
+class ProfileTopic(BaseModel):
+    """One topic of interest: a short Persian label, its weight and its evidence."""
+
+    label: str = Field(max_length=80)
+    weight: float = Field(ge=0, le=1)
+    evidence: list[str] = Field(default_factory=list)
+
+
+class ProfileLlm(BaseModel):
+    """The model call that made the topics (no text, only the bill)."""
+
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0

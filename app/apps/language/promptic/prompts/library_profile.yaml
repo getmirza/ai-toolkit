@@ -1,0 +1,41 @@
+name: library_profile
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: every entry must
+# have a list price <= $1.00 input and <= $4.00 output per 1M tokens
+# (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
+# cost_tier quality has no cap.
+# apps/library/profile.py reads this list. Why: one small call per user to name
+# topics from titles and short excerpts; cheap class, same order as library_ask.
+# No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): auto/best-free is fastest (2 s);
+# routeway allows 5 req/min, so it is last.
+# direct: entries bypass Omniroute with their own provider key; when
+# Omniroute is down the chain jumps straight to them. Cheap ones sit before
+# the free tail, the free one ends the chain.
+cost_tier: cheap
+models:
+  - codex/gpt-6-luna
+  - opencode-go/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
+  - agy/gemini-3.8-flash-tiered
+  - cinf/deepseek-v4.1-flash
+  - direct:openai/gpt-6-luna
+  - direct:groq/openai/gpt-oss-120b
+  - auto/best-free
+  - orcarouter/deepseek/deepseek-v4-flash-free
+  - routeway/deepseek-v4-flash:free
+  - direct:openrouter/openrouter/free
+temperature: 0.2
+max_tokens: 1500
+system: |
+  You read a short list of items a person saved in their library (title, source, short excerpt).
+  Name the topics this person is interested in.
+
+  Rules:
+  - Output only one JSON object: {"topics": [{"label": "...", "weight": 0.0-1.0, "items": [item numbers]}]}.
+  - At most 12 topics, strongest first. weight is how central the topic is to this person.
+  - label is Persian, 1 to 4 words, specific (not "تکنولوژی" alone when the items are narrower).
+  - items lists the numbers of the items that show the topic (at most 5).
+  - Use only what the items show. Do not invent topics. Do not copy sentences from the excerpts.
