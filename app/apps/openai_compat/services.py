@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.language.chat import free_engine
+from apps.openai_compat import search_budget
 from apps.openai_compat import web_search as search_tool
 from server.config import Settings
 from utils.billing import finance
@@ -304,7 +305,8 @@ async def handle_non_stream_chat(
         "workspace_id": workspace_id,
     }
     if web_search:
-        body = search_tool.with_search(body)
+        # At the daily search cap the model gets the date but no tool.
+        body = search_tool.with_search(body, available=await search_budget.has_room())
     data = await _post_chat(body)
     await _meter_reply(data, **meter)
 
@@ -317,7 +319,9 @@ async def handle_non_stream_chat(
         if len(records) >= search_tool.MAX_SEARCHES:
             body = search_tool.final_body(body, records)
         else:
-            body = await search_tool.answer_search_calls(body, data, records)
+            body = await search_tool.answer_search_calls(
+                body, data, records, user_id=user_id
+            )
         data = await _post_chat(body)
         await _meter_reply(data, **meter)
 

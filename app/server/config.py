@@ -161,6 +161,11 @@ class Settings(config.Settings):
         "DEFAULT_TTS_MODEL", "google/gemini-3.1-flash-tts-preview"
     )
 
+    # Chat web search: hard spend cap per Tehran day, all users together
+    # (owner 2026-11-22). Alerts at 80% and at the cap read it from /metrics.
+    web_search_daily_cap_usd: float = float(
+        os.getenv("WEB_SEARCH_DAILY_CAP_USD", "2.0")
+    )
     exa_api_key: str | None = os.getenv("EXA_API_KEY")
     replicate_api_key: str | None = os.getenv("REPLICATE_API_KEY")
     fal_api_key: str | None = os.getenv("FAL_API_KEY")

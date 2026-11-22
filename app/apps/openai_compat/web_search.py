@@ -12,9 +12,17 @@ How it works, step by step:
    ``final_body`` hands it the results as plain text and asks for the answer.
    (Some models keep calling tools even with ``tool_choice: none``.)
 
-Searches use the model router's search API: Exa first, Brave if Exa fails.
-Search is free for users for now (owner, 2026-11-01); its cost is only
-logged so the price can be decided from real numbers.
+Searches use the model router's search API: Brave first ($0.005, prices in
+the snippets), Exa once if Brave fails ($0.007). Each try has a time limit;
+when both fail the model is told search is unavailable and answers without it.
+
+Search is free for users for now (owner, 2026-11-01). Its cost goes into a
+shared daily total with a hard cap (``search_budget``, owner 2026-11-22); at
+the cap the model gets no search tool and says it could not check live data.
+
+Every search is one log line ``web_search outcome=...`` with numbers only
+(provider, cost, result count, query length, user and trace id): never the
+query or the results, which are the user's text.
 """
 
 from __future__ import annotations
@@ -28,16 +36,31 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from apps.openai_compat import search_budget
 from server.config import Settings
 from utils.integrations.openrouter import build_headers
+from utils.prom import REGISTRY, Counter
+from utils.tracing import get_trace_id
 
 logger = logging.getLogger(__name__)
 
-SEARCH_PROVIDERS = ("exa-search", "brave-search")
+# First try, then the one retry on the other provider.
+SEARCH_PROVIDERS = ("brave-search", "exa-search")
 MAX_SEARCHES = 3  # per user message
 RESULTS_PER_SEARCH = 5
 SNIPPET_CHARS = 700
-SEARCH_TIMEOUT_S = 10.0
+SEARCH_TIMEOUT_S = 8.0  # per try; two tries stay under 20 s
+
+SEARCHES = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_web_searches_total",
+        "Chat web searches by provider and outcome.",
+        {
+            "provider": (*SEARCH_PROVIDERS, "none"),
+            "outcome": ("ok", "failed", "capped", "budget_error"),
+        },
+    )
+)
 
 TOOL_NAME = "web_search"
 WEB_SEARCH_TOOL = {
@@ -102,14 +125,25 @@ def to_jalali(year: int, month: int, day: int) -> tuple[int, int, int]:
     return jy, 7 + (days - 186) // 30, 1 + (days - 186) % 30
 
 
-def date_note(now: datetime) -> str:
+NO_SEARCH_NOTE = (
+    "Live web search is not available right now. If the question needs fresh "
+    "facts (prices, rates, news), say you could not check live data and that "
+    "what you know may be out of date. Never claim you searched."
+)
+
+
+def date_note(now: datetime, *, search: bool = True) -> str:
     """Instructions that tell the model today's date and how to use search."""
     jy, jm, jd = to_jalali(now.year, now.month, now.day)
     persian = f"{_FA_WEEKDAYS[now.weekday()]} {jd} {_FA_MONTHS[jm - 1]} {jy}"
-    return (
+    today = (
         f"Today is {now:%A} {now.day} {now:%B %Y} "
         f"({persian.translate(_FA_DIGITS)}), {now:%H:%M} Tehran time. "
         "Use this date; never guess another one.\n"
+    )
+    if not search:
+        return today + NO_SEARCH_NOTE
+    return today + (
         f"You can call {TOOL_NAME} to look things up on the internet. "
         "When your answer uses search results, end it with a short list of "
         "the source links you used, in the user's language. If a search was "
@@ -118,9 +152,11 @@ def date_note(now: datetime) -> str:
     )
 
 
-def with_date_note(messages: list[dict], now: datetime) -> list[dict]:
+def with_date_note(
+    messages: list[dict], now: datetime, *, search: bool = True
+) -> list[dict]:
     """Return a copy of ``messages`` with the date note in the system message."""
-    note = date_note(now)
+    note = date_note(now, search=search)
     first = messages[0] if messages else None
     if (
         first
@@ -132,13 +168,19 @@ def with_date_note(messages: list[dict], now: datetime) -> list[dict]:
     return [{"role": "system", "content": note}, *messages]
 
 
-def with_search(body: dict) -> dict:
-    """Add the date note and the search tool to a chat request."""
-    return {
-        **body,
-        "messages": with_date_note(list(body.get("messages") or []), tehran_now()),
-        "tools": [WEB_SEARCH_TOOL],
-    }
+def with_search(body: dict, *, available: bool = True) -> dict:
+    """
+    Add the date note and the search tool to a chat request.
+
+    With ``available=False`` (daily cap reached) the request gets the date and
+    a note to say live data could not be checked, but no tool.
+    """
+    messages = with_date_note(
+        list(body.get("messages") or []), tehran_now(), search=available
+    )
+    if not available:
+        return {**body, "messages": messages}
+    return {**body, "messages": messages, "tools": [WEB_SEARCH_TOOL]}
 
 
 # --- running a search -------------------------------------------------------------
@@ -192,53 +234,92 @@ def _clean_results(raw: object) -> list[dict]:
     ]
 
 
-async def run_search(query: str) -> SearchRecord:
-    """Search via the router, trying each provider in turn."""
-    errors: list[str] = []
+def _log(
+    outcome: str,
+    record: SearchRecord,
+    *,
+    user_id: str | None,
+    started: float,
+    attempts: int,
+) -> None:
+    """Write the one ``web_search`` line of a search: numbers, no text."""
+    provider = record.provider or "none"
+    SEARCHES.inc(provider=provider, outcome=outcome)
+    write = logger.info if outcome == "ok" else logger.warning
+    write(
+        "web_search outcome=%s provider=%s results=%d cost_usd=%.4f"
+        " attempts=%d latency_ms=%d query_chars=%d user_id=%s trace_id=%s"
+        " error=%s",
+        outcome,
+        provider,
+        len(record.results),
+        record.cost_usd,
+        attempts,
+        (time.monotonic() - started) * 1000,
+        len(record.query),
+        user_id or "-",
+        get_trace_id() or "-",
+        record.error or "-",
+    )
+
+
+async def _ask(client: httpx.AsyncClient, provider: str, query: str) -> SearchRecord:
+    resp = await client.post(
+        f"{Settings.openai_base_url}/search",
+        headers=build_headers(),
+        json={"query": query, "max_results": RESULTS_PER_SEARCH, "provider": provider},
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return SearchRecord(
+        query=query,
+        provider=str(data.get("provider") or provider),
+        results=_clean_results(data.get("results")),
+        cost_usd=float(usage.get("search_cost_usd") or 0.0),
+    )
+
+
+async def run_search(query: str, *, user_id: str | None = None) -> SearchRecord:
+    """
+    Search via the router: hold the money, try Brave, retry once on Exa.
+
+    Never raises: a reached cap, a broken counter or two failed tries all
+    come back as a ``SearchRecord`` with ``error`` set.
+    """
     started = time.monotonic()
+    try:
+        day = await search_budget.reserve()
+    except Exception as exc:
+        record = SearchRecord(query=query, error=f"budget: {type(exc).__name__}")
+        _log("budget_error", record, user_id=user_id, started=started, attempts=0)
+        return record
+    if day is None:
+        record = SearchRecord(query=query, error=search_budget.CAPPED)
+        _log("capped", record, user_id=user_id, started=started, attempts=0)
+        return record
+
+    errors: list[str] = []
+    record = None
     async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_S) as client:
         for provider in SEARCH_PROVIDERS:
             try:
-                resp = await client.post(
-                    f"{Settings.openai_base_url}/search",
-                    headers=build_headers(),
-                    json={
-                        "query": query,
-                        "max_results": RESULTS_PER_SEARCH,
-                        "provider": provider,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+                record = await _ask(client, provider, query)
+                break
             except (httpx.HTTPError, ValueError) as exc:
-                errors.append(f"{provider}: {type(exc).__name__}")
+                errors.append(f"{provider}:{type(exc).__name__}")
                 logger.warning(
                     "web_search provider failed provider=%s error=%s",
                     provider,
                     type(exc).__name__,
                 )
-                continue
-            results = _clean_results(data.get("results"))
-            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-            record = SearchRecord(
-                query=query,
-                provider=str(data.get("provider") or provider),
-                results=results,
-                cost_usd=float(usage.get("search_cost_usd") or 0.0),
-            )
-            logger.info(
-                "web_search ok provider=%s results=%d latency_ms=%d"
-                " cost_usd=%.4f query=%r",
-                record.provider,
-                len(results),
-                (time.monotonic() - started) * 1000,
-                record.cost_usd,
-                query[:120],
-            )
-            return record
-    error = "; ".join(errors)
-    logger.error("web_search failed errors=%s query=%r", error, query[:120])
-    return SearchRecord(query=query, error=error)
+    attempts = len(errors) + (record is not None)
+    if record is None:
+        record = SearchRecord(query=query, error=",".join(errors))
+    await search_budget.settle(day, record.cost_usd)
+    outcome = "failed" if record.error else "ok"
+    _log(outcome, record, user_id=user_id, started=started, attempts=attempts)
+    return record
 
 
 # --- the conversation loop ------------------------------------------------------------
@@ -260,7 +341,11 @@ def _query(call: dict) -> str:
 
 
 async def answer_search_calls(
-    body: dict, data: dict, records: list[SearchRecord]
+    body: dict,
+    data: dict,
+    records: list[SearchRecord],
+    *,
+    user_id: str | None = None,
 ) -> dict:
     """Run the searches the model asked for and add the results to ``body``."""
     message = (data.get("choices") or [{}])[0].get("message") or {}
@@ -285,7 +370,7 @@ async def answer_search_calls(
                 "note": "Search limit reached. Answer now.",
             })
         else:
-            record = await run_search(query)
+            record = await run_search(query, user_id=user_id)
             records.append(record)
             text = record.tool_text()
         messages.append({

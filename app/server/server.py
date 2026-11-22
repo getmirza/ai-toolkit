@@ -28,6 +28,7 @@ from apps.library.routes import router as library_router
 from apps.ocr.convert_routes import router as convert_router
 from apps.ocr.routes import router as ocr_router
 from apps.ocr.services import resume_stuck_ocr_tasks
+from apps.openai_compat import search_budget
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
 from apps.trace.routes import router as trace_router
@@ -109,6 +110,7 @@ app.add_middleware(
 @app.get("/metrics", include_in_schema=False)
 async def metrics() -> Response:
     """Prometheus scrape target; reachable on the Docker network only."""
+    await search_budget.refresh_gauges()  # today's search spend, for alerts
     return Response(REGISTRY.render(), media_type=CONTENT_TYPE)
 
 
