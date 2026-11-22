@@ -71,7 +71,7 @@ class ForwardFrom(BaseModel):
     @model_validator(mode="after")
     def _no_third_person_identity(self) -> ForwardFrom:
         """Keep nothing about a person who forwarded-from: only that it was one."""
-        if self.kind == "user":
+        if self.kind in {"user", "hidden"}:
             self.id = self.username = self.title = None
         return self
 

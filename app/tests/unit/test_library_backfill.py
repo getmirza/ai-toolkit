@@ -787,12 +787,13 @@ class TestRefConflict:
 def test_a_forward_from_a_person_keeps_no_identity():
     from apps.library.schemas import ForwardFrom
 
-    person = ForwardFrom(kind="user", id="7", username="a", title="A B")
-    assert person.model_dump() == {
-        "kind": "user",
-        "id": None,
-        "username": None,
-        "title": None,
-    }
+    for kind in ("user", "hidden"):
+        person = ForwardFrom(kind=kind, id="7", username="a", title="A B")
+        assert person.model_dump() == {
+            "kind": kind,
+            "id": None,
+            "username": None,
+            "title": None,
+        }
     channel = ForwardFrom(kind="channel", id="-1", username="n", title="News")
     assert channel.title == "News"
