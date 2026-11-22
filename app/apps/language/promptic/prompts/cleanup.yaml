@@ -18,22 +18,15 @@ name: cleanup
 # direct: entries bypass Omniroute with their own provider key; when
 # Omniroute is down the chain jumps straight to them. Cheap ones sit before
 # the free tail, the free one ends the chain.
-# Groq gpt-oss-120b first (owner 2026-11-22, «پاک‌نویس دوباره کند شده»): on the
-# day's slowest real dictations codex/gpt-6-luna took 7.6-14.7 s (production
-# 11-14 s), gpt-oss-120b 1.7-2.7 s; it edits as much as codex on real and
-# synthetic texts (mean similarity to input 0.98 vs 0.99 on 4 real dictations;
-# fillers, self-corrections, punctuation all applied on 12 synthetic texts,
-# lab/cleanup-speed/bench2.py, results-2026-11-22.jsonl). A Groq 429 falls
-# through to codex/gpt-6-luna, which costs time, not the cleanup.
 cost_tier: cheap
 models:
-  - direct:groq/openai/gpt-oss-120b
   - codex/gpt-6-luna
   - opencode-go/deepseek-v4.1-flash
   - codex/gpt-5.6-luna
   - agy/gemini-3.8-flash-tiered
   - cinf/deepseek-v4.1-flash
   - direct:openai/gpt-6-luna
+  - direct:groq/openai/gpt-oss-120b
   - auto/best-free
   - orcarouter/deepseek/deepseek-v4-flash-free
   - routeway/deepseek-v4-flash:free
