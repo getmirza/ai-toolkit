@@ -130,6 +130,57 @@ class TestPlan:
         assert report.sources_to_create == 0
         assert report.skipped_process_only == 1
 
+    async def test_legacy_short_personal_bot_voices_are_excluded(
+        self, db: None, who: tuple[str, str]
+    ):
+        # Excluded: short personal bot voice/audio without mode="process_only".
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=45,
+            meta_data={"source": "mirza-bot", "content_type": "voice"},
+        )
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=119.9,
+            meta_data={"source": "mirza-bot", "content_type": "audio"},
+        )
+        # Included: >=120s, forwarded short voice, short video, non-bot recording.
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=120,
+            meta_data={"source": "mirza-bot", "content_type": "voice"},
+        )
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=30,
+            meta_data={
+                "source": "mirza-bot",
+                "content_type": "voice",
+                "forward_from": {"kind": "channel", "id": "-1", "title": "Ch"},
+            },
+        )
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=30,
+            meta_data={"source": "mirza-bot", "content_type": "video"},
+        )
+        await put(
+            TranscribeTask,
+            who,
+            audio_duration_seconds=30,
+            meta_data={"file_name": "app.ogg"},
+        )
+
+        report = await backfill.plan(tenant_id=who[0], user_id=who[1])
+
+        assert report.skipped_process_only == 2
+        assert report.sources_to_create == 4
+
 
 class TestRun:
     async def test_each_job_becomes_one_source_in_the_main_library(
