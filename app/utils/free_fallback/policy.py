@@ -20,8 +20,26 @@ FREE_FALLBACK_NOTICE = (
     " برای استفاده از مدل اصلی، حسابتان را شارژ کنید."
 )
 
-FallbackState = Literal["queued", "processing", "completed", "failed"]
+FallbackState = Literal[
+    "queued",
+    "processing",
+    "completed",
+    "failed",
+    # Opt-in callers: waiting for the user's choice (nothing processed yet).
+    "needs_choice",
+    # A tap won the claim and is being applied (free route being queued).
+    "choosing",
+    # The user declined the free tier; the task ended without processing.
+    "declined",
+]
 PENDING_STATES: tuple[FallbackState, ...] = ("queued", "processing")
+# Parked tasks: no result will come from them on their own (see content_cache).
+PARKED_FALLBACK_STATES: frozenset[str] = frozenset({
+    "needs_choice",
+    "choosing",
+    "declined",
+})
+FreeChoice = Literal["free", "decline"]
 
 
 class Capability(StrEnum):

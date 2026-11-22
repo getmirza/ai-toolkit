@@ -61,13 +61,16 @@ async def test_a_failed_task_gets_every_charge_back_once(
 
 async def test_a_finished_task_keeps_its_charge(db: None, cancel: AsyncMock) -> None:
     task = await _ocr_task(TaskStatusEnum.completed)
-    await refunds.remember_charge(_charge(), {"service": "ocr", "task_uid": task.uid})
+    usage = _charge()
+    await refunds.remember_charge(usage, {"service": "ocr", "task_uid": task.uid})
 
     await refunds.after_final(task)
     later = datetime.now(UTC) + timedelta(minutes=10)
     counts = await refunds.sweep_once(later)
 
-    cancel.assert_not_awaited()
+    # The sweep also meets charges other tests left in the shared database (a
+    # failed one is rightly refunded); this task's own charge is never refunded.
+    assert usage.uid not in [c.args[0] for c in cancel.await_args_list]
     assert counts["kept"] >= 1
     assert (await refunds.sweep_once(later))["kept"] == 0  # not checked again
 

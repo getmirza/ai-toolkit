@@ -187,6 +187,17 @@ async def _claim(outbox: Outbox, now: datetime) -> dict[str, Any] | None:
     )
 
 
+def _customer_side(error: str | None) -> bool:
+    """Tell whether the last answer was a 4xx refusal (408 and 429 are only slow)."""
+    if not error or not error.startswith("HTTP "):
+        return False
+    try:
+        status = int(error.removeprefix("HTTP "))
+    except ValueError:
+        return False
+    return 400 <= status < 500 and status not in (408, 429)
+
+
 async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
     """Try one row once; return delivered / pending / failed."""
     attempt = int(row.get("attempts", 1)) + 1
@@ -230,9 +241,13 @@ async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
                 }
             },
         )
-        logger.error(
-            "webhook_outbox.gave_up task=%s attempts=%s error=%s",
-            row["task_uid"], attempt, error,
+        # The customer's own server refused (wrong address, removed route): a
+        # fact about their setup, not a fault of ours. Still loud in the log,
+        # but not an error event. Our own faults and outages stay errors.
+        log = logger.warning if _customer_side(error) else logger.error
+        log(
+            "webhook_outbox.gave_up task=%s attempts=%s host=%s error=%s",
+            row["task_uid"], attempt, urlsplit(row["url"]).netloc, error,
         )  # fmt: skip
         return "failed"
     await outbox.update_one(

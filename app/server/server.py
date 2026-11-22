@@ -34,6 +34,7 @@ from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
+from apps.transcribe.realtime import run_after_finish_worker
 from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
@@ -66,6 +67,7 @@ async def run_background_workers() -> None:
         run_free_fallback_worker(),
         run_transcribe_queue_worker(),
         run_transcribe_reconciler(),
+        run_after_finish_worker(),
         content_cache.run_reconciler(),
         webhook_outbox.run_worker(),
         refunds.run_worker(),
@@ -152,22 +154,20 @@ _openapi_schema = app.openapi()
 _security_schemes = _openapi_schema.setdefault("components", {}).setdefault(
     "securitySchemes", {}
 )
-_security_schemes.update(
-    {
-        "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "x-api-key"},
-        "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"},
-        "MirzaEventsKey": {
-            "type": "apiKey",
-            "in": "header",
-            "name": "X-Mirza-Events-Key",
-        },
-        "TranscriptionWebhookToken": {
-            "type": "apiKey",
-            "in": "query",
-            "name": "token",
-        },
-    }
-)
+_security_schemes.update({
+    "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "x-api-key"},
+    "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"},
+    "MirzaEventsKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Mirza-Events-Key",
+    },
+    "TranscriptionWebhookToken": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "token",
+    },
+})
 _openapi_schema["security"] = [{"ApiKeyAuth": []}, {"BearerAuth": []}]
 
 for _path in ("/api/ai/v1/health", "/api/ai/v1/ready", "/api/ai/v1/prompts/"):
@@ -192,9 +192,9 @@ for _path in (
     if _operation is not None:
         _operation["security"] = [{"TranscriptionWebhookToken": []}]
 
-_conversion_webhook = _openapi_schema["paths"].get(
-    "/api/ai/v1/conversions/{uid}/webhook", {}
-).get("post")
+_conversion_webhook = (
+    _openapi_schema["paths"].get("/api/ai/v1/conversions/{uid}/webhook", {}).get("post")
+)
 if _conversion_webhook is not None:
     _conversion_webhook["security"] = []
 app.openapi_schema = _openapi_schema

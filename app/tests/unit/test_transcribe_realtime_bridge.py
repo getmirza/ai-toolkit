@@ -309,6 +309,7 @@ def bridge(monkeypatch):
         return_value=(SimpleNamespace(uid="task-1"), "https://media/x.ogg", None)
     )
     meter = AsyncMock()
+    upload = AsyncMock(return_value="https://media/x.ogg")
     vocabulary = AsyncMock(return_value=[])
     monkeypatch.setattr(realtime, "stt_circuit_breaker", breaker)
     monkeypatch.setattr(realtime.Settings, "soniox_api_key", "sk-test")
@@ -319,6 +320,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr("apps.dictation.services.get_vocabulary_terms", vocabulary)
     monkeypatch.setattr(realtime, "persist_realtime_session", persist)
     monkeypatch.setattr(realtime, "meter_realtime_session", meter)
+    monkeypatch.setattr(realtime, "upload_realtime_audio", upload)
     monkeypatch.setattr(realtime, "REPLAY_SPEEDUP", 0.0)
     monkeypatch.setattr(realtime.websockets, "connect", connect)
     return SimpleNamespace(
@@ -328,6 +330,7 @@ def bridge(monkeypatch):
         connect_kwargs=connect_kwargs,
         persist=persist,
         meter=meter,
+        upload=upload,
         vocabulary=vocabulary,
     )
 
@@ -338,6 +341,7 @@ def open_soniox(breaker: CircuitBreaker) -> None:
 
 async def run(client: FakeClient) -> None:
     await asyncio.wait_for(realtime.handle_realtime_session(client), timeout=5)
+    await asyncio.wait_for(realtime.drain_after_finish(), timeout=5)
 
 
 def errors_logged(caplog) -> list[logging.LogRecord]:
@@ -1409,9 +1413,226 @@ class TestLiveSpeakers:
         start = MagicMock()
         monkeypatch.setattr(realtime.live_speakers, "start", start)
         bridge.persist.return_value = (SimpleNamespace(uid="t-3"), None, None)
+        bridge.upload.return_value = None
         bridge.providers[SONIOX_URL].append(FakeProviderWs(timed_soniox_script()))
         client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
 
         await run(client)
 
         start.assert_not_called()
+
+
+@pytest.mark.unit
+class TestFastFinish:
+    """The client gets "finished" before the audio upload and the charge."""
+
+    @pytest.mark.asyncio
+    async def test_finished_is_sent_before_upload_and_charge_end(self, bridge) -> None:
+        release = asyncio.Event()
+        order: list[str] = []
+
+        async def slow_upload(*args, **kwargs):
+            await release.wait()
+            order.append("upload")
+            return "https://media/x.ogg"
+
+        async def slow_meter(**kwargs):
+            await release.wait()
+            order.append("meter")
+
+        bridge.persist.return_value = (SimpleNamespace(uid="task-1"), None, None)
+        bridge.upload.side_effect = slow_upload
+        bridge.meter.side_effect = slow_meter
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+
+        await asyncio.wait_for(realtime.handle_realtime_session(client), timeout=5)
+
+        assert client.of_type("finished")[0]["task_uid"] == "task-1"
+        assert "file_url" not in client.of_type("finished")[0]
+        assert order == []
+        release.set()
+        await asyncio.wait_for(realtime.drain_after_finish(), timeout=5)
+        assert sorted(order) == ["meter", "upload"]
+        assert bridge.persist.await_args.kwargs["upload_later"] is True
+        assert bridge.upload.await_args.args[0].uid == "task-1"
+        assert bridge.meter.await_args.kwargs["task_uid"] == "task-1"
+
+    @pytest.mark.asyncio
+    async def test_a_failing_upload_still_charges_and_is_logged(
+        self, bridge, caplog
+    ) -> None:
+        bridge.upload.side_effect = RuntimeError("media down")
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+
+        await run(client)
+
+        assert client.of_type("finished")
+        bridge.meter.assert_awaited_once()
+        assert any(
+            "after-finish step failed" in r.getMessage() for r in errors_logged(caplog)
+        )
+
+    @pytest.mark.asyncio
+    async def test_charge_runs_when_the_client_left(self, bridge) -> None:
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end().disconnect()
+
+        await run(client)
+
+        bridge.meter.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_session_keeps_its_audio_upload_in_line(
+        self, bridge
+    ) -> None:
+        open_soniox(bridge.breaker)
+        bridge.providers[SPEECHMATICS_RT_URL].append(
+            FakeProviderWs(speechmatics_script(start_error="not_authorised"))
+        )
+        bridge.providers[SONIOX_URL].append(
+            FakeProviderWs(soniox_script(error_on_frame=1))
+        )
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1), frame(2)).end()
+
+        await run(client)
+
+        assert client.of_type("error")
+        assert not client.of_type("finished")
+        assert bridge.persist.await_args.kwargs["upload_later"] is False
+        bridge.upload.assert_not_awaited()
+        bridge.meter.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_waits_for_after_finish_jobs(self, monkeypatch) -> None:
+        done = asyncio.Event()
+
+        async def job() -> None:
+            await asyncio.sleep(0.05)
+            done.set()
+
+        async def shutdown_now(seconds: float) -> bool:
+            return True
+
+        monkeypatch.setattr(realtime, "wait_for_shutdown", shutdown_now)
+        realtime._spawn_after_finish(job())
+        await asyncio.wait_for(realtime.run_after_finish_worker(), timeout=5)
+        assert done.is_set()
+
+
+@pytest.mark.unit
+class TestUploadLater:
+    @pytest.mark.asyncio
+    async def test_the_task_is_made_without_upload_then_gets_its_audio(self) -> None:
+        saved = AsyncMock()
+        task = SimpleNamespace(
+            uid="t-5",
+            file_url=realtime.REALTIME_AUDIO_PENDING,
+            meta_data={"audio_pending": True, "session_id": "s1"},
+            task_status=realtime.TaskStatusEnum.completed,
+            save=saved,
+        )
+        with (
+            patch(
+                "apps.transcribe.realtime.media.upload_file",
+                AsyncMock(return_value="https://media/r.ogg"),
+            ) as upload,
+            patch(
+                "apps.transcribe.realtime.TranscribeTask.create_item",
+                AsyncMock(return_value=task),
+            ) as create,
+        ):
+            made, url, err = await realtime.persist_realtime_session(
+                user=USER,
+                audio=frame(2),
+                audio_format="pcm_s16le",
+                model="stt-rt-v5",
+                transcript="سلام",
+                final_audio_proc_ms=200,
+                total_audio_proc_ms=200,
+                sample_rate=16000,
+                upload_later=True,
+            )
+            upload.assert_not_awaited()
+            item = create.await_args.args[0]
+            assert item["file_url"] == realtime.REALTIME_AUDIO_PENDING
+            assert item["task_status"] == realtime.TaskStatusEnum.completed
+            assert item["result"] == "سلام"
+            assert (made, url, err) == (task, None, None)
+
+            url = await realtime.upload_realtime_audio(
+                task,
+                user=USER,
+                audio=frame(2),
+                audio_format="pcm_s16le",
+                sample_rate=16000,
+                num_channels=1,
+            )
+
+        assert url == "https://media/r.ogg"
+        assert task.file_url == "https://media/r.ogg"
+        assert task.meta_data["audio_saved"] is True
+        assert "audio_pending" not in task.meta_data
+        assert task.meta_data["session_id"] == "s1"
+        assert task.task_status == realtime.TaskStatusEnum.completed
+        saved.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_late_upload_marks_the_task_like_before(self) -> None:
+        task = SimpleNamespace(
+            uid="t-6",
+            file_url=realtime.REALTIME_AUDIO_PENDING,
+            meta_data={"audio_pending": True},
+            task_status=realtime.TaskStatusEnum.completed,
+            save=AsyncMock(),
+        )
+        with patch(
+            "apps.transcribe.realtime.media.upload_file",
+            AsyncMock(side_effect=OSError("down")),
+        ):
+            url = await realtime.upload_realtime_audio(
+                task,
+                user=USER,
+                audio=frame(1),
+                audio_format="pcm_s16le",
+                sample_rate=16000,
+                num_channels=1,
+            )
+
+        assert url is None
+        assert task.file_url == "realtime://missing-audio"
+        assert task.task_status == realtime.TaskStatusEnum.error
+        assert task.meta_data["audio_upload_failed"] is True
+        assert task.meta_data["audio_saved"] is False
+
+
+@pytest.mark.unit
+class TestInterruptedAfterFinish:
+    @pytest.mark.asyncio
+    async def test_a_job_cut_off_by_shutdown_is_logged(self, bridge, caplog) -> None:
+        bridge.persist.return_value = (SimpleNamespace(uid="task-1"), None, None)
+        never = asyncio.Event()
+
+        async def stuck_upload(*args, **kwargs):
+            await never.wait()
+
+        bridge.upload.side_effect = stuck_upload
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1)).end()
+        await asyncio.wait_for(realtime.handle_realtime_session(client), timeout=5)
+
+        jobs = list(realtime._AFTER_FINISH)
+        assert jobs
+        for _ in range(5):  # let the job reach its upload
+            await asyncio.sleep(0)
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+        cut = [
+            r for r in errors_logged(caplog) if "cut off by shutdown" in r.getMessage()
+        ]
+        assert len(cut) == 1
+        assert "task_uid=task-1" in cut[0].getMessage()
+        assert "upload_done=False" in cut[0].getMessage()

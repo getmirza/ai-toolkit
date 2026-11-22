@@ -178,6 +178,9 @@ async def cleanup() -> AsyncGenerator[None]:
     await db()["backoffice_task_notes"].delete_many({
         "admin_user_id": {"$regex": "^bo-"}
     })
+    await db()["backoffice_listening_ratings"].delete_many({
+        "admin_user_id": {"$regex": "^bo-"}
+    })
 
 
 class FakeSaas:

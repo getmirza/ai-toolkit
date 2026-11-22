@@ -4,30 +4,33 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
 from fastapi import APIRouter, Depends, Response
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
 
+from apps.language.promptic.engine.output_language import normalize_language
+from apps.language.promptic.models import PrompticTask
+from apps.language.promptic.services import process_promptic
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import release, services
+from . import metrics, release, services
 from .schemas import (
     CleanupRequest,
     CleanupResponse,
     FeedbackRequest,
     MeetingProcessRequest,
     MeetingProcessResponse,
+    ProfilePhotoRequest,
     TitleRequest,
     TitleResponse,
     VocabularyUpdate,
 )
-from apps.language.promptic.models import PrompticTask
-from apps.language.promptic.engine.output_language import normalize_language
-from apps.language.promptic.services import process_promptic
 
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
 logger = logging.getLogger(__name__)
@@ -149,8 +152,9 @@ async def get_dictation_history(
     user: UserData = Depends(auth),
 ) -> list[dict[str, Any]]:
     """Return unified history / search results across dictations, transcriptions, and OCR."""
-    from apps.transcribe.models import TranscribeTask
     from apps.ocr.models import OcrTask
+    from apps.transcribe.models import TranscribeTask
+
     def public_media_url(url: str | None) -> str | None:
         """Rewrite internal Media URLs using the helper available in this image."""
         if not url:
@@ -291,6 +295,54 @@ async def get_dictation_history(
     return items[:limit]
 
 
+@router.get("/profile/photo")
+async def get_profile_photo(user: UserData = Depends(auth)) -> dict[str, str | None]:
+    """The photo on the user's profile (null when none), for the apps' account page."""
+    from . import profile_photo
+
+    return {"avatar_url": await profile_photo.get_profile_photo(require_user_id(user))}
+
+
+@router.post("/profile/photo")
+async def set_profile_photo(data: ProfilePhotoRequest, user: UserData = Depends(auth)) -> dict[str, str]:
+    """Put a photo uploaded to Mirza's file service on the user's profile (the apps can't, see profile_photo)."""
+    from . import profile_photo
+
+    url = await profile_photo.set_profile_photo(require_user_id(user), data.url)
+    return {"avatar_url": url}
+
+
+@router.get("/subscription")
+async def get_subscription(user: UserData = Depends(auth)) -> dict[str, Any]:
+    """
+    Return the keyboard subscription: seconds left, their end, live dictations.
+
+    ``active_sessions`` of ``max_sessions`` subscription dictations run now;
+    one more runs on coins (``session_limit``). 503 when the finance service
+    does not answer: the app keeps what it showed before.
+    """
+    from apps.transcribe import dictation_sub
+
+    user_id = require_user_id(user)
+    try:
+        return await dictation_sub.summary(user_id, _workspace_id(user))
+    except Exception as error:
+        logger.warning(
+            "dictation_sub.summary_failed user=%s error=%s",
+            user_id,
+            type(error).__name__,
+        )
+        raise BaseHTTPException(
+            status_code=503,
+            error_code="subscription_unavailable",
+            detail="The subscription cannot be read now",
+            message={
+                "en": "Your subscription cannot be read now. Try again soon.",
+                "fa": "اکنون اشتراک شما خوانده نمی‌شود. کمی بعد دوباره امتحان کنید.",
+            },
+        ) from error
+
+
 @router.get("/wallet")
 async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
     """Return detailed user balance, prepaid coins, headroom, and debt info."""
@@ -375,6 +427,7 @@ async def report_telemetry(data: dict[str, Any], user: UserData | None = Depends
         user_id,
         json.dumps(data, ensure_ascii=False),
     )
+    metrics.observe_client_timing(data)
 
 
 @router.get("/vocabulary", response_model=VocabularyUpdate)
@@ -500,13 +553,27 @@ async def cleanup(
     data: CleanupRequest, user: UserData = Depends(auth)
 ) -> CleanupResponse:
     """Turn raw dictation into typed text with the cleanup prompt."""
-    task = await services.cleanup_dictation(
-        text=data.text,
-        tenant_id=require_tenant_id(user),
-        user_id=require_user_id(user),
-        workspace_id=_workspace_id(user),
-        transcribe_task_uid=data.transcribe_task_uid,
-        mode=data.mode or "speed",
+    started = time.monotonic()
+    bucket = metrics.length_bucket(len(data.text))
+    try:
+        task = await services.cleanup_dictation(
+            text=data.text,
+            tenant_id=require_tenant_id(user),
+            user_id=require_user_id(user),
+            workspace_id=_workspace_id(user),
+            transcribe_task_uid=data.transcribe_task_uid,
+            mode=data.mode or "speed",
+        )
+    except BaseException:
+        metrics.CLEANUP_SECONDS.observe(
+            time.monotonic() - started, outcome="error", length_bucket=bucket
+        )
+        raise
+    done = task.task_status == TaskStatusEnum.completed and bool(task.result)
+    metrics.CLEANUP_SECONDS.observe(
+        time.monotonic() - started,
+        outcome="ok" if done else "error",
+        length_bucket=bucket,
     )
     if task.task_status != TaskStatusEnum.completed or not task.result:
         insufficient = task.error == "insufficient_quota"

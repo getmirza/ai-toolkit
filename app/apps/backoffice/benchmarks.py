@@ -17,6 +17,8 @@ MAX_SCORE_ROWS = 500
 MAX_REPORT_CHARS = 200_000
 MAX_JSON_BYTES = 1_000_000
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+# "draft": no human has confirmed the result yet; "verified": a human has.
+RUN_STATUSES = {"draft", "verified"}
 
 
 def _root(configured: str | None) -> Path | None:
@@ -94,6 +96,7 @@ def list_runs(configured: str | None) -> dict[str, Any]:
             "run_id": run_dir.name,
             "date": date,
             "engines": _engines(run, scores),
+            "status": run.get("status") if run.get("status") in RUN_STATUSES else None,
             "headline": scores,
         })
     return {"configured": True, "items": items}

@@ -136,7 +136,14 @@ class ElementProcessor:
             from server.config import Settings
 
             vlm_model = Settings.ocr_vlm_model
+            fallbacks = [
+                m for m in Settings.ocr_element_fallback_models if m != vlm_model
+            ]
+        else:
+            # A model chosen by the caller (a benchmark, a test) is the only one.
+            fallbacks = []
         self.vlm_model = vlm_model
+        self.models = [vlm_model, *fallbacks]
         self.client = openrouter_client
         self.max_concurrent = max_concurrent
         self.stats: list[dict] = []
@@ -213,6 +220,25 @@ class ElementProcessor:
         assert last_exc is not None  # ruff: ignore[assert] -- loop always sets it before exit
         raise last_exc
 
+    async def _chain_call(self, body: dict) -> dict:
+        """
+        Send ``body`` to the first of ``self.models`` that is not rate limited.
+
+        Every call walks a fresh list: a model that answered 429 is skipped by
+        the process-wide cooldown (utils.integrations.openrouter), not by a
+        position remembered here, so the first model is asked again as soon as
+        its cooldown ends.
+        """
+        from server.config import Settings
+        from utils.integrations.openrouter import ModelChain, complete_chat_json
+
+        chain = ModelChain(
+            tuple(self.models),
+            name="ocr_element",
+            deadline_s=Settings.llm_chain_background_deadline_s,
+        )
+        return await complete_chat_json(body, fallback_models=chain)
+
     async def _vlm_call(
         self,
         crop: Image.Image,
@@ -252,7 +278,7 @@ class ElementProcessor:
         if self.client:
             call_fn = self.client.complete_chat_json
         else:
-            from utils.integrations.openrouter import complete_chat_json as call_fn
+            call_fn = self._chain_call
 
         async def _call_with_content_check(body: dict) -> dict:
             data = await call_fn(body)

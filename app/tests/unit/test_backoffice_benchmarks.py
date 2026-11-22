@@ -70,6 +70,24 @@ async def test_lists_runs_with_headline_rows(
     assert runs["ocr", "run-3"]["engines"] == ["shenava", "soniox"]
 
 
+async def test_list_shows_only_known_run_status(
+    client: httpx.AsyncClient, bench_root: Path
+) -> None:
+    _run(bench_root, "summary", "draft-1", {"status": "draft"})
+    _run(bench_root, "summary", "final-1", {"status": "verified"})
+    _run(bench_root, "summary", "odd-1", {"status": "<b>x</b>"})
+    _run(bench_root, "stt", "plain-1", {})
+    with as_caller(human(READ_SCOPE)):
+        body = (await client.get("/backoffice/benchmarks")).json()
+    status = {item["run_id"]: item["status"] for item in body["items"]}
+    assert status == {
+        "draft-1": "draft",
+        "final-1": "verified",
+        "odd-1": None,
+        "plain-1": None,
+    }
+
+
 async def test_run_detail_returns_json_scores_and_report(
     client: httpx.AsyncClient, bench_root: Path
 ) -> None:

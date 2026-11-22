@@ -63,6 +63,9 @@ class Settings(config.Settings):
     finance_base_url: str | None = os.getenv("FINANCE_BASE_URL")
     # Read-only directory of bench runs (hub benchmarks/); unset = no runs listed.
     backoffice_bench_dir: str | None = os.getenv("BACKOFFICE_BENCH_DIR")
+    # Blind listening runs: <dir>/<run_id>/listening_form.csv + <sample_id>.mp3.
+    # Unset = the listening pages are off. Never holds an engine key file.
+    backoffice_listening_dir: str | None = os.getenv("BACKOFFICE_LISTENING_DIR")
     # The one tenant the back-office may read. Unset = fail closed (no access).
     backoffice_tenant_id: str | None = os.getenv("BACKOFFICE_TENANT_ID")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")
@@ -226,10 +229,30 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "OCR_PAGE_MODELS",
-            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,mirza-chat",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,"
+            "opencode-go/deepseek-v4.1-flash",
         ).split(",")
         if model.strip()
     ]
+    # Element mode: models tried after OCR_VLM_MODEL when it is rate limited or
+    # down, in order. They must read images: each was probed with a real crop
+    # (2026-11-14: gpt-6-luna and deepseek-v4.1-flash both read a Persian line;
+    # a model is added only after such a probe). DeepSeek is the last resort.
+    ocr_element_fallback_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "OCR_ELEMENT_FALLBACK_MODELS",
+            "codex/gpt-6-luna,opencode-go/deepseek-v4.1-flash",
+        ).split(",")
+        if model.strip()
+    ]
+    # A page no cloud model could read is read by local PaddleOCR (plain text,
+    # marked as lower quality, not charged) instead of being left empty.
+    ocr_local_rescue: bool = os.getenv("OCR_LOCAL_RESCUE", "true").lower() not in {
+        "0",
+        "false",
+        "no",
+    }
     ocr_page_max_side: int = int(os.getenv("OCR_PAGE_MAX_SIDE", "2000"))
     # A PDF whose every page holds real text (made by Word or LibreOffice) is
     # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
@@ -299,6 +322,9 @@ class Settings(config.Settings):
     # first; background work (chunk parts, translate tasks, OCR refine) the
     # second.
     llm_chain_deadline_s: float = float(os.getenv("LLM_CHAIN_DEADLINE_S", "240"))
+    # A model that answered 429 is skipped by model-list walks this long, then
+    # asked again. The router's own "cooling down" lasts about a minute.
+    llm_model_cooldown_s: float = float(os.getenv("LLM_MODEL_COOLDOWN_S", "60"))
     llm_chain_background_deadline_s: float = float(
         os.getenv("LLM_CHAIN_BACKGROUND_DEADLINE_S", "600")
     )
@@ -411,6 +437,12 @@ class Settings(config.Settings):
     transcribe_reconcile_max_age_seconds: int = int(
         os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
     )
+    # Free-tier question: a claim not routed within this many seconds goes back to
+    # the question; a question nobody answered within the TTL is declined.
+    free_choice_claim_timeout_seconds: int = int(
+        os.getenv("FREE_CHOICE_CLAIM_TIMEOUT_SECONDS", 120)
+    )
+    free_choice_ttl_seconds: int = int(os.getenv("FREE_CHOICE_TTL_SECONDS", 6 * 3600))
     # Re-send failed customer webhooks of finished tasks (utils/webhook_outbox.py).
     webhook_retry_enabled: bool = os.getenv("WEBHOOK_RETRY_ENABLED", "1") == "1"
     webhook_retry_interval_seconds: float = float(

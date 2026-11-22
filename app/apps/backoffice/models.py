@@ -48,3 +48,33 @@ class BackofficeTaskNote(BaseEntity):
             *BaseEntity.Settings.indexes,
             IndexModel([("task_type", ASCENDING), ("task_uid", ASCENDING)]),
         ]
+
+
+class BackofficeListeningRating(BaseEntity):
+    """One admin's blind-listening scores for one sample (replaced on each save)."""
+
+    run_id: str
+    sample_id: str
+    admin_user_id: str
+    naturalness: int | None = None
+    intelligibility: int | None = None
+    note: str | None = None
+    # One-click comparison verdict (good / ok / reject) and «best of this sentence».
+    verdict: str | None = None
+    best: bool = False
+
+    class Settings:
+        """One row per admin, run and sample."""
+
+        name = "backoffice_listening_ratings"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("admin_user_id", ASCENDING),
+                    ("run_id", ASCENDING),
+                    ("sample_id", ASCENDING),
+                ],
+                unique=True,
+            ),
+        ]

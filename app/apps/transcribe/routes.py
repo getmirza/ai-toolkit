@@ -18,6 +18,7 @@ from fastapi_mongo_base.errors.status import NotFoundError
 from soniox.types import TranscriptionWebhook
 
 from utils.task_routes import (
+    REPLAY_HEADER,
     AbstractTaskUSSORouter,
     bind_router,
     create_and_start_task,
@@ -30,6 +31,7 @@ from . import eta, services
 from .models import TranscribeTask
 from .realtime import handle_realtime_session
 from .schemas import (
+    TranscribeFreeFallbackChoice,
     TranscribeTaskBase64Schema,
     TranscribeTaskSchema,
     TranscribeTaskSchemaCreate,
@@ -110,6 +112,11 @@ class TranscribeRouter(AbstractTaskUSSORouter):
             methods=["GET"],
         )
         self.router.add_api_route(
+            "/{uid}/free-fallback-choice",
+            self.choose_free_fallback,
+            methods=["POST"],
+        )
+        self.router.add_api_route(
             "/{uid}/subtitles/{format}",
             self.get_subtitles,
             methods=["GET"],
@@ -128,18 +135,37 @@ class TranscribeRouter(AbstractTaskUSSORouter):
         background_tasks: BackgroundTasks,
         blocking: bool = False,
         refresh: bool = False,
+        # FastAPI injects it for HTTP calls; the upload routes call this without it.
+        response: Response = None,  # type: ignore[assignment]
     ) -> TranscribeTask:
-        """Create a new transcription task from a file URL."""
+        """
+        Create a new transcription task from a file URL.
+
+        With an ``Idempotency-Key`` header, a repeat of the same create returns the
+        first task (200, ``Idempotent-Replayed: true``) and starts or bills nothing.
+        """
         item = await create_and_start_task(
             self, request, data, background_tasks, blocking=blocking, refresh=refresh
         )
         task = cast(TranscribeTask, item)
+        if getattr(request.state, "idempotent_replay", False):
+            if response is not None:
+                response.status_code = 200
+                response.headers[REPLAY_HEADER] = "true"
+            return task
         # Same object the background start saves later, so the estimate is stored
         # and also returned in this response.
         if not task.cache_source_uid:
             await eta.attach(task)
         await library_hooks.attach_task("transcribe", task)
         return task
+
+    async def choose_free_fallback(
+        self, request: Request, uid: str, data: TranscribeFreeFallbackChoice
+    ) -> TranscribeTask:
+        """Answer the free-tier question of a task that waits for the user."""
+        task: TranscribeTask = await self.retrieve_item(request, uid)
+        return await services.choose_free_fallback(task, data.choice)
 
     async def get_result(self, request: Request, uid: str) -> Response:
         """Retrieve the result of a completed transcription task."""

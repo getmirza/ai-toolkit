@@ -39,9 +39,11 @@ def _fresh_router_breaker() -> Generator[None]:
     from utils.integrations import direct_providers, openrouter
 
     openrouter.ROUTER_BREAKER.reset()
+    openrouter.MODEL_COOLDOWNS.reset()
     direct_providers._warned_missing.clear()
     yield
     openrouter.ROUTER_BREAKER.reset()
+    openrouter.MODEL_COOLDOWNS.reset()
     direct_providers._warned_missing.clear()
 
 

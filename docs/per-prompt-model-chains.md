@@ -282,7 +282,7 @@ registry is in `utils/integrations/direct_providers.py`:
 - **Other OpenAI models** only get `max_completion_tokens`.
 - **Streams** to `openai` and `openrouter` send `stream_options.include_usage`.
 - **Gemini, Groq, OpenRouter, Cerebras, Mistral and DeepSeek** get the request as sent: OpenAI-compatible `max_tokens`, `temperature` and `response_format`.
-- **Failover on direct errors.** A 400 or 422 from a direct provider moves on to the next entry (`direct_rejected`); from Omniroute, a bad request still stops the chain.
+- **Failover on direct errors.** A 400, 403 or 422 from a direct provider moves on to the next entry (`direct_rejected`; a 401 already does, as `account`); from Omniroute, a bad request still stops the chain.
 - **Empty replies.** A reply with no content (non-streamed, or a stream with no text) counts as a failure (`empty_reply`), and the next entry is tried.
 
 **Where the direct entries sit.** Paid direct entries come right after the Omniroute paid entries and **before** the free Omniroute tail; one free direct entry ends every chain.

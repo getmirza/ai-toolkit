@@ -31,7 +31,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BACKGROUND_STOP_SECONDS = 5.0
+# Room for a realtime audio upload and charge that run after "finished".
+DEFAULT_BACKGROUND_STOP_SECONDS = 12.0
 # After the stop wait, how long cancelled jobs get to log and ack while the
 # datasources are still open.
 CANCEL_GRACE_SECONDS = 2.0

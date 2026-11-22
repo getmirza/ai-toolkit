@@ -99,6 +99,12 @@ async def _admit(job: queue.FreeFallbackJob) -> None:
     get_worker().submit_local(job)
 
 
+def is_offered(task: object, capability: Capability) -> bool:
+    """Tell whether ``route_task`` would accept this task, without side effects."""
+    denied = getattr(task, "fallback_denied", False) is True
+    return not denied and is_enabled(capability)
+
+
 async def route_task(task: FreeFallbackTask, capability: Capability) -> RouteResult:
     """
     Offer an unfunded task to the free tier.
@@ -110,7 +116,7 @@ async def route_task(task: FreeFallbackTask, capability: Capability) -> RouteRes
     is never rejected. ``disabled``: the caller keeps its quota error path (also the
     outcome for API-key callers, see ``fallback_denied``).
     """
-    if getattr(task, "fallback_denied", False) is True or not is_enabled(capability):
+    if not is_offered(task, capability):
         return RouteResult.disabled
 
     task.is_free_fallback = True

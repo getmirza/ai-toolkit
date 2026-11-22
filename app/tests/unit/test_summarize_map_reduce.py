@@ -193,7 +193,10 @@ def test_v3_length_follows_content_not_source_size() -> None:
         assert "<length_guidance>" not in user
         assert "source (~" not in user
         assert "about 3,000 characters" in system
-        assert "decide it from the content, not from the source's size" in system
+        # four quality criteria (owner, 2026-11-22): at most a third, never padded
+        assert "at most one third of the source's length" in system
+        assert "Never pad" in system
+        assert "Keywords:" in system or "کلیدواژه" in system
 
 
 # ---------- services ----------

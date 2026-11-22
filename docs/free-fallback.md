@@ -40,6 +40,35 @@ Without Redis (or if admission fails), the job runs in-process under the
 same semaphore. The service degrades but does not fail. In this mode the
 per-workspace line does not apply; the server-wide bound still does.
 
+### Ask first (opt-in, transcription only)
+
+Source: owner decision, 2026-11-15. A transcription created with
+`ask_before_free_fallback: true` (the Telegram/Bale bot sends it) does not
+move on its own when credit is short:
+
+- `fallback_state="needs_choice"`, `task_status=init`, nothing processed and
+  nothing charged. `fallback_choice_amount` (coins needed) and
+  `fallback_choice_balance` (coins held) are set.
+- `POST /transcribes/{uid}/free-fallback-choice` with `{"choice": "free"}` runs
+  the `route_task` path above once. `{"choice": "decline"}` ends the task with
+  `fallback_state="declined"` and no processing.
+- Repeating the same choice returns the task unchanged. The other choice after
+  an answer, or any choice on a task with no open question, returns 409
+  (`free_choice_not_pending`).
+- After a top-up the user sends the file again; that is a new task on the paid
+  route.
+
+Clients that do not send the flag keep the automatic route above.
+
+A claim never stays in `choosing`:
+- If the free route raises after the claim, the question goes back to
+  `needs_choice` and the answer is a 503 (the bot tells the user to tap again).
+- The periodic reconciler (`settle_parked_choices`) resets a `choosing` claim
+  older than `FREE_CHOICE_CLAIM_TIMEOUT_SECONDS` (120) to `needs_choice`, logged
+  as `free_fallback.choice_recovered`.
+- A question nobody answered within `FREE_CHOICE_TTL_SECONDS` (6 h) is declined
+  (`free_fallback.choice_expired`), even when the bot is gone.
+
 ## Fair use and concurrency
 
 Source: owner directive, 2026-10-08. It replaces the per-user cap of 3

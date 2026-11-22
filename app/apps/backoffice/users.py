@@ -17,7 +17,16 @@ from utils.billing import finance
 from . import saas
 from .cache import TTLCache
 from .saas import ScopeMismatchError
-from .sources import CHANNELS, SOURCES, aggregate, channel_of, collection, utc
+from .sources import (
+    CHANNELS,
+    SOURCES,
+    UNFUNDED,
+    aggregate,
+    channel_of,
+    collection,
+    status_query,
+    utc,
+)
 from .tasks import TaskFilter, list_tasks
 
 logger = logging.getLogger(__name__)
@@ -155,6 +164,26 @@ async def _activity(user_id: str | None) -> ActivityResult:
             })
             if channel:
                 activity.channels.add(channel)
+        # Lack of credit is stored as "error" but is not a failure.
+        unfunded = await aggregate(
+            collection(source.collection),
+            [
+                {
+                    "$match": {
+                        "is_deleted": {"$ne": True},
+                        **match_user,
+                        **source.extra,
+                        **status_query(UNFUNDED),
+                    }
+                },
+                {"$group": {"_id": "$user_id", "n": {"$sum": 1}}},
+            ],
+            MAX_ACTIVITY_GROUPS + 1,
+        )
+        truncated = truncated or len(unfunded) > MAX_ACTIVITY_GROUPS
+        for row in unfunded[:MAX_ACTIVITY_GROUPS]:
+            if (activity := totals.get(row["_id"])) is not None:
+                activity.failed_count -= row["n"]
     events = await aggregate(
         collection("InsightEvent"),
         [

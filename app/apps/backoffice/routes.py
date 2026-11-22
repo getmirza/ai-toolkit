@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi.responses import FileResponse
 
 from server.config import Settings
 
-from . import benchmarks, tasks, users
+from . import benchmarks, listening, prejudgment, tasks, users
 from .access import Admin, require_backoffice
 from .audit import access_log, record
 from .models import BackofficeAudit
@@ -18,6 +21,7 @@ from .schemas import (
     AuditPage,
     AuditRow,
     Channel,
+    ListeningRatingIn,
     NoteIn,
     NoteOut,
     TaskPage,
@@ -35,6 +39,9 @@ WRITE = require_backoffice("update")
 # even an admin one (e.g. mirza-bot), is refused.
 REVEAL = require_backoffice("read", human_only=True)
 FULL_CONTENT = require_backoffice("read", human_only=True)
+# Listening: audio and ratings belong to a signed-in person, never to a key.
+LISTEN_AUDIO = require_backoffice("read", human_only=True)
+LISTEN_RATE = require_backoffice("update", human_only=True)
 PeriodDays = Annotated[int, Query(ge=1, le=365)]
 IdPath = Annotated[str, Path(min_length=1, max_length=64)]
 Limit = Annotated[int, Query(ge=1, le=200)]
@@ -274,3 +281,185 @@ async def get_benchmark(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "bench run not found")
         log["rows"] = len(data["scores"])
     return data
+
+
+def _listening_samples(run_id: str) -> list[dict[str, str]]:
+    samples = listening.read_samples(Settings.backoffice_listening_dir, run_id)
+    if samples is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "listening run not found")
+    return samples
+
+
+@router.get("/listening")
+async def list_listening(admin: Admin = Depends(READ)) -> dict[str, Any]:
+    """Blind listening runs with the caller's progress. Off when the dir is unset."""
+    with access_log("listening.list", admin) as log:
+        runs = await asyncio.to_thread(
+            listening.list_run_ids, Settings.backoffice_listening_dir
+        )
+        configured = bool(Settings.backoffice_listening_dir)
+        done = listening.progress(await listening.my_ratings(admin.user_id), list(runs))
+        items = [
+            {"run_id": run_id, "total": len(samples), "done": done[run_id]}
+            for run_id, samples in runs.items()
+        ]
+        log["rows"] = len(items)
+    return {"configured": configured, "items": items}
+
+
+@router.get("/listening/{run_id}")
+async def get_listening(run_id: str, admin: Admin = Depends(READ)) -> dict[str, Any]:
+    """Return the samples (id and reference text only) with the caller's own scores."""
+    with access_log("listening.detail", admin) as log:
+        samples = await asyncio.to_thread(_listening_samples, run_id)
+        await record(admin, "view_listening", f"listening:{run_id}")
+        mine = {
+            r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)
+        }
+        items = []
+        for sample in samples:
+            row = mine.get(sample["sample_id"])
+            items.append({
+                **sample,
+                "naturalness": row.naturalness if row else None,
+                "intelligibility": row.intelligibility if row else None,
+                "note": row.note if row else None,
+                "verdict": row.verdict if row else None,
+                "best": bool(row and row.best),
+            })
+        done = sum(1 for s in samples if listening.is_done(mine.get(s["sample_id"])))
+        log["rows"] = len(items)
+    return {"run_id": run_id, "total": len(items), "done": done, "samples": items}
+
+
+async def _listening_evidence(run_id: str, sample_id: str) -> prejudgment.Evidence:
+    return await asyncio.to_thread(
+        listening.assistant_evidence,
+        Settings.backoffice_listening_dir,
+        run_id,
+        sample_id,
+    )
+
+
+@router.get("/listening/{run_id}/prejudgment/{sample_id}")
+async def listening_prejudgment(
+    run_id: str, sample_id: str, admin: Admin = Depends(LISTEN_AUDIO)
+) -> prejudgment.PrejudgmentView | None:
+    """Read the signed-in judge's draft review and the shared proposal."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.get_proposal(evidence, admin.user_id, False)
+
+
+@router.post("/listening/{run_id}/prejudgment/{sample_id}")
+async def generate_listening_prejudgment(
+    run_id: str, sample_id: str, admin: Admin = Depends(LISTEN_RATE)
+) -> prejudgment.PrejudgmentView | None:
+    """Generate a draft based on the actual recording and reference."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.get_proposal(evidence, admin.user_id, True)
+
+
+@router.put("/listening/{run_id}/prejudgment/{sample_id}/{version}")
+async def save_listening_prejudgment(
+    run_id: str,
+    sample_id: str,
+    version: str,
+    data: prejudgment.ReviewIn,
+    admin: Admin = Depends(LISTEN_RATE),
+) -> prejudgment.ReviewIn:
+    """Save a private confirmation or correction separately from scores."""
+    evidence = await _listening_evidence(run_id, sample_id)
+    return await prejudgment.review_proposal(evidence, admin.user_id, version, data)
+
+
+@router.get("/listening/{run_id}/audio/{sample_id}")
+async def get_listening_audio(
+    run_id: str, sample_id: str, admin: Admin = Depends(LISTEN_AUDIO)
+) -> FileResponse:
+    """Stream one listed sample. No audit row per file (86 plays); the log has it."""
+    with access_log("listening.audio", admin) as log:
+        path = await asyncio.to_thread(
+            listening.audio_path, Settings.backoffice_listening_dir, run_id, sample_id
+        )
+        if path is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "sample not found")
+        log["rows"] = 1
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=600"},
+    )
+
+
+@router.put("/listening/{run_id}/ratings/{sample_id}")
+async def rate_listening(
+    run_id: str,
+    sample_id: str,
+    data: ListeningRatingIn,
+    admin: Admin = Depends(LISTEN_RATE),
+) -> dict[str, Any]:
+    """Replace the caller's scores for one sample. The audit row holds no note."""
+    with access_log("listening.rate", admin) as log:
+        samples = await asyncio.to_thread(_listening_samples, run_id)
+        if sample_id not in {s["sample_id"] for s in samples}:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "sample not found")
+        await record(admin, "rate_listening", f"listening:{run_id}:{sample_id}")
+        row = await listening.save_rating(
+            admin.user_id,
+            run_id,
+            sample_id,
+            naturalness=data.naturalness,
+            intelligibility=data.intelligibility,
+            note=data.note,
+            verdict=data.verdict,
+            best=data.best,
+        )
+        log["rows"] = 1
+    return {
+        "sample_id": sample_id,
+        "naturalness": row.naturalness,
+        "intelligibility": row.intelligibility,
+        "note": row.note,
+        "verdict": row.verdict,
+        "best": row.best,
+    }
+
+
+@router.get("/listening/{run_id}/export")
+async def export_listening(run_id: str, admin: Admin = Depends(READ)) -> Response:
+    """Return the caller's scores as CSV, one row per sample in form order."""
+    with access_log("listening.export", admin) as log:
+        samples = await asyncio.to_thread(_listening_samples, run_id)
+        await record(admin, "export_listening", f"listening:{run_id}")
+        mine = {
+            r.sample_id: r for r in await listening.my_ratings(admin.user_id, run_id)
+        }
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow([
+            "sample_id",
+            "naturalness_1_to_5",
+            "intelligibility_1_to_5",
+            "notes",
+            "verdict",
+            "best",
+        ])
+        for sample in samples:
+            row = mine.get(sample["sample_id"])
+            writer.writerow([
+                sample["sample_id"],
+                row.naturalness if row and row.naturalness is not None else "",
+                row.intelligibility if row and row.intelligibility is not None else "",
+                row.note if row and row.note else "",
+                row.verdict if row and row.verdict else "",
+                "1" if row and row.best else "",
+            ])
+        log["rows"] = len(samples)
+    return Response(
+        out.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="listening-{run_id}.csv"',
+            "Cache-Control": "no-store",
+        },
+    )

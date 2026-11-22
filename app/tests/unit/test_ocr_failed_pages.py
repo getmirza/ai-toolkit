@@ -108,7 +108,14 @@ def _task(locale: str = "fa") -> SimpleNamespace:
     )
 
 
-async def _run_di(tmp_path: Path, task, *, pages: int, failed: list[int]):
+async def _run_di(
+    tmp_path: Path,
+    task,
+    *,
+    pages: int,
+    failed: list[int],
+    degraded: list[int] | None = None,
+):
     from apps.ocr import services as svc
     from apps.ocr.schemas import OcrEngineType
 
@@ -116,7 +123,9 @@ async def _run_di(tmp_path: Path, task, *, pages: int, failed: list[int]):
     out_dir.mkdir()
     stats = SimpleNamespace(
         pages=[
-            SimpleNamespace(page_number=n, failed=n in failed)
+            SimpleNamespace(
+                page_number=n, failed=n in failed, degraded=n in (degraded or [])
+            )
             for n in range(1, pages + 1)
         ]
     )
@@ -193,3 +202,16 @@ async def test_no_failed_pages_keeps_result_and_charge_unchanged(
     output, estimate, _ = await _run_di(tmp_path, _task(), pages=4, failed=[])
     assert estimate.call_args.kwargs["pages"] == 4
     assert output.result == "body"
+
+
+@pytest.mark.unit
+async def test_degraded_pages_are_named_and_not_charged(tmp_path: Path) -> None:
+    task = _task()
+    output, estimate, meter = await _run_di(
+        tmp_path, task, pages=4, failed=[], degraded=[2]
+    )
+    assert estimate.call_args.kwargs["pages"] == 3
+    assert meter.await_args.kwargs["meta_data"]["degraded_pages"] == [2]
+    assert output.provider_meta["degraded_pages"] == [2]
+    assert "کیفیت" in output.result.splitlines()[0]
+    assert "۲" in output.result.splitlines()[0]

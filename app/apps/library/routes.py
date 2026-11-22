@@ -11,10 +11,12 @@ from utils.auth import require_tenant_id, require_user_id
 from utils.tracing import get_trace_id
 from utils.usso import get_usso
 
-from . import services, text
+from . import ask, services, text
 from .schemas import (
     CHANGES_DEFAULT_LIMIT,
     CHANGES_MAX_LIMIT,
+    AskRequest,
+    AskResponse,
     ChangesPage,
     ClientRef,
     EventCreate,
@@ -173,3 +175,22 @@ async def read_source_events(
     """Read a source's story, oldest first."""
     tenant_id, user_id = _who(user)
     return await services.list_events(tenant_id, user_id, source_id)
+
+
+@router.post("/ask", response_model=AskResponse)
+async def ask_library(data: AskRequest, user: UserData = Depends(auth)) -> AskResponse:
+    """
+    Answer a question from one file or the whole library, citing file and moment.
+
+    Charged from the account's credit only when the model is asked; a question
+    with nothing to go on (no ready text, no matching passage) is free.
+    """
+    tenant_id, user_id = _who(user)
+    workspace = getattr(user, "workspace_id", None)
+    return await ask.run(
+        data,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        workspace_id=workspace if isinstance(workspace, str) else None,
+        trace_id=get_trace_id(),
+    )

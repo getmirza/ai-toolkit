@@ -1562,3 +1562,43 @@ async def test_stream_model_missing_from_the_catalog_fails_over(routes) -> None:
         ]
 
     assert deltas == ["ok"]
+
+
+@pytest.mark.unit
+def test_cleanup_chain_has_no_model_that_returns_the_text_unchanged() -> None:
+    # Owner 2026-11-20: Groq qwen3.8-27b, first from 2026-11-15, changed almost
+    # nothing (similarity 0.97 vs 0.59 for gpt-6-luna on real dictations).
+    chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
+    assert "direct:groq/qwen/qwen3.8-27b" not in chain
+
+
+@pytest.mark.unit
+def test_cleanup_chain_starts_with_fast_groq_then_codex() -> None:
+    # Owner 2026-11-22: cleanup was slow again (codex 7-15 s on real dictations);
+    # Groq gpt-oss-120b does the same edits in about 2 s. A Groq 429 falls to codex.
+    chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
+    assert chain[:2] == ["direct:groq/openai/gpt-oss-120b", "codex/gpt-6-luna"]
+    assert chain.count("direct:groq/openai/gpt-oss-120b") == 1
+
+
+@pytest.mark.unit
+def test_direct_provider_outcomes_are_counted_for_the_rate_limit_alert() -> None:
+    # Owner 2026-11-15: tell me when Groq's per-minute cap is hit often, so I
+    # can top it up. The alert reads rate_limited / (ok + rate_limited + failed).
+    counter = or_client.DIRECT_CALLS
+    counter.clear()
+    report = or_client._ChainReport(or_client.ModelChain(("direct:groq/m", "b")))
+    report.failed(
+        "direct:groq/m", RuntimeError("x"), or_client.UpstreamFailure(429, "rate_limit")
+    )
+    report.failed(
+        "direct:groq/m", RuntimeError("x"), or_client.UpstreamFailure(503, "upstream")
+    )
+    report.failed("b", RuntimeError("x"), or_client.UpstreamFailure(429, "rate_limit"))
+    report.log("direct:groq/m")
+    assert counter.value(provider="groq", outcome="rate_limited") == 1
+    assert counter.value(provider="groq", outcome="failed") == 1
+    assert counter.value(provider="groq", outcome="ok") == 1
+    assert (
+        counter.value(provider="other", outcome="rate_limited") == 0
+    )  # "b" is not direct

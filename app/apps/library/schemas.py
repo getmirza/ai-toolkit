@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
-Origin = Literal["app", "telegram", "bale", "web", "api", "backfill"]
+Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
+# What a client may claim on create; backfill, telegram and bale stay server-only.
+ClientOrigin = Literal["app", "web", "api", "metafeed"]
 SourceState = Literal[
     "local_only",  # only on the phone
     "uploading",
@@ -36,6 +39,8 @@ Title = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 LibraryName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)
 ]
+
+LINK_URL_MAX_CHARS = 2000
 
 MAIN_LIBRARY_NAME = "کتابخانهٔ اصلی"
 CHANGES_DEFAULT_LIMIT = 100
@@ -89,6 +94,20 @@ class SourceUpsert(BaseModel):
     state: SourceState | None = None
     media_ref: str | None = Field(default=None, max_length=500)
     task_refs: list[TaskRef] | None = Field(default=None, max_length=20)
+    url: str | None = Field(default=None, max_length=LINK_URL_MAX_CHARS)
+    # Used only when the source is made; an update never changes the origin.
+    origin: ClientOrigin | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _http_url_only(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            msg = "url must be an http or https address"
+            raise ValueError(msg)
+        return value
 
 
 class SourceView(BaseModel):
@@ -105,6 +124,7 @@ class SourceView(BaseModel):
     language: str | None
     media_ref: str | None
     task_refs: list[TaskRef]
+    url: str | None = None
     created_at: datetime
     updated_at: datetime
     deleted: bool
@@ -194,3 +214,70 @@ class SourceText(BaseModel):
     total: int = 0
     offset: int = 0
     next_offset: int | None = None
+
+
+# ---- Asking (stage C) --------------------------------------------------------
+
+QUESTION_MAX_CHARS = 2_000
+CLIENT_TEXT_MAX_CHARS = 400_000
+
+
+class AskTurn(BaseModel):
+    """One earlier turn of the conversation, so a follow-up question makes sense."""
+
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=8_000)
+
+
+class AskSentence(BaseModel):
+    """A sentence sent from the phone; ``start_ms`` when the recording has times."""
+
+    start_ms: int | None = None
+    text: str = Field(max_length=8_000)
+
+
+class AskRequest(BaseModel):
+    """
+    A question about one file or a whole library.
+
+    One file: ``source_id`` (in the account), or ``title`` with ``sentences``
+    (a file whose text is only on the phone). Neither: the whole library
+    (``library_id``, or every library).
+    """
+
+    question: str = Field(min_length=1, max_length=QUESTION_MAX_CHARS)
+    source_id: str | None = Field(default=None, max_length=64)
+    library_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=300)
+    sentences: list[AskSentence] | None = Field(default=None, max_length=20_000)
+    history: list[AskTurn] = Field(default_factory=list, max_length=20)
+
+
+class AskCitation(BaseModel):
+    """A piece of a file the answer used: [n] in the answer points here."""
+
+    n: int
+    source_id: str | None
+    title: str
+    start_ms: int | None = None
+    quote: str
+
+
+class AskSkipped(BaseModel):
+    """A file the question could not use, and why: pending, failed or missing."""
+
+    source_id: str
+    title: str
+    reason: str
+
+
+class AskResponse(BaseModel):
+    """The answer, what it cites, and what was left out."""
+
+    answer: str
+    found: bool
+    citations: list[AskCitation]
+    files_used: int
+    skipped: list[AskSkipped]
+    skipped_count: int = 0
+    uid: str | None = None

@@ -7,12 +7,15 @@ import mimetypes
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from beanie.exceptions import CollectionWasNotInitialized
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from soniox import SonioxClient
 from soniox.languages import Language
@@ -31,6 +34,7 @@ from utils.billing import finance
 from utils.billing.attempts import attempt_meta
 from utils.downloaders.gdrive import is_gdrive_url
 from utils.files.mime import check_file_type
+from utils.free_fallback.policy import FallbackState
 from utils.inline_source import is_media_reference
 from utils.integrations.media import (
     internal_media_url,
@@ -428,8 +432,10 @@ async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
     return await save_error(task, "insufficient_quota")
 
 
-async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
-    """Pre-flight quota deduction for transcribe."""
+async def _quota_for_transcription(
+    task: TranscribeTask, provider: str
+) -> tuple[Decimal | float, Decimal | float]:
+    """Return ``(coins the user can spend, coins this transcription needs)``."""
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
@@ -446,7 +452,150 @@ async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
         raise_exception=False,
         workspace_id=task.workspace_id,
     )
+    return quota, estimated_cost
+
+
+async def _check_and_deduct_quota(task: TranscribeTask, provider: str) -> bool:
+    """Pre-flight quota deduction for transcribe."""
+    quota, estimated_cost = await _quota_for_transcription(task, provider)
     return quota >= estimated_cost
+
+
+def _choice_conflict() -> BaseHTTPException:
+    return BaseHTTPException(
+        status_code=409,
+        error_code="free_choice_not_pending",
+        detail="No free-tier question is open for this task.",
+        message={"en": "No free-tier question is open for this task."},
+    )
+
+
+async def _hold_for_free_choice(
+    task: TranscribeTask, *, quota: Decimal | float, cost: Decimal | float
+) -> TranscribeTask:
+    """
+    Stop an opted-in unfunded task until the user answers the question.
+
+    Nothing is processed and nothing is charged; the free tier starts only
+    through ``choose_free_fallback``.
+    """
+    task.fallback_state = "needs_choice"
+    task.fallback_choice_amount = float(cost)
+    task.fallback_choice_balance = float(quota)
+    task.fallback_asked_at = datetime.now(UTC)
+    task.task_status = TaskStatusEnum.init
+    logging.info(
+        "free_fallback.choice_asked capability=stt task=%s required=%s balance=%s",
+        task.uid,
+        float(cost),
+        float(quota),
+    )
+    await task.update_and_emit(task_report="Waiting for the user's free-tier choice")
+    await conditions.get_conditions().release_condition(task.uid)
+    return task
+
+
+async def choose_free_fallback(task: TranscribeTask, choice: str) -> TranscribeTask:
+    """
+    Apply the user's answer to the free-tier question.
+
+    ``free`` queues the task on the free tier exactly as automatic routing
+    does. ``decline`` ends it without processing. Repeating the same answer
+    returns the task unchanged; the other answer after one is a conflict.
+    """
+    target: FallbackState = "choosing" if choice == "free" else "declined"
+    claimed_at = datetime.now(UTC)
+    if not await _claim_choice(task, target, claimed_at):
+        # Another tap (or request) answered first, or no question is open.
+        return await _settled_choice(task, choice)
+
+    # Mirror the claim in memory: the route saves this whole object, and a stale
+    # value there would erase the claim time in the database.
+    task.fallback_state = target
+    task.fallback_choice_at = claimed_at
+    logging.info(
+        "free_fallback.choice_made capability=stt task=%s choice=%s", task.uid, choice
+    )
+    if choice == "decline":
+        return await save_error(task, DECLINED_FREE_CHOICE_CODE)
+
+    try:
+        routed = await free_fallback.route_task(task, free_fallback.Capability.stt)
+    except Exception as exc:
+        # Never leave the claim behind: the question goes back, so a re-tap works.
+        released = await _release_claim(task)
+        logging.exception(
+            "free_fallback.choice_failed capability=stt task=%s released=%s",
+            task.uid,
+            released,
+        )
+        raise BaseHTTPException(
+            status_code=503,
+            error_code="free_choice_unavailable",
+            detail="The free-tier answer could not be recorded. Try again.",
+            message={"en": "The free-tier answer could not be recorded. Try again."},
+        ) from exc
+    if routed is free_fallback.RouteResult.queued:
+        await conditions.get_conditions().release_condition(task.uid)
+        return task
+    task.fallback_state = "failed"
+    return await save_error(task, "insufficient_quota")
+
+
+async def _release_claim(task: TranscribeTask) -> bool:
+    """Put a claimed question back to needs_choice; False when it was no longer ours."""
+    collection = TranscribeTask.get_pymongo_collection()
+    released = await collection.find_one_and_update(
+        {"uid": task.uid, "fallback_state": "choosing"},
+        {"$set": {"fallback_state": "needs_choice"}},
+    )
+    if released is not None:
+        task.fallback_state = "needs_choice"
+    return released is not None
+
+
+# Error code of a declined question. Not a quota code: the bot must not show a
+# quota message for it (see mirza-bot routes, _notify_task_error).
+DECLINED_FREE_CHOICE_CODE = "free_choice_declined"
+
+
+async def _claim_choice(
+    task: TranscribeTask, target: FallbackState, claimed_at: datetime
+) -> bool:
+    """
+    Move a parked task to ``target`` in one conditional write.
+
+    Only the first caller matches ``fallback_state == "needs_choice"``; every
+    other tap or race sees no match. The check and the write are one database
+    operation, so two taps (or a free tap and a decline) cannot both win.
+    """
+    collection = TranscribeTask.get_pymongo_collection()
+    claimed = await collection.find_one_and_update(
+        {"uid": task.uid, "fallback_state": "needs_choice"},
+        {"$set": {"fallback_state": target, "fallback_choice_at": claimed_at}},
+    )
+    return claimed is not None
+
+
+async def _stored_choice_state(task: TranscribeTask) -> dict[str, Any] | None:
+    """Read the stored choice fields of a task (None when it no longer exists)."""
+    collection = TranscribeTask.get_pymongo_collection()
+    return await collection.find_one(
+        {"uid": task.uid}, {"fallback_state": 1, "is_free_fallback": 1}
+    )
+
+
+async def _settled_choice(task: TranscribeTask, choice: str) -> TranscribeTask:
+    """Answer a tap that lost the claim: repeat of the same answer, or a conflict."""
+    stored = await _stored_choice_state(task) or {}
+    state = stored.get("fallback_state")
+    if choice == "free" and (
+        stored.get("is_free_fallback") is True or state == "choosing"
+    ):
+        return task
+    if choice == "decline" and state == "declined":
+        return task
+    raise _choice_conflict()
 
 
 async def process_transcribe(
@@ -479,7 +628,13 @@ async def process_transcribe(
     if x_post is not None and not x_post.has_video:
         return await _complete_with_x_post(task, x_post)
 
-    if not await _check_and_deduct_quota(task, provider):
+    quota, estimated_cost = await _quota_for_transcription(task, provider)
+    if quota < estimated_cost:
+        # Ask only when the free route can really run for this caller.
+        if task.ask_before_free_fallback is True and free_fallback.is_offered(
+            task, free_fallback.Capability.stt
+        ):
+            return await _hold_for_free_choice(task, quota=quota, cost=estimated_cost)
         return await _route_unfunded(task)
     if is_social_video:
         task.processing_phase = "video_audio_extraction"
@@ -1198,6 +1353,9 @@ async def process_transcription_webhook(
                 "model": task.model,
                 "job_id": task.transcription_job_id,
                 "audio_duration_ms": job_result.audio_duration_ms,
+                # The part of the charge that is for the audio (the rest is
+                # translation): subscription seconds lower only this part.
+                "transcription_cost": transcription_cost,
                 "task_uid": task.uid,
                 **batch_price.meter_meta(task),
                 **attempt_meta(task),
