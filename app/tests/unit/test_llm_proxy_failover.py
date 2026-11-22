@@ -199,6 +199,17 @@ def _warning_messages(logger: MagicMock) -> list[str]:
         (*IDENTITY_400, "account"),
         (*KEY_POLICY_403, "account"),
         (
+            403,
+            {
+                "error": {
+                    "message": "[opencode-go/deepseek-v4.1-flash] [403]: An active "
+                    "OpenCode Go subscription is required to use OpenCode Go models."
+                }
+            },
+            {},
+            "account",
+        ),
+        (
             400,
             {"error": {"message": "[opencode-go/x] model_capacity (reset after 28m)"}},
             {"Retry-After": "1680"},

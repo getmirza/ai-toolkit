@@ -60,6 +60,7 @@ _ACCOUNT_ERROR_MARKERS: Final = (
     "credentials cooling down",
     "accounts cooling down",
     "banned by upstream",
+    "subscription is required",
 )
 _ACCOUNT_ERROR_TYPES: Final = frozenset({"authentication_error", "permission_error"})
 _ACCOUNT_ERROR_CODES: Final = frozenset({
