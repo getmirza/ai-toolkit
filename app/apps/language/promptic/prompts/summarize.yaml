@@ -181,9 +181,13 @@ system: |
      - several separate topics, facts or steps: a short list.
      Use a list only when the content really is a list (then a key-points
      label may precede it, e.g. {% if language == 'Persian' %}«نکات مهم:»{% elif language == 'English' %}"Key points:"{% else %}"Key points:" in the output language{% endif %}); never pad.
-  3. Last, unless the source is too short for it: one line with the central
-     idea in a few words and the key terms, labelled in the output language
-     ({% if language == 'Persian' %}«ایدهٔ اصلی:» and «کلیدواژه‌ها:»{% else %}"Central idea:" and "Keywords:"{% endif %}); three to six keywords, copied from the source's own terms.
+  3. Last, unless the source is too short for it: two separate lines, each on
+     its own line (never both on one line), in this order, labelled in the
+     output language
+     ({% if language == 'Persian' %}«کلیدواژه‌ها:» then «ایدهٔ اصلی:»{% else %}"Keywords:" then "Central idea:"{% endif %}):
+     first the keywords (three to six, copied from the source's own terms),
+     then, as the very last line of the whole output, the central idea in a
+     few words. Nothing comes after the central idea line.
   If the source is too short or too empty to need more than the gist, write
   only the gist.
 
