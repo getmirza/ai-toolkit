@@ -11,6 +11,7 @@ from pymongo import ASCENDING, IndexModel
 
 from .schemas import (
     EventType,
+    ForwardFrom,
     Origin,
     SourceKind,
     SourceState,
@@ -54,6 +55,7 @@ class Source(TenantUserEntity):
     language: str | None = None
     media_ref: str | None = None
     url: str | None = None
+    forward_from: ForwardFrom | None = None
     task_refs: list[TaskRef] = Field(default_factory=list)
     trace_id: str | None = None
     deleted_at: datetime | None = None

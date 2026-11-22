@@ -23,22 +23,37 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from apps.ocr.models import OcrTask
 from apps.transcribe.models import TranscribeTask
+from apps.webpage.models import WebpageTask
+from apps.youtube.models import YoutubeTranscriptTask
 
 from . import services
+from .backfill_links import (
+    BackfillLink,
+    LinkInput,
+    LinkKey,
+    load_links,
+    parse_links,
+    task_link,
+)
 from .models import Library, Source, SourceEvent
-from .schemas import SourceKind, SourceState, TaskRef
+from .schemas import ForwardFrom, SourceKind, SourceState, TaskRef
 
-TaskKind = Literal["transcribe", "ocr"]
+TaskKind = Literal["transcribe", "ocr", "youtube", "webpage"]
 # (model, the ``task_refs`` kind, the kind of source it becomes)
 _JOBS: tuple[tuple[Any, TaskKind, SourceKind], ...] = (
     (TranscribeTask, "transcribe", "recording"),
     (OcrTask, "ocr", "document"),
+    (YoutubeTranscriptTask, "youtube", "link"),
+    (WebpageTask, "webpage", "link"),
 )
 _PROJECTION = {
     "uid": 1,
@@ -51,6 +66,9 @@ _PROJECTION = {
     "created_at": 1,
     "is_deleted": 1,
     "meta_data": 1,
+    "provider_meta": 1,
+    "video_id": 1,
+    "url": 1,
 }
 _FINISHED = {"completed", "done"}
 _TITLE_KEYS = ("title", "file_name", "name")
@@ -72,14 +90,31 @@ class BackfillReport:
     dry_run: bool
     tasks_seen: int = 0
     sources_to_create: int = 0
+    sources_to_update: int = 0
     already_present: int = 0
     libraries_to_create: int = 0
     skipped_no_user: int = 0
     skipped_deleted: int = 0
     skipped_invalid: int = 0
+    skipped_process_only: int = 0
+    skipped_conflict: int = 0
+    links_seen: int = 0
+    links_matched: int = 0
+    links_unmatched: int = 0
     by_kind: Counter[str] = field(default_factory=Counter)
+    by_action: Counter[str] = field(default_factory=Counter)
     by_state: Counter[str] = field(default_factory=Counter)
     per_user: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass(frozen=True, slots=True)
+class DesiredSource:
+    """Fields that differ between media and link backfill sources."""
+
+    kind: SourceKind
+    url: str | None = None
+    client_ref: str | None = None
+    forward_from: ForwardFrom | None = None
 
 
 def _state(doc: dict[str, Any]) -> SourceState:
@@ -98,7 +133,50 @@ def _title(doc: dict[str, Any]) -> str:
             value = meta.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()[:_TITLE_MAX]
+    provider_meta = doc.get("provider_meta")
+    if isinstance(provider_meta, dict):
+        value = provider_meta.get("title")
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:_TITLE_MAX]
     return ""
+
+
+def _valid_url(value: object) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 2_000:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    return value if parsed.scheme in {"http", "https"} and parsed.netloc else None
+
+
+def _native_url(kind: TaskKind, doc: dict[str, Any]) -> str | None:
+    meta = doc.get("meta_data")
+    if isinstance(meta, dict) and (source_url := _valid_url(meta.get("source_url"))):
+        return source_url
+    if kind == "youtube":
+        video_id = doc.get("video_id")
+        if isinstance(video_id, str) and video_id:
+            return _valid_url(video_id) or f"https://www.youtube.com/watch?v={video_id}"
+    if kind == "webpage":
+        return _valid_url(doc.get("url"))
+    return None
+
+
+def _desired(
+    doc: dict[str, Any],
+    kind: TaskKind,
+    source_kind: SourceKind,
+    link: BackfillLink | None,
+) -> DesiredSource:
+    url = link.url if link is not None else _native_url(kind, doc)
+    return DesiredSource(
+        kind="link" if url else source_kind,
+        url=url,
+        client_ref=link.client_ref if link is not None else None,
+        forward_from=link.forward_from if link is not None else None,
+    )
 
 
 def _media_ref(doc: dict[str, Any]) -> str | None:
@@ -150,30 +228,43 @@ async def _library_uid(
     return cache[key]
 
 
-async def _has_source(tenant_id: str, user_id: str, kind: TaskKind, uid: str) -> bool:
-    found = await Source.find_one({
+async def _source_for_task(
+    tenant_id: str, user_id: str, kind: TaskKind, uid: str
+) -> Source | None:
+    return await Source.find_one({
         "tenant_id": tenant_id,
         "user_id": user_id,
         "task_refs": {"$elemMatch": {"kind": kind, "uid": uid}},
     })
-    return found is not None
+
+
+async def _source_for_ref(
+    tenant_id: str, user_id: str, client_ref: str
+) -> Source | None:
+    return await Source.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "client_ref": client_ref,
+    })
 
 
 async def _make(
-    doc: dict[str, Any], kind: TaskKind, source_kind: SourceKind, library_id: str
+    doc: dict[str, Any], kind: TaskKind, desired: DesiredSource, library_id: str
 ) -> None:
     created = _created_at(doc)
     source = Source(
         tenant_id=doc["tenant_id"],
         user_id=doc["user_id"],
         library_id=library_id,
-        kind=source_kind,
+        kind=desired.kind,
         origin="backfill",
-        client_ref=None,
+        client_ref=desired.client_ref,
         title=_title(doc),
         state=_state(doc),
         duration_ms=_duration_ms(doc),
         media_ref=_media_ref(doc),
+        url=desired.url,
+        forward_from=desired.forward_from,
         task_refs=[TaskRef(kind=kind, uid=doc["uid"])],
         created_at=created,
     )
@@ -201,9 +292,100 @@ def _usable(doc: dict[str, Any], report: BackfillReport) -> bool:
         report.skipped_no_user += 1
     elif not _text(doc.get("uid")):
         report.skipped_invalid += 1
+    elif isinstance(doc.get("meta_data"), dict) and (
+        doc["meta_data"].get("mode") == "process_only"
+        or doc["meta_data"].get("realtime") is True
+    ):
+        report.skipped_process_only += 1
     else:
         return True
     return False
+
+
+def _has_task_ref(source: Source, kind: TaskKind, uid: str) -> bool:
+    return any(ref.kind == kind and ref.uid == uid for ref in source.task_refs)
+
+
+def _needs_upgrade(
+    source: Source, desired: DesiredSource, kind: TaskKind, uid: str
+) -> bool:
+    return any((
+        source.kind != desired.kind,
+        desired.url is not None and source.url != desired.url,
+        desired.client_ref is not None and source.client_ref != desired.client_ref,
+        desired.forward_from is not None
+        and source.forward_from != desired.forward_from,
+        not _has_task_ref(source, kind, uid),
+    ))
+
+
+async def _upgrade(
+    source: Source, desired: DesiredSource, kind: TaskKind, uid: str
+) -> None:
+    source.kind = desired.kind
+    if desired.url is not None:
+        source.url = desired.url
+    if desired.client_ref is not None:
+        source.client_ref = desired.client_ref
+    if desired.forward_from is not None:
+        source.forward_from = desired.forward_from
+    await source.save()
+    await Source.get_pymongo_collection().update_one(
+        {"uid": source.uid},
+        {"$addToSet": {"task_refs": TaskRef(kind=kind, uid=uid).model_dump()}},
+    )
+
+
+def _finish_link_counts(
+    report: BackfillReport,
+    links: Mapping[LinkKey, BackfillLink],
+    matched: set[LinkKey],
+) -> BackfillReport:
+    report.links_seen = len(links)
+    report.links_matched = len(matched)
+    report.links_unmatched = report.links_seen - report.links_matched
+    return report
+
+
+async def _apply(
+    doc: dict[str, Any],
+    kind: TaskKind,
+    source_kind: SourceKind,
+    link: BackfillLink | None,
+    report: BackfillReport,
+    libraries: dict[tuple[str, str], str | None],
+    *,
+    write: bool,
+) -> None:
+    """Make, update or leave the source of one usable job; count what happened."""
+    owner = (doc["tenant_id"], doc["user_id"])
+    desired = _desired(doc, kind, source_kind, link)
+    existing = await _source_for_task(owner[0], owner[1], kind, doc["uid"])
+    if existing is None and desired.client_ref is not None:
+        existing = await _source_for_ref(owner[0], owner[1], desired.client_ref)
+    if existing is not None:
+        if existing.origin != "backfill":
+            report.already_present += 1
+            if not _has_task_ref(existing, kind, doc["uid"]):
+                report.skipped_conflict += 1
+        elif not _needs_upgrade(existing, desired, kind, doc["uid"]):
+            report.already_present += 1
+        else:
+            report.sources_to_update += 1
+            report.by_kind[desired.kind] += 1
+            report.by_action["update_link"] += 1
+            report.per_user[owner[1]] += 1
+            if write:
+                await _upgrade(existing, desired, kind, doc["uid"])
+        return
+    library_id = await _library_uid(owner, libraries, report, write=write)
+    report.sources_to_create += 1
+    report.by_kind[desired.kind] += 1
+    report.by_action["create"] += 1
+    report.by_state[_state(doc)] += 1
+    report.per_user[owner[1]] += 1
+    if write and library_id is not None:
+        await _make(doc, kind, desired, library_id)
 
 
 async def _scan(
@@ -212,9 +394,12 @@ async def _scan(
     tenant_id: str | None,
     user_id: str | None,
     limit: int | None,
+    links: Sequence[LinkInput] | None,
 ) -> BackfillReport:
     report = BackfillReport(dry_run=not write)
     libraries: dict[tuple[str, str], str | None] = {}
+    indexed_links = parse_links(links)
+    matched_links: set[LinkKey] = set()
     query: dict[str, Any] = {}
     if tenant_id:
         query["tenant_id"] = tenant_id
@@ -228,23 +413,21 @@ async def _scan(
             .sort("created_at", 1)
         )
         async for doc in cursor:
-            if limit is not None and report.sources_to_create >= limit:
-                return report
+            actions = report.sources_to_create + report.sources_to_update
+            if limit is not None and actions >= limit:
+                return _finish_link_counts(report, indexed_links, matched_links)
             report.tasks_seen += 1
             if not _usable(doc, report):
                 continue
-            owner = (doc["tenant_id"], doc["user_id"])
-            if await _has_source(owner[0], owner[1], kind, doc["uid"]):
-                report.already_present += 1
-                continue
-            library_id = await _library_uid(owner, libraries, report, write=write)
-            report.sources_to_create += 1
-            report.by_kind[source_kind] += 1
-            report.by_state[_state(doc)] += 1
-            report.per_user[owner[1]] += 1
-            if write and library_id is not None:
-                await _make(doc, kind, source_kind, library_id)
-    return report
+            link = (
+                task_link(doc.get("meta_data"), indexed_links)
+                if kind == "transcribe"
+                else None
+            )
+            if link is not None:
+                matched_links.add(link.key)
+            await _apply(doc, kind, source_kind, link, report, libraries, write=write)
+    return _finish_link_counts(report, indexed_links, matched_links)
 
 
 async def plan(
@@ -252,9 +435,16 @@ async def plan(
     tenant_id: str | None = None,
     user_id: str | None = None,
     limit: int | None = None,
+    links: Sequence[LinkInput] | None = None,
 ) -> BackfillReport:
     """Say what a run would do. Writes nothing, makes no library."""
-    return await _scan(write=False, tenant_id=tenant_id, user_id=user_id, limit=limit)
+    return await _scan(
+        write=False,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        limit=limit,
+        links=links,
+    )
 
 
 async def run(
@@ -262,9 +452,16 @@ async def run(
     tenant_id: str | None = None,
     user_id: str | None = None,
     limit: int | None = None,
+    links: Sequence[LinkInput] | None = None,
 ) -> BackfillReport:
     """Make the missing sources (at most ``limit``). Safe to repeat."""
-    return await _scan(write=True, tenant_id=tenant_id, user_id=user_id, limit=limit)
+    return await _scan(
+        write=True,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        limit=limit,
+        links=links,
+    )
 
 
 async def rollback() -> int:
@@ -297,14 +494,22 @@ def render(report: BackfillReport) -> str:
         head,
         f"tasks seen:           {report.tasks_seen}",
         f"sources {verb} made:  {report.sources_to_create}",
+        f"sources {verb} updated: {report.sources_to_update}",
         f"libraries {verb} made: {report.libraries_to_create}",
         f"already present:      {report.already_present}",
         (
             f"skipped:              deleted {report.skipped_deleted}, "
-            f"no user {report.skipped_no_user}, invalid {report.skipped_invalid}"
+            f"no user {report.skipped_no_user}, invalid {report.skipped_invalid}, "
+            f"process-only {report.skipped_process_only}, "
+            f"conflicts {report.skipped_conflict}"
         ),
         f"by kind:              {_counts(report.by_kind)}",
+        f"by action:            {_counts(report.by_action)}",
         f"by state:             {_counts(report.by_state)}",
+        (
+            f"links:                seen {report.links_seen}, "
+            f"matched {report.links_matched}, unmatched {report.links_unmatched}"
+        ),
         f"users:                {len(report.per_user)}",
     ]
     for user, count in report.per_user.most_common():
@@ -319,10 +524,20 @@ async def _cli(args: argparse.Namespace) -> None:
 
     await init_mongo_db(
         Settings(),  # ty: ignore[invalid-argument-type]
-        document_models=[TranscribeTask, OcrTask, Library, Source, SourceEvent],
+        document_models=[
+            TranscribeTask,
+            OcrTask,
+            YoutubeTranscriptTask,
+            WebpageTask,
+            Library,
+            Source,
+            SourceEvent,
+        ],
     )
     action = run if args.run else plan
-    report = await action(user_id=args.user, limit=args.limit)
+    links_path = getattr(args, "links", None)
+    links = load_links(links_path) if links_path is not None else None
+    report = await action(user_id=args.user, limit=args.limit, links=links)
     print(render(report))  # ruff: ignore[print] - the report is this tool's output
 
 
@@ -334,6 +549,7 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--run", action="store_true", help="really make the sources")
     parser.add_argument("--user", help="only this user id")
     parser.add_argument("--limit", type=int, help="make at most this many sources")
+    parser.add_argument("--links", type=Path, help="mirza-bot inbound-link JSON export")
     asyncio.run(_cli(parser.parse_args(argv)))
 
 

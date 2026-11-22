@@ -19,6 +19,7 @@ from .schemas import (
     EventType,
     EventView,
     LibraryView,
+    Origin,
     SourceUpsert,
     SourceView,
 )
@@ -152,6 +153,7 @@ def source_view(source: Source) -> SourceView:
         media_ref=source.media_ref,
         task_refs=source.task_refs,
         url=source.url,
+        forward_from=source.forward_from,
         created_at=source.created_at,
         updated_at=source.updated_at,
         deleted=source.is_deleted,
@@ -195,6 +197,7 @@ async def _create_source(
     client_ref: str,
     data: SourceUpsert,
     trace_id: str | None,
+    origin: Origin | None,
 ) -> tuple[Source, bool]:
     library = await _target_library(tenant_id, user_id, data.library_id)
     source = Source(
@@ -202,7 +205,7 @@ async def _create_source(
         user_id=user_id,
         library_id=library.uid,
         kind=data.kind or "recording",
-        origin=data.origin or "app",
+        origin=origin or data.origin or "app",
         client_ref=client_ref,
         title=data.title or "",
         state=data.state or "local_only",
@@ -210,6 +213,7 @@ async def _create_source(
         language=data.language,
         media_ref=data.media_ref,
         url=data.url,
+        forward_from=data.forward_from,
         task_refs=data.task_refs or [],
         trace_id=trace_id,
     )
@@ -220,7 +224,12 @@ async def _create_source(
     except DuplicateKeyError:
         # The other of two simultaneous first requests won: change its row.
         return await upsert_by_ref(
-            tenant_id, user_id, client_ref, data, trace_id=trace_id
+            tenant_id,
+            user_id,
+            client_ref,
+            data,
+            trace_id=trace_id,
+            origin=origin,
         )
     await record_event(source, "created", trace_id=trace_id)
     return source, True
@@ -234,6 +243,7 @@ _PLAIN_FIELDS = (
     "language",
     "media_ref",
     "url",
+    "forward_from",
 )
 
 
@@ -278,6 +288,7 @@ async def upsert_by_ref(
     data: SourceUpsert,
     *,
     trace_id: str | None = None,
+    origin: Origin | None = None,
 ) -> tuple[Source, bool]:
     """
     Make the source for ``client_ref``, or change it. Safe to repeat.
@@ -290,7 +301,9 @@ async def upsert_by_ref(
         "client_ref": client_ref,
     })
     if existing is None:
-        return await _create_source(tenant_id, user_id, client_ref, data, trace_id)
+        return await _create_source(
+            tenant_id, user_id, client_ref, data, trace_id, origin
+        )
     return await _update_source(existing, data, trace_id), False
 
 

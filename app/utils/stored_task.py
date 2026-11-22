@@ -161,6 +161,9 @@ class StoredTaskMixin(BaseModel):
         method = TaskMixin.__dict__["emit_signals"]
         timed = task_metrics.is_terminal(task_instance)
         if timed:
+            from apps.library import hooks as library_hooks
+
+            await library_hooks.settle_link_task(task_instance)
             # A failed task gives its coins back before the caller hears of it.
             from utils.billing import refunds
 

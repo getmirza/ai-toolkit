@@ -14,6 +14,8 @@ from apps.library.models import Library, Source, SourceEvent
 from apps.library.schemas import SourceUpsert
 from apps.ocr.models import OcrTask
 from apps.transcribe.models import TranscribeTask
+from apps.webpage.models import WebpageTask
+from apps.youtube.models import YoutubeTranscriptTask
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
@@ -96,6 +98,37 @@ class TestPlan:
         report = await backfill.plan(tenant_id=who[0], user_id=who[1])
         assert (report.sources_to_create, report.already_present) == (0, 1)
 
+    async def test_link_tasks_are_counted_as_links(
+        self, db: None, who: tuple[str, str]
+    ):
+        await put(YoutubeTranscriptTask, who, video_id="dQw4w9WgXcQ")
+        await put(WebpageTask, who, url="https://example.com/page")
+
+        report = await backfill.plan(tenant_id=who[0], user_id=who[1])
+
+        assert report.sources_to_create == 2
+        assert dict(report.by_kind) == {"link": 2}
+        assert dict(report.by_action) == {"create": 2}
+        assert await counts(who) == (0, 0, 0)
+
+    @pytest.mark.parametrize("excluded", [{"mode": "process_only"}, {"realtime": True}])
+    async def test_process_only_and_realtime_tasks_are_excluded(
+        self,
+        db: None,
+        who: tuple[str, str],
+        excluded: dict[str, object],
+    ):
+        await put(
+            TranscribeTask,
+            who,
+            meta_data={"client_ref": "telegram:42:7", **excluded},
+        )
+
+        report = await backfill.plan(tenant_id=who[0], user_id=who[1])
+
+        assert report.sources_to_create == 0
+        assert report.skipped_process_only == 1
+
 
 class TestRun:
     async def test_each_job_becomes_one_source_in_the_main_library(
@@ -153,6 +186,114 @@ class TestRun:
         assert (again.sources_to_create, again.already_present) == (0, 3)
         assert again.libraries_to_create == 0
         assert await counts(who) == (3, 1, 3)
+
+    async def test_youtube_and_webpage_rows_become_link_sources(
+        self, db: None, who: tuple[str, str]
+    ):
+        youtube_uid = await put(YoutubeTranscriptTask, who, video_id="dQw4w9WgXcQ")
+        webpage_uid = await put(WebpageTask, who, url="https://example.com/page")
+
+        await backfill.run(tenant_id=who[0], user_id=who[1])
+
+        youtube = await Source.find_one({"task_refs.uid": youtube_uid})
+        webpage = await Source.find_one({"task_refs.uid": webpage_uid})
+        assert youtube is not None
+        assert webpage is not None
+        assert (youtube.kind, youtube.url, youtube.task_refs[0].kind) == (
+            "link",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "youtube",
+        )
+        assert (webpage.kind, webpage.url, webpage.task_refs[0].kind) == (
+            "link",
+            "https://example.com/page",
+            "webpage",
+        )
+
+    async def test_links_file_updates_existing_backfill_dry_run_and_idempotently(
+        self, db: None, who: tuple[str, str]
+    ):
+        uid = await put(
+            TranscribeTask,
+            who,
+            meta_data={
+                "source": "mirza-bot",
+                "platform": "telegram",
+                "chat_id": 42,
+                "message_id": 4443,
+                "reply_to_message_id": 4442,
+            },
+        )
+        await backfill.run(tenant_id=who[0], user_id=who[1])
+        links = [
+            {
+                "platform": "telegram",
+                "chat_id": "42",
+                "message_id": "4442",
+                "url": "https://example.com/original",
+                "forward_from": {
+                    "kind": "channel",
+                    "id": "-1001",
+                    "username": "news",
+                    "title": "News",
+                },
+            }
+        ]
+
+        planned = await backfill.plan(tenant_id=who[0], user_id=who[1], links=links)
+        unchanged = await Source.find_one({"task_refs.uid": uid})
+        assert planned.sources_to_update == 1
+        assert dict(planned.by_action) == {"update_link": 1}
+        assert unchanged is not None and unchanged.kind == "recording"
+
+        changed = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        source = await Source.find_one({"task_refs.uid": uid})
+        assert changed.sources_to_update == 1
+        assert source is not None
+        assert (source.kind, source.url, source.client_ref) == (
+            "link",
+            "https://example.com/original",
+            "telegram:42:4442",
+        )
+        assert source.forward_from is not None
+        assert source.forward_from.title == "News"
+
+        again = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        assert again.sources_to_update == 0
+        assert again.already_present >= 1
+
+    async def test_links_file_creates_a_link_on_the_first_run(
+        self, db: None, who: tuple[str, str]
+    ):
+        uid = await put(
+            TranscribeTask,
+            who,
+            meta_data={
+                "source": "mirza-bot",
+                "platform": "bale",
+                "chat_id": "8",
+                "reply_to_message_id": "91",
+            },
+        )
+        links = [
+            {
+                "platform": "bale",
+                "chat_id": "8",
+                "message_id": "91",
+                "url": "https://example.com/first",
+            }
+        ]
+
+        report = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+
+        source = await Source.find_one({"task_refs.uid": uid})
+        assert report.sources_to_create == 1
+        assert source is not None
+        assert (source.kind, source.url, source.client_ref) == (
+            "link",
+            "https://example.com/first",
+            "bale:8:91",
+        )
 
     async def test_an_existing_main_library_is_used(
         self, db: None, who: tuple[str, str]
