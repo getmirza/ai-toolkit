@@ -1570,7 +1570,15 @@ def test_cleanup_chain_has_no_model_that_returns_the_text_unchanged() -> None:
     # nothing (similarity 0.97 vs 0.59 for gpt-6-luna on real dictations).
     chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
     assert "direct:groq/qwen/qwen3.8-27b" not in chain
-    assert chain[0] == "codex/gpt-6-luna"
+
+
+@pytest.mark.unit
+def test_cleanup_chain_starts_with_fast_groq_then_codex() -> None:
+    # Owner 2026-11-22: cleanup was slow again (codex 7-15 s on real dictations);
+    # Groq gpt-oss-120b does the same edits in about 2 s. A Groq 429 falls to codex.
+    chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
+    assert chain[:2] == ["direct:groq/openai/gpt-oss-120b", "codex/gpt-6-luna"]
+    assert chain.count("direct:groq/openai/gpt-oss-120b") == 1
 
 
 @pytest.mark.unit
