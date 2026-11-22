@@ -1177,3 +1177,34 @@ def test_image_edits_route_passes_quality_and_omitted_response_format():
     body = create_edit.await_args.args[0]
     assert body["quality"] == "medium"
     assert "response_format" not in body
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_realtime_only_transcription_model_is_rejected_on_file_endpoint():
+    # GlitchTip AI-TOOLKIT-2N: a client sent soniox/stt-rt-v5 to
+    # /audio/transcriptions. The catalog lists it only for /openai/v1/realtime,
+    # but it passed the check, Soniox refused it, and the client got a 500.
+    realtime_row = catalog._model("soniox", "stt-rt-v5", "transcription")
+    assert "/openai/v1/audio/transcriptions" not in realtime_row["endpoints"]
+    quota = AsyncMock()
+    with (
+        patch.object(audio.Settings, "soniox_api_key", "secret"),
+        patch.object(
+            audio.catalog_api,
+            "list_models",
+            AsyncMock(return_value={"data": [realtime_row]}),
+        ),
+        patch.object(audio.finance, "check_quota_or_error", quota),
+        pytest.raises(Exception) as exc,
+    ):
+        await audio.create_transcription(
+            b"audio",
+            filename="voice.wav",
+            user_id="user",
+            model="soniox/stt-rt-v5",
+        )
+
+    assert exc.value.status_code == 400
+    assert "/openai/v1/realtime" in str(exc.value.detail)
+    quota.assert_not_awaited()

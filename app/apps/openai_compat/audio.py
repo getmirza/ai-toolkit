@@ -735,6 +735,15 @@ async def _require_transcription_model(
         raise openai_error(
             400, "invalid_request_error", "Unknown or unavailable transcription model"
         )
+    # Live-only models (e.g. soniox/stt-rt-v5) are listed for /realtime only;
+    # the file API rejects them upstream and the client would get a 500.
+    endpoints = (_find_catalog_model(available, requested_model) or {}).get("endpoints")
+    if endpoints == ["/openai/v1/realtime"]:
+        raise openai_error(
+            400,
+            "invalid_request_error",
+            f"{requested_model} is a live model; use /openai/v1/realtime",
+        )
 
 
 async def _serve_economy(
