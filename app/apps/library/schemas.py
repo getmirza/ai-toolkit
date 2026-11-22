@@ -6,7 +6,13 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 SourceKind = Literal["recording", "file", "document", "link", "text", "voice"]
 Origin = Literal["app", "telegram", "bale", "web", "api", "backfill", "metafeed"]
@@ -61,6 +67,13 @@ class ForwardFrom(BaseModel):
     id: str | None = Field(default=None, max_length=128)
     username: str | None = Field(default=None, max_length=128)
     title: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def _no_third_person_identity(self) -> ForwardFrom:
+        """Keep nothing about a person who forwarded-from: only that it was one."""
+        if self.kind == "user":
+            self.id = self.username = self.title = None
+        return self
 
 
 class LibraryCreate(BaseModel):

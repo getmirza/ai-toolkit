@@ -4,7 +4,9 @@ Backfill: one library source for each existing transcription and OCR job.
 Dry run by default. ``plan`` reads and writes nothing (it does not even make a
 user's main library); ``run`` makes the missing sources. Safe to repeat: a job
 that already has a source (``task_refs`` holds its kind and uid) is skipped.
-``rollback`` removes exactly what this module made (``origin="backfill"``).
+``rollback`` removes exactly what one run made (rows stamped with its run id).
+A row that a run only *upgraded* is never removed: rollback counts and reports
+it and leaves it as it is.
 
 Jobs are only read, straight from their collections with a short projection, so
 a legacy row that no longer fits the model cannot stop the run, and no job is
@@ -16,12 +18,15 @@ Run inside the app container, same settings as the service::
     python -m apps.library.backfill --dry-run             # report only (default)
     python -m apps.library.backfill --run                 # the owner approves this
     python -m apps.library.backfill --run --user ID --limit 20
+    python -m apps.library.backfill --rollback RUN_ID [--user ID]        # report only
+    python -m apps.library.backfill --rollback RUN_ID [--user ID] --run  # remove
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -88,6 +93,7 @@ class BackfillReport:
     """
 
     dry_run: bool
+    run_id: str | None = None
     tasks_seen: int = 0
     sources_to_create: int = 0
     sources_to_update: int = 0
@@ -105,6 +111,16 @@ class BackfillReport:
     by_action: Counter[str] = field(default_factory=Counter)
     by_state: Counter[str] = field(default_factory=Counter)
     per_user: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass
+class RollbackReport:
+    """What a rollback removed (or would), and the upgraded rows it left."""
+
+    dry_run: bool
+    run_id: str
+    removed: int = 0
+    upgraded_left: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,7 +265,11 @@ async def _source_for_ref(
 
 
 async def _make(
-    doc: dict[str, Any], kind: TaskKind, desired: DesiredSource, library_id: str
+    doc: dict[str, Any],
+    kind: TaskKind,
+    desired: DesiredSource,
+    library_id: str,
+    run_id: str,
 ) -> None:
     created = _created_at(doc)
     source = Source(
@@ -266,6 +286,7 @@ async def _make(
         url=desired.url,
         forward_from=desired.forward_from,
         task_refs=[TaskRef(kind=kind, uid=doc["uid"])],
+        backfill_run=run_id,
         created_at=created,
     )
     await source.insert()
@@ -320,8 +341,9 @@ def _needs_upgrade(
 
 
 async def _upgrade(
-    source: Source, desired: DesiredSource, kind: TaskKind, uid: str
+    source: Source, desired: DesiredSource, kind: TaskKind, uid: str, run_id: str
 ) -> None:
+    source.backfill_upgrade_run = run_id
     source.kind = desired.kind
     if desired.url is not None:
         source.url = desired.url
@@ -338,13 +360,36 @@ async def _upgrade(
 
 def _finish_link_counts(
     report: BackfillReport,
-    links: Mapping[LinkKey, BackfillLink],
-    matched: set[LinkKey],
+    links: Mapping[LinkKey, Sequence[BackfillLink]],
+    matched: set[str],
 ) -> BackfillReport:
-    report.links_seen = len(links)
+    report.links_seen = sum(len(bucket) for bucket in links.values())
     report.links_matched = len(matched)
     report.links_unmatched = report.links_seen - report.links_matched
     return report
+
+
+def _count_update(
+    report: BackfillReport, desired: DesiredSource, owner: tuple[str, str]
+) -> None:
+    report.sources_to_update += 1
+    report.by_kind[desired.kind] += 1
+    report.by_action["update_link"] += 1
+    report.per_user[owner[1]] += 1
+
+
+async def _ref_taken(
+    owner: tuple[str, str],
+    ref: str,
+    existing: Source,
+    planned: tuple[str, str, str],
+    planned_refs: set[tuple[str, str, str]],
+) -> bool:
+    """Say whether a source other than ``existing`` holds ``ref`` (or will, in a dry run)."""
+    holder = await _source_for_ref(owner[0], owner[1], ref)
+    if holder is not None:
+        return holder.uid != existing.uid
+    return planned in planned_refs
 
 
 async def _apply(
@@ -354,15 +399,23 @@ async def _apply(
     link: BackfillLink | None,
     report: BackfillReport,
     libraries: dict[tuple[str, str], str | None],
+    planned_refs: set[tuple[str, str, str]],
+    run_id: str,
     *,
     write: bool,
 ) -> None:
     """Make, update or leave the source of one usable job; count what happened."""
     owner = (doc["tenant_id"], doc["user_id"])
     desired = _desired(doc, kind, source_kind, link)
+    ref = desired.client_ref
+    planned = (owner[0], owner[1], ref or "")
     existing = await _source_for_task(owner[0], owner[1], kind, doc["uid"])
-    if existing is None and desired.client_ref is not None:
-        existing = await _source_for_ref(owner[0], owner[1], desired.client_ref)
+    if existing is None and ref is not None:
+        existing = await _source_for_ref(owner[0], owner[1], ref)
+    if existing is None and ref is not None and planned in planned_refs:
+        # Dry run only: an earlier job of this run made the source of this ref.
+        _count_update(report, desired, owner)
+        return
     if existing is not None:
         if existing.origin != "backfill":
             report.already_present += 1
@@ -370,13 +423,17 @@ async def _apply(
                 report.skipped_conflict += 1
         elif not _needs_upgrade(existing, desired, kind, doc["uid"]):
             report.already_present += 1
+        elif (
+            ref is not None
+            and existing.client_ref != ref
+            and await _ref_taken(owner, ref, existing, planned, planned_refs)
+        ):
+            # Another source holds this ref (one message, two jobs): leave it.
+            report.skipped_conflict += 1
         else:
-            report.sources_to_update += 1
-            report.by_kind[desired.kind] += 1
-            report.by_action["update_link"] += 1
-            report.per_user[owner[1]] += 1
+            _count_update(report, desired, owner)
             if write:
-                await _upgrade(existing, desired, kind, doc["uid"])
+                await _upgrade(existing, desired, kind, doc["uid"], run_id)
         return
     library_id = await _library_uid(owner, libraries, report, write=write)
     report.sources_to_create += 1
@@ -385,7 +442,9 @@ async def _apply(
     report.by_state[_state(doc)] += 1
     report.per_user[owner[1]] += 1
     if write and library_id is not None:
-        await _make(doc, kind, desired, library_id)
+        await _make(doc, kind, desired, library_id, run_id)
+    elif not write and ref is not None:
+        planned_refs.add(planned)
 
 
 async def _scan(
@@ -396,10 +455,12 @@ async def _scan(
     limit: int | None,
     links: Sequence[LinkInput] | None,
 ) -> BackfillReport:
-    report = BackfillReport(dry_run=not write)
+    run_id = uuid.uuid4().hex[:12]
+    report = BackfillReport(dry_run=not write, run_id=run_id if write else None)
+    planned_refs: set[tuple[str, str, str]] = set()
     libraries: dict[tuple[str, str], str | None] = {}
     indexed_links = parse_links(links)
-    matched_links: set[LinkKey] = set()
+    matched_links: set[str] = set()
     query: dict[str, Any] = {}
     if tenant_id:
         query["tenant_id"] = tenant_id
@@ -420,13 +481,23 @@ async def _scan(
             if not _usable(doc, report):
                 continue
             link = (
-                task_link(doc.get("meta_data"), indexed_links)
+                task_link(doc.get("meta_data"), indexed_links, doc.get("file_url"))
                 if kind == "transcribe"
                 else None
             )
             if link is not None:
-                matched_links.add(link.key)
-            await _apply(doc, kind, source_kind, link, report, libraries, write=write)
+                matched_links.add(link.client_ref)
+            await _apply(
+                doc,
+                kind,
+                source_kind,
+                link,
+                report,
+                libraries,
+                planned_refs,
+                run_id,
+                write=write,
+            )
     return _finish_link_counts(report, indexed_links, matched_links)
 
 
@@ -464,19 +535,34 @@ async def run(
     )
 
 
-async def rollback() -> int:
-    """Remove every source this module made, and their events; return how many."""
-    removed = 0
+async def rollback(
+    run_id: str, *, user_id: str | None = None, dry_run: bool = True
+) -> RollbackReport:
+    """
+    Remove the sources one run made, and their events (report only by default).
+
+    Rows the run only upgraded are left as they are and counted in
+    ``upgraded_left``: their old values were not kept.
+    """
+    report = RollbackReport(dry_run=dry_run, run_id=run_id)
+    owner = {"user_id": user_id} if user_id else {}
+    made = {"backfill_run": run_id, "origin": "backfill", **owner}
+    report.upgraded_left = await Source.find({
+        "backfill_upgrade_run": run_id,
+        "backfill_run": {"$ne": run_id},
+        **owner,
+    }).count()
+    if dry_run:
+        report.removed = await Source.find(made).count()
+        return report
     while True:
-        rows = (
-            await Source.find({"origin": "backfill"}).limit(_ROLLBACK_CHUNK).to_list()
-        )
+        rows = await Source.find(made).limit(_ROLLBACK_CHUNK).to_list()
         if not rows:
-            return removed
+            return report
         uids = [row.uid for row in rows]
         await SourceEvent.find({"source_id": {"$in": uids}}).delete()
         await Source.find({"uid": {"$in": uids}}).delete()
-        removed += len(uids)
+        report.removed += len(uids)
 
 
 def _counts(counter: Counter[str]) -> str:
@@ -492,6 +578,7 @@ def render(report: BackfillReport) -> str:
     head = "DRY RUN: nothing was written" if report.dry_run else "RUN: written"
     lines = [
         head,
+        *([f"run id:               {report.run_id}"] if report.run_id else []),
         f"tasks seen:           {report.tasks_seen}",
         f"sources {verb} made:  {report.sources_to_create}",
         f"sources {verb} updated: {report.sources_to_update}",
@@ -534,6 +621,18 @@ async def _cli(args: argparse.Namespace) -> None:
             SourceEvent,
         ],
     )
+    rollback_id = getattr(args, "rollback", None)
+    if rollback_id:
+        undone = await rollback(
+            rollback_id, user_id=args.user, dry_run=not args.run
+        )
+        verb = "would be removed" if undone.dry_run else "removed"
+        print(  # ruff: ignore[print] - the report is this tool's output
+            f"{'DRY RUN' if undone.dry_run else 'ROLLBACK'} {undone.run_id}: "
+            f"{undone.removed} sources {verb}; "
+            f"{undone.upgraded_left} upgraded rows left unchanged"
+        )
+        return
     action = run if args.run else plan
     links_path = getattr(args, "links", None)
     links = load_links(links_path) if links_path is not None else None
@@ -549,6 +648,11 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--run", action="store_true", help="really make the sources")
     parser.add_argument("--user", help="only this user id")
     parser.add_argument("--limit", type=int, help="make at most this many sources")
+    parser.add_argument(
+        "--rollback",
+        metavar="RUN_ID",
+        help="remove what this run made (report only unless --run is given)",
+    )
     parser.add_argument("--links", type=Path, help="mirza-bot inbound-link JSON export")
     asyncio.run(_cli(parser.parse_args(argv)))
 

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from apps.library import backfill, services
+from apps.library.backfill_links import url_hash
 from apps.library.models import Library, Source, SourceEvent
 from apps.library.schemas import SourceUpsert
 from apps.ocr.models import OcrTask
@@ -218,6 +219,8 @@ class TestRun:
             who,
             meta_data={
                 "source": "mirza-bot",
+                "content_type": "url",
+                "bot_name": "mirzbenevisabot",
                 "platform": "telegram",
                 "chat_id": 42,
                 "message_id": 4443,
@@ -228,6 +231,7 @@ class TestRun:
         links = [
             {
                 "platform": "telegram",
+                "bot_name": "mirzbenevisabot",
                 "chat_id": "42",
                 "message_id": "4442",
                 "url": "https://example.com/original",
@@ -253,7 +257,7 @@ class TestRun:
         assert (source.kind, source.url, source.client_ref) == (
             "link",
             "https://example.com/original",
-            "telegram:42:4442",
+            f"telegram:mirzbenevisabot:42:4442:{url_hash('https://example.com/original')}",
         )
         assert source.forward_from is not None
         assert source.forward_from.title == "News"
@@ -270,6 +274,8 @@ class TestRun:
             who,
             meta_data={
                 "source": "mirza-bot",
+                "content_type": "url",
+                "bot_name": "b1",
                 "platform": "bale",
                 "chat_id": "8",
                 "reply_to_message_id": "91",
@@ -278,6 +284,7 @@ class TestRun:
         links = [
             {
                 "platform": "bale",
+                "bot_name": "b1",
                 "chat_id": "8",
                 "message_id": "91",
                 "url": "https://example.com/first",
@@ -292,7 +299,7 @@ class TestRun:
         assert (source.kind, source.url, source.client_ref) == (
             "link",
             "https://example.com/first",
-            "bale:8:91",
+            f"bale:b1:8:91:{url_hash('https://example.com/first')}",
         )
 
     async def test_an_existing_main_library_is_used(
@@ -489,25 +496,30 @@ class TestReport:
 
 
 class TestRollback:
-    async def test_removes_only_the_backfill(self, db: None, who: tuple[str, str]):
-        await backfill.rollback()  # start clean: the call is global
+    async def test_removes_only_what_the_run_made(
+        self, db: None, who: tuple[str, str]
+    ):
         own, _ = await services.upsert_by_ref(
             *who, "app-ref-0001", SourceUpsert(title="mine")
         )
         await put(TranscribeTask, who)
         await put(OcrTask, who)
-        await backfill.run(tenant_id=who[0], user_id=who[1])
+        made = await backfill.run(tenant_id=who[0], user_id=who[1])
+        # Another user's backfill rows, and an older row with no run marker.
+        other = (who[0] + "-o", who[1] + "-o")
+        await put(OcrTask, other)
+        await backfill.run(tenant_id=other[0], user_id=other[1])
         assert await counts(who) == (3, 1, 3)
 
-        removed = await backfill.rollback()
+        report = await backfill.rollback(made.run_id, dry_run=False)
 
-        assert removed == 2
+        assert report.removed == 2
         left = await Source.find({"user_id": who[1]}).to_list()
         assert [s.uid for s in left] == [own.uid]
+        assert await Source.find({"user_id": other[1]}).count() == 1
         assert [e.type for e in await services.list_events(*who, own.uid)] == [
             "created"
         ]
-        assert await SourceEvent.find({"channel": "backfill"}).count() == 0
         assert (
             await TranscribeTask.get_pymongo_collection().count_documents({
                 "user_id": who[1]
@@ -515,16 +527,70 @@ class TestRollback:
             == 1
         )
 
-    async def test_nothing_to_remove_is_zero(self, db: None):
-        await backfill.rollback()
-        assert await backfill.rollback() == 0
+    async def test_the_default_is_a_report_that_writes_nothing(
+        self, db: None, who: tuple[str, str]
+    ):
+        await put(OcrTask, who)
+        made = await backfill.run(tenant_id=who[0], user_id=who[1])
+        report = await backfill.rollback(made.run_id)
+        assert (report.dry_run, report.removed) == (True, 1)
+        assert await counts(who) == (1, 1, 1)
+
+    async def test_it_is_scoped_to_one_user_when_asked(self, db: None):
+        a, b = ("t", "user-a"), ("t", "user-b")
+        await put(OcrTask, a)
+        await put(OcrTask, b)
+        made = await backfill.run(tenant_id="t")
+        report = await backfill.rollback(made.run_id, user_id="user-a", dry_run=False)
+        assert report.removed == 1
+        assert await Source.find({"user_id": "user-b"}).count() == 1
+        await backfill.rollback(made.run_id, dry_run=False)
+
+    async def test_an_upgraded_row_is_reported_and_left_alone(
+        self, db: None, who: tuple[str, str]
+    ):
+        await put(
+            TranscribeTask,
+            who,
+            meta_data={
+                "source": "mirza-bot",
+                "content_type": "url",
+                "bot_name": "b1",
+                "platform": "bale",
+                "chat_id": "8",
+                "reply_to_message_id": "91",
+            },
+        )
+        first = await backfill.run(tenant_id=who[0], user_id=who[1])
+        links = [
+            {
+                "platform": "bale",
+                "bot_name": "b1",
+                "chat_id": "8",
+                "message_id": "91",
+                "url": "https://example.com/x",
+            }
+        ]
+        upgrade = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        assert upgrade.sources_to_update == 1
+
+        report = await backfill.rollback(upgrade.run_id, dry_run=False)
+
+        assert (report.removed, report.upgraded_left) == (0, 1)
+        row = await Source.find_one({"user_id": who[1]})
+        assert row is not None and row.kind == "link"
+        # The run that made it can still remove it.
+        assert (await backfill.rollback(first.run_id, dry_run=False)).removed == 1
+
+    async def test_unknown_run_removes_nothing(self, db: None):
+        assert (await backfill.rollback("nope", dry_run=False)).removed == 0
 
     async def test_after_a_rollback_the_run_can_be_repeated(
         self, db: None, who: tuple[str, str]
     ):
         await put(OcrTask, who)
-        await backfill.run(tenant_id=who[0], user_id=who[1])
-        await backfill.rollback()
+        made = await backfill.run(tenant_id=who[0], user_id=who[1])
+        await backfill.rollback(made.run_id, dry_run=False)
         again = await backfill.run(tenant_id=who[0], user_id=who[1])
         assert again.sources_to_create == 1
 
@@ -559,6 +625,24 @@ class TestCommandLine:
         assert capsys.readouterr().out.startswith("RUN")
         assert (await counts(who))[0] == 1
 
+    async def test_rollback_is_a_report_unless_run_is_given(
+        self,
+        db: None,
+        who: tuple[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        await put(OcrTask, who)
+        made = await backfill.run(tenant_id=who[0], user_id=who[1])
+        monkeypatch.setattr("fastapi_mongo_base.db.mongo.init_mongo_db", AsyncMock())
+        ns = dict(user=who[1], limit=None, rollback=made.run_id)
+        await backfill._cli(argparse.Namespace(run=False, **ns))
+        assert capsys.readouterr().out.startswith("DRY RUN")
+        assert (await counts(who))[0] == 1
+        await backfill._cli(argparse.Namespace(run=True, **ns))
+        assert capsys.readouterr().out.startswith("ROLLBACK")
+        assert (await counts(who))[0] == 0
+
     async def test_flags_are_read(self, monkeypatch: pytest.MonkeyPatch):
         seen: list[argparse.Namespace] = []
 
@@ -579,3 +663,136 @@ class TestCommandLine:
     async def test_run_and_dry_run_cannot_be_combined(self):
         with pytest.raises(SystemExit):
             backfill.main(["--run", "--dry-run"])
+
+
+LINK_META = {
+    "source": "mirza-bot",
+    "content_type": "url",
+    "bot_name": "b1",
+    "platform": "telegram",
+    "chat_id": "5",
+    "reply_to_message_id": "9",
+}
+
+
+def _row(url: str, **extra: object) -> dict[str, object]:
+    return {
+        "platform": "telegram",
+        "bot_name": "b1",
+        "chat_id": "5",
+        "message_id": "9",
+        "url": url,
+        **extra,
+    }
+
+
+class TestLinkMatching:
+    async def test_a_voice_with_a_link_in_its_caption_is_not_a_link(
+        self, db: None, who: tuple[str, str]
+    ):
+        uid = await put(
+            TranscribeTask, who, meta_data={**LINK_META, "content_type": "voice"}
+        )
+        report = await backfill.run(
+            tenant_id=who[0], user_id=who[1], links=[_row("https://a.test/x")]
+        )
+        source = await Source.find_one({"task_refs.uid": uid})
+        assert source is not None and source.kind == "recording"
+        assert source.url is None and source.client_ref is None
+        assert report.links_matched == 0
+
+    async def test_the_link_the_task_used_wins_else_the_first(
+        self, db: None, who: tuple[str, str]
+    ):
+        used = await put(
+            TranscribeTask,
+            who,
+            file_url="https://b.test/second",
+            meta_data=LINK_META,
+        )
+        links = [_row("https://a.test/first"), _row("https://b.test/second")]
+        await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        source = await Source.find_one({"task_refs.uid": used})
+        assert source is not None and source.url == "https://b.test/second"
+
+        who2 = (who[0] + "2", who[1] + "2")
+        unsure = await put(TranscribeTask, who2, meta_data=LINK_META)
+        await backfill.run(tenant_id=who2[0], user_id=who2[1], links=links)
+        source = await Source.find_one({"task_refs.uid": unsure})
+        assert source is not None and source.url == "https://a.test/first"
+
+    async def test_two_bots_with_one_chat_and_message_do_not_mix(
+        self, db: None, who: tuple[str, str]
+    ):
+        uid = await put(TranscribeTask, who, meta_data=LINK_META)
+        other_bot = _row("https://a.test/x", bot_name="b2")
+        report = await backfill.run(
+            tenant_id=who[0], user_id=who[1], links=[other_bot]
+        )
+        source = await Source.find_one({"task_refs.uid": uid})
+        assert source is not None and source.url is None
+        assert report.links_matched == 0
+
+
+class TestRefConflict:
+    async def _two_jobs(self, who: tuple[str, str], job_a: str) -> None:
+        # Job A already has a plain source; job B (same message) made the ref.
+        await put(TranscribeTask, who, uid=job_a, meta_data=LINK_META)
+        await backfill.run(tenant_id=who[0], user_id=who[1])
+        holder = Source(
+            tenant_id=who[0],
+            user_id=who[1],
+            library_id="lib",
+            kind="link",
+            origin="backfill",
+            client_ref=f"telegram:b1:5:9:{url_hash('https://a.test/x')}",
+            task_refs=[],
+        )
+        await holder.insert()
+
+    async def test_a_ref_held_by_another_source_is_skipped_and_counted(
+        self, db: None, who: tuple[str, str]
+    ):
+        job_a = f"job-{who[1]}"
+        await self._two_jobs(who, job_a)
+        links = [_row("https://a.test/x")]
+        planned = await backfill.plan(tenant_id=who[0], user_id=who[1], links=links)
+        done = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        assert planned.skipped_conflict == done.skipped_conflict == 1
+        assert planned.sources_to_update == done.sources_to_update == 0
+        job = await Source.find_one({"task_refs.uid": job_a})
+        assert job is not None and job.client_ref is None
+
+    async def test_dry_run_predicts_a_conflict_with_a_source_it_would_make(
+        self, db: None, who: tuple[str, str]
+    ):
+        # A has a plain source. X (older, no source) would take the ref first.
+        job_a = f"job-{who[1]}"
+        await put(TranscribeTask, who, uid=job_a, meta_data=LINK_META)
+        await backfill.run(tenant_id=who[0], user_id=who[1])
+        await put(
+            TranscribeTask,
+            who,
+            meta_data=LINK_META,
+            created_at=datetime(2026, 9, 1, tzinfo=UTC),
+        )
+        links = [_row("https://a.test/x")]
+        planned = await backfill.plan(tenant_id=who[0], user_id=who[1], links=links)
+        done = await backfill.run(tenant_id=who[0], user_id=who[1], links=links)
+        assert planned.skipped_conflict == done.skipped_conflict == 1
+        assert planned.sources_to_update == done.sources_to_update == 0
+        assert planned.sources_to_create == done.sources_to_create == 1
+
+
+def test_a_forward_from_a_person_keeps_no_identity():
+    from apps.library.schemas import ForwardFrom
+
+    person = ForwardFrom(kind="user", id="7", username="a", title="A B")
+    assert person.model_dump() == {
+        "kind": "user",
+        "id": None,
+        "username": None,
+        "title": None,
+    }
+    channel = ForwardFrom(kind="channel", id="-1", username="n", title="News")
+    assert channel.title == "News"
