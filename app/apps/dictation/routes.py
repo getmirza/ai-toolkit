@@ -4,17 +4,22 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
 from fastapi import APIRouter, Depends, Response
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
 
+from apps.language.promptic.engine.output_language import normalize_language
+from apps.language.promptic.models import PrompticTask
+from apps.language.promptic.services import process_promptic
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import release, services
+from . import metrics, release, services
 from .schemas import (
     CleanupRequest,
     CleanupResponse,
@@ -26,9 +31,6 @@ from .schemas import (
     TitleResponse,
     VocabularyUpdate,
 )
-from apps.language.promptic.models import PrompticTask
-from apps.language.promptic.engine.output_language import normalize_language
-from apps.language.promptic.services import process_promptic
 
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
 logger = logging.getLogger(__name__)
@@ -150,8 +152,9 @@ async def get_dictation_history(
     user: UserData = Depends(auth),
 ) -> list[dict[str, Any]]:
     """Return unified history / search results across dictations, transcriptions, and OCR."""
-    from apps.transcribe.models import TranscribeTask
     from apps.ocr.models import OcrTask
+    from apps.transcribe.models import TranscribeTask
+
     def public_media_url(url: str | None) -> str | None:
         """Rewrite internal Media URLs using the helper available in this image."""
         if not url:
@@ -424,6 +427,7 @@ async def report_telemetry(data: dict[str, Any], user: UserData | None = Depends
         user_id,
         json.dumps(data, ensure_ascii=False),
     )
+    metrics.observe_client_timing(data)
 
 
 @router.get("/vocabulary", response_model=VocabularyUpdate)
@@ -549,13 +553,27 @@ async def cleanup(
     data: CleanupRequest, user: UserData = Depends(auth)
 ) -> CleanupResponse:
     """Turn raw dictation into typed text with the cleanup prompt."""
-    task = await services.cleanup_dictation(
-        text=data.text,
-        tenant_id=require_tenant_id(user),
-        user_id=require_user_id(user),
-        workspace_id=_workspace_id(user),
-        transcribe_task_uid=data.transcribe_task_uid,
-        mode=data.mode or "speed",
+    started = time.monotonic()
+    bucket = metrics.length_bucket(len(data.text))
+    try:
+        task = await services.cleanup_dictation(
+            text=data.text,
+            tenant_id=require_tenant_id(user),
+            user_id=require_user_id(user),
+            workspace_id=_workspace_id(user),
+            transcribe_task_uid=data.transcribe_task_uid,
+            mode=data.mode or "speed",
+        )
+    except BaseException:
+        metrics.CLEANUP_SECONDS.observe(
+            time.monotonic() - started, outcome="error", length_bucket=bucket
+        )
+        raise
+    done = task.task_status == TaskStatusEnum.completed and bool(task.result)
+    metrics.CLEANUP_SECONDS.observe(
+        time.monotonic() - started,
+        outcome="ok" if done else "error",
+        length_bucket=bucket,
     )
     if task.task_status != TaskStatusEnum.completed or not task.result:
         insufficient = task.error == "insufficient_quota"
