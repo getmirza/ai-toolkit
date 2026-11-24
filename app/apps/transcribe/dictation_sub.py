@@ -175,6 +175,8 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
         "expires_at": data.get("expire_at") if seconds > 0 else None,
         "active_sessions": int(data.get("live_sessions") or 0),
         "max_sessions": data.get("max_sessions"),
+        # The one-per-user free week (saas flags it while it holds hours).
+        "trial": bool(data.get("trial")) and seconds > 0,
     }
 
 
