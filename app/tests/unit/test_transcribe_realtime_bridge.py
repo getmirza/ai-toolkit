@@ -183,6 +183,24 @@ def soniox_script(
     return script
 
 
+def with_idle_timeout(
+    script: Callable[[FakeProviderWs, object], None], seconds: float
+) -> Callable[[FakeProviderWs, object], None]:
+    """Answer 408 to a message after ``seconds`` of silence, like Soniox."""
+    state = {"last": time.monotonic()}
+
+    def wrapped(ws: FakeProviderWs, data: object) -> None:
+        now = time.monotonic()
+        idle, state["last"] = now - state["last"], now
+        if idle > seconds:
+            ws.reply({"error_code": 408, "error_message": "Request timeout."})
+            ws.close(1000)
+            return
+        script(ws, data)
+
+    return wrapped
+
+
 def speechmatics_script(
     *,
     final_text: str = "salam",
@@ -840,6 +858,29 @@ class TestRoutingAndClientEdges:
         assert "" in soniox.sent  # end of stream reached Soniox
         assert errors_logged(caplog) == []
         bridge.meter.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_silent_client_keeps_soniox_alive_until_it_leaves(
+        self, bridge, monkeypatch, caplog
+    ) -> None:
+        """
+        A client that stops sending audio but keeps its socket open (seen in
+        production: 28-62 s idle, then a new dictation closed the old one)
+        must not let Soniox's idle timeout end the stream with 408.
+        """
+        monkeypatch.setattr(realtime, "SONIOX_KEEPALIVE_SECONDS", 0.02)
+        soniox = FakeProviderWs(with_idle_timeout(soniox_script(), 0.1))
+        bridge.providers[SONIOX_URL].append(soniox)
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1))
+        asyncio.get_running_loop().call_later(0.3, client.disconnect)
+
+        with caplog.at_level(logging.INFO):
+            await run(client)
+
+        assert {"type": "keepalive"} in soniox.json_sent()
+        assert bridge.persist.await_args.kwargs["failure_reason"] is None
+        assert bridge.connects == [SONIOX_URL]  # no failover was needed
+        assert errors_logged(caplog) == []
 
     @pytest.mark.asyncio
     async def test_controls_and_invalid_messages(self, bridge) -> None:

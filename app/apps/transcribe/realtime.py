@@ -79,6 +79,11 @@ UPSTREAM_CLOSE_TIMEOUT_SECONDS = 2.0
 START_TIMEOUT_SECONDS = 10.0
 # After a send hits a closed upstream, wait this long for the close reason.
 UPSTREAM_CLOSE_GRACE_SECONDS = 5.0
+# Soniox ends a stream with 408 after 20 s without any message; a client that
+# keeps its socket open but stops sending (seen in production, 28-62 s) would
+# lose its last words. Send a keepalive after this long without client input
+# (Soniox advises a quarter of its idle timeout). Speechmatics ignores it.
+SONIOX_KEEPALIVE_SECONDS = 5.0
 # Failover replays at most this much not-yet-final audio.
 MAX_REPLAY_SECONDS = 60.0
 # An unsaved raw session keeps this much more than it may replay.
@@ -1709,7 +1714,14 @@ async def _feed_provider(
     if replay:
         await _replay_audio(session, stream, ws, replay)
     while True:
-        kind, data = await queue.get()
+        try:
+            kind, data = await asyncio.wait_for(
+                queue.get(), timeout=SONIOX_KEEPALIVE_SECONDS
+            )
+        except TimeoutError:
+            # The client is connected but quiet: keep the provider stream
+            # open so its end of stream still gets the final transcript.
+            kind, data = "keepalive", b""
         if kind == "audio":
             await stream.send_audio(ws, data)
         elif kind in {"end", "disconnect"}:
