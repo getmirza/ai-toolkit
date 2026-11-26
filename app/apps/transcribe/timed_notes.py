@@ -66,3 +66,44 @@ def apply_times(notes: str, segments: Sequence[object] | None) -> str:
             clean = f"{clean} ({format_time(rows[number - 1][0])})"
         out.append(clean)
     return "\n".join(out)
+
+
+# Prompts whose result is notes with section headings.
+NOTE_PROMPTS = frozenset({"structure", "format_notes"})
+# The notes source may be a cleaned copy of the transcript, so lengths differ a
+# little; far apart means it is some other text (a translation, a summary).
+_LENGTH_RATIO = (0.75, 1.33)
+
+
+async def timed_source_segments(
+    prompt_name: str, meta_data: dict | None, user_id: str, content: object
+) -> list[object] | None:
+    """
+    Return the segments of the transcript a notes task is made from, or None.
+
+    The bot names that transcript in ``meta_data["timed_source_uid"]``. Times are
+    used only when the transcript is the same user's and ``content`` is still
+    that text; otherwise the notes are made as before, without times.
+    """
+    from server.config import Settings
+
+    uid = (meta_data or {}).get("timed_source_uid")
+    if (
+        prompt_name not in NOTE_PROMPTS
+        or not Settings.transcribe_timed_notes_enabled
+        or not uid
+        or not isinstance(content, str)
+        or not content.strip()
+    ):
+        return None
+    from .models import TranscribeTask
+
+    source = await TranscribeTask.find_one({"uid": str(uid), "is_deleted": False})
+    if source is None or str(source.user_id) != str(user_id):
+        return None
+    rows = _usable(getattr(source, "segments", None))
+    size = sum(len(text) for _, text in rows)
+    low, high = _LENGTH_RATIO
+    if not rows or not low <= size / max(len(content), 1) <= high:
+        return None
+    return list(source.segments)

@@ -60,3 +60,37 @@ async def test_structuring_sends_numbered_lines_and_returns_times() -> None:
 
     assert run.await_args.args[1].startswith("⟦1⟧ سلام")
     assert extras["structured_notes"] == "# ت\n## الف (1:05)"
+
+
+@pytest.mark.unit
+class TestTimedSourceSegments:
+    async def _run(self, source: object, content: str = "x" * 20, **kw: object):
+        from unittest.mock import AsyncMock, patch
+
+        from apps.transcribe.timed_notes import timed_source_segments
+
+        with patch(
+            "apps.transcribe.models.TranscribeTask.find_one",
+            AsyncMock(return_value=source),
+        ):
+            return await timed_source_segments(
+                kw.get("prompt", "structure"),
+                kw.get("meta", {"timed_source_uid": "t1"}),
+                "u1",
+                content,
+            )
+
+    def _source(self, user: str = "u1") -> object:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(user_id=user, segments=SEGMENTS)
+
+    async def test_same_user_similar_text_gets_segments(self) -> None:
+        assert await self._run(self._source()) == SEGMENTS
+
+    async def test_other_user_other_prompt_or_other_text_get_none(self) -> None:
+        assert await self._run(self._source("u2")) is None
+        assert await self._run(self._source(), prompt="summarize") is None
+        assert await self._run(self._source(), meta={}) is None
+        assert await self._run(self._source(), content="x" * 500) is None
+        assert await self._run(None) is None
