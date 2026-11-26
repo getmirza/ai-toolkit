@@ -1,6 +1,6 @@
 [project]
 name = "ai-tools"
-version = "0.1.171.1"
+version = "0.1.172"
 description = "AI Toolkit — multi-model AI processing service with an OpenAI-compatible upstream for chat, media, language, and document workflows"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,8 +8,9 @@ dependencies = [
     "aiofiles>=25.1.0",
     "beanie>=2.1.0",
     "fastapi-mongo-base[sentry]>=1.8.13",
-    # sentry-sdk 3 renamed integration arguments; init_sentry targets 2.x.
-    "sentry-sdk>=2.75,<3",
+    # init_sentry targets sentry-sdk 3 (no transaction_style, before_send_span,
+    # data_collection); a 4.x release needs a review before it is allowed.
+    "sentry-sdk>=3,<4",
     "httpx>=0.28.1",
     "latex2mathml>=3.77.0",
     "matplotlib>=3.10",

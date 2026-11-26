@@ -170,6 +170,26 @@ class TestInitSentry:
         state = init_sentry(SETTINGS, argv=["main.py"], environ={})
         assert (state.enabled, state.reason) == (False, "SENTRY_DSN is not set")
 
+    def test_sdk_defaults_collect_no_user_data_and_log_errors_are_events(
+        self, sentry_reset: None
+    ) -> None:
+        """sentry-sdk 3 collects bodies and user info by default; we must not."""
+        transport = CaptureTransport()
+        init_sentry(
+            SETTINGS,
+            argv=["main.py"],
+            environ={"SENTRY_DSN": DSN},
+            transport=transport,
+            auto_enabling_integrations=False,
+        )
+        collected = sentry_sdk.get_client().options["data_collection"]
+        assert collected["user_info"] is False
+        assert collected["http_bodies"] == []
+        assert collected["gen_ai"] == {"inputs": False, "outputs": False}
+        logging.getLogger("tests.sentry").error("one failure")
+        sentry_sdk.flush()
+        assert len(transport.events) == 1
+
     def test_settings_keep_the_library_setup_off(self) -> None:
         from server.config import get_settings
 

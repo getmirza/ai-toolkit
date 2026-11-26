@@ -140,17 +140,36 @@ def init_sentry(
 
     import sentry_sdk
     from sentry_sdk.integrations.fastapi import FastApiIntegration
+    from sentry_sdk.integrations.logging import LoggingIntegration
     from sentry_sdk.integrations.starlette import StarletteIntegration
 
     options: dict[str, Any] = {
         "dsn": dsn,
         "release": release,
         "integrations": [
-            StarletteIntegration(transaction_style="endpoint"),
-            FastApiIntegration(transaction_style="endpoint"),
+            StarletteIntegration(),
+            FastApiIntegration(),
+            # sentry-sdk 3 sends no log event by default; keep 2.x behaviour:
+            # ERROR logs are events, INFO and above are breadcrumbs only.
+            LoggingIntegration(
+                level=None, event_level=logging.ERROR, breadcrumb_level=logging.INFO
+            ),
         ],
+        # sentry-sdk 3 collects user info, request/response bodies, AI inputs
+        # and outputs and DB query data by default. Keep the 2.x default
+        # (send_default_pii=False): none of it leaves the server.
+        "data_collection": {
+            "user_info": False,
+            "cookies": {"mode": "off"},
+            "http_bodies": [],
+            "gen_ai": {"inputs": False, "outputs": False},
+            "mcp": {"inputs": False, "outputs": False},
+            "graphql": {"document": False, "variables": False},
+            "database_query_data": False,
+            "queues": False,
+        },
         "before_send": sentry_filters.before_send,
-        "before_send_transaction": sentry_filters.before_send_transaction,
+        "before_send_span": sentry_filters.before_send_span,
         "before_breadcrumb": sentry_filters.before_breadcrumb,
         "max_value_length": MAX_VALUE_LENGTH,
         "debug": bool(_flag(environ, "SENTRY_DEBUG")),
@@ -159,13 +178,13 @@ def init_sentry(
         options["environment"] = environment
     for option, attribute in (
         ("traces_sample_rate", "sentry_traces_sample_rate"),
-        ("profiles_sample_rate", "sentry_profiles_sample_rate"),
+        ("profile_session_sample_rate", "sentry_profiles_sample_rate"),
     ):
         value = getattr(settings, attribute, None)
         if value is not None:
             options[option] = value
     if getattr(settings, "sentry_send_default_pii", False):
-        options["send_default_pii"] = True
+        options["data_collection"]["user_info"] = True
     options.update(overrides)
     sentry_sdk.init(**options)
     sentry_filters.install_http_402_filter()

@@ -21,7 +21,7 @@ from utils.sentry_filters import (
     TRIMMED_TAG,
     before_breadcrumb,
     before_send,
-    before_send_transaction,
+    before_send_span,
     event_is_duplicate_handler_log,
     event_is_lifespan_shutdown_cancel,
     event_trace_id,
@@ -421,7 +421,7 @@ class TestScrubAndSize:
         assert "AAH3xY" not in json.dumps(crumb)
         assert "my1zZkNDE" not in json.dumps(crumb)
         transaction = {"spans": [{"description": f"GET {PRESIGNED}"}]}
-        assert before_send_transaction(transaction, {}) is transaction
+        assert before_send_span(transaction, {}) is transaction
         assert "EXAMPLEKEYID1234ABCD" not in json.dumps(transaction)
 
 

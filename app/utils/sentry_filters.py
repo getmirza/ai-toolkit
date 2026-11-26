@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from typing import Any
 
 from sentry_sdk.types import Breadcrumb, BreadcrumbHint, Event, Hint
 
@@ -351,8 +352,8 @@ def before_send(event: Event, hint: Hint) -> Event | None:
     return _scrubbed_only(event, failure)
 
 
-def before_send_transaction(event: Event, hint: Hint) -> Event | None:
-    """Sentry ``before_send_transaction``: scrub span URLs and descriptions."""
+def before_send_span(event: Any, hint: Hint) -> Any:
+    """Sentry ``before_send_span`` (sentry-sdk 3): scrub span URLs and descriptions."""
     del hint
     scrub_data(event)
     return event
