@@ -24,6 +24,21 @@ CLEANUP_PROMPT = "cleanup"
 REWRITE_PROMPT = "keyboard_rewrite"
 
 
+def rewrite_output_ok(style: str | None, text: str, result: str) -> bool:
+    """
+    Check that a rewrite is of the kind that was asked for.
+
+    English must have a Latin letter when the text had any letter; a
+    bulleted list must have a bullet. Other styles are not checked.
+    """
+    if style == "english":
+        has_letters = any(char.isalpha() for char in text)
+        return not has_letters or re.search(r"[A-Za-z]", result) is not None
+    if style == "bullets":
+        return "•" in result
+    return True
+
+
 async def get_vocabulary_terms(*, tenant_id: str, user_id: str) -> list[str]:
     """Return the user's personal terms, or an empty list."""
     doc = await DictationVocabulary.find_one({

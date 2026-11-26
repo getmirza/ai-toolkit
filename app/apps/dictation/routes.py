@@ -587,6 +587,14 @@ async def cleanup(
                 "fa": "اعتبار کافی نیست" if insufficient else "پاک‌نویس انجام نشد",
             },
         )
+    if not services.rewrite_output_ok(data.style, data.text, task.result):
+        # The keyboard then keeps the person's own text (no wrong proposal).
+        raise BaseHTTPException(
+            status_code=502,
+            error_code="rewrite_failed",
+            detail=f"Rewrite answer is not {data.style}",
+            message={"en": "Rewrite failed", "fa": "بازنویسی انجام نشد"},
+        )
     return CleanupResponse(
         uid=str(task.uid), text=task.result, raw_text=data.text, style=data.style
     )
