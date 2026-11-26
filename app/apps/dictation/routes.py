@@ -563,6 +563,7 @@ async def cleanup(
             workspace_id=_workspace_id(user),
             transcribe_task_uid=data.transcribe_task_uid,
             mode=data.mode or "speed",
+            style=data.style,
         )
     except BaseException:
         metrics.CLEANUP_SECONDS.observe(
@@ -586,7 +587,9 @@ async def cleanup(
                 "fa": "اعتبار کافی نیست" if insufficient else "پاک‌نویس انجام نشد",
             },
         )
-    return CleanupResponse(uid=str(task.uid), text=task.result, raw_text=data.text)
+    return CleanupResponse(
+        uid=str(task.uid), text=task.result, raw_text=data.text, style=data.style
+    )
 
 
 @router.post("/cleanup/{uid}/feedback", status_code=204)
