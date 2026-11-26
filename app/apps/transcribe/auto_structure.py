@@ -10,6 +10,8 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
 
+from .timed_notes import apply_times, numbered_transcript
+
 if TYPE_CHECKING:
     from apps.transcribe.models import TranscribeTask
 
@@ -88,8 +90,14 @@ async def maybe_structure_long_transcript(
         return {}
 
     duration = known_duration_seconds(task)
+    segments = getattr(task, "segments", None)
+    numbered = (
+        numbered_transcript(segments)
+        if Settings.transcribe_timed_notes_enabled
+        else None
+    )
     try:
-        extras = await _run_structure_prompt(task, transcript)
+        extras = await _run_structure_prompt(task, numbered or transcript)
     except Exception:
         logger.exception(
             "%s auto_structure_failed transcribe_uid=%s duration_s=%s",
@@ -107,6 +115,9 @@ async def maybe_structure_long_transcript(
             duration,
         )
         return {}
+
+    notes = str(extras.get("structured_notes") or "")
+    extras["structured_notes"] = apply_times(notes, segments if numbered else None)
 
     logger.info(
         "%s auto_structure transcribe_uid=%s duration_s=%s "

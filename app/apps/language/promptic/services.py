@@ -11,6 +11,11 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from jinja2 import Template
 
+from apps.transcribe.timed_notes import (
+    apply_times,
+    numbered_transcript,
+    timed_source_segments,
+)
 from server.config import Settings
 from utils.billing import finance
 from utils.billing.free_models import is_free_model
@@ -586,6 +591,16 @@ async def process_promptic(
             model_cfg, task.input_variables
         )
 
+        # Notes of a timed transcript: numbered lines in, section times out.
+        timed_segments = await timed_source_segments(
+            task.prompt_name,
+            task.meta_data,
+            task.user_id,
+            task.input_variables.get("content"),
+        )
+        if timed_segments:
+            task.input_variables["content"] = numbered_transcript(timed_segments)
+
         # Gate on quota BEFORE spending anything -- a chunked job can be
         # dozens of calls (a whole book), so discovering insufficient
         # funds only after the fact would mean paying for work the user
@@ -659,6 +674,8 @@ async def process_promptic(
 
         if not result:
             raise RuntimeError("Model returned an empty result")
+        if timed_segments:
+            result = apply_times(result, timed_segments)
 
         await task.update_and_emit(
             result=result,
