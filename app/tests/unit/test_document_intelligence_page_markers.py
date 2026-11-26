@@ -201,7 +201,7 @@ def test_a_picture_box_inside_a_table_cell_or_footer_is_removed() -> None:
         "کد سند: ICE | محل مهر اعتبار: @picture: 875,243,908,291 | صفحه ۳\n"
     )
     assert "@picture" not in page.markdown
-    assert "| امضا |  | مدیر |" in page.markdown
+    assert "| امضا | | مدیر |" in page.markdown
     assert "محل مهر اعتبار:" in page.markdown
 
 

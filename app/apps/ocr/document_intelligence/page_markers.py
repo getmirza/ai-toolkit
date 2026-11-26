@@ -28,6 +28,13 @@ _PICTURE_RE = re.compile(
     r"\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\]?\s*$",
     re.IGNORECASE,
 )
+# A picture box left inside other text (a table cell, a footer line): the
+# picture cannot be placed there, so the box is dropped, not shown as text.
+_INLINE_PICTURE_RE = re.compile(
+    r"\*?@picture:\s*\[?\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?){3}\s*\]?\*?",
+    re.IGNORECASE,
+)
+_EMPHASIS = "*_ "
 _REGION_RE = re.compile(r"^\s*@(header|footer):\s*(.*?)\s*$", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^\s*```")
 # A picture smaller than this share of the page side is noise, not a picture.
@@ -125,7 +132,7 @@ def split_markers(markdown: str) -> PageMarkers:
     result = PageMarkers(markdown="")
     lines: list[str] = []
     for line in _drop_fences_around_markers(markdown.split("\n")):
-        picture = _PICTURE_RE.match(line)
+        picture = _PICTURE_RE.match(line.strip(_EMPHASIS))
         if picture:
             box = _box(*picture.groups())
             if box is not None:
@@ -139,6 +146,6 @@ def split_markers(markdown: str) -> PageMarkers:
             if text:
                 (result.headers if kind == "header" else result.footers).append(text)
             continue
-        lines.append(line)
+        lines.append(_INLINE_PICTURE_RE.sub("", line))
     result.markdown = "\n".join(lines).strip()
     return result
