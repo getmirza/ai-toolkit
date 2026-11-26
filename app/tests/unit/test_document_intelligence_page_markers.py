@@ -183,3 +183,39 @@ def test_a_page_wrapped_as_plain_text_is_unwrapped(tag: str) -> None:
 )
 def test_a_code_page_keeps_its_fence(page: str) -> None:
     assert split_markers(page).markdown.count("```") == page.count("```")
+
+
+# 2026-11-26, production page-mode output of a 16-page Persian procedure:
+# the model wrote picture boxes inside table cells, inside a footer line and
+# wrapped in emphasis, and every one of them reached the user as raw text.
+def test_a_picture_line_wrapped_in_emphasis_is_a_picture() -> None:
+    page = split_markers("متن.\n\n*@picture: 14,102,53,338*\n\nپایان.")
+    assert "@picture" not in page.markdown
+    assert len(page.pictures) == 1
+
+
+def test_a_picture_box_inside_a_table_cell_or_footer_is_removed() -> None:
+    page = split_markers(
+        "| امضا | @picture: 663, 255, 786, 312 | مدیر |\n"
+        "| --- | --- | --- |\n\n"
+        "کد سند: ICE | محل مهر اعتبار: @picture: 875,243,908,291 | صفحه ۳\n"
+    )
+    assert "@picture" not in page.markdown
+    assert "| امضا |  | مدیر |" in page.markdown
+    assert "محل مهر اعتبار:" in page.markdown
+
+
+def test_saved_ocr_text_links_figures_on_the_public_media_host(monkeypatch) -> None:
+    # The same output linked its figures as http://media:8000/..., a host only
+    # the containers can reach.
+    from apps.ocr import services
+    from server.config import Settings
+
+    monkeypatch.setattr(Settings, "media_base_url", "http://media:8000/api/media/v1")
+    monkeypatch.setattr(
+        Settings, "media_public_base_url", "https://getmirza.ir/api/media/v1/"
+    )
+    text = "متن\n\n![](http://media:8000/api/media/v1/f/01a2-x)\n"
+    assert services.public_media_links(text) == (
+        "متن\n\n![](https://getmirza.ir/api/media/v1/f/01a2-x)\n"
+    )
