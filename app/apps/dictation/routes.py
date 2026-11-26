@@ -577,6 +577,15 @@ async def cleanup(
         length_bucket=bucket,
     )
     if task.task_status != TaskStatusEnum.completed or not task.result:
+        if task.error == services.REWRITE_FAILED:
+            # An answer of the wrong kind: refunded, and the keyboard keeps
+            # the person's own text (no wrong proposal).
+            raise BaseHTTPException(
+                status_code=502,
+                error_code=services.REWRITE_FAILED,
+                detail=f"Rewrite answer is not {data.style}",
+                message={"en": "Rewrite failed", "fa": "بازنویسی انجام نشد"},
+            )
         insufficient = task.error == "insufficient_quota"
         raise BaseHTTPException(
             status_code=402 if insufficient else 502,
@@ -586,14 +595,6 @@ async def cleanup(
                 "en": "Not enough credit" if insufficient else "Cleanup failed",
                 "fa": "اعتبار کافی نیست" if insufficient else "پاک‌نویس انجام نشد",
             },
-        )
-    if not services.rewrite_output_ok(data.style, data.text, task.result):
-        # The keyboard then keeps the person's own text (no wrong proposal).
-        raise BaseHTTPException(
-            status_code=502,
-            error_code="rewrite_failed",
-            detail=f"Rewrite answer is not {data.style}",
-            message={"en": "Rewrite failed", "fa": "بازنویسی انجام نشد"},
         )
     return CleanupResponse(
         uid=str(task.uid), text=task.result, raw_text=data.text, style=data.style

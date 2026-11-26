@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 CLEANUP_PROMPT = "cleanup"
 REWRITE_PROMPT = "keyboard_rewrite"
+REWRITE_FAILED = "rewrite_failed"
 
 
 def rewrite_output_ok(style: str | None, text: str, result: str) -> bool:
@@ -136,6 +137,16 @@ async def cleanup_dictation(
     })
     task.task_status = TaskStatusEnum.processing
     await promptic_services.process_promptic(task, sync=True)
+    if (
+        task.task_status == TaskStatusEnum.completed
+        and task.result
+        and not rewrite_output_ok(style, text, task.result)
+    ):
+        # A failed task, not a finished one: ending in "error" gives the
+        # charge back (utils/billing/refunds.py), as for any failed cleanup.
+        await task.update_and_emit(
+            result=None, error=REWRITE_FAILED, task_status=TaskStatusEnum.error
+        )
     return task
 
 
