@@ -92,6 +92,15 @@ prompt: |
   is listing distinct items — do not bulletize the whole text.
   Do not add any information that is not in the original text.
 
+  {% if "⟦" in content -%}
+  IMPORTANT: every source line starts with a marker like ⟦17⟧. Every `##` and
+  `###` heading line you write MUST end with the marker of the first source
+  line that section covers. Copy it exactly, after a space. Example:
+  `## Title of the section ⟦17⟧`. The `#` main title has no marker. Markers
+  must increase from one heading to the next. Never write markers in
+  paragraphs and never write a time.
+  {%- endif %}
+
   ---
   {{ content }}
   ---
