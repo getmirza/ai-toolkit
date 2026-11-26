@@ -406,6 +406,10 @@ class Settings(config.Settings):
     transcribe_auto_structure_enabled: bool = (
         os.getenv("TRANSCRIBE_AUTO_STRUCTURE_ENABLED", "0") == "1"
     )
+    # Section times in the notes (kill switch; on for everyone).
+    transcribe_timed_notes_enabled: bool = (
+        os.getenv("TRANSCRIBE_TIMED_NOTES_ENABLED", "1") == "1"
+    )
     # Audio export for the "get audio" button; Telegram bots upload at most 50 MB.
     audio_export_max_bytes: int = int(
         os.getenv("AUDIO_EXPORT_MAX_BYTES", 40 * 1024 * 1024)
