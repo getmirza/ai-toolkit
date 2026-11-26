@@ -799,7 +799,7 @@ class TestRedaction:
         crumb = {"type": "http", "data": {"url": _signed(4)}}
 
         scrubbed = sentry_filters.before_send(event, {})
-        assert sentry_filters.before_send_transaction(transaction, {}) is transaction
+        assert sentry_filters.before_send_span(transaction, {}) is transaction
         assert sentry_filters.before_breadcrumb(crumb, {}) is crumb
 
         assert scrubbed is not None
