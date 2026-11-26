@@ -82,10 +82,11 @@ async def cleanup_dictation(
     With ``style`` the ``keyboard_rewrite`` prompt runs instead (tone,
     register, English or bullets for the keyboard's «میرزا» row).
     """
-    # Strip trailing transcription artifacts such as end tokens
-    cleaned_input = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text).strip()
-    if not cleaned_input:
-        cleaned_input = text
+    # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
+    cleaned_input = text
+    if style is None:
+        without_marker = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text)
+        cleaned_input = without_marker.strip() or text
 
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
     input_variables: dict[str, object] = {

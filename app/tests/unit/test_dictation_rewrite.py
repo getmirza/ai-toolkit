@@ -76,6 +76,13 @@ class TestRewriteService:
         assert payload["prompt_name"] == "cleanup"
         assert "style" not in payload["meta_data"]
 
+    async def test_rewrite_keeps_literal_text_that_ends_in_an_asr_marker(self) -> None:
+        text = "Use the label end"
+        rewrite = await _run_service("bullets", text)
+        cleanup = await _run_service(None, text)
+        assert rewrite["input_variables"]["content"] == text
+        assert cleanup["input_variables"]["content"] == "Use the label"
+
     async def test_each_style_has_its_own_idempotency_key(self) -> None:
         keys = {(await _run_service(s))["idempotency_key"] for s in [None, *STYLES]}
         assert len(keys) == len(STYLES) + 1
