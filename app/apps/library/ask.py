@@ -29,7 +29,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -49,6 +49,7 @@ from .schemas import (
     AskResponse,
     AskSkipped,
     AskTurn,
+    MessageUpsert,
 )
 
 logger = logging.getLogger(__name__)
@@ -469,7 +470,7 @@ def _no_charge(
     )
 
 
-async def run(
+async def _run_once(
     data: AskRequest,
     *,
     tenant_id: str,
@@ -601,3 +602,124 @@ async def run(
         skipped_count=skipped_count,
         uid=str(completed.uid),
     )
+
+
+async def run(
+    data: AskRequest,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    trace_id: str | None = None,
+) -> AskResponse:
+    """Answer once, with optional idempotent storage in a saved thread."""
+    if data.thread_ref is None:
+        return await _run_once(
+            data,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            trace_id=trace_id,
+        )
+    if data.question_ref is None or data.answer_ref is None:
+        msg = "thread message refs were not validated"
+        raise ValueError(msg)
+    thread = await services.find_thread(tenant_id, user_id, data.thread_ref)
+    if thread is not None and thread.deleted_at is not None:
+        raise services._error(404, "ask_thread_not_found", "Ask thread not found")
+    cached = await _kept_answer(tenant_id, user_id, data.answer_ref)
+    if cached is not None:
+        return cached
+    claimed_at = await services.claim_answer(tenant_id, user_id, data.answer_ref)
+    try:
+        return await _answer_in_thread(
+            data,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            trace_id=trace_id,
+        )
+    finally:
+        await services.release_answer(tenant_id, user_id, data.answer_ref, claimed_at)
+
+
+async def _kept_answer(
+    tenant_id: str, user_id: str, answer_ref: str
+) -> AskResponse | None:
+    """Return the answer kept for ``answer_ref``: no model call, no charge."""
+    cached = await services.find_thread_message(tenant_id, user_id, answer_ref)
+    if cached is None:
+        return None
+    return AskResponse(
+        answer=cached.text,
+        found=cached.found,
+        citations=cached.citations,
+        files_used=len({
+            citation.source_id
+            for citation in cached.citations
+            if citation.source_id is not None
+        }),
+        skipped=cached.skipped,
+        skipped_count=cached.skipped_count,
+        uid=None,
+    )
+
+
+async def _answer_in_thread(
+    data: AskRequest,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    trace_id: str | None,
+) -> AskResponse:
+    """Ask once (the caller holds the claim) and keep both turns in the thread."""
+    if data.thread_ref is None or data.question_ref is None or data.answer_ref is None:
+        msg = "thread message refs were not validated"
+        raise ValueError(msg)
+    # Asked again just as the first request stored its answer and let go.
+    cached = await _kept_answer(tenant_id, user_id, data.answer_ref)
+    if cached is not None:
+        return cached
+    request = data
+    if not data.history:
+        history = await services.thread_history(
+            tenant_id, user_id, data.thread_ref, limit=MAX_TURNS
+        )
+        request = data.model_copy(update={"history": history})
+    result = await _run_once(
+        request,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        trace_id=trace_id,
+    )
+    # Every answer is kept, the free "not in your files" ones too, so the
+    # conversation reads the same on every phone. An exception leaves before
+    # either message is written.
+    now = datetime.now(UTC)
+    await services.upsert_thread_message(
+        tenant_id,
+        user_id,
+        data.thread_ref,
+        data.question_ref,
+        MessageUpsert(role="user", text=data.question, at=now),
+        library_id=data.library_id,
+    )
+    await services.upsert_thread_message(
+        tenant_id,
+        user_id,
+        data.thread_ref,
+        data.answer_ref,
+        MessageUpsert(
+            role="assistant",
+            text=result.answer,
+            found=result.found,
+            citations=result.citations,
+            skipped=result.skipped,
+            skipped_count=result.skipped_count,
+            at=now + timedelta(milliseconds=1),
+        ),
+        library_id=data.library_id,
+    )
+    return result
