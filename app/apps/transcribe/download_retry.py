@@ -98,8 +98,16 @@ def _event(task: TranscribeTask, status: str, detail: str) -> None:
         logger.debug("bytes retry trace event failed", exc_info=True)
 
 
-async def _claim(task: TranscribeTask, failed_job_id: str) -> bool:
-    """Atomically mark the retry as taken; only the first caller wins."""
+async def _claim(
+    task: TranscribeTask, failed_job_id: str, *, reencode: bool = False
+) -> bool:
+    """
+    Atomically mark the retry as taken; only the first caller wins.
+
+    A re-encode is a second, separate chance: a task that already took its
+    download retry may still take one re-encode (once), because the bytes job
+    can come back as "invalid audio" after the download retry.
+    """
     collection = TranscribeTask.get_pymongo_collection()
     # "$set" on "meta_data.x" fails when meta_data is null.
     await collection.update_one(
@@ -109,13 +117,15 @@ async def _claim(task: TranscribeTask, failed_job_id: str) -> bool:
         "replaced_job": failed_job_id,
         "status": "started",
         "started_at": datetime.now(UTC).isoformat(),
+        **({"reencode": True} if reencode else {}),
     }
+    taken = f"meta_data.{META_KEY}.reencode" if reencode else f"meta_data.{META_KEY}"
     result = await collection.update_one(
         {
             "uid": task.uid,
             "transcription_job_id": failed_job_id,
             "task_status": {"$nin": _DONE},
-            f"meta_data.{META_KEY}": {"$exists": False},
+            taken: {"$exists": False},
         },
         {"$set": {f"meta_data.{META_KEY}": record}},
     )
@@ -149,7 +159,7 @@ async def retry_as_bytes(task: TranscribeTask, failed_job: TranscriptionJob) -> 
         # Someone else's host: we do not fetch it ourselves.
         return False
     try:
-        if not await _claim(task, failed_job.id):
+        if not await _claim(task, failed_job.id, reencode=reencode):
             logger.info("soniox_bytes_retry skipped task=%s: already tried", task.uid)
             return False
     except Exception:
