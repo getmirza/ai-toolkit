@@ -464,3 +464,21 @@ class TestOneAskerAtATime:
             )
         assert await AskClaim.find({"answer_ref": answer_ref}).count() == 0
         assert await AskThreadMessage.find({"thread_ref": thread_ref}).count() == 0
+
+
+class TestClaimOwner:
+    async def test_a_request_releases_only_its_own_claim(
+        self, db: None, who: tuple[str, str]
+    ) -> None:
+        answer_ref = ref("answer")
+        first = await services.claim_answer(*who, answer_ref)
+        await AskClaim.get_pymongo_collection().update_many(
+            {"answer_ref": answer_ref},
+            {"$set": {"claimed_at": WHEN - timedelta(days=1)}},
+        )
+        second = await services.claim_answer(*who, answer_ref)
+        await services.release_answer(*who, answer_ref, first)
+        assert await AskClaim.find({"answer_ref": answer_ref}).count() == 1
+        await services.release_answer(*who, answer_ref, second)
+        assert await AskClaim.find({"answer_ref": answer_ref}).count() == 0
+        assert second.microsecond % 1000 == 0

@@ -630,7 +630,7 @@ async def run(
     cached = await _kept_answer(tenant_id, user_id, data.answer_ref)
     if cached is not None:
         return cached
-    await services.claim_answer(tenant_id, user_id, data.answer_ref)
+    claimed_at = await services.claim_answer(tenant_id, user_id, data.answer_ref)
     try:
         return await _answer_in_thread(
             data,
@@ -640,7 +640,7 @@ async def run(
             trace_id=trace_id,
         )
     finally:
-        await services.release_answer(tenant_id, user_id, data.answer_ref)
+        await services.release_answer(tenant_id, user_id, data.answer_ref, claimed_at)
 
 
 async def _kept_answer(

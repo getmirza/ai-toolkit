@@ -483,20 +483,21 @@ async def upsert_thread(
     thread = await find_thread(tenant_id, user_id, client_ref)
     if thread is None:
         return await _create_thread(tenant_id, user_id, client_ref, data)
-    changed = False
+    # Only the fields that change, in one update: a message counted at the same
+    # moment (another request) is not written over by this older copy.
+    changes: dict = {}
     if "library_id" in data.model_fields_set and data.library_id != thread.library_id:
-        thread.library_id = data.library_id
-        changed = True
-    if "title" in data.model_fields_set:
-        title = data.title or ""
-        if title != thread.title:
-            thread.title = title
-            changed = True
+        changes["library_id"] = data.library_id
+    if "title" in data.model_fields_set and (data.title or "") != thread.title:
+        changes["title"] = data.title or ""
     if data.deleted is True and thread.deleted_at is None:
-        thread.deleted_at = datetime.now(UTC)
-        changed = True
-    if changed:
-        await thread.save()
+        changes["deleted_at"] = datetime.now(UTC)
+    if changes:
+        changes["updated_at"] = datetime.now(UTC)
+        await AskThread.get_pymongo_collection().update_one(
+            {"_id": thread.id}, {"$set": changes}
+        )
+        thread = await find_thread(tenant_id, user_id, client_ref) or thread
     return thread, False
 
 
@@ -589,12 +590,7 @@ async def upsert_thread_message(
         return winner, False
     # One atomic update, so a rename or delete from another phone at the same
     # moment is not written over by this thread's older copy.
-    now = datetime.now(UTC)
     threads = AskThread.get_pymongo_collection()
-    await threads.update_one(
-        {"_id": thread.id},
-        {"$inc": {"message_count": 1}, "$set": {"updated_at": now}},
-    )
     at = _utc(message.at)
     await threads.update_one(
         {
@@ -608,6 +604,11 @@ async def upsert_thread_message(
             {"_id": thread.id, "title": ""},
             {"$set": {"title": " ".join(message.text.split())[:80]}},
         )
+    # Last, so a sync that sees the new time also sees the time and title above.
+    await threads.update_one(
+        {"_id": thread.id},
+        {"$inc": {"message_count": 1}, "$set": {"updated_at": datetime.now(UTC)}},
+    )
     thread = await find_thread(tenant_id, user_id, thread_ref) or thread
     logger.info(
         "library_ask_message_saved thread=%s message=%s count=%s",
@@ -737,7 +738,7 @@ async def list_events(
 ASK_CLAIM_SECONDS = 300
 
 
-async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
+async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> datetime:
     """
     Take the right to ask the model for ``answer_ref``, or 409.
 
@@ -745,7 +746,9 @@ async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
     ``ASK_CLAIM_SECONDS`` is taken over: its request died without storing an
     answer.
     """
+    # Milliseconds, as MongoDB keeps them, so the release matches it exactly.
     now = datetime.now(UTC)
+    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
     claim = AskClaim(
         tenant_id=tenant_id, user_id=user_id, answer_ref=answer_ref, claimed_at=now
     )
@@ -754,7 +757,7 @@ async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
     except DuplicateKeyError:
         pass
     else:
-        return
+        return now
     stale = now - timedelta(seconds=ASK_CLAIM_SECONDS)
     taken = await AskClaim.get_pymongo_collection().update_one(
         {
@@ -767,12 +770,21 @@ async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
     )
     if taken.modified_count != 1:
         raise _error(409, "ask_in_progress", "This question is being answered")
+    return now
 
 
-async def release_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
-    """Let the next request ask: the answer is stored, or asking failed."""
+async def release_answer(
+    tenant_id: str, user_id: str, answer_ref: str, claimed_at: datetime
+) -> None:
+    """
+    Let the next request ask: the answer is stored, or asking failed.
+
+    Only the claim this request made (``claimed_at``) is removed: one taken
+    over by a later request stays with it.
+    """
     await AskClaim.get_pymongo_collection().delete_one({
         "tenant_id": tenant_id,
         "user_id": user_id,
         "answer_ref": answer_ref,
+        "claimed_at": claimed_at,
     })
