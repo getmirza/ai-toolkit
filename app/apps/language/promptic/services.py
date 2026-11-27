@@ -22,6 +22,7 @@ from utils.billing.free_models import is_free_model
 from utils.integrations import openrouter as openrouter_client
 from utils.integrations.openrouter import ModelChain
 
+from . import meaning_review
 from .engine import PromptEngine
 from .engine.chunking import overlap_tail, split_balanced, split_into_chunks
 from .engine.output_language import (
@@ -581,6 +582,7 @@ async def process_promptic(
         )
         return task
 
+    notes_job: asyncio.Task | None = None
     try:
         engine = PromptEngine(base_dir=prompts_dir)
         model_cfg = engine.load_model_config(prompt_path)
@@ -621,6 +623,7 @@ async def process_promptic(
 
         chunk_max_chars = model_cfg.get("chunk_max_chars")
         content = task.input_variables.get("content")
+        notes_job = _start_meaning_notes(model_cfg, task, content)
 
         if _uses_map_reduce(model_cfg, content):
             # A summary of a source too long for one call: notes per part,
@@ -651,6 +654,10 @@ async def process_promptic(
                 if provider_meta.get("chunk_mode") == "map_reduce"
                 else _cost_for(provider_meta)
             )
+
+        result, amount = await _apply_meaning_review(
+            notes_job, model_cfg, task, content, result, provider_meta, amount
+        )
 
         # A billing-recording failure must never discard an already-computed
         # result -- the LLM cost was already spent, so the task still
@@ -695,8 +702,127 @@ async def process_promptic(
             error=str(e),
             task_status=TaskStatusEnum.error,
         )
+    finally:
+        _settle(notes_job)
 
     return task
+
+
+def _start_meaning_notes(
+    model_cfg: dict, task: "PrompticTask", content: object
+) -> asyncio.Task | None:
+    """
+    Start the meaning-notes pass of a ``meaning_review:`` prompt, or None.
+
+    It runs while the translation runs, so a text with nothing tricky costs
+    no extra time. A source over ``meaning_review.max_chars`` is not
+    reviewed (one notes call must read it whole).
+    """
+    review_cfg = model_cfg.get("meaning_review")
+    if not isinstance(review_cfg, dict) or not isinstance(content, str):
+        return None
+    if not content.strip() or len(content) > int(review_cfg.get("max_chars", 0)):
+        return None
+    return asyncio.create_task(
+        meaning_review.meaning_notes(
+            call_openrouter,
+            content,
+            language=_review_language(task),
+            chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
+        )
+    )
+
+
+def _review_language(task: "PrompticTask") -> str:
+    language = task.input_variables.get("language")
+    return language if isinstance(language, str) and language.strip() else "Persian"
+
+
+async def _finish_meaning_review(
+    notes_job: asyncio.Task,
+    model_cfg: dict,
+    task: "PrompticTask",
+    content: str,
+    result: str,
+) -> tuple[str, dict[str, object]]:
+    """Patch the word-for-word idioms in ``result``; never fails the job."""
+    budget = float(model_cfg["meaning_review"].get("timeout_s", 180))
+    try:
+        notes, notes_meta = await asyncio.wait_for(notes_job, budget)
+    except Exception as error:  # TimeoutError included
+        logger.warning("meaning notes failed, keeping the translation: %s", error)
+        return result, {"error": str(error)[:300]}
+    meta: dict[str, object] = {"notes_call": notes_meta}
+    if not result or not meaning_review.has_notes(notes):
+        meta["depth"] = "plain"
+        return result, meta
+    try:
+        reviewed, review_meta = await asyncio.wait_for(
+            meaning_review.review(
+                call_openrouter,
+                content,
+                notes,
+                result,
+                language=_review_language(task),
+                chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
+            ),
+            budget,
+        )
+    except TimeoutError:
+        logger.warning(
+            "meaning review %s over %ss, keeping the translation", task.uid, budget
+        )
+        meta["depth"] = "timeout"
+        return result, meta
+    # The notes quote the user's text: keep only their size (provider_meta is
+    # stored with the bill).
+    meta.update(review_meta, depth="reviewed", notes_chars=len(notes))
+    logger.info(
+        "meaning review %s: %s patches, %s applied, %s missed",
+        task.uid,
+        review_meta.get("patches"),
+        review_meta.get("applied"),
+        review_meta.get("missed"),
+    )
+    return reviewed, meta
+
+
+async def _apply_meaning_review(
+    notes_job: asyncio.Task | None,
+    model_cfg: dict,
+    task: "PrompticTask",
+    content: object,
+    result: str,
+    provider_meta: dict[str, object],
+    amount: float,
+) -> tuple[str, float]:
+    """Return the reviewed result and the job's cost with the review calls."""
+    if notes_job is None:
+        return result, amount
+    result, review_meta = await _finish_meaning_review(
+        notes_job, model_cfg, task, str(content), result
+    )
+    provider_meta["meaning_review"] = review_meta
+    return result, amount + _meaning_review_cost(review_meta)
+
+
+def _settle(job: asyncio.Task | None) -> None:
+    """Stop a notes call nobody will read; retrieve a failure so none leaks."""
+    if job is None:
+        return
+    if not job.done():
+        job.cancel()
+    elif not job.cancelled():
+        job.exception()
+
+
+def _meaning_review_cost(review_meta: dict[str, object]) -> float:
+    """Bill the notes and review calls like any other call of the job."""
+    return sum(
+        _cost_for(m)
+        for m in (review_meta.get("notes_call"), review_meta.get("call"))
+        if isinstance(m, dict)
+    )
 
 
 # Backward-compatible alias used by older unit tests.

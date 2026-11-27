@@ -1,6 +1,6 @@
 [project]
 name = "ai-tools"
-version = "0.1.171.4"
+version = "0.1.172"
 description = "AI Toolkit — multi-model AI processing service with an OpenAI-compatible upstream for chat, media, language, and document workflows"
 readme = "README.md"
 requires-python = ">=3.12"
