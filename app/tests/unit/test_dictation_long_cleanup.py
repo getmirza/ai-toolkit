@@ -20,6 +20,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 import yaml
+from beanie.exceptions import CollectionWasNotInitialized
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
@@ -102,10 +103,22 @@ async def _cleanup(
 
 @pytest_asyncio.fixture(autouse=True)
 async def _no_tasks_left_behind() -> AsyncGenerator[None]:
-    """Remove this file's tasks: other tests count the tasks in the shared db."""
+    """Remove the tasks this test made: other tests count the tasks in the shared db."""
+
+    async def dictation_task_ids() -> set[object] | None:
+        try:
+            tasks = await PrompticTask.find({"meta_data.source": "dictation"}).to_list()
+        except CollectionWasNotInitialized:  # a test without the db fixture
+            return None
+        return {task.id for task in tasks}
+
+    before = await dictation_task_ids()
     yield
-    if PrompticTask.get_settings().pymongo_collection is not None:
-        await PrompticTask.find({"meta_data.source": "dictation"}).delete()
+    after = await dictation_task_ids()
+    if before is None or after is None:
+        return
+    for task_id in after - before:
+        await PrompticTask.find({"_id": task_id}).delete()
 
 
 async def _stored_task(text: str) -> PrompticTask:
