@@ -694,7 +694,6 @@ async def process_promptic(
 
     except Exception as e:
         logger.exception("Error executing prompt")
-        _cancel(notes_job)
         # Never represent source text as a successful synthesis result. A raw
         # transcript is not a summary; keep the failed state so the caller can
         # retry or clearly report that summarization did not complete.
@@ -703,6 +702,8 @@ async def process_promptic(
             error=str(e),
             task_status=TaskStatusEnum.error,
         )
+    finally:
+        _settle(notes_job)
 
     return task
 
@@ -745,24 +746,37 @@ async def _finish_meaning_review(
     result: str,
 ) -> tuple[str, dict[str, object]]:
     """Patch the word-for-word idioms in ``result``; never fails the job."""
+    budget = float(model_cfg["meaning_review"].get("timeout_s", 180))
     try:
-        notes, notes_meta = await notes_job
-    except Exception as error:
+        notes, notes_meta = await asyncio.wait_for(notes_job, budget)
+    except Exception as error:  # TimeoutError included
         logger.warning("meaning notes failed, keeping the translation: %s", error)
         return result, {"error": str(error)[:300]}
     meta: dict[str, object] = {"notes_call": notes_meta}
     if not result or not meaning_review.has_notes(notes):
         meta["depth"] = "plain"
         return result, meta
-    reviewed, review_meta = await meaning_review.review(
-        call_openrouter,
-        content,
-        notes,
-        result,
-        language=_review_language(task),
-        chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
-    )
-    meta.update(review_meta, depth="reviewed", notes=notes[:4000])
+    try:
+        reviewed, review_meta = await asyncio.wait_for(
+            meaning_review.review(
+                call_openrouter,
+                content,
+                notes,
+                result,
+                language=_review_language(task),
+                chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
+            ),
+            budget,
+        )
+    except TimeoutError:
+        logger.warning(
+            "meaning review %s over %ss, keeping the translation", task.uid, budget
+        )
+        meta["depth"] = "timeout"
+        return result, meta
+    # The notes quote the user's text: keep only their size (provider_meta is
+    # stored with the bill).
+    meta.update(review_meta, depth="reviewed", notes_chars=len(notes))
     logger.info(
         "meaning review %s: %s patches, %s applied, %s missed",
         task.uid,
@@ -792,9 +806,14 @@ async def _apply_meaning_review(
     return result, amount + _meaning_review_cost(review_meta)
 
 
-def _cancel(job: asyncio.Task | None) -> None:
-    if job is not None:
+def _settle(job: asyncio.Task | None) -> None:
+    """Stop a notes call nobody will read; retrieve a failure so none leaks."""
+    if job is None:
+        return
+    if not job.done():
         job.cancel()
+    elif not job.cancelled():
+        job.exception()
 
 
 def _meaning_review_cost(review_meta: dict[str, object]) -> float:

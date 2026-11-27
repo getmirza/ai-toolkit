@@ -127,38 +127,67 @@ def _item(text: str) -> dict | None:
     return item if isinstance(item, dict) and "old" in item else None
 
 
-def _loose(span: str) -> re.Pattern[str]:
-    """
-    Match ``span`` whatever the spacing between its characters.
+# A gap the reviewer may copy differently: spaces or ZWNJs and at most one line
+# break (a wrapped line), never a blank line (a paragraph or heading break).
+_GAP = "[ \t\u200c]*(?:\n[ \t\u200c]*)?"
+_MIN_OLD = 3  # letters; a shorter span matches too many places
+_MAX_OLD = 400
+_MAX_GROWTH = 300  # a fix may be longer than its span, not a new paragraph
 
-    The reviewer copies a span with a space where the draft has a ZWNJ or a
-    line break (translations wrap lines inside paragraphs), or the reverse.
+
+def _occurrences(draft: str, span: str) -> list[tuple[int, int]]:
     """
+    Return where ``span`` occurs in ``draft`` as whole words, in order.
+
+    Exact matches first; only if there is none, matches whatever the spacing
+    (the reviewer copies a space where the draft has a ZWNJ or a wrapped
+    line, or the reverse).
+    """
+    exact = [(m.start(), m.end()) for m in re.finditer(re.escape(span), draft)]
     letters = _SPACE.sub("", span)
-    return re.compile(r"[\s‌]*".join(re.escape(ch) for ch in letters))
+    found = exact or [
+        (m.start(), m.end())
+        for m in re.finditer(_GAP.join(re.escape(ch) for ch in letters), draft)
+    ]
+    return [(i, j) for i, j in found if _whole_words(draft, i, j)]
+
+
+def _whole_words(text: str, start: int, end: int) -> bool:
+    before = text[start - 1] if start else " "
+    after = text[end] if end < len(text) else " "
+    return not (before.isalnum() or after.isalnum())
 
 
 def apply_patches(
     draft: str, patches: list[dict[str, str]]
 ) -> tuple[str, int, list[str]]:
     """
-    Replace each patch's span, in order, at its first remaining occurrence.
+    Replace each patch's span in the original draft, never inside another fix.
 
-    Return the new text, how many patches applied and the spans not found.
-    In order, two patches with the same span fix its first and its second
-    occurrence.
+    Return the new text, how many patches applied and the spans not applied
+    (not found, too short or long, or overlapping an earlier fix). Two
+    patches with the same span fix its first and its second occurrence.
     """
-    applied, missed = 0, []
+    chosen: list[tuple[int, int, str]] = []
+    missed = []
     for patch in patches:
-        found = (
-            _loose(patch["old"]).search(draft) if _SPACE.sub("", patch["old"]) else None
-        )
-        if found is None:
-            missed.append(patch["old"])
+        old, new = patch["old"], patch["new"]
+        size = len(_SPACE.sub("", old))
+        if size < _MIN_OLD or len(old) > _MAX_OLD or len(new) > len(old) + _MAX_GROWTH:
+            missed.append(old)
             continue
-        draft = draft[: found.start()] + patch["new"] + draft[found.end() :]
-        applied += 1
-    return draft, applied, missed
+        free = [
+            (i, j)
+            for i, j in _occurrences(draft, old)
+            if all(j <= a or i >= b for a, b, _ in chosen)
+        ]
+        if not free:
+            missed.append(old)
+            continue
+        chosen.append((*free[0], new))
+    for start, end, new in sorted(chosen, reverse=True):
+        draft = draft[:start] + new + draft[end:]
+    return draft, len(chosen), missed
 
 
 async def meaning_notes(
