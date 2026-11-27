@@ -8,6 +8,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
 MAX_CLEANUP_CHARS = 8000
+# Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, bullets.
+REWRITE_STYLES = ("formal", "friendly", "shorter", "register", "english", "bullets")
+RewriteStyle = Literal[
+    "formal", "friendly", "shorter", "register", "english", "bullets"
+]
 
 
 def normalize_terms(terms: list[str]) -> list[str]:
@@ -55,6 +60,14 @@ class CleanupRequest(BaseModel):
         default="speed",
         description="Cleanup mode: 'speed' uses ultra-fast LLM; 'accuracy' uses deeper model",
     )
+    style: RewriteStyle | None = Field(
+        default=None,
+        description=(
+            "Rewrite instead of cleanup: 'formal', 'friendly', 'shorter', "
+            "'register' (spoken <-> written Persian), 'english' (natural English), "
+            "'bullets'. Empty means plain cleanup."
+        ),
+    )
 
 
 class CleanupResponse(BaseModel):
@@ -63,6 +76,7 @@ class CleanupResponse(BaseModel):
     uid: str
     text: str
     raw_text: str
+    style: RewriteStyle | None = None
 
 
 MAX_PROCESS_NOTES_CHARS = 8000

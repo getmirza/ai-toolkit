@@ -21,6 +21,23 @@ from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
 logger = logging.getLogger(__name__)
 
 CLEANUP_PROMPT = "cleanup"
+REWRITE_PROMPT = "keyboard_rewrite"
+REWRITE_FAILED = "rewrite_failed"
+
+
+def rewrite_output_ok(style: str | None, text: str, result: str) -> bool:
+    """
+    Check that a rewrite is of the kind that was asked for.
+
+    English must have a Latin letter when the text had any letter; a
+    bulleted list must have a bullet. Other styles are not checked.
+    """
+    if style == "english":
+        has_letters = any(char.isalpha() for char in text)
+        return not has_letters or re.search(r"[A-Za-z]", result) is not None
+    if style == "bullets":
+        return "•" in result
+    return True
 
 
 async def get_vocabulary_terms(*, tenant_id: str, user_id: str) -> list[str]:
@@ -73,12 +90,19 @@ async def cleanup_dictation(
     workspace_id: str | None,
     transcribe_task_uid: str | None = None,
     mode: str = "speed",
+    style: str | None = None,
 ) -> PrompticTask:
-    """Run the ``cleanup`` prompt synchronously with the user's vocabulary."""
-    # Strip trailing transcription artifacts such as end tokens
-    cleaned_input = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text).strip()
-    if not cleaned_input:
-        cleaned_input = text
+    """
+    Run the ``cleanup`` prompt synchronously with the user's vocabulary.
+
+    With ``style`` the ``keyboard_rewrite`` prompt runs instead (tone,
+    register, English or bullets for the keyboard's «میرزا» row).
+    """
+    # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
+    cleaned_input = text
+    if style is None:
+        without_marker = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text)
+        cleaned_input = without_marker.strip() or text
 
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
     input_variables: dict[str, object] = {
@@ -87,11 +111,21 @@ async def cleanup_dictation(
         "terms": "\n".join(f"- {term}" for term in terms),
         "language": "Persian",
     }
-    idempotency_key = hashlib.sha256(
-        f"{CLEANUP_PROMPT}:{user_id}:{mode}:{text}:{','.join(terms)}".encode()
-    ).hexdigest()
-
+    meta_data: dict[str, object] = {
+        "source": "dictation",
+        "client": "qalam",
+        "mode": mode,
+        "transcribe_task_uid": transcribe_task_uid,
+    }
     prompt_name = "cleanup_accuracy" if mode == "accuracy" else CLEANUP_PROMPT
+    key_parts = f"{CLEANUP_PROMPT}:{user_id}:{mode}:{text}:{','.join(terms)}"
+    if style:
+        prompt_name = REWRITE_PROMPT
+        input_variables["style"] = style
+        meta_data["style"] = style
+        key_parts = f"{REWRITE_PROMPT}:{style}:{key_parts}"
+    idempotency_key = hashlib.sha256(key_parts.encode()).hexdigest()
+
     task = await PrompticTask.create_item({
         "prompt_name": prompt_name,
         "input_variables": input_variables,
@@ -99,15 +133,20 @@ async def cleanup_dictation(
         "tenant_id": tenant_id,
         "user_id": user_id,
         "workspace_id": workspace_id,
-        "meta_data": {
-            "source": "dictation",
-            "client": "qalam",
-            "mode": mode,
-            "transcribe_task_uid": transcribe_task_uid,
-        },
+        "meta_data": meta_data,
     })
     task.task_status = TaskStatusEnum.processing
     await promptic_services.process_promptic(task, sync=True)
+    if (
+        task.task_status == TaskStatusEnum.completed
+        and task.result
+        and not rewrite_output_ok(style, text, task.result)
+    ):
+        # A failed task, not a finished one: ending in "error" gives the
+        # charge back (utils/billing/refunds.py), as for any failed cleanup.
+        await task.update_and_emit(
+            result=None, error=REWRITE_FAILED, task_status=TaskStatusEnum.error
+        )
     return task
 
 

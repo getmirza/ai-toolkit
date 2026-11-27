@@ -563,6 +563,7 @@ async def cleanup(
             workspace_id=_workspace_id(user),
             transcribe_task_uid=data.transcribe_task_uid,
             mode=data.mode or "speed",
+            style=data.style,
         )
     except BaseException:
         metrics.CLEANUP_SECONDS.observe(
@@ -576,6 +577,15 @@ async def cleanup(
         length_bucket=bucket,
     )
     if task.task_status != TaskStatusEnum.completed or not task.result:
+        if task.error == services.REWRITE_FAILED:
+            # An answer of the wrong kind: refunded, and the keyboard keeps
+            # the person's own text (no wrong proposal).
+            raise BaseHTTPException(
+                status_code=502,
+                error_code=services.REWRITE_FAILED,
+                detail=f"Rewrite answer is not {data.style}",
+                message={"en": "Rewrite failed", "fa": "بازنویسی انجام نشد"},
+            )
         insufficient = task.error == "insufficient_quota"
         raise BaseHTTPException(
             status_code=402 if insufficient else 502,
@@ -586,7 +596,9 @@ async def cleanup(
                 "fa": "اعتبار کافی نیست" if insufficient else "پاک‌نویس انجام نشد",
             },
         )
-    return CleanupResponse(uid=str(task.uid), text=task.result, raw_text=data.text)
+    return CleanupResponse(
+        uid=str(task.uid), text=task.result, raw_text=data.text, style=data.style
+    )
 
 
 @router.post("/cleanup/{uid}/feedback", status_code=204)
