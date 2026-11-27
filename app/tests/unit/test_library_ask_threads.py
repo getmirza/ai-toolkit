@@ -330,3 +330,54 @@ class TestFreeAnswerInThread:
         assert process.await_count == 0
         assert result.found is False
         assert sorted(message.role for message in messages) == ["assistant", "user"]
+
+
+class TestPhoneContract:
+    """The exact bodies Mirza Qalam sends (library/AskThreads.kt, AskJson)."""
+
+    async def test_phone_bodies_round_trip(
+        self, client: httpx.AsyncClient, as_user: None
+    ) -> None:
+        thread_ref = f"t-{uuid.uuid4()}"
+        message_ref = f"m-{uuid.uuid4()}"
+        made = await client.put(
+            f"/library/ask/threads/{thread_ref}",
+            json={"title": "بودجه چه شد؟", "deleted": False},
+        )
+        saved = await client.put(
+            f"/library/ask/threads/{thread_ref}/messages/{message_ref}.a",
+            json={
+                "role": "assistant",
+                "text": "در جلسهٔ دوم [1].",
+                "found": True,
+                "failed": False,
+                "skipped_count": 1,
+                "skipped": [{"source_id": "", "title": "یادداشت", "reason": "pending"}],
+                "citations": [
+                    {
+                        "n": 1,
+                        "source_id": None,
+                        "title": "جلسه",
+                        "start_ms": None,
+                        "quote": "بودجه",
+                    }
+                ],
+                "at": "2026-11-27T03:41:43.015Z",
+            },
+        )
+        changes = await client.get("/library/ask/threads/changes?limit=100")
+        page = await client.get(f"/library/ask/threads/{thread_ref}/messages?limit=30")
+        deleted = await client.put(
+            f"/library/ask/threads/{thread_ref}",
+            json={"title": "بودجه چه شد؟", "deleted": True},
+        )
+
+        assert (made.status_code, saved.status_code) == (201, 201)
+        item = changes.json()["items"][-1]
+        assert item["client_ref"] == thread_ref
+        assert (item["message_count"], item["deleted"]) == (1, False)
+        assert item["last_message_at"].startswith("2026-11-27T03:41:43")
+        message = page.json()["items"][0]
+        assert message["client_ref"] == f"{message_ref}.a"
+        assert message["citations"][0]["source_id"] is None
+        assert deleted.json()["deleted"] is True
