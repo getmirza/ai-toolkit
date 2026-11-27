@@ -14,7 +14,7 @@ from collections.abc import Sequence
 
 MARKER = re.compile(r"⟦\s*(\d+)\s*⟧")
 _STRAY = re.compile(r"[⟦⟧]")
-_HEADING = re.compile(r"^\s{0,3}#{2,6}\s")
+_HEADING = re.compile(r"^\s{0,3}(?:#{2,6}|[-*])\s")
 
 
 def _field(segment: object, name: str) -> object:
@@ -69,7 +69,7 @@ def apply_times(notes: str, segments: Sequence[object] | None) -> str:
 
 
 # Prompts whose result is notes with section headings.
-NOTE_PROMPTS = frozenset({"structure", "format_notes"})
+NOTE_PROMPTS = frozenset({"structure", "format_notes", "outline"})
 # The notes source may be a cleaned copy of the transcript, so lengths differ a
 # little; far apart means it is some other text (a translation, a summary).
 _LENGTH_RATIO = (0.75, 1.33)

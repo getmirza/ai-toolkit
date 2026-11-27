@@ -94,3 +94,11 @@ class TestTimedSourceSegments:
         assert await self._run(self._source(), meta={}) is None
         assert await self._run(self._source(), content="x" * 500) is None
         assert await self._run(None) is None
+
+
+def test_outline_list_lines_get_times_and_no_marker_is_left() -> None:
+    segments = [{"start": 0, "text": "a"}, {"start": 95, "text": "b"}, {"start": 3700, "text": "c"}]
+    raw = "- اول ⟦1⟧\n- دوم ⟦2⟧\n- سوم ⟦3⟧"
+    out = apply_times(raw, segments)
+    assert out == "- اول (0:00)\n- دوم (1:35)\n- سوم (1:01:40)"
+    assert "⟦" not in out
