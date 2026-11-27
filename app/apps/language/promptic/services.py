@@ -151,6 +151,9 @@ async def call_openrouter(
         )
     content = choices[0].get("message", {}).get("content") or ""
     provider_meta = openrouter_client.extract_provider_meta(data, provider="openrouter")
+    # "length" means the answer hit max_tokens and is cut; callers that must
+    # return whole text read it (apps/dictation/services.py).
+    provider_meta["finish_reason"] = choices[0].get("finish_reason")
     if not return_meta:
         return content.strip()
     return content.strip(), provider_meta

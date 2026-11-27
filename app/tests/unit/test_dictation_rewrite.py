@@ -260,7 +260,7 @@ class TestRewriteRoute:
         assert text_out == result
         assert task.task_status == TaskStatusEnum.completed
 
-    async def test_plain_cleanup_has_no_output_check(self) -> None:
+    async def test_a_short_plain_cleanup_passes(self) -> None:
         text_out, task = await self._rewrite(None, "سلام", "سلام")
         assert text_out == "سلام"
         assert task.task_status == TaskStatusEnum.completed
