@@ -249,6 +249,9 @@ def _estimate_preflight_cost(model_cfg: dict, input_variables: dict) -> float:
     chars = sum(len(v) for v in input_variables.values() if isinstance(v, str))
     approx_tokens = int(chars / 4) * 2  # input + output, roughly
     approx_tokens = int(approx_tokens * 1.2)  # chunking overhead margin
+    if model_cfg.get("meaning_review"):
+        # notes (source) and review (source + notes + draft) read it again
+        approx_tokens = int(approx_tokens * 2.5)
     return finance.estimate_text_cost(
         model=str(model_cfg.get("model") or ""),
         usage={"total_tokens": approx_tokens},
@@ -431,20 +434,49 @@ async def _process_chunked(
 
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CHUNKS)
 
+    per_part = _reviews_parts(model_cfg, content)
+    context = "\n\n".join(part for part in (briefing, glossary) if part)
+    reviews: list[dict[str, object]] = []
+
     async def _run(index: int, chunk: str) -> tuple[str, dict[str, object]]:
         async with semaphore:
-            return await _process_chunk(
-                engine,
-                prompt_path,
-                task,
-                model_cfg,
-                chunk,
-                index + 1,
-                total,
-                glossary,
-                briefing,
-                chain=chain,
+            # A book: each part gets its own meaning review, its notes call
+            # running while that part is translated.
+            notes_job = (
+                _start_meaning_notes(model_cfg, task, chunk, context, chain)
+                if per_part
+                else None
             )
+            try:
+                text, meta = await _process_chunk(
+                    engine,
+                    prompt_path,
+                    task,
+                    model_cfg,
+                    chunk,
+                    index + 1,
+                    total,
+                    glossary,
+                    briefing,
+                    chain=chain,
+                )
+                if notes_job is not None:
+                    text, review_meta = await _finish_meaning_review(
+                        notes_job, model_cfg, task, chunk, text, chain
+                    )
+                    reviews.append(review_meta)
+                    # every call the job made is billed (_sum_chunk_costs)
+                    chunk_metas.extend(
+                        m
+                        for m in (
+                            review_meta.get("notes_call"),
+                            review_meta.get("call"),
+                        )
+                        if isinstance(m, dict)
+                    )
+                return text, meta
+            finally:
+                _settle(notes_job)
 
     chunk_results: list[tuple[str, dict[str, object]]] = []
     if chain is not None and not probed:
@@ -463,6 +495,8 @@ async def _process_chunked(
         "chunk_count": total,
         "chunks": chunk_metas,
     }
+    if reviews:
+        provider_meta["meaning_review"] = _parts_review_meta(reviews)
     return "\n\n".join(texts), provider_meta
 
 
@@ -709,14 +743,18 @@ async def process_promptic(
 
 
 def _start_meaning_notes(
-    model_cfg: dict, task: "PrompticTask", content: object
+    model_cfg: dict,
+    task: "PrompticTask",
+    content: object,
+    context: str = "",
+    chain: ModelChain | None = None,
 ) -> asyncio.Task | None:
     """
     Start the meaning-notes pass of a ``meaning_review:`` prompt, or None.
 
     It runs while the translation runs, so a text with nothing tricky costs
     no extra time. A source over ``meaning_review.max_chars`` is not
-    reviewed (one notes call must read it whole).
+    reviewed here: _process_chunked reviews it part by part.
     """
     review_cfg = model_cfg.get("meaning_review")
     if not isinstance(review_cfg, dict) or not isinstance(content, str):
@@ -728,9 +766,37 @@ def _start_meaning_notes(
             call_openrouter,
             content,
             language=_review_language(task),
-            chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
+            chain=chain or _review_chain(model_cfg, task),
+            context=context,
         )
     )
+
+
+def _reviews_parts(model_cfg: dict, content: str) -> bool:
+    """Tell whether a source is too long for one notes call (reviewed by part)."""
+    review_cfg = model_cfg.get("meaning_review")
+    return isinstance(review_cfg, dict) and len(content) > int(
+        review_cfg.get("max_chars", 0)
+    )
+
+
+def _parts_review_meta(reviews: list[dict[str, object]]) -> dict[str, object]:
+    """Sum the per-part reviews of a long document (counts only, no text)."""
+    return {
+        "depth": "per_part",
+        "parts": len(reviews),
+        "plain": sum(r.get("depth") == "plain" for r in reviews),
+        "timeout": sum(r.get("depth") == "timeout" for r in reviews),
+        "failed": sum("error" in r for r in reviews),
+        **{
+            key: sum(int(r.get(key, 0)) for r in reviews)  # type: ignore[call-overload]
+            for key in ("patches", "applied", "missed")
+        },
+    }
+
+
+def _review_chain(model_cfg: dict, task: "PrompticTask") -> ModelChain | None:
+    return prompt_model_chain(model_cfg, task.prompt_name, background=True)
 
 
 def _review_language(task: "PrompticTask") -> str:
@@ -744,12 +810,16 @@ async def _finish_meaning_review(
     task: "PrompticTask",
     content: str,
     result: str,
+    chain: ModelChain | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Patch the word-for-word idioms in ``result``; never fails the job."""
     budget = float(model_cfg["meaning_review"].get("timeout_s", 180))
     try:
         notes, notes_meta = await asyncio.wait_for(notes_job, budget)
-    except Exception as error:  # TimeoutError included
+    except TimeoutError:
+        logger.warning("meaning notes %s over %ss, keeping it", task.uid, budget)
+        return result, {"depth": "timeout"}
+    except Exception as error:
         logger.warning("meaning notes failed, keeping the translation: %s", error)
         return result, {"error": str(error)[:300]}
     meta: dict[str, object] = {"notes_call": notes_meta}
@@ -764,7 +834,7 @@ async def _finish_meaning_review(
                 notes,
                 result,
                 language=_review_language(task),
-                chain=prompt_model_chain(model_cfg, task.prompt_name, background=True),
+                chain=chain or _review_chain(model_cfg, task),
             ),
             budget,
         )
