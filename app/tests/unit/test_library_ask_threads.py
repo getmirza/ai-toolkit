@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from pydantic import ValidationError
 from usso import UserData
 
 from apps.library import ask, routes, services
-from apps.library.models import AskThread, AskThreadMessage
+from apps.library.models import AskClaim, AskThread, AskThreadMessage
 from apps.library.schemas import (
     AskRequest,
     AskSentence,
@@ -381,3 +382,85 @@ class TestPhoneContract:
         assert message["client_ref"] == f"{message_ref}.a"
         assert message["citations"][0]["source_id"] is None
         assert deleted.json()["deleted"] is True
+
+
+class TestOneAskerAtATime:
+    """A retry while the first request is still answering is never charged."""
+
+    def _question(self, thread_ref: str, answer_ref: str) -> AskRequest:
+        return phone_question(
+            thread_ref=thread_ref, question_ref=ref("question"), answer_ref=answer_ref
+        )
+
+    async def test_retry_during_the_first_answer_is_told_to_wait(
+        self, db: None, who: tuple[str, str]
+    ) -> None:
+        answer_ref = ref("answer")
+        await services.claim_answer(*who, answer_ref)
+        process = AsyncMock(side_effect=completed("پاسخ"))
+        with (
+            patch.object(
+                ask.PrompticTask, "create_item", AsyncMock(side_effect=lambda f: f)
+            ),
+            patch.object(ask, "process_promptic", process),
+            pytest.raises(BaseHTTPException) as waited,
+        ):
+            await ask.run(
+                self._question(ref("thread"), answer_ref),
+                tenant_id=who[0],
+                user_id=who[1],
+                workspace_id=None,
+            )
+        assert waited.value.status_code == 409
+        assert process.await_count == 0
+
+    async def test_a_dead_request_is_taken_over(
+        self, db: None, who: tuple[str, str]
+    ) -> None:
+        answer_ref = ref("answer")
+        await services.claim_answer(*who, answer_ref)
+        await AskClaim.get_pymongo_collection().update_many(
+            {"answer_ref": answer_ref},
+            {"$set": {"claimed_at": WHEN - timedelta(days=1)}},
+        )
+        with (
+            patch.object(
+                ask.PrompticTask, "create_item", AsyncMock(side_effect=lambda f: f)
+            ),
+            patch.object(
+                ask, "process_promptic", AsyncMock(side_effect=completed("پاسخ"))
+            ),
+        ):
+            result = await ask.run(
+                self._question(ref("thread"), answer_ref),
+                tenant_id=who[0],
+                user_id=who[1],
+                workspace_id=None,
+            )
+        assert result.answer == "پاسخ"
+        assert await AskClaim.find({"answer_ref": answer_ref}).count() == 0
+
+    async def test_a_failed_answer_lets_the_retry_ask(
+        self, db: None, who: tuple[str, str]
+    ) -> None:
+        answer_ref = ref("answer")
+        thread_ref = ref("thread")
+        with (
+            patch.object(
+                ask.PrompticTask, "create_item", AsyncMock(side_effect=lambda f: f)
+            ),
+            patch.object(
+                ask,
+                "process_promptic",
+                AsyncMock(side_effect=RuntimeError("model down")),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            await ask.run(
+                self._question(thread_ref, answer_ref),
+                tenant_id=who[0],
+                user_id=who[1],
+                workspace_id=None,
+            )
+        assert await AskClaim.find({"answer_ref": answer_ref}).count() == 0
+        assert await AskThreadMessage.find({"thread_ref": thread_ref}).count() == 0

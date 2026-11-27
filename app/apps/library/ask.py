@@ -627,21 +627,60 @@ async def run(
     thread = await services.find_thread(tenant_id, user_id, data.thread_ref)
     if thread is not None and thread.deleted_at is not None:
         raise services._error(404, "ask_thread_not_found", "Ask thread not found")
-    cached = await services.find_thread_message(tenant_id, user_id, data.answer_ref)
+    cached = await _kept_answer(tenant_id, user_id, data.answer_ref)
     if cached is not None:
-        return AskResponse(
-            answer=cached.text,
-            found=cached.found,
-            citations=cached.citations,
-            files_used=len({
-                citation.source_id
-                for citation in cached.citations
-                if citation.source_id is not None
-            }),
-            skipped=cached.skipped,
-            skipped_count=cached.skipped_count,
-            uid=None,
+        return cached
+    await services.claim_answer(tenant_id, user_id, data.answer_ref)
+    try:
+        return await _answer_in_thread(
+            data,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            trace_id=trace_id,
         )
+    finally:
+        await services.release_answer(tenant_id, user_id, data.answer_ref)
+
+
+async def _kept_answer(
+    tenant_id: str, user_id: str, answer_ref: str
+) -> AskResponse | None:
+    """Return the answer kept for ``answer_ref``: no model call, no charge."""
+    cached = await services.find_thread_message(tenant_id, user_id, answer_ref)
+    if cached is None:
+        return None
+    return AskResponse(
+        answer=cached.text,
+        found=cached.found,
+        citations=cached.citations,
+        files_used=len({
+            citation.source_id
+            for citation in cached.citations
+            if citation.source_id is not None
+        }),
+        skipped=cached.skipped,
+        skipped_count=cached.skipped_count,
+        uid=None,
+    )
+
+
+async def _answer_in_thread(
+    data: AskRequest,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    trace_id: str | None,
+) -> AskResponse:
+    """Ask once (the caller holds the claim) and keep both turns in the thread."""
+    if data.thread_ref is None or data.question_ref is None or data.answer_ref is None:
+        msg = "thread message refs were not validated"
+        raise ValueError(msg)
+    # Asked again just as the first request stored its answer and let go.
+    cached = await _kept_answer(tenant_id, user_id, data.answer_ref)
+    if cached is not None:
+        return cached
     request = data
     if not data.history:
         history = await services.thread_history(

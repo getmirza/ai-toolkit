@@ -5,12 +5,19 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from pymongo.errors import DuplicateKeyError
 
-from .models import AskThread, AskThreadMessage, Library, Source, SourceEvent
+from .models import (
+    AskClaim,
+    AskThread,
+    AskThreadMessage,
+    Library,
+    Source,
+    SourceEvent,
+)
 from .schemas import (
     CHANGES_DEFAULT_LIMIT,
     CHANGES_MAX_LIMIT,
@@ -580,13 +587,28 @@ async def upsert_thread_message(
         if winner is None:
             raise
         return winner, False
-    thread.message_count += 1
-    last = thread.last_message_at
-    if last is None or _utc(message.at) > _utc(last):
-        thread.last_message_at = message.at
-    if not thread.title and message.role == "user":
-        thread.title = " ".join(message.text.split())[:80]
-    await thread.save()
+    # One atomic update, so a rename or delete from another phone at the same
+    # moment is not written over by this thread's older copy.
+    now = datetime.now(UTC)
+    threads = AskThread.get_pymongo_collection()
+    await threads.update_one(
+        {"_id": thread.id},
+        {"$inc": {"message_count": 1}, "$set": {"updated_at": now}},
+    )
+    at = _utc(message.at)
+    await threads.update_one(
+        {
+            "_id": thread.id,
+            "$or": [{"last_message_at": None}, {"last_message_at": {"$lt": at}}],
+        },
+        {"$set": {"last_message_at": at}},
+    )
+    if message.role == "user":
+        await threads.update_one(
+            {"_id": thread.id, "title": ""},
+            {"$set": {"title": " ".join(message.text.split())[:80]}},
+        )
+    thread = await find_thread(tenant_id, user_id, thread_ref) or thread
     logger.info(
         "library_ask_message_saved thread=%s message=%s count=%s",
         thread_ref,
@@ -710,3 +732,47 @@ async def list_events(
         )
         for row in rows
     ]
+
+
+ASK_CLAIM_SECONDS = 300
+
+
+async def claim_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
+    """
+    Take the right to ask the model for ``answer_ref``, or 409.
+
+    409 means another request is asking it now. A claim older than
+    ``ASK_CLAIM_SECONDS`` is taken over: its request died without storing an
+    answer.
+    """
+    now = datetime.now(UTC)
+    claim = AskClaim(
+        tenant_id=tenant_id, user_id=user_id, answer_ref=answer_ref, claimed_at=now
+    )
+    try:
+        await claim.insert()
+    except DuplicateKeyError:
+        pass
+    else:
+        return
+    stale = now - timedelta(seconds=ASK_CLAIM_SECONDS)
+    taken = await AskClaim.get_pymongo_collection().update_one(
+        {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "answer_ref": answer_ref,
+            "claimed_at": {"$lt": stale},
+        },
+        {"$set": {"claimed_at": now}},
+    )
+    if taken.modified_count != 1:
+        raise _error(409, "ask_in_progress", "This question is being answered")
+
+
+async def release_answer(tenant_id: str, user_id: str, answer_ref: str) -> None:
+    """Let the next request ask: the answer is stored, or asking failed."""
+    await AskClaim.get_pymongo_collection().delete_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "answer_ref": answer_ref,
+    })

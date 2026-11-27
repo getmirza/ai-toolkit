@@ -193,3 +193,34 @@ class AskThreadMessage(TenantUserEntity):
                 name="ask_thread_messages",
             ),
         ]
+
+
+class AskClaim(TenantUserEntity):
+    """
+    A question being answered right now, by its answer's phone id.
+
+    Only one request may ask the model for one ``answer_ref``: a retry that
+    arrives while the first is still running is told to wait, so it is never
+    charged twice. A claim older than ``ASK_CLAIM_SECONDS`` is taken over (its
+    request died).
+    """
+
+    answer_ref: str
+    claimed_at: datetime
+
+    class Settings:
+        """One claim per answer id."""
+
+        name = "library_ask_claims"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("answer_ref", ASCENDING),
+                ],
+                unique=True,
+                name="ask_claim_answer_ref",
+            ),
+        ]
