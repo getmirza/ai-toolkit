@@ -39,6 +39,14 @@ max_tokens: 8000
 # to every part for consistent processing.
 chunk_max_chars: 12000
 use_glossary: true
+# meaning_review: while the text is translated, one pass lists the idioms and
+# terms whose word-for-word translation would mislead, then one review call
+# patches only those spans (services._finish_meaning_review). Plain text: no
+# extra call. Up to max_chars, since the notes call reads the source whole.
+# Why: a tester's report, 23 Nov 2026: «long march through the institutions» came out as
+# «راهپیمایی طولانی در نهادها»; lab/persian-skills (hub) 0/30 literal vs 6/30.
+meaning_review:
+  max_chars: 60000
 
 task:
   system:

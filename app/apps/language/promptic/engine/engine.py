@@ -99,6 +99,7 @@ def extract_model_config(main_config: dict, *, source: Path | str = "prompt") ->
             "max_tokens",
             "chunk_max_chars",
             "use_glossary",
+            "meaning_review",
             "chunk_mode",
             "map_reduce",
         )
