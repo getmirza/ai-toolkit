@@ -9,6 +9,10 @@ files went through an hour later. Our side reads the file from storage (71 MB
 in 3 s) and uploads it to Soniox (71 MB in 4 s), a path that does not depend
 on the public edge.
 
+The same single retry covers "Invalid audio file": Soniox cannot read the
+container (2026-11-27: a 2.75 h mp3 stored inside a WAV wrapper, which ffmpeg
+reads fine). The file is then re-encoded to speech mp3 before the upload.
+
 Rules:
   * Only our own Media files, read by storage uid (never through the public
     edge). A user-supplied third-party URL is never fetched here (SSRF).
@@ -48,6 +52,11 @@ _DONE = [TaskStatusEnum.completed.value, TaskStatusEnum.error.value]
 def is_download_failure(error_message: str | None) -> bool:
     """Tell whether a Soniox job error means it could not fetch the file."""
     return "download failed" in (error_message or "").lower()
+
+
+def is_invalid_audio(error_message: str | None) -> bool:
+    """Tell whether a Soniox job error means it cannot read the audio container."""
+    return "invalid audio file" in (error_message or "").lower()
 
 
 def own_media_uid(file_url: object) -> str | None:
@@ -132,7 +141,8 @@ async def retry_as_bytes(task: TranscribeTask, failed_job: TranscriptionJob) -> 
     must not save an error), ``False`` when the caller should fail as before.
     Never raises.
     """
-    if not is_download_failure(failed_job.error_message):
+    reencode = is_invalid_audio(failed_job.error_message)
+    if not reencode and not is_download_failure(failed_job.error_message):
         return False
     file_uid = own_media_uid(task.file_url)
     if not file_uid:
@@ -156,8 +166,14 @@ async def retry_as_bytes(task: TranscribeTask, failed_job: TranscriptionJob) -> 
     _event(task, "start", f"soniox could not download job {failed_job.id}")
     try:
         audio = await download_by_storage_uri(media_storage_uri(file_uid))
+        if reencode:
+            from . import audio_extract
+
+            audio = (await audio_extract.extract_speech_audio(BytesIO(audio))).read()
         size = len(audio)
-        job = await services.submit_bytes(task, BytesIO(audio))
+        job = await services.submit_bytes(
+            task, BytesIO(audio), sniff_type=False, suffix=".mp3" if reencode else None
+        )
     except Exception as exc:
         logger.warning("soniox_bytes_retry failed task=%s", task.uid, exc_info=True)
         _event(task, "fail", f"bytes upload {type(exc).__name__}")

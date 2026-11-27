@@ -8,6 +8,7 @@ Source: 2026-11-03, four long Qalam recordings ended in error with
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -242,6 +243,28 @@ async def test_other_soniox_errors_are_not_retried(db: None) -> None:
     storage.assert_not_awaited()
     assert out.task_status == TaskStatusEnum.error
     assert out.failure_code == "soniox_job_failed"
+
+
+async def test_invalid_audio_is_reencoded_and_retried_once(db: None) -> None:
+    task = await _task(db)
+    invalid = "Invalid audio file: Error analyzing the file."
+    client = _soniox(_job("job-1", TranscriptionJobStatus.ERROR, invalid))
+    storage = AsyncMock(return_value=b"MP3-IN-WAV")
+    reencode = AsyncMock(return_value=BytesIO(b"CLEAN-MP3"))
+    with (
+        _patched(client, storage),
+        patch("apps.transcribe.audio_extract.extract_speech_audio", reencode),
+    ):
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
+
+    reencode.assert_awaited_once()
+    sent = client.transcribe_file_async.await_args.args[0]
+    assert sent.endswith(".mp3")
+    assert out.task_status == TaskStatusEnum.processing
+    stored = await TranscribeTask.find_one({"uid": task.uid})
+    assert stored.meta_data[download_retry.META_KEY]["bytes"] == len(b"CLEAN-MP3")
 
 
 async def test_failed_upload_keeps_todays_error(db: None) -> None:
