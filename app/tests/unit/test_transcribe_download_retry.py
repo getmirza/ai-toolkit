@@ -324,3 +324,32 @@ async def test_delete_file_tolerates_an_already_missing_file() -> None:
         await services.soniox.delete_file_async("file-2")
     http.delete.assert_awaited_once_with("/v1/files/file-2")
     response.raise_for_status.assert_not_called()
+
+
+async def test_invalid_audio_after_download_retry_still_reencodes(db: None) -> None:
+    task = await _task(db)
+    # First failure: download timeout -> bytes retry (job-2).
+    client = _soniox(_job("job-1", TranscriptionJobStatus.ERROR, TIMEOUT))
+    with _patched(client, AsyncMock(return_value=b"MP3-IN-WAV")):
+        task = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
+    assert task.task_status == TaskStatusEnum.processing
+    # Second failure on the bytes job: invalid audio -> one re-encode.
+    client2 = _soniox(
+        _job(
+            task.transcription_job_id,
+            TranscriptionJobStatus.ERROR,
+            "Invalid audio file: x",
+        )
+    )
+    reencode = AsyncMock(return_value=BytesIO(b"CLEAN-MP3"))
+    with (
+        _patched(client2, AsyncMock(return_value=b"MP3-IN-WAV")),
+        patch("apps.transcribe.audio_extract.extract_speech_audio", reencode),
+    ):
+        out = await services.process_error_webhook(
+            task, "Transcription job status is error"
+        )
+    reencode.assert_awaited_once()
+    assert out.task_status == TaskStatusEnum.processing
