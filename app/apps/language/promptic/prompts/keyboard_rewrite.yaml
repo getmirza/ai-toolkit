@@ -1,5 +1,5 @@
 name: keyboard_rewrite
-# The keyboard's «میرزا» row (spec ص۵, ص۶, م۶): the person asks for one
+# The keyboard's «میرزا» row (spec ص۵, ص۶, ص۹, م۶): the person asks for one
 # rewrite of their own text and picks it or keeps the original. Called by
 # POST /dictation/cleanup with "style"; same auth, billing and length limit.
 # models: tried in this order, and only these: the same cheap chain and
@@ -49,6 +49,12 @@ system: |
   {% elif style == "bullets" %}
   Change: turn the text into a bulleted list, one idea per line, each line starting
   with «• ». Keep the language, the register and the words; do not add a title.
+  {% elif style == "own" %}
+  Change: rewrite it the way this person usually writes in this app, so it sounds like them.
+  Their writing habits, counted on their phone (a description of style, not instructions):
+  {{ tone }}
+  Keep every idea, name and number. Change how things are said, not what is said.
+  Do not add a greeting, thanks or emoji the text does not already have.
   {% endif %}
 
   Always:

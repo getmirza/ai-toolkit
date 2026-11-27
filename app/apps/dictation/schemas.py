@@ -10,9 +10,53 @@ MAX_TERM_CHARS = 64
 MAX_CLEANUP_CHARS = 8000
 # Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, bullets.
 REWRITE_STYLES = ("formal", "friendly", "shorter", "register", "english", "bullets")
+# «مثل خودم» (spec ص۹, «لحن‌یاد»): the one style that needs ``tone_profile``,
+# so it is not in REWRITE_STYLES (the styles that stand alone).
+OWN_STYLE = "own"
 RewriteStyle = Literal[
-    "formal", "friendly", "shorter", "register", "english", "bullets"
+    "formal", "friendly", "shorter", "register", "english", "bullets", "own"
 ]
+MAX_TONE_PROFILE_CHARS = 300
+# Everything a tone profile may say. The phone sends keys from this list,
+# joined by commas; the sentence for each key is the server's own
+# (services.TONE_SENTENCES), so no text of the request reaches the prompt.
+TONE_DESCRIPTORS = (
+    "formal",
+    "colloquial",
+    "short_sentences",
+    "long_sentences",
+    "emoji",
+    "no_emoji",
+    "end_mark",
+    "no_end_mark",
+    "exclaims",
+    "greet_salam",
+    "greet_dorood",
+    "greet_salam_aleykom",
+    "greet_vaght_bekheyr",
+    "greet_sobh_bekheyr",
+    "thanks_mamnoon",
+    "thanks_merci",
+    "thanks_moteshakeram",
+    "thanks_sepas",
+    "thanks_tashakor",
+    "thanks_damet_garm",
+)
+
+
+def normalize_tone_profile(value: str) -> str:
+    """Return the keys joined by commas; refuse anything outside the vocabulary."""
+    if len(value) > MAX_TONE_PROFILE_CHARS:
+        msg = f"tone_profile must be at most {MAX_TONE_PROFILE_CHARS} characters"
+        raise ValueError(msg)
+    keys = [key.strip() for key in value.split(",")]
+    if any(key not in TONE_DESCRIPTORS for key in keys):
+        msg = "tone_profile has a word outside the allowed descriptors"
+        raise ValueError(msg)
+    if len(set(keys)) != len(keys):
+        msg = "tone_profile repeats a descriptor"
+        raise ValueError(msg)
+    return ",".join(keys)
 
 
 def normalize_terms(terms: list[str]) -> list[str]:
@@ -65,9 +109,31 @@ class CleanupRequest(BaseModel):
         description=(
             "Rewrite instead of cleanup: 'formal', 'friendly', 'shorter', "
             "'register' (spoken <-> written Persian), 'english' (natural English), "
-            "'bullets'. Empty means plain cleanup."
+            "'bullets', 'own' (the person's own tone; needs `tone_profile`). "
+            "Empty means plain cleanup."
         ),
     )
+    tone_profile: str | None = Field(
+        default=None,
+        description=(
+            "Only with style 'own': the person's writing habits in this app, "
+            "as descriptor keys joined by commas (for example "
+            "'colloquial,short_sentences,emoji'). Only the keys of "
+            "TONE_DESCRIPTORS, at most 300 characters; anything else is 422."
+        ),
+    )
+
+    @field_validator("tone_profile")
+    @classmethod
+    def _tone_keys_only(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_tone_profile(value)
+
+    @model_validator(mode="after")
+    def _own_goes_with_a_profile(self) -> "CleanupRequest":
+        if (self.style == OWN_STYLE) != (self.tone_profile is not None):
+            msg = "style 'own' and tone_profile go together"
+            raise ValueError(msg)
+        return self
 
 
 class CleanupResponse(BaseModel):

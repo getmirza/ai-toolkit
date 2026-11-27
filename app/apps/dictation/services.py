@@ -24,6 +24,39 @@ CLEANUP_PROMPT = "cleanup"
 REWRITE_PROMPT = "keyboard_rewrite"
 REWRITE_FAILED = "rewrite_failed"
 
+# «مثل خودم» (spec ص۹): the server's own sentence for each descriptor key the
+# phone may send (schemas.TONE_DESCRIPTORS). Only these sentences reach the
+# prompt, so a tone profile can describe a style and can never give an order.
+TONE_SENTENCES = {
+    "formal": "They write in formal, written (کتابی) Persian.",
+    "colloquial": (
+        "They write in spoken, colloquial (محاوره‌ای) Persian: «می‌خوام»، «نداره»."
+    ),
+    "short_sentences": "Their sentences are short.",
+    "long_sentences": "Their sentences are long and complete.",
+    "emoji": "They use emoji; keep the emoji the text has.",
+    "no_emoji": "They do not use emoji.",
+    "end_mark": "They end sentences with a full stop or a question mark.",
+    "no_end_mark": "They leave the last sentence without a full stop.",
+    "exclaims": "They often use «!».",
+    "greet_salam": "When they greet, they say «سلام».",
+    "greet_dorood": "When they greet, they say «درود».",
+    "greet_salam_aleykom": "When they greet, they say «سلام علیکم».",
+    "greet_vaght_bekheyr": "When they greet, they say «وقت بخیر».",
+    "greet_sobh_bekheyr": "When they greet, they say «صبح بخیر».",
+    "thanks_mamnoon": "When they thank, they say «ممنون».",
+    "thanks_merci": "When they thank, they say «مرسی».",
+    "thanks_moteshakeram": "When they thank, they say «متشکرم».",
+    "thanks_sepas": "When they thank, they say «سپاس».",
+    "thanks_tashakor": "When they thank, they say «تشکر».",
+    "thanks_damet_garm": "When they thank, they say «دمت گرم».",
+}
+
+
+def tone_lines(tone_profile: str) -> str:
+    """Turn a validated tone profile (keys joined by commas) into prompt lines."""
+    return "\n".join(f"- {TONE_SENTENCES[key]}" for key in tone_profile.split(","))
+
 
 def rewrite_output_ok(style: str | None, text: str, result: str) -> bool:
     """
@@ -91,12 +124,14 @@ async def cleanup_dictation(
     transcribe_task_uid: str | None = None,
     mode: str = "speed",
     style: str | None = None,
+    tone_profile: str | None = None,
 ) -> PrompticTask:
     """
     Run the ``cleanup`` prompt synchronously with the user's vocabulary.
 
     With ``style`` the ``keyboard_rewrite`` prompt runs instead (tone,
-    register, English or bullets for the keyboard's «میرزا» row).
+    register, English or bullets for the keyboard's «میرزا» row). Style
+    ``own`` adds ``tone_profile``: the person's habits as descriptor keys.
     """
     # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
     cleaned_input = text
@@ -124,6 +159,9 @@ async def cleanup_dictation(
         input_variables["style"] = style
         meta_data["style"] = style
         key_parts = f"{REWRITE_PROMPT}:{style}:{key_parts}"
+    if tone_profile:
+        input_variables["tone"] = tone_lines(tone_profile)
+        key_parts = f"{tone_profile}:{key_parts}"
     idempotency_key = hashlib.sha256(key_parts.encode()).hexdigest()
 
     task = await PrompticTask.create_item({
