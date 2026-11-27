@@ -24,9 +24,15 @@ from .schemas import (
     LibraryCreate,
     LibraryPatch,
     LibraryView,
+    MessagesPage,
+    MessageUpsert,
+    MessageView,
     SourceText,
     SourceUpsert,
     SourceView,
+    ThreadChangesPage,
+    ThreadUpsert,
+    ThreadView,
 )
 
 router = APIRouter(prefix="/library", tags=["Library"])
@@ -175,6 +181,71 @@ async def read_source_events(
     """Read a source's story, oldest first."""
     tenant_id, user_id = _who(user)
     return await services.list_events(tenant_id, user_id, source_id)
+
+
+@router.get("/ask/threads/changes", response_model=ThreadChangesPage)
+async def ask_thread_changes(
+    since: Annotated[str | None, Query(max_length=200)] = None,
+    library_id: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=CHANGES_MAX_LIMIT)] = CHANGES_DEFAULT_LIMIT,
+    user: UserData = Depends(auth),
+) -> ThreadChangesPage:
+    """Page of saved ask thread changes, including soft deletions."""
+    tenant_id, user_id = _who(user)
+    return await services.thread_changes(
+        tenant_id, user_id, since=since, library_id=library_id, limit=limit
+    )
+
+
+@router.put("/ask/threads/{client_ref}", response_model=ThreadView)
+async def upsert_ask_thread(
+    client_ref: ClientRef,
+    data: ThreadUpsert,
+    response: Response,
+    user: UserData = Depends(auth),
+) -> ThreadView:
+    """Make or update a saved ask thread by the phone's stable id."""
+    tenant_id, user_id = _who(user)
+    thread, created = await services.upsert_thread(tenant_id, user_id, client_ref, data)
+    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return services.thread_view(thread)
+
+
+@router.get(
+    "/ask/threads/{client_ref}/messages",
+    response_model=MessagesPage,
+)
+async def read_ask_thread_messages(
+    client_ref: ClientRef,
+    before: Annotated[str | None, Query(max_length=200)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    user: UserData = Depends(auth),
+) -> MessagesPage:
+    """Read a newest page of messages, ordered oldest-first within the page."""
+    tenant_id, user_id = _who(user)
+    return await services.thread_messages(
+        tenant_id, user_id, client_ref, before=before, limit=limit
+    )
+
+
+@router.put(
+    "/ask/threads/{thread_ref}/messages/{client_ref}",
+    response_model=MessageView,
+)
+async def upsert_ask_thread_message(
+    thread_ref: ClientRef,
+    client_ref: ClientRef,
+    data: MessageUpsert,
+    response: Response,
+    user: UserData = Depends(auth),
+) -> MessageView:
+    """Store one immutable message, creating its thread when needed."""
+    tenant_id, user_id = _who(user)
+    message, created = await services.upsert_thread_message(
+        tenant_id, user_id, thread_ref, client_ref, data
+    )
+    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return services.message_view(message)
 
 
 @router.post("/ask", response_model=AskResponse)

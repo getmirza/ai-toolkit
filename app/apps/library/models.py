@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from fastapi_mongo_base.models import TenantUserEntity
 from pydantic import Field
 from pymongo import ASCENDING, IndexModel
 
 from .schemas import (
+    AskCitation,
+    AskSkipped,
     EventType,
     ForwardFrom,
     Origin,
@@ -111,4 +113,83 @@ class SourceEvent(TenantUserEntity):
         indexes: ClassVar[list[IndexModel]] = [
             *TenantUserEntity.Settings.indexes,
             IndexModel([("source_id", ASCENDING), ("at", ASCENDING)]),
+        ]
+
+
+class AskThread(TenantUserEntity):
+    """One saved ask conversation, addressed by the phone's stable id."""
+
+    client_ref: str
+    library_id: str | None = None
+    title: str = ""
+    message_count: int = 0
+    last_message_at: datetime | None = None
+    deleted_at: datetime | None = None
+
+    class Settings:
+        """One thread per phone id; changes ordered for device sync."""
+
+        name = "library_ask_threads"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("client_ref", ASCENDING),
+                ],
+                unique=True,
+                name="ask_thread_client_ref",
+            ),
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("updated_at", ASCENDING),
+                    ("uid", ASCENDING),
+                ],
+                name="ask_thread_changes",
+            ),
+        ]
+
+
+class AskThreadMessage(TenantUserEntity):
+    """One immutable user or assistant message in a saved ask thread."""
+
+    thread_ref: str
+    client_ref: str
+    role: Literal["user", "assistant"]
+    text: str
+    found: bool = True
+    failed: bool = False
+    citations: list[AskCitation] = Field(default_factory=list)
+    skipped: list[AskSkipped] = Field(default_factory=list)
+    skipped_count: int = 0
+    at: datetime
+
+    class Settings:
+        """One message per phone id; thread messages ordered by sent time."""
+
+        name = "library_ask_messages"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("client_ref", ASCENDING),
+                ],
+                unique=True,
+                name="ask_message_client_ref",
+            ),
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("thread_ref", ASCENDING),
+                    ("at", ASCENDING),
+                    ("uid", ASCENDING),
+                ],
+                name="ask_thread_messages",
+            ),
         ]

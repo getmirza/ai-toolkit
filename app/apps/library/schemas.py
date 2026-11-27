@@ -275,6 +275,18 @@ class AskRequest(BaseModel):
     title: str | None = Field(default=None, max_length=300)
     sentences: list[AskSentence] | None = Field(default=None, max_length=20_000)
     history: list[AskTurn] = Field(default_factory=list, max_length=20)
+    thread_ref: ClientRef | None = None
+    question_ref: ClientRef | None = None
+    answer_ref: ClientRef | None = None
+
+    @model_validator(mode="after")
+    def _thread_needs_message_refs(self) -> AskRequest:
+        if self.thread_ref is not None and (
+            self.question_ref is None or self.answer_ref is None
+        ):
+            msg = "question_ref and answer_ref are required with thread_ref"
+            raise ValueError(msg)
+        return self
 
 
 class AskCitation(BaseModel):
@@ -305,3 +317,69 @@ class AskResponse(BaseModel):
     skipped: list[AskSkipped]
     skipped_count: int = 0
     uid: str | None = None
+
+
+class ThreadUpsert(BaseModel):
+    """Fields a phone may set while syncing one ask thread."""
+
+    library_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=200)
+    deleted: bool | None = None
+    created_at: datetime | None = None
+
+
+class ThreadView(BaseModel):
+    """One saved ask conversation."""
+
+    client_ref: str
+    library_id: str | None
+    title: str
+    message_count: int
+    last_message_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    deleted: bool
+
+
+class ThreadChangesPage(BaseModel):
+    """A page of thread changes, oldest first."""
+
+    items: list[ThreadView]
+    next_cursor: str | None
+    has_more: bool
+
+
+class MessageUpsert(BaseModel):
+    """One phone-authored or server-authored thread message."""
+
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=20_000)
+    found: bool = True
+    failed: bool = False
+    citations: list[AskCitation] = Field(default_factory=list)
+    skipped: list[AskSkipped] = Field(default_factory=list)
+    skipped_count: int = 0
+    at: datetime
+
+
+class MessageView(BaseModel):
+    """One saved message in a thread."""
+
+    client_ref: str
+    thread_ref: str
+    role: Literal["user", "assistant"]
+    text: str
+    found: bool
+    failed: bool
+    citations: list[AskCitation]
+    skipped: list[AskSkipped]
+    skipped_count: int
+    at: datetime
+
+
+class MessagesPage(BaseModel):
+    """A newest-first page whose messages are returned oldest first."""
+
+    items: list[MessageView]
+    next_cursor: str | None
+    has_more: bool

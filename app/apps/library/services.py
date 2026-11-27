@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 from datetime import UTC, datetime
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from pymongo.errors import DuplicateKeyError
 
-from .models import Library, Source, SourceEvent
+from .models import AskThread, AskThreadMessage, Library, Source, SourceEvent
 from .schemas import (
     CHANGES_DEFAULT_LIMIT,
     CHANGES_MAX_LIMIT,
     MAIN_LIBRARY_NAME,
+    AskTurn,
     ChangesPage,
     EventCreate,
     EventType,
     EventView,
     LibraryView,
+    MessagesPage,
+    MessageUpsert,
+    MessageView,
     Origin,
     SourceUpsert,
     SourceView,
+    ThreadChangesPage,
+    ThreadUpsert,
+    ThreadView,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _error(status: int, code: str, text: str) -> BaseHTTPException:
@@ -385,6 +395,265 @@ async def changes(
         next_cursor=next_cursor,
         has_more=has_more,
     )
+
+
+# ---- Ask threads -----------------------------------------------------------
+
+
+def thread_view(thread: AskThread) -> ThreadView:
+    """Public shape of one saved ask thread."""
+    return ThreadView(
+        client_ref=thread.client_ref,
+        library_id=thread.library_id,
+        title=thread.title,
+        message_count=thread.message_count,
+        last_message_at=thread.last_message_at,
+        created_at=thread.created_at,
+        updated_at=thread.updated_at,
+        deleted=thread.deleted_at is not None,
+    )
+
+
+def message_view(message: AskThreadMessage) -> MessageView:
+    """Public shape of one saved ask message."""
+    return MessageView(
+        client_ref=message.client_ref,
+        thread_ref=message.thread_ref,
+        role=message.role,
+        text=message.text,
+        found=message.found,
+        failed=message.failed,
+        citations=message.citations,
+        skipped=message.skipped,
+        skipped_count=message.skipped_count,
+        at=message.at,
+    )
+
+
+async def find_thread(
+    tenant_id: str, user_id: str, client_ref: str
+) -> AskThread | None:
+    """Find one of the user's threads, including a soft-deleted one."""
+    return await AskThread.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "client_ref": client_ref,
+    })
+
+
+async def get_thread(tenant_id: str, user_id: str, client_ref: str) -> AskThread:
+    """Return a live thread, or 404 for missing and soft-deleted threads."""
+    thread = await find_thread(tenant_id, user_id, client_ref)
+    if thread is None or thread.deleted_at is not None:
+        raise _error(404, "ask_thread_not_found", "Ask thread not found")
+    return thread
+
+
+async def _create_thread(
+    tenant_id: str, user_id: str, client_ref: str, data: ThreadUpsert
+) -> tuple[AskThread, bool]:
+    thread = AskThread(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        client_ref=client_ref,
+        library_id=data.library_id,
+        title=data.title or "",
+        deleted_at=datetime.now(UTC) if data.deleted else None,
+    )
+    if data.created_at is not None:
+        thread.created_at = _utc(data.created_at)
+    try:
+        await thread.insert()
+    except DuplicateKeyError:
+        return await upsert_thread(tenant_id, user_id, client_ref, data)
+    return thread, True
+
+
+async def upsert_thread(
+    tenant_id: str, user_id: str, client_ref: str, data: ThreadUpsert
+) -> tuple[AskThread, bool]:
+    """Make or update a saved ask thread. Safe to repeat and race-safe."""
+    thread = await find_thread(tenant_id, user_id, client_ref)
+    if thread is None:
+        return await _create_thread(tenant_id, user_id, client_ref, data)
+    changed = False
+    if "library_id" in data.model_fields_set and data.library_id != thread.library_id:
+        thread.library_id = data.library_id
+        changed = True
+    if "title" in data.model_fields_set:
+        title = data.title or ""
+        if title != thread.title:
+            thread.title = title
+            changed = True
+    if data.deleted is True and thread.deleted_at is None:
+        thread.deleted_at = datetime.now(UTC)
+        changed = True
+    if changed:
+        await thread.save()
+    return thread, False
+
+
+async def thread_changes(
+    tenant_id: str,
+    user_id: str,
+    *,
+    since: str | None = None,
+    library_id: str | None = None,
+    limit: int = CHANGES_DEFAULT_LIMIT,
+) -> ThreadChangesPage:
+    """List saved thread changes after a cursor, oldest first."""
+    limit = max(1, min(limit, CHANGES_MAX_LIMIT))
+    query: dict = {"tenant_id": tenant_id, "user_id": user_id}
+    if library_id:
+        query["library_id"] = library_id
+    if since:
+        moment, uid = decode_cursor(since)
+        query["$or"] = [
+            {"updated_at": {"$gt": moment}},
+            {"updated_at": moment, "uid": {"$gt": uid}},
+        ]
+    rows = (
+        await AskThread.find(query).sort("updated_at", "uid").limit(limit + 1).to_list()
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = encode_cursor(rows[-1].updated_at, rows[-1].uid) if rows else since
+    return ThreadChangesPage(
+        items=[thread_view(row) for row in rows],
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+async def find_thread_message(
+    tenant_id: str, user_id: str, client_ref: str
+) -> AskThreadMessage | None:
+    """Find an idempotent message by the phone's stable id."""
+    return await AskThreadMessage.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "client_ref": client_ref,
+    })
+
+
+async def upsert_thread_message(
+    tenant_id: str,
+    user_id: str,
+    thread_ref: str,
+    client_ref: str,
+    data: MessageUpsert,
+    *,
+    library_id: str | None = None,
+) -> tuple[AskThreadMessage, bool]:
+    """Create one immutable message and update its thread exactly once."""
+    thread = await find_thread(tenant_id, user_id, thread_ref)
+    if thread is None:
+        thread, _ = await upsert_thread(
+            tenant_id,
+            user_id,
+            thread_ref,
+            ThreadUpsert(library_id=library_id),
+        )
+    if thread.deleted_at is not None:
+        raise _error(404, "ask_thread_not_found", "Ask thread not found")
+    existing = await find_thread_message(tenant_id, user_id, client_ref)
+    if existing is not None:
+        return existing, False
+    message = AskThreadMessage(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        thread_ref=thread_ref,
+        client_ref=client_ref,
+        role=data.role,
+        text=data.text,
+        found=data.found,
+        failed=data.failed,
+        citations=data.citations,
+        skipped=data.skipped,
+        skipped_count=data.skipped_count,
+        at=_utc(data.at),
+    )
+    try:
+        await message.insert()
+    except DuplicateKeyError:
+        winner = await find_thread_message(tenant_id, user_id, client_ref)
+        if winner is None:
+            raise
+        return winner, False
+    thread.message_count += 1
+    last = thread.last_message_at
+    if last is None or _utc(message.at) > _utc(last):
+        thread.last_message_at = message.at
+    if not thread.title and message.role == "user":
+        thread.title = " ".join(message.text.split())[:80]
+    await thread.save()
+    logger.info(
+        "library_ask_message_saved thread=%s message=%s count=%s",
+        thread_ref,
+        client_ref,
+        thread.message_count,
+    )
+    return message, True
+
+
+async def thread_messages(
+    tenant_id: str,
+    user_id: str,
+    thread_ref: str,
+    *,
+    before: str | None = None,
+    limit: int = 30,
+) -> MessagesPage:
+    """Return the latest message page, with items inside it oldest first."""
+    await get_thread(tenant_id, user_id, thread_ref)
+    limit = max(1, min(limit, 100))
+    query: dict = {
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "thread_ref": thread_ref,
+    }
+    if before:
+        moment, uid = decode_cursor(before)
+        query["$or"] = [
+            {"at": {"$lt": moment}},
+            {"at": moment, "uid": {"$lt": uid}},
+        ]
+    rows = (
+        await AskThreadMessage
+        .find(query)
+        .sort("-at", "-uid")
+        .limit(limit + 1)
+        .to_list()
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = encode_cursor(rows[-1].at, rows[-1].uid) if rows else before
+    rows.reverse()
+    return MessagesPage(
+        items=[message_view(row) for row in rows],
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+async def thread_history(
+    tenant_id: str, user_id: str, thread_ref: str, *, limit: int
+) -> list[AskTurn]:
+    """Return the most recent successful thread messages chronologically."""
+    rows = (
+        await AskThreadMessage
+        .find({
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "thread_ref": thread_ref,
+            "failed": False,
+        })
+        .sort("-at", "-uid")
+        .limit(limit)
+        .to_list()
+    )
+    rows.reverse()
+    return [AskTurn(role=row.role, text=row.text) for row in rows]
 
 
 # ---- Events ----------------------------------------------------------------
