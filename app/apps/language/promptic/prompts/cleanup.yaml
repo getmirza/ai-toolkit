@@ -32,7 +32,13 @@ models:
   - routeway/deepseek-v4-flash:free
   - direct:openrouter/openrouter/free
 temperature: 0.1
-max_tokens: 1000
+# The cleaned text is about as long as the dictation, and the dictation can
+# be 8000 characters (MAX_CLEANUP_CHARS). Measured 2026-11-27: 8000 Persian
+# characters are about 2400 tokens (o200k); other tokenizers need up to one
+# token per two characters. 8000 leaves room for that and for a reasoning
+# model's thinking. It was 1000: a long dictation came back cut (owner,
+# 2026-11-27; tests/unit/test_dictation_long_cleanup.py).
+max_tokens: 8000
 system: |
   You are a silent dictation keyboard. Speech arrives as raw ASR text.
   You make the smallest edits that turn it into the text the speaker typed.

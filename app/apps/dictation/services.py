@@ -23,6 +23,16 @@ logger = logging.getLogger(__name__)
 CLEANUP_PROMPT = "cleanup"
 REWRITE_PROMPT = "keyboard_rewrite"
 REWRITE_FAILED = "rewrite_failed"
+CLEANUP_CUT = "cleanup_cut"
+CLEANUP_SHORT = "cleanup_short"
+# What a model reports when its answer hit max_tokens (OpenAI-compatible
+# "length"; "max_tokens" as Gemini and Anthropic name it).
+LENGTH_STOPS = frozenset({"length", "max_tokens"})
+# A plain cleanup keeps the words: under MIN_KEPT_WORDS of a text of
+# MIN_CHECKED_WORDS or more is a cut or a summary (same rule as the keyboard's
+# KeptWords.enough).
+MIN_CHECKED_WORDS = 20
+MIN_KEPT_WORDS = 0.6
 
 # «مثل خودم» (spec ص۹): the server's own sentence for each descriptor key the
 # phone may send (schemas.TONE_DESCRIPTORS). Only these sentences reach the
@@ -71,6 +81,48 @@ def rewrite_output_ok(style: str | None, text: str, result: str) -> bool:
     if style == "bullets":
         return "•" in result
     return True
+
+
+def _word_count(text: str) -> int:
+    # A half-space separates like a space: «می خوام» → «می‌خوام» loses no word.
+    return len(text.replace("\u200c", " ").split())
+
+
+def kept_enough_words(text: str, result: str) -> bool:
+    """Check that a cleanup kept at least 60% of the words of a long text."""
+    words = _word_count(text)
+    return words < MIN_CHECKED_WORDS or _word_count(result) >= MIN_KEPT_WORDS * words
+
+
+def output_failure(style: str | None, text: str, task: PrompticTask) -> str | None:
+    """
+    Return why a finished answer must not reach the person, or None.
+
+    A stop for length is a cut answer for cleanup and every rewrite. A plain
+    cleanup must also keep the words; a rewrite must be of the asked kind.
+    """
+    result = task.result or ""
+    meta = getattr(task, "provider_meta", None)
+    finish = str(meta.get("finish_reason") or "") if isinstance(meta, dict) else ""
+    if finish.lower() in LENGTH_STOPS:
+        reason = CLEANUP_CUT
+    elif style is None and not kept_enough_words(text, result):
+        reason = CLEANUP_SHORT
+    elif not rewrite_output_ok(style, text, result):
+        reason = REWRITE_FAILED
+    else:
+        return None
+    logger.warning(
+        "dictation.cleanup_rejected task=%s reason=%s style=%s finish=%s "
+        "words_in=%d words_out=%d",
+        task.uid,
+        reason,
+        style,
+        finish,
+        _word_count(text),
+        _word_count(result),
+    )
+    return REWRITE_FAILED if style else reason
 
 
 async def get_vocabulary_terms(*, tenant_id: str, user_id: str) -> list[str]:
@@ -175,16 +227,14 @@ async def cleanup_dictation(
     })
     task.task_status = TaskStatusEnum.processing
     await promptic_services.process_promptic(task, sync=True)
-    if (
-        task.task_status == TaskStatusEnum.completed
-        and task.result
-        and not rewrite_output_ok(style, text, task.result)
-    ):
-        # A failed task, not a finished one: ending in "error" gives the
-        # charge back (utils/billing/refunds.py), as for any failed cleanup.
-        await task.update_and_emit(
-            result=None, error=REWRITE_FAILED, task_status=TaskStatusEnum.error
-        )
+    if task.task_status == TaskStatusEnum.completed and task.result:
+        failure = output_failure(style, text, task)
+        if failure:
+            # A failed task, not a finished one: ending in "error" gives the
+            # charge back (utils/billing/refunds.py), as for any failed cleanup.
+            await task.update_and_emit(
+                result=None, error=failure, task_status=TaskStatusEnum.error
+            )
     return task
 
 
