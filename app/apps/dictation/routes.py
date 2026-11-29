@@ -399,7 +399,7 @@ async def get_app_config() -> dict[str, Any]:
     """Provide dynamic app configuration, latest version and monitoring endpoints."""
     return {
         **await release.latest_release(),
-        "cleanup_model": "deepseek/deepseek-chat",
+        "cleanup_model": "codex/gpt-6-luna",
         "offline_model_url": "https://getmirza.ir/api/ai/v1/dictation/models/allahyari-int4.bin",
         "offline_model_size_bytes": 167772160,
         "telemetry_enabled": True,

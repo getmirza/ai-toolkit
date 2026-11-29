@@ -229,20 +229,19 @@ class Settings(config.Settings):
         model.strip()
         for model in os.getenv(
             "OCR_PAGE_MODELS",
-            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna,"
-            "opencode-go/deepseek-v4.1-flash",
+            "direct:gemini/gemini-3.1-flash-lite,direct:openai/gpt-6-luna",
         ).split(",")
         if model.strip()
     ]
     # Element mode: models tried after OCR_VLM_MODEL when it is rate limited or
     # down, in order. They must read images: each was probed with a real crop
-    # (2026-11-14: gpt-6-luna and deepseek-v4.1-flash both read a Persian line;
-    # a model is added only after such a probe). DeepSeek is the last resort.
+    # (2026-11-14: gpt-6-luna read a Persian line; a model is added only
+    # after such a probe). DeepSeek was removed 2026-11-29 (no account).
     ocr_element_fallback_models: ClassVar[list[str]] = [
         model.strip()
         for model in os.getenv(
             "OCR_ELEMENT_FALLBACK_MODELS",
-            "codex/gpt-6-luna,opencode-go/deepseek-v4.1-flash",
+            "codex/gpt-6-luna",
         ).split(",")
         if model.strip()
     ]
@@ -297,7 +296,7 @@ class Settings(config.Settings):
         os.getenv("TRANSCRIBE_HEDGE_MAX_AUDIO_SECONDS", "120")
     )
     free_chat_model: str = os.getenv(
-        "FREE_CHAT_MODEL", "opencode-go/deepseek-v4.1-flash"
+        "FREE_CHAT_MODEL", "codex/gpt-6-luna"
     )
     free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
     # Platform credits empty (upstream HTTP 402): serve LLM calls with
