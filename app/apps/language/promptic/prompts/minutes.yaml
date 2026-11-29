@@ -20,9 +20,8 @@ cost_tier: quality
 models:
   - codex/gpt-6.1-sol
   - cc/claude-opus-5-5
-  - opencode-go/grok-4.7
-  - cc/claude-sonnet-5-5
   - agy/gemini-3.8-flash-tiered
+  - cc/claude-sonnet-5-5
   - direct:openai/gpt-6.1-sol
   - direct:groq/openai/gpt-oss-120b
   - auto/best-free
