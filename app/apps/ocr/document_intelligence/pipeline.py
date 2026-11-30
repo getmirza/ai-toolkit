@@ -434,7 +434,10 @@ class DocumentIntelligencePipeline:
             else:
                 async with page_semaphore:
                     page_ast, page_stat = await self._attempt_page(page)
-                await self._checkpoint(task_uid, page, (page_ast, page_stat))
+                    # Save inside the page slot: fast pages (native mode)
+                    # otherwise pile up ~100 saves at once and fill the
+                    # Redis connection pool (2026-11-30, AI-TOOLKIT-31).
+                    await self._checkpoint(task_uid, page, (page_ast, page_stat))
             page_results[index] = (page_ast, page_stat)
 
             async with completed_lock:
