@@ -1,3 +1,5 @@
+> 2026-11-29: DeepSeek routes (opencode-go, cinf, orcarouter, routeway) and opencode-go/grok-4.7 were removed from every chain and default; the rows below that mention them are historical. Where removal put two same-route entries side by side, the second moved one place down.
+
 # Per-prompt model chains
 
 Each prompt YAML in `app/apps/language/promptic/prompts/` lists its own
