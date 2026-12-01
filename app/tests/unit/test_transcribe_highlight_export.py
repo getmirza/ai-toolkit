@@ -78,12 +78,13 @@ class TestPlanClips:
             size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * seconds
             assert size <= Settings.highlight_clip_max_bytes
         assert highlight_export.choose_encoding(60)[1] == 1500
-        assert highlight_export.choose_encoding(4000)[0] == 480
+        with patch.object(Settings, "highlight_clip_max_bytes", 300 * 1024 * 1024):
+            assert highlight_export.choose_encoding(4000)[0] == 480
         assert highlight_export.choose_encoding(120)[0] == 720
 
     def test_the_longest_reel_comes_from_the_size_limit_and_still_fits(self) -> None:
         longest = highlight_export.max_reel_seconds()
-        assert longest > 3600  # a reel of more than an hour is possible
+        assert longest > Settings.highlight_clip_max_source_seconds  # never the limit
         kbps = highlight_export.choose_encoding(longest)[1]
         size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * longest
         assert size <= Settings.highlight_clip_max_bytes
@@ -277,6 +278,29 @@ class TestExport:
         args = meter.await_args
         assert args.args[:2] == ("u1", finance.estimate_highlight_clip_cost(1.5))
         assert args.kwargs["idempotency_key"].startswith("highlight_clip:t1:")
+
+    async def test_the_reel_goes_to_storage_from_disk_not_from_memory(
+        self, tmp_path
+    ) -> None:
+        src = _video(tmp_path / "s.mp4", 60)
+        seen: dict[str, object] = {}
+
+        async def upload(file, **kwargs):
+            seen["type"] = type(file).__name__
+            seen["head"] = file.read(12)
+            return "http://m/o"
+
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patch.object(highlight_export, "upload_file", upload),
+            patches[6],
+            patch.object(finance, "meter_cost", AsyncMock(return_value=None)),
+        ):  # fmt: skip
+            clip = await highlight_export.export_highlight_clip(_task(), [(10.0, 25.0)])
+        assert seen["type"] == "BufferedReader"
+        assert b"ftyp" in seen["head"]
+        assert clip.size_bytes > 0
 
     async def test_no_credit_for_the_cheapest_cut_means_no_download(self) -> None:
         fetch = AsyncMock()
