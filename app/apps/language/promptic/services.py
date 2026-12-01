@@ -685,7 +685,7 @@ async def process_promptic(
         if not result:
             raise RuntimeError("Model returned an empty result")
         if timed_segments:
-            result = apply_times(result, timed_segments)
+            result = apply_times(result, timed_segments, spans=task.prompt_name == "highlights")
 
         await task.update_and_emit(
             result=result,

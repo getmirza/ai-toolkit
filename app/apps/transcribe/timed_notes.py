@@ -82,8 +82,15 @@ def format_time(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def apply_times(notes: str, segments: Sequence[object] | None) -> str:
-    """Replace heading markers with times and remove every marker from the text."""
+def apply_times(
+    notes: str, segments: Sequence[object] | None, *, spans: bool = False
+) -> str:
+    """
+    Replace heading markers with times and remove every marker from the text.
+
+    ``spans``: a line of key moments has two markers (its first and last line)
+    and gets a start and an end; other prompts keep one time per line.
+    """
     rows = _usable(segments)
     ends = _usable_ends(segments)
     last = 0
@@ -92,13 +99,18 @@ def apply_times(notes: str, segments: Sequence[object] | None) -> str:
         is_sub_heading = bool(_HEADING.match(line))
         found = [int(m.group(1)) for m in MARKER.finditer(line)]
         clean = _STRAY.sub("", MARKER.sub("", line)).rstrip()
-        number = next((n for n in found if last <= n <= len(rows) and n >= 1), None)
+        if spans:
+            # The first marker is the start; an end marker is never a start.
+            first = found[0] if found else None
+            number = first if first and last <= first <= len(rows) else None
+        else:
+            number = next((n for n in found if last <= n <= len(rows) and n >= 1), None)
         if is_sub_heading and number is not None:
             last = number
             when = format_time(rows[number - 1][0])
             # A second marker after the first is the last line of the span (a
             # key moment): its end is where that line ends.
-            after = found[found.index(number) + 1 :]
+            after = found[1:] if spans else []
             closing = next((n for n in after if number <= n <= len(rows)), None)
             if closing is not None:
                 when = f"{when} – {format_time(ends[closing - 1])}"

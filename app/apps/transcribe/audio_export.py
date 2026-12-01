@@ -97,6 +97,11 @@ async def _run(*command: str) -> bytes:
     except TimeoutError:
         process.kill()
         raise AudioExportError("transcode_timeout") from None
+    except BaseException:
+        # Cancelled (a deploy, a shutdown): do not leave ffmpeg running.
+        process.kill()
+        await process.wait()
+        raise
     if process.returncode != 0:
         logger.warning("ffmpeg failed: %s", stderr.decode(errors="replace")[-300:])
         raise AudioExportError("transcode_failed")

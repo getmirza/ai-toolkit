@@ -60,6 +60,16 @@ class TestPlanClips:
         assert clips[-1][0] > 3900  # the last moment is still there
         assert not any(s < 801 < e for s, e in clips)  # the longest is gone
 
+    def test_touching_moments_never_become_one_endless_clip(self) -> None:
+        clips = highlight_export.plan_clips([(0.0, 400.0), (400.1, 800.0)], 2000)
+        assert all(e - s <= highlight_export.MAX_JOINED_CLIP_SECONDS + 1 for s, e in clips)
+
+    def test_a_long_clip_dropped_for_size_never_leaves_a_sliver(self) -> None:
+        clips = highlight_export.plan_clips(
+            [(0.0, 1000.0), (1500.0, 1503.0)], 3000
+        )
+        assert sum(e - s for s, e in clips) > 100
+
     def test_the_bit_rate_follows_the_length_so_the_reel_always_fits(self) -> None:
         for seconds in (60, 300, 900):
             height, kbps = highlight_export.choose_encoding(seconds)
@@ -96,17 +106,26 @@ class TestMomentTextHasSpans:
     ]
 
     def test_two_markers_become_a_span_ending_where_the_last_line_ends(self) -> None:
-        out = apply_times("- نکته ⟦2⟧⟦3⟧", self.SEGMENTS)
+        out = apply_times("- نکته ⟦2⟧⟦3⟧", self.SEGMENTS, spans=True)
         assert out == "- نکته (0:10 – 0:31)"
 
     def test_one_marker_stays_a_single_time(self) -> None:
-        assert apply_times("- نکته ⟦2⟧", self.SEGMENTS) == "- نکته (0:10)"
+        assert apply_times("- نکته ⟦2⟧", self.SEGMENTS, spans=True) == "- نکته (0:10)"
 
     def test_the_last_line_without_an_end_gets_a_few_seconds(self) -> None:
-        assert apply_times("- نکته ⟦4⟧⟦4⟧", self.SEGMENTS) == "- نکته (0:40 – 0:43)"
+        assert apply_times("- نکته ⟦4⟧⟦4⟧", self.SEGMENTS, spans=True) == "- نکته (0:40 – 0:43)"
+
+    def test_other_prompts_keep_one_time_per_line(self) -> None:
+        notes = "## عنوان ⟦2⟧ ⟦4⟧\n## بعدی ⟦3⟧"
+        assert apply_times(notes, self.SEGMENTS) == "## عنوان (0:10)\n## بعدی (0:20)"
+
+    def test_an_end_marker_is_never_taken_as_the_next_start(self) -> None:
+        text = "- الف ⟦1⟧⟦3⟧\n- ب ⟦2⟧⟦4⟧"
+        out = apply_times(text, self.SEGMENTS, spans=True)
+        assert out == "- الف (0:00 – 0:31)\n- ب"
 
     def test_an_end_before_the_start_is_not_a_span(self) -> None:
-        assert apply_times("- نکته ⟦3⟧⟦1⟧", self.SEGMENTS) == "- نکته (0:20)"
+        assert apply_times("- نکته ⟦3⟧⟦1⟧", self.SEGMENTS, spans=True) == "- نکته (0:20)"
 
 
 @pytest.mark.unit
@@ -249,6 +268,19 @@ class TestExport:
         args = meter.await_args
         assert args.args[:2] == ("u1", finance.estimate_highlight_clip_cost(1.5))
         assert args.kwargs["idempotency_key"].startswith("highlight_clip:t1:")
+
+    async def test_no_credit_for_the_cheapest_cut_means_no_download(self) -> None:
+        fetch = AsyncMock()
+        with (
+            patch.object(Settings, "highlight_clip_users", "u1"),
+            patch.object(highlight_export, "is_media_url", return_value=True),
+            patch.object(highlight_export, "_fetch_to_file", fetch),
+            patch.object(finance, "check_quota", AsyncMock(return_value=0.1)),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await highlight_export.export_highlight_clip(_task(), [(10.0, 25.0)])
+        assert err.value.code == "insufficient_quota"
+        fetch.assert_not_awaited()
 
     async def test_a_user_without_credit_gets_no_cut_and_no_charge(
         self, tmp_path

@@ -45,6 +45,7 @@ FALLBACK_SPAN_SECONDS = 20.0
 # Safety limits, not editorial ones:
 MAX_MOMENTS = 60
 MAX_CLIP_SECONDS = 180.0
+MAX_JOINED_CLIP_SECONDS = 300.0  # touching moments joined into one clip
 # The reel has to fit a messenger upload (``audio_export_max_bytes``, 40 MB).
 # The video bit rate is chosen from the reel's length (see ``choose_encoding``);
 # 250 kbit/s is the lowest that still looks like a lecture, which allows
@@ -117,7 +118,9 @@ def plan_clips(moments: list[Moment], duration: float) -> list[tuple[float, floa
         else:
             joined.append((start, end))
     clips = [
-        (round(s, 2), round(e, 2)) for s, e in joined if e - s >= MIN_CLIP_SECONDS
+        (round(s, 2), round(min(e, s + MAX_JOINED_CLIP_SECONDS), 2))
+        for s, e in joined
+        if e - s >= MIN_CLIP_SECONDS
     ]
     # Over the limit: drop the longest clips first, so the reel still covers the
     # whole video instead of stopping where the limit falls.
@@ -231,14 +234,39 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
     url = str(getattr(task, "file_url", "") or "")
     if not is_media_url(url):
         raise AudioExportError("unsupported_source")
-    await _check_rate(str(task.user_id))
     workspace_id = getattr(task, "workspace_id", None)
+    # No credit for even the cheapest cut: refuse before any download.
+    floor = finance.estimate_highlight_clip_cost(0)
+    if (
+        await finance.check_quota(
+            str(task.user_id), floor, raise_exception=False, workspace_id=workspace_id
+        )
+        < floor
+    ):
+        raise AudioExportError("insufficient_quota")
+    await _check_rate(str(task.user_id))
     logger.info(
         "highlight_clip.start task=%s moments=%s user=%s",
         task.uid, len(moments), task.user_id,
     )  # fmt: skip
     # The source is on disk only while this request owns the single slot, so a
     # queue of requests costs neither memory nor disk.
+    try:
+        async with asyncio.timeout(Settings.highlight_clip_timeout_seconds):
+            data, clips, amount = await _cut_under_slot(
+                task, url, moments, workspace_id
+            )
+    except TimeoutError:
+        raise AudioExportError("transcode_timeout") from None
+    if len(data) > Settings.audio_export_max_bytes:
+        raise AudioExportError("too_large")
+    return await _store_and_bill(task, data, clips, amount, workspace_id)
+
+
+async def _cut_under_slot(
+    task: object, url: str, moments: list[Moment], workspace_id: str | None
+) -> tuple[bytes, list[tuple[float, float]], float]:
+    """Fetch, price-check and cut while owning the single ffmpeg slot."""
     async with _FFMPEG_SLOTS:
         with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
             src = Path(directory) / "source"
@@ -260,9 +288,17 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
             if quota < amount:
                 raise AudioExportError("insufficient_quota")
             await _cut_file(src, clips, dst)
-            data = dst.read_bytes()
-    if len(data) > Settings.audio_export_max_bytes:
-        raise AudioExportError("too_large")
+            return dst.read_bytes(), clips, amount
+
+
+async def _store_and_bill(
+    task: object,
+    data: bytes,
+    clips: list[tuple[float, float]],
+    amount: float,
+    workspace_id: str | None,
+) -> HighlightClip:
+    """Store the reel, wait until it can be read, then charge for it."""
     reel = sum(end - start for start, end in clips)
     name = re.sub(r"[^A-Za-z0-9_-]", "", str(task.uid))[:12] or "video"
     filename = f"highlights_{name}.mp4"
@@ -278,7 +314,8 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
     except MediaNotReadableError as exc:
         logger.warning("highlight_clip.media_unreadable task=%s %s", task.uid, exc)
         raise AudioExportError("media_unreadable") from exc
-    # Billed only for a cut that is stored and readable.
+    # Billed only for a cut that is stored and readable. When billing is off or
+    # fails, nothing was charged and the user is told no cost.
     charged = 0.0
     try:
         usage = await finance.meter_cost(
@@ -292,7 +329,7 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
             workspace_id=workspace_id,
             idempotency_key=_idempotency_key(str(task.uid), clips),
         )
-        charged = float(usage.amount) if usage else amount
+        charged = float(usage.amount) if usage else 0.0
     except Exception:
         logger.exception("highlight_clip.metering_failed task=%s", task.uid)
     logger.info(
