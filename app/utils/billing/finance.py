@@ -145,6 +145,14 @@ DEFAULT_PRICING: PricingConfig = {
         "markup": DEFAULT_MARKUP,
         "default_per_request": 1.0,
     },
+    # Highlight video: work done on our own servers, priced like the economy
+    # transcription tier (local CPU, one tenth of the paid-service price per
+    # minute of media), with a floor of one coin per video.
+    "highlight_clip": {
+        "markup": DEFAULT_MARKUP,
+        "per_minute": 0.1,
+        "minimum": 1.0,
+    },
 }
 
 
@@ -249,6 +257,16 @@ def estimate_youtube_cost() -> float:
     return _as_float(pricing.get("per_request"), 1.0) * _as_float(
         pricing.get("markup"), 1.0
     )
+
+
+def estimate_highlight_clip_cost(source_minutes: float) -> float:
+    """Price of one highlight video: per minute of the source, at least the floor."""
+    pricing = pricing_config()["highlight_clip"]
+    base = max(
+        _as_float(pricing.get("per_minute"), 0.1) * max(source_minutes, 0.0),
+        _as_float(pricing.get("minimum"), 1.0),
+    )
+    return round(base * _as_float(pricing.get("markup"), 1.0), 2)
 
 
 def estimate_fixed_cost(section: str, price_key: str) -> float:

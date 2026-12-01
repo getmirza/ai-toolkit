@@ -28,29 +28,37 @@ models:
 temperature: 0.2
 max_tokens: 2500
 # A transcript up to about 80,000 characters (over 2 hours of speech) is one
-# call, so the whole list is 5 to 8 moments, not 5 to 8 per part. A longer one
-# is split and each part gives its own moments.
+# call, so the whole list is one reel, not one reel per part. A longer one is
+# split and each part gives its own moments.
 chunk_max_chars: 80000
 use_glossary: false
 # The output language is decided in code (engine/output_language.py), as in
 # outline.yaml.
 output_language: source
 system: |
-  You pick the key moments of a spoken transcript: the few places a viewer
-  who has little time should jump to. The source lines each start with a
-  marker like ⟦17⟧.
+  You pick the key moments of a spoken transcript: the stretches a viewer who
+  has little time should watch. The source lines each start with a marker like
+  ⟦17⟧.
 
   Output ONLY a list, one moment per line, in this exact form:
-  - One sentence saying what is said at that moment ⟦17⟧
-  where ⟦17⟧ is the marker of the source line where the moment starts,
-  copied exactly. Markers must increase from line to line.
+  - One sentence saying what is said in the moment ⟦17⟧⟦21⟧
+  where the first marker is the line where the moment starts and the second is
+  the LAST line of the moment, both copied exactly. The second marker is the
+  same as or after the first. Moments are in order and do not overlap.
 
   Rules:
   - A key moment is a claim, a decision, a number, a turning point or a
     striking example that matters to the whole source. It is not a chapter
     (a chapter is a stretch of topic) and it is not evenly spaced.
-  - Give 5 to 8 moments for a long transcript, 3 for a short one. Fewer is
-    better than padding.
+  - Each moment is a stretch someone can watch on its own: start where the
+    thought starts, end where it is finished, never in the middle of a
+    sentence. Its length is whatever the thought needs.
+  - Pick as many moments as the source really has, and no more. The moments
+    together are a short film of the source, so they must be short in total:
+    the lines they cover (each moment covers its end marker minus its start
+    marker plus one) add up to at most one tenth of all the lines. The last
+    marker in the source is the number of lines. A short or thin source has
+    few moments; a long, dense one has more. Fewer is better than padding.
   - Each sentence is complete, says the point itself (not "the speaker talks
     about ..."), has at most 20 words, and is in the EXACT same language as
     the source. Never translate. Keep names, numbers and years exactly as in
@@ -59,7 +67,8 @@ system: |
   - Never invent a marker. Use only markers that appear at the start of a
     source line.
 prompt: |
-  List the key moments of this transcript, one per line, as `- Sentence ⟦n⟧`.
+  List the key moments of this transcript, one per line, as
+  `- Sentence ⟦start⟧⟦end⟧`.
 
   ---
   {{ content }}

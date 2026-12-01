@@ -17,6 +17,7 @@ auth = get_usso(raise_exception=True)
 
 _STATUS = {
     "not_allowed": 403,
+    "insufficient_quota": 402,
     "rate_limited": 429,
     "too_large": 422,
     "source_too_large": 422,
@@ -32,11 +33,18 @@ _STATUS = {
 }
 
 
+class Moment(BaseModel):
+    """One key moment: where it starts and, when known, where it ends (seconds)."""
+
+    start: float
+    end: float | None = None
+
+
 class HighlightClipRequest(BaseModel):
-    """Transcribe task of the video, and the start second of each key moment."""
+    """Transcribe task of the video, and its key moments."""
 
     task_uid: str = Field(min_length=1, max_length=64)
-    times: list[float] = Field(min_length=1, max_length=32)
+    moments: list[Moment] = Field(min_length=1, max_length=highlight_export.MAX_MOMENTS)
     user_id: str | None = Field(default=None, max_length=64)
 
 
@@ -64,7 +72,10 @@ async def create_highlight_clip(
             message={"en": "Task not found", "fa": "کار پیدا نشد"},
         )
     try:
-        clip = await highlight_export.export_highlight_clip(task, body.times)
+        clip = await highlight_export.export_highlight_clip(
+            task,
+            highlight_export.moments_from_request([m.model_dump() for m in body.moments]),
+        )
     except AudioExportError as exc:
         raise BaseHTTPException(
             status_code=_STATUS.get(exc.code, 500),

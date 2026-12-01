@@ -421,12 +421,16 @@ class Settings(config.Settings):
     # the user ids listed (or "*"), at most N cuts per user per hour, and a
     # source video up to this long.
     highlight_clip_users: str = os.getenv("HIGHLIGHT_CLIP_USERS", "")
+    # The whole cut (download, probe, ffmpeg) must end within this; the bot waits longer.
+    highlight_clip_timeout_seconds: int = int(
+        os.getenv("HIGHLIGHT_CLIP_TIMEOUT_SECONDS", 1500)
+    )
     highlight_clip_per_hour: int = int(os.getenv("HIGHLIGHT_CLIP_PER_HOUR", 6))
     highlight_clip_max_source_bytes: int = int(
-        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 300 * 1024 * 1024)
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 1536 * 1024 * 1024)
     )
     highlight_clip_max_source_seconds: int = int(
-        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 600)
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 3 * 3600)
     )
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
