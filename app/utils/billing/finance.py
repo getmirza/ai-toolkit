@@ -149,7 +149,7 @@ DEFAULT_PRICING: PricingConfig = {
     # transcription tier (local CPU, one tenth of the paid-service price per
     # minute of media), with a floor of one coin per video.
     "highlight_clip": {
-        "markup": DEFAULT_MARKUP,
+        "markup": 1.0,  # owner: exactly 0.1 per minute, no extra 20%
         "per_minute": 0.1,
         "minimum": 1.0,
     },

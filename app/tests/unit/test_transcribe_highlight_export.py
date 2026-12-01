@@ -55,8 +55,10 @@ class TestPlanClips:
     def test_an_over_long_reel_loses_its_longest_clips_not_its_ending(self) -> None:
         moments = [(i * 400.0, i * 400.0 + 100.0) for i in range(1, 11)]
         moments[2] = (800.0, 920.0)  # the longest
-        clips = highlight_export.plan_clips(moments, 5000)
-        assert sum(e - s for s, e in clips) <= highlight_export.MAX_REEL_SECONDS
+        limit = 700.0
+        with patch.object(highlight_export, "max_reel_seconds", lambda: limit):
+            clips = highlight_export.plan_clips(moments, 5000)
+        assert sum(e - s for s, e in clips) <= limit
         assert clips[-1][0] > 3900  # the last moment is still there
         assert not any(s < 801 < e for s, e in clips)  # the longest is gone
 
@@ -74,10 +76,17 @@ class TestPlanClips:
         for seconds in (60, 300, 900):
             height, kbps = highlight_export.choose_encoding(seconds)
             size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * seconds
-            assert size <= Settings.audio_export_max_bytes
+            assert size <= Settings.highlight_clip_max_bytes
         assert highlight_export.choose_encoding(60)[1] == 1500
-        assert highlight_export.choose_encoding(900)[0] == 480
+        assert highlight_export.choose_encoding(4000)[0] == 480
         assert highlight_export.choose_encoding(120)[0] == 720
+
+    def test_the_longest_reel_comes_from_the_size_limit_and_still_fits(self) -> None:
+        longest = highlight_export.max_reel_seconds()
+        assert longest > 3600  # a 47 minute reel is possible
+        kbps = highlight_export.choose_encoding(longest)[1]
+        size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * longest
+        assert size <= Settings.highlight_clip_max_bytes
 
     def test_a_single_moment_is_never_longer_than_the_safety_cap(self) -> None:
         (start, end), = highlight_export.plan_clips([(10.0, 5000.0)], 6000)
@@ -131,11 +140,11 @@ class TestMomentTextHasSpans:
 @pytest.mark.unit
 class TestPrice:
     def test_the_floor_is_one_coin_with_the_markup(self) -> None:
-        assert finance.estimate_highlight_clip_cost(0.5) == 1.2
-        assert finance.estimate_highlight_clip_cost(10) == 1.2
+        assert finance.estimate_highlight_clip_cost(0.5) == 1.0
+        assert finance.estimate_highlight_clip_cost(10) == 1.0
 
     def test_a_long_video_costs_a_tenth_of_a_coin_a_minute(self) -> None:
-        assert finance.estimate_highlight_clip_cost(60) == 7.2
+        assert finance.estimate_highlight_clip_cost(60) == 6.0
 
 
 @pytest.mark.unit
@@ -253,7 +262,7 @@ class TestExport:
 
     async def test_the_cut_is_billed_once_by_source_minutes(self, tmp_path) -> None:
         src = _video(tmp_path / "s.mp4", 90)
-        meter = AsyncMock(return_value=SimpleNamespace(amount=1.2))
+        meter = AsyncMock(return_value=SimpleNamespace(amount=1.0))
         patches = self._patches(src)
         with (
             patches[0], patches[1], patches[2], patches[3], patches[4],
@@ -263,7 +272,7 @@ class TestExport:
             clip = await highlight_export.export_highlight_clip(
                 _task(), [(10.0, 25.0), (50.0, 70.0)]
             )
-        assert clip.clips == 2 and clip.usage_amount == 1.2
+        assert clip.clips == 2 and clip.usage_amount == 1.0
         assert clip.url == "http://m/o"
         args = meter.await_args
         assert args.args[:2] == ("u1", finance.estimate_highlight_clip_cost(1.5))
@@ -324,3 +333,19 @@ class TestExport:
         ):  # fmt: skip
             await highlight_export.export_highlight_clip(_task(), [(999.0, 1000.0)])
         assert err.value.code == "no_moments"
+
+
+@pytest.mark.unit
+class TestReelOffsets:
+    def test_each_moment_starts_where_its_clip_sits_in_the_reel(self) -> None:
+        moments = [(10.0, 20.0), (100.0, 130.0), (500.0, 510.0)]
+        clips = highlight_export.plan_clips(moments, 600)
+        offsets = highlight_export.reel_offsets(moments, clips)
+        assert offsets[0] == 0.4  # clip starts 0.4 s before the moment
+        assert offsets[1] == pytest.approx(10.8 + 0.4, abs=0.2)
+        assert offsets[2] > offsets[1]
+
+    def test_a_dropped_moment_has_no_offset(self) -> None:
+        moments = [(10.0, 20.0), (900.0, 910.0)]
+        clips = highlight_export.plan_clips(moments, 600)
+        assert highlight_export.reel_offsets(moments, clips)[1] is None

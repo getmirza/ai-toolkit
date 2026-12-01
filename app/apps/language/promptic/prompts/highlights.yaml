@@ -53,12 +53,11 @@ system: |
   - Each moment is a stretch someone can watch on its own: start where the
     thought starts, end where it is finished, never in the middle of a
     sentence. Its length is whatever the thought needs.
-  - Pick as many moments as the source really has, and no more. The moments
-    together are a short film of the source, so they must be short in total:
-    the lines they cover (each moment covers its end marker minus its start
-    marker plus one) add up to at most one tenth of all the lines. The last
-    marker in the source is the number of lines. A short or thin source has
-    few moments; a long, dense one has more. Fewer is better than padding.
+  - Pick as many moments as the source really has, and no more. Look at the
+    WHOLE source, from its first line to its last: a long source has key
+    moments in every part, and its last part is not less important than its
+    first. Fewer is better than padding, but never stop early because the
+    list is getting long.
   - Each sentence is complete, says the point itself (not "the speaker talks
     about ..."), has at most 20 words, and is in the EXACT same language as
     the source. Never translate. Keep names, numbers and years exactly as in

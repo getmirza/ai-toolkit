@@ -19,7 +19,7 @@ import logging
 import math
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 
@@ -46,15 +46,15 @@ FALLBACK_SPAN_SECONDS = 20.0
 MAX_MOMENTS = 60
 MAX_CLIP_SECONDS = 180.0
 MAX_JOINED_CLIP_SECONDS = 300.0  # touching moments joined into one clip
-# The reel has to fit a messenger upload (``audio_export_max_bytes``, 40 MB).
-# The video bit rate is chosen from the reel's length (see ``choose_encoding``);
-# 250 kbit/s is the lowest that still looks like a lecture, which allows
-# about a quarter of an hour.
+# The reel has to fit ``Settings.highlight_clip_max_bytes``. The video bit rate
+# is chosen from the reel's length (see ``choose_encoding``); 250 kbit/s is the
+# lowest that still looks like a lecture, which fixes the longest possible reel
+# (``max_reel_seconds``). There is no other length rule: the model decides what
+# is a key moment and how long it is.
 MIN_VIDEO_KBPS = 250
 MAX_VIDEO_KBPS = 1500
 AUDIO_KBPS = 64
 SIZE_MARGIN = 0.92
-MAX_REEL_SECONDS = 900.0
 MAX_HEIGHT = 720
 LOW_BITRATE_HEIGHT = 480  # below this bit rate 720 lines would be blocky
 LOW_BITRATE_KBPS = 600
@@ -74,6 +74,9 @@ class HighlightClip:
     clips: int
     filename: str
     usage_amount: float = 0.0
+    # Where each requested moment starts in the reel (seconds), in request
+    # order; None for a moment that was dropped.
+    offsets: tuple[float | None, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         """Return the JSON shape sent to clients."""
@@ -84,6 +87,7 @@ class HighlightClip:
             "clips": self.clips,
             "filename": self.filename,
             "usage_amount": self.usage_amount,
+            "offsets": list(self.offsets),
         }
 
 
@@ -101,7 +105,7 @@ def plan_clips(moments: list[Moment], duration: float) -> list[tuple[float, floa
     A moment runs from its start to its end, with a little room on both sides.
     Moments outside the video are dropped, clips that touch are joined, a clip
     too short to watch is dropped, and the reel stops before it passes
-    ``MAX_REEL_SECONDS``.
+    ``max_reel_seconds()``.
     """
     raw: list[tuple[float, float]] = []
     for start, end in moments[:MAX_MOMENTS]:
@@ -124,16 +128,41 @@ def plan_clips(moments: list[Moment], duration: float) -> list[tuple[float, floa
     ]
     # Over the limit: drop the longest clips first, so the reel still covers the
     # whole video instead of stopping where the limit falls.
-    while len(clips) > 1 and sum(e - s for s, e in clips) > MAX_REEL_SECONDS:
+    while len(clips) > 1 and sum(e - s for s, e in clips) > max_reel_seconds():
         clips.remove(max(clips, key=lambda c: c[1] - c[0]))
     return clips
 
 
+def max_reel_seconds() -> float:
+    """Return the longest reel that fits the size limit at the lowest bit rate."""
+    bits = Settings.highlight_clip_max_bytes * 8 * SIZE_MARGIN
+    return bits / ((MIN_VIDEO_KBPS + AUDIO_KBPS) * 1000)
+
+
+def reel_offsets(
+    moments: list[Moment], clips: list[tuple[float, float]]
+) -> tuple[float | None, ...]:
+    """Return where each moment starts in the finished reel, None if it was dropped."""
+    starts: list[float] = []
+    total = 0.0
+    for start, end in clips:
+        starts.append(total)
+        total += end - start
+    found: list[float | None] = []
+    for moment_start, _ in moments:
+        for (start, end), at in zip(clips, starts, strict=True):
+            if start <= moment_start <= end:
+                found.append(round(at + moment_start - start, 1))
+                break
+        else:
+            found.append(None)
+    return tuple(found)
+
+
 def choose_encoding(reel_seconds: float) -> tuple[int, int]:
-    """Return (max height, video kbit/s) so a reel of this length fits an upload."""
-    budget = int(
-        Settings.audio_export_max_bytes * 8 * SIZE_MARGIN / max(reel_seconds, 1) / 1000
-    )
+    """Return (max height, video kbit/s) so a reel of this length fits the limit."""
+    bits = Settings.highlight_clip_max_bytes * 8 * SIZE_MARGIN
+    budget = int(bits / max(reel_seconds, 1) / 1000)
     kbps = max(MIN_VIDEO_KBPS, min(MAX_VIDEO_KBPS, budget - AUDIO_KBPS))
     return (LOW_BITRATE_HEIGHT if kbps < LOW_BITRATE_KBPS else MAX_HEIGHT), kbps
 
@@ -258,9 +287,10 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
             )
     except TimeoutError:
         raise AudioExportError("transcode_timeout") from None
-    if len(data) > Settings.audio_export_max_bytes:
+    if len(data) > Settings.highlight_clip_max_bytes:
         raise AudioExportError("too_large")
-    return await _store_and_bill(task, data, clips, amount, workspace_id)
+    stored = await _store_and_bill(task, data, clips, amount, workspace_id)
+    return replace(stored, offsets=reel_offsets(moments, clips))
 
 
 async def _cut_under_slot(

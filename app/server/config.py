@@ -425,6 +425,11 @@ class Settings(config.Settings):
     highlight_clip_timeout_seconds: int = int(
         os.getenv("HIGHLIGHT_CLIP_TIMEOUT_SECONDS", 1500)
     )
+    # The reel is sent by the bot's own client, which takes files up to 2 GB; this
+    # keeps the whole reel in memory at a size the service can hold.
+    highlight_clip_max_bytes: int = int(
+        os.getenv("HIGHLIGHT_CLIP_MAX_BYTES", 300 * 1024 * 1024)
+    )
     highlight_clip_per_hour: int = int(os.getenv("HIGHLIGHT_CLIP_PER_HOUR", 6))
     highlight_clip_max_source_bytes: int = int(
         os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 1536 * 1024 * 1024)
