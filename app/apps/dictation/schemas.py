@@ -143,6 +143,8 @@ class CleanupResponse(BaseModel):
     text: str
     raw_text: str
     style: RewriteStyle | None = None
+    # False: the cleanup was not back in time and ``text`` is the raw text.
+    cleaned: bool = True
 
 
 MAX_PROCESS_NOTES_CHARS = 8000

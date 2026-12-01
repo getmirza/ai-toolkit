@@ -572,11 +572,18 @@ async def cleanup(
         )
         raise
     done = task.task_status == TaskStatusEnum.completed and bool(task.result)
+    late = task.error == services.CLEANUP_TIMEOUT
     metrics.CLEANUP_SECONDS.observe(
         time.monotonic() - started,
-        outcome="ok" if done else "error",
+        outcome="ok" if done else "raw" if late else "error",
         length_bucket=bucket,
     )
+    if late:
+        # Not back in time: the person gets their own words now, not an error.
+        raw = str(task.input_variables.get("content") or data.text)
+        return CleanupResponse(
+            uid=str(task.uid), text=raw, raw_text=data.text, cleaned=False
+        )
     if task.task_status != TaskStatusEnum.completed or not task.result:
         if task.error == services.REWRITE_FAILED:
             # An answer of the wrong kind: refunded, and the keyboard keeps

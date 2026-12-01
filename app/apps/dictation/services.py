@@ -25,6 +25,10 @@ REWRITE_PROMPT = "keyboard_rewrite"
 REWRITE_FAILED = "rewrite_failed"
 CLEANUP_CUT = "cleanup_cut"
 CLEANUP_SHORT = "cleanup_short"
+CLEANUP_TIMEOUT = "cleanup_timeout"
+# The person waits for a plain cleanup after the stop tap (owner 2026-12-01:
+# «خیلی خیلی سریع»). Past this, they get their raw text back at once.
+CLEANUP_WAIT_S = 10.0
 # What a model reports when its answer hit max_tokens (OpenAI-compatible
 # "length"; "max_tokens" as Gemini and Anthropic name it).
 LENGTH_STOPS = frozenset({"length", "max_tokens"})
@@ -226,7 +230,26 @@ async def cleanup_dictation(
         "meta_data": meta_data,
     })
     task.task_status = TaskStatusEnum.processing
-    await promptic_services.process_promptic(task, sync=True)
+    if prompt_name == CLEANUP_PROMPT and not style:
+        try:
+            await asyncio.wait_for(
+                promptic_services.process_promptic(task, sync=True), CLEANUP_WAIT_S
+            )
+        except TimeoutError:
+            # Nothing was charged yet (the charge follows the answer); a failed
+            # task gives back any charge that did land (utils/billing/refunds.py).
+            logger.warning(
+                "dictation.cleanup_timeout task=%s chars=%d wait_s=%.1f",
+                task.uid,
+                len(cleaned_input),
+                CLEANUP_WAIT_S,
+            )
+            await task.update_and_emit(
+                result=None, error=CLEANUP_TIMEOUT, task_status=TaskStatusEnum.error
+            )
+            return task
+    else:
+        await promptic_services.process_promptic(task, sync=True)
     if task.task_status == TaskStatusEnum.completed and task.result:
         failure = output_failure(style, text, task)
         if failure:

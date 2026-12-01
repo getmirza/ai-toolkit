@@ -27,7 +27,7 @@ CLEANUP_SECONDS = REGISTRY.register(
     Histogram(
         "mirza_toolkit_dictation_cleanup_seconds",
         "Server time of a dictation cleanup request.",
-        {"outcome": ("ok", "error"), "length_bucket": ("short", "medium", "long")},
+        {"outcome": ("ok", "error", "raw"), "length_bucket": ("short", "medium", "long")},
         BUCKETS,
     )
 )

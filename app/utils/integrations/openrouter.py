@@ -730,11 +730,21 @@ class ModelChain:
     # is a replacement nobody asked for, so it moves on for any request
     # error, like every later entry (no bad-request stop).
     replaces_failed: bool = False
+    # Seconds one attempt at a chain entry may take ("*": every other entry);
+    # None: only the chain's budget and the model's own timeout apply.
+    attempt_s: Mapping[str, float] | None = None
 
     @property
     def budget_s(self) -> float:
         """Seconds one call through this chain may take in total."""
         return self.deadline_s or Settings.llm_chain_deadline_s
+
+    def attempt_cap(self, model: str, remaining: float) -> float:
+        """Return the time an attempt at ``model`` may take, at most ``remaining``."""
+        if not self.attempt_s:
+            return remaining
+        cap = self.attempt_s.get(model, self.attempt_s.get("*"))
+        return remaining if cap is None else min(cap, remaining)
 
     def __post_init__(self) -> None:
         """Reject an empty list, non-string entries and duplicates."""
@@ -1834,6 +1844,7 @@ async def _complete_with_chain(
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
+        remaining = chain.attempt_cap(model, remaining)
         try:
             data = await _post_route(
                 route, body, http_timeout=http_timeout, step=step, remaining=remaining
@@ -2230,6 +2241,7 @@ async def _stream_with_model_chain[T](
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
+        remaining = chain.attempt_cap(model, remaining)
         started = False
         items = _logged_stream(
             open_stream,
