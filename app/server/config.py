@@ -423,10 +423,10 @@ class Settings(config.Settings):
     highlight_clip_users: str = os.getenv("HIGHLIGHT_CLIP_USERS", "")
     highlight_clip_per_hour: int = int(os.getenv("HIGHLIGHT_CLIP_PER_HOUR", 6))
     highlight_clip_max_source_bytes: int = int(
-        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 300 * 1024 * 1024)
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 1536 * 1024 * 1024)
     )
     highlight_clip_max_source_seconds: int = int(
-        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 600)
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 3 * 3600)
     )
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))

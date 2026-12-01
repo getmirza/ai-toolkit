@@ -1,7 +1,9 @@
 """Unit tests for the highlight video (cut of a user's video at its key moments)."""
 
+import math
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,7 +11,9 @@ import pytest
 
 from apps.transcribe import highlight_export
 from apps.transcribe.audio_export import AudioExportError
+from apps.transcribe.timed_notes import apply_times
 from server.config import Settings
+from utils.billing import finance
 
 needs_ffmpeg = pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
@@ -19,41 +23,100 @@ needs_ffmpeg = pytest.mark.skipif(
 
 @pytest.mark.unit
 class TestPlanClips:
-    def test_each_moment_runs_a_fixed_time_with_a_short_lead(self) -> None:
-        assert highlight_export.plan_clips([100.0], 600) == [(99.5, 118.0)]
+    def test_a_moment_runs_from_its_start_to_its_end_with_a_little_room(self) -> None:
+        assert highlight_export.plan_clips([(100.0, 130.0)], 600) == [(99.6, 130.4)]
 
-    def test_a_clip_stops_at_the_next_moment_and_at_the_end(self) -> None:
-        assert highlight_export.plan_clips([10, 20, 595], 600) == [
-            (9.5, 19.5),
-            (19.5, 38.0),
-            (594.5, 600.0),
+    def test_the_length_comes_from_the_moment_not_from_a_rule(self) -> None:
+        short = highlight_export.plan_clips([(100.0, 106.0)], 600)
+        long = highlight_export.plan_clips([(100.0, 160.0)], 600)
+        assert short[0][1] - short[0][0] < 8
+        assert long[0][1] - long[0][0] > 60
+
+    def test_clips_that_touch_are_one_clip(self) -> None:
+        assert highlight_export.plan_clips([(10.0, 30.0), (30.1, 50.0)], 600) == [
+            (9.6, 50.4)
         ]
 
-    def test_times_outside_the_video_and_duplicates_are_dropped(self) -> None:
-        assert highlight_export.plan_clips([-5, 10, 10, 900], 600) == [(9.5, 28.0)]
+    def test_a_moment_without_an_end_gets_a_fallback_span(self) -> None:
+        (start, end), = highlight_export.plan_clips([(10.0, None)], 600)
+        assert 15 < end - start < 25
+
+    def test_moments_outside_the_video_and_bad_numbers_are_dropped(self) -> None:
+        moments = [(-5.0, 9.0), (900.0, 910.0), (math.nan, 5.0), (10.0, math.nan)]
+        clips = highlight_export.plan_clips(moments, 600)
+        assert len(clips) == 1 and clips[0][0] == 9.6
 
     def test_a_clip_too_short_to_watch_is_dropped(self) -> None:
-        assert highlight_export.plan_clips([599.5], 600) == []
+        assert highlight_export.plan_clips([(10.0, 10.5)], 600) == []
 
-    def test_at_most_eight_moments(self) -> None:
-        times = [i * 60.0 for i in range(1, 20)]
-        assert len(highlight_export.plan_clips(times, 3600)) == 8
+    def test_the_end_never_passes_the_video(self) -> None:
+        assert highlight_export.plan_clips([(590.0, 700.0)], 600)[0][1] == 600
 
-    def test_two_clips_never_replay_the_joint(self) -> None:
-        clips = highlight_export.plan_clips([10, 12, 40], 600)
-        for (_, end), (start, _) in zip(clips, clips[1:], strict=False):
-            assert end <= start
+    def test_an_over_long_reel_loses_its_longest_clips_not_its_ending(self) -> None:
+        moments = [(i * 400.0, i * 400.0 + 100.0) for i in range(1, 11)]
+        moments[2] = (800.0, 920.0)  # the longest
+        clips = highlight_export.plan_clips(moments, 5000)
+        assert sum(e - s for s, e in clips) <= highlight_export.MAX_REEL_SECONDS
+        assert clips[-1][0] > 3900  # the last moment is still there
+        assert not any(s < 801 < e for s, e in clips)  # the longest is gone
 
-    def test_the_filter_makes_even_sizes_and_plain_pixels(self) -> None:
-        graph = highlight_export.filter_graph([(1.0, 3.0)])
-        assert "trunc(ih/2)*2" in graph
-        assert "format=yuv420p" in graph
+    def test_the_bit_rate_follows_the_length_so_the_reel_always_fits(self) -> None:
+        for seconds in (60, 300, 900):
+            height, kbps = highlight_export.choose_encoding(seconds)
+            size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * seconds
+            assert size <= Settings.audio_export_max_bytes
+        assert highlight_export.choose_encoding(60)[1] == 1500
+        assert highlight_export.choose_encoding(900)[0] == 480
+        assert highlight_export.choose_encoding(120)[0] == 720
 
-    def test_the_filter_joins_every_clip_in_order(self) -> None:
-        graph = highlight_export.filter_graph([(1.0, 3.0), (5.0, 9.0)])
-        assert "trim=start=1.0:end=3.0" in graph
-        assert "atrim=start=5.0:end=9.0" in graph
-        assert graph.endswith("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]")
+    def test_a_single_moment_is_never_longer_than_the_safety_cap(self) -> None:
+        (start, end), = highlight_export.plan_clips([(10.0, 5000.0)], 6000)
+        assert end - start <= highlight_export.MAX_CLIP_SECONDS + 1
+
+    def test_request_numbers_are_cleaned(self) -> None:
+        items = [
+            {"start": 5, "end": 9},
+            {"start": 5, "end": None},
+            {"start": math.inf, "end": 3},
+            {"start": "x"},
+        ]
+        assert highlight_export.moments_from_request(items) == [
+            (5.0, 9.0),
+            (5.0, None),
+        ]
+
+
+@pytest.mark.unit
+class TestMomentTextHasSpans:
+    SEGMENTS = [
+        {"start": 0.0, "end": 5.0, "text": "a"},
+        {"start": 10.0, "end": 14.0, "text": "b"},
+        {"start": 20.0, "end": 31.0, "text": "c"},
+        {"start": 40.0, "text": "d"},
+    ]
+
+    def test_two_markers_become_a_span_ending_where_the_last_line_ends(self) -> None:
+        out = apply_times("- نکته ⟦2⟧⟦3⟧", self.SEGMENTS)
+        assert out == "- نکته (0:10 – 0:31)"
+
+    def test_one_marker_stays_a_single_time(self) -> None:
+        assert apply_times("- نکته ⟦2⟧", self.SEGMENTS) == "- نکته (0:10)"
+
+    def test_the_last_line_without_an_end_gets_a_few_seconds(self) -> None:
+        assert apply_times("- نکته ⟦4⟧⟦4⟧", self.SEGMENTS) == "- نکته (0:40 – 0:43)"
+
+    def test_an_end_before_the_start_is_not_a_span(self) -> None:
+        assert apply_times("- نکته ⟦3⟧⟦1⟧", self.SEGMENTS) == "- نکته (0:20)"
+
+
+@pytest.mark.unit
+class TestPrice:
+    def test_the_floor_is_one_coin_with_the_markup(self) -> None:
+        assert finance.estimate_highlight_clip_cost(0.5) == 1.2
+        assert finance.estimate_highlight_clip_cost(10) == 1.2
+
+    def test_a_long_video_costs_a_tenth_of_a_coin_a_minute(self) -> None:
+        assert finance.estimate_highlight_clip_cost(60) == 7.2
 
 
 @pytest.mark.unit
@@ -72,99 +135,160 @@ class TestAllowList:
         task = SimpleNamespace(uid="t", user_id="u9", file_url="http://media:8000/f")
         with (
             patch.object(Settings, "highlight_clip_users", "u1"),
-            patch.object(
-                highlight_export, "_fetch_media_bytes", AsyncMock()
-            ) as fetch,
+            patch.object(highlight_export, "_fetch_to_file", AsyncMock()) as fetch,
             pytest.raises(AudioExportError) as err,
         ):
-            await highlight_export.export_highlight_clip(task, [10.0])
+            await highlight_export.export_highlight_clip(task, [(10.0, 20.0)])
         assert err.value.code == "not_allowed"
         fetch.assert_not_awaited()
 
 
-def _video(path: str, seconds: int, *, audio: bool = True) -> bytes:
+def _video(path: Path, seconds: int, *, audio: bool = True, size: str = "320x180",
+           pix: str = "yuv420p") -> Path:
     command = [
         "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-        f"testsrc=duration={seconds}:size=320x180:rate=10",
+        f"testsrc=duration={seconds}:size={size}:rate=10",
     ]  # fmt: skip
     if audio:
         command += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
-    command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", path]
+    command += ["-c:v", "libx264", "-pix_fmt", pix, str(path)]
     subprocess.run(command, check=True)  # noqa: S603
-    return open(path, "rb").read()  # noqa: SIM115
+    return path
+
+
+def _probe(path: Path, entries: str) -> list[str]:
+    out = subprocess.run(  # noqa: S603
+        ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.strip().replace("\n", ",").split(",")
 
 
 @pytest.mark.unit
 @needs_ffmpeg
 class TestCutWithFfmpeg:
-    async def test_the_cut_is_a_video_as_long_as_its_clips(self, tmp_path) -> None:
-        source = _video(str(tmp_path / "s.mp4"), 60)
-        data, duration, clips = await highlight_export.cut(source, [10.0, 40.0])
-        assert clips == 2
-        assert 30 < duration < 40  # two clips of about 18 s
-        out = tmp_path / "o.mp4"
-        out.write_bytes(data)
-        probed = subprocess.run(  # noqa: S603
-            [
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "csv=p=0", str(out),
-            ],  # fmt: skip
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert abs(float(probed.stdout) - duration) < 2
-
-    async def test_a_source_over_the_cap_and_a_missing_video_are_refused(
+    async def test_the_reel_is_as_long_as_its_clips_and_plays_anywhere(
         self, tmp_path
     ) -> None:
-        long_source = _video(str(tmp_path / "s.mp4"), 20)
-        with patch.object(Settings, "highlight_clip_max_source_seconds", 5):
-            with pytest.raises(AudioExportError) as err:
-                await highlight_export.cut(long_source, [3.0])
-            assert err.value.code == "source_too_long"
-        with pytest.raises(AudioExportError) as err:
-            await highlight_export.cut(long_source, [999.0])
-        assert err.value.code == "no_moments"
-        audio_only = tmp_path / "a.mp3"
+        src = _video(tmp_path / "s.mp4", 120)
+        dst = tmp_path / "o.mp4"
+        clips = highlight_export.plan_clips([(10.0, 25.0), (60.0, 100.0)], 120)
+        await highlight_export._cut_file(src, clips, dst)
+        length = float(_probe(dst, "format=duration")[0])
+        expected = sum(e - s for s, e in clips)
+        assert abs(length - expected) < 1.5
+        assert "yuv420p" in _probe(dst, "stream=pix_fmt")
+
+    async def test_an_odd_sized_source_becomes_plain_even_video(self, tmp_path) -> None:
+        src = _video(tmp_path / "odd.mp4", 30, size="426x241", pix="yuv444p")
+        dst = tmp_path / "o.mp4"
+        await highlight_export._cut_file(src, [(5.0, 15.0)], dst)
+        fields = _probe(dst, "stream=pix_fmt,height")
+        assert "yuv420p" in fields
+        assert int(next(f for f in fields if f.isdigit())) % 2 == 0
+
+    async def test_a_video_without_sound_is_cut_too(self, tmp_path) -> None:
+        src = _video(tmp_path / "mute.mp4", 30, audio=False)
+        dst = tmp_path / "o.mp4"
+        await highlight_export._cut_file(src, [(5.0, 15.0)], dst)
+        assert dst.stat().st_size > 0
+
+    async def test_audio_only_is_refused(self, tmp_path) -> None:
+        audio = tmp_path / "a.mp3"
         subprocess.run(  # noqa: S603
             [
                 "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-                "sine=frequency=440:duration=5", str(audio_only),
+                "sine=frequency=440:duration=5", str(audio),
             ],  # fmt: skip
             check=True,
         )
-        with pytest.raises(AudioExportError) as err:
-            await highlight_export.cut(audio_only.read_bytes(), [1.0])
-        assert err.value.code == "not_video"
+        assert not await highlight_export._has_video(audio)
+
+
+def _task() -> SimpleNamespace:
+    return SimpleNamespace(
+        uid="t1", user_id="u1", workspace_id=None, file_url="http://media:8000/f/1"
+    )
 
 
 @pytest.mark.unit
 @needs_ffmpeg
-async def test_an_odd_sized_source_is_cut_to_plain_playable_video(tmp_path) -> None:
-    src = tmp_path / "odd.mp4"
-    subprocess.run(  # noqa: S603
-        [
-            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc=duration=30:size=426x241:rate=10",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=30",
-            "-c:v", "libx264", "-pix_fmt", "yuv444p", str(src),
-        ],  # fmt: skip
-        check=True,
-    )
-    data, _, clips = await highlight_export.cut(src.read_bytes(), [5.0])
-    assert clips == 1
-    out = tmp_path / "o.mp4"
-    out.write_bytes(data)
-    probed = subprocess.run(  # noqa: S603
-        [
-            "ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
-            "stream=pix_fmt,height", "-of", "csv=p=0", str(out),
-        ],  # fmt: skip
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    fields = probed.stdout.strip().split(",")
-    assert "yuv420p" in fields
-    assert int(next(f for f in fields if f.isdigit())) % 2 == 0
+class TestExport:
+    def _patches(self, source: Path, *, quota: float = 100.0):
+        async def fetch(url: str, path: Path) -> None:
+            shutil.copy(source, path)
+
+        return (
+            patch.object(Settings, "highlight_clip_users", "u1"),
+            patch.object(highlight_export, "is_media_url", return_value=True),
+            patch.object(highlight_export, "_check_rate", AsyncMock()),
+            patch.object(highlight_export, "_fetch_to_file", fetch),
+            patch.object(finance, "check_quota", AsyncMock(return_value=quota)),
+            patch.object(
+                highlight_export, "upload_file", AsyncMock(return_value="http://m/o")
+            ),
+            patch.object(highlight_export, "wait_until_readable", AsyncMock()),
+        )
+
+    async def test_the_cut_is_billed_once_by_source_minutes(self, tmp_path) -> None:
+        src = _video(tmp_path / "s.mp4", 90)
+        meter = AsyncMock(return_value=SimpleNamespace(amount=1.2))
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(finance, "meter_cost", meter),
+        ):  # fmt: skip
+            clip = await highlight_export.export_highlight_clip(
+                _task(), [(10.0, 25.0), (50.0, 70.0)]
+            )
+        assert clip.clips == 2 and clip.usage_amount == 1.2
+        assert clip.url == "http://m/o"
+        args = meter.await_args
+        assert args.args[:2] == ("u1", finance.estimate_highlight_clip_cost(1.5))
+        assert args.kwargs["idempotency_key"].startswith("highlight_clip:t1:")
+
+    async def test_a_user_without_credit_gets_no_cut_and_no_charge(
+        self, tmp_path
+    ) -> None:
+        src = _video(tmp_path / "s.mp4", 60)
+        meter = AsyncMock()
+        patches = self._patches(src, quota=0.5)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(finance, "meter_cost", meter),
+            patch.object(highlight_export, "_cut_file", AsyncMock()) as cut,
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await highlight_export.export_highlight_clip(_task(), [(10.0, 25.0)])
+        assert err.value.code == "insufficient_quota"
+        cut.assert_not_awaited()
+        meter.assert_not_awaited()
+
+    async def test_a_source_over_the_cap_is_refused_before_pricing(
+        self, tmp_path
+    ) -> None:
+        src = _video(tmp_path / "s.mp4", 20)
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(Settings, "highlight_clip_max_source_seconds", 5),
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await highlight_export.export_highlight_clip(_task(), [(3.0, 4.0)])
+        assert err.value.code == "source_too_long"
+
+    async def test_moments_outside_the_video_make_no_reel(self, tmp_path) -> None:
+        src = _video(tmp_path / "s.mp4", 20)
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await highlight_export.export_highlight_clip(_task(), [(999.0, 1000.0)])
+        assert err.value.code == "no_moments"

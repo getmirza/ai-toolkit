@@ -33,6 +33,27 @@ def _usable(segments: Sequence[object] | None) -> list[tuple[float, str]]:
     return rows
 
 
+def _usable_ends(segments: Sequence[object] | None) -> list[float]:
+    """
+    Return the end second of each usable segment, in the order of ``_usable``.
+
+    A segment's own ``end`` when it has one, else the start of the next usable
+    segment, else a few seconds after its start (the last line of a source).
+    """
+    rows: list[tuple[float, float | None]] = []
+    for segment in segments or ():
+        start, text = _field(segment, "start"), _field(segment, "text")
+        if isinstance(start, int | float) and isinstance(text, str) and text.strip():
+            end = _field(segment, "end")
+            rows.append((float(start), float(end) if isinstance(end, int | float) else None))
+    ends: list[float] = []
+    for index, (start, end) in enumerate(rows):
+        if end is None or end < start:
+            end = rows[index + 1][0] if index + 1 < len(rows) else start + 3.0
+        ends.append(end)
+    return ends
+
+
 def cues_as_segments(cues: Sequence[object] | None) -> list[dict]:
     """Return YouTube subtitle cues (``start_ms``, ``text``) as segments in seconds."""
     rows: list[dict] = []
@@ -64,6 +85,7 @@ def format_time(seconds: float) -> str:
 def apply_times(notes: str, segments: Sequence[object] | None) -> str:
     """Replace heading markers with times and remove every marker from the text."""
     rows = _usable(segments)
+    ends = _usable_ends(segments)
     last = 0
     out: list[str] = []
     for line in notes.splitlines():
@@ -73,7 +95,15 @@ def apply_times(notes: str, segments: Sequence[object] | None) -> str:
         number = next((n for n in found if last <= n <= len(rows) and n >= 1), None)
         if is_sub_heading and number is not None:
             last = number
-            clean = f"{clean} ({format_time(rows[number - 1][0])})"
+            when = format_time(rows[number - 1][0])
+            # A second marker after the first is the last line of the span (a
+            # key moment): its end is where that line ends.
+            after = found[found.index(number) + 1 :]
+            closing = next((n for n in after if number <= n <= len(rows)), None)
+            if closing is not None:
+                when = f"{when} – {format_time(ends[closing - 1])}"
+                last = closing
+            clean = f"{clean} ({when})"
         out.append(clean)
     return "\n".join(out)
 
