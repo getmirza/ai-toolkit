@@ -202,6 +202,8 @@ async def _cut_file(src: Path, clips: list[tuple[float, float]], dst: Path) -> N
         "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
         "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(dst),
     )  # fmt: skip
+    for part in [*parts, listing]:
+        part.unlink(missing_ok=True)
 
 
 async def _fetch_to_file(url: str, path: Path) -> None:
@@ -216,7 +218,7 @@ async def _fetch_to_file(url: str, path: Path) -> None:
     try:
         async with (
             httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client,
-            client.stream("GET", url) as response,
+            client.stream("GET", url, headers={"Range": "bytes=0-"}) as response,
         ):
             response.raise_for_status()
             if int(response.headers.get("content-length") or 0) > cap:
@@ -282,15 +284,20 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
     with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
         dst = Path(directory) / "highlights.mp4"
         try:
+            # One deadline for the whole export (cut, upload, charge), shorter
+            # than the bot's wait, so a reel is never charged after the bot gave up.
             async with asyncio.timeout(Settings.highlight_clip_timeout_seconds):
                 clips, amount = await _cut_under_slot(
                     task, url, moments, workspace_id, Path(directory), dst
                 )
+                if dst.stat().st_size > Settings.highlight_clip_max_bytes:
+                    raise AudioExportError("too_large")
+                stored = await _store_and_bill(task, dst, clips, amount, workspace_id)
         except TimeoutError:
             raise AudioExportError("transcode_timeout") from None
-        if dst.stat().st_size > Settings.highlight_clip_max_bytes:
-            raise AudioExportError("too_large")
-        stored = await _store_and_bill(task, dst, clips, amount, workspace_id)
+        except httpx.HTTPError as exc:
+            logger.warning("highlight_clip.storage_failed %s", exc)
+            raise AudioExportError("media_unreadable") from exc
     return replace(stored, offsets=reel_offsets(moments, clips))
 
 
