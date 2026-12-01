@@ -417,6 +417,14 @@ class Settings(config.Settings):
     audio_export_max_source_bytes: int = int(
         os.getenv("AUDIO_EXPORT_MAX_SOURCE_BYTES", 600 * 1024 * 1024)
     )
+    # Highlight video (cut of a user's own video at its key moments): only for
+    # the user ids listed (or "*"), at most N cuts per user per hour, and a
+    # source video up to this long.
+    highlight_clip_users: str = os.getenv("HIGHLIGHT_CLIP_USERS", "")
+    highlight_clip_per_hour: int = int(os.getenv("HIGHLIGHT_CLIP_PER_HOUR", 6))
+    highlight_clip_max_source_seconds: int = int(
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 600)
+    )
     transcribe_queue_enabled: bool = os.getenv("TRANSCRIBE_QUEUE_ENABLED", "0") == "1"
     transcribe_queue_slots: int = int(os.getenv("TRANSCRIBE_QUEUE_SLOTS", 4))
     transcribe_queue_per_scope: int = int(os.getenv("TRANSCRIBE_QUEUE_PER_SCOPE", 2))
