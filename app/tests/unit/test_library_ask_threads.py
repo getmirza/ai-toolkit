@@ -1,5 +1,6 @@
 """Saved library ask threads and their offline-first sync API."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -476,7 +477,10 @@ class TestClaimOwner:
             {"answer_ref": answer_ref},
             {"$set": {"claimed_at": WHEN - timedelta(days=1)}},
         )
+        # A claim is identified by its millisecond: two inside one would be one.
+        await asyncio.sleep(0.005)
         second = await services.claim_answer(*who, answer_ref)
+        assert second != first
         await services.release_answer(*who, answer_ref, first)
         assert await AskClaim.find({"answer_ref": answer_ref}).count() == 1
         await services.release_answer(*who, answer_ref, second)

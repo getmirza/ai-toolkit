@@ -166,7 +166,7 @@ async def _source_bytes(task_type: str, task: object) -> bytes:
     return await _fetch_media_bytes(url)
 
 
-async def _fetch_media_bytes(url: str) -> bytes:
+async def _fetch_media_bytes(url: str, cap: int | None = None) -> bytes:
     """
     Read one of our own Media files, however large, within the source cap.
 
@@ -175,7 +175,7 @@ async def _fetch_media_bytes(url: str) -> bytes:
     already limited ``url`` to our Media hosts, and redirects are not followed, so
     nothing outside Media can be reached from here.
     """
-    cap = Settings.audio_export_max_source_bytes
+    cap = cap or Settings.audio_export_max_source_bytes
     timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
     try:
         async with (

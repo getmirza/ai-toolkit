@@ -32,6 +32,7 @@ from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
 from apps.trace.routes import router as trace_router
 from apps.transcribe.audio_routes import router as audio_exports_router
+from apps.transcribe.highlight_routes import router as highlight_clips_router
 from apps.transcribe.estimate_routes import router as estimates_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.realtime import run_after_finish_worker
@@ -121,6 +122,7 @@ for router in [
     billing_router,
     conversions_router,
     audio_exports_router,
+    highlight_clips_router,
     subtitle_exports_router,
     dictation_router,
     estimates_router,
