@@ -33,6 +33,16 @@ def _usable(segments: Sequence[object] | None) -> list[tuple[float, str]]:
     return rows
 
 
+def cues_as_segments(cues: Sequence[object] | None) -> list[dict]:
+    """Return YouTube subtitle cues (``start_ms``, ``text``) as segments in seconds."""
+    rows: list[dict] = []
+    for cue in cues or ():
+        start_ms, text = _field(cue, "start_ms"), _field(cue, "text")
+        if isinstance(start_ms, int | float) and isinstance(text, str):
+            rows.append({"start": start_ms / 1000, "text": text})
+    return rows
+
+
 def numbered_transcript(segments: Sequence[object] | None) -> str | None:
     """Return the transcript as ``⟦n⟧ text`` lines, or None if no times exist."""
     rows = _usable(segments)
@@ -99,11 +109,20 @@ async def timed_source_segments(
     from .models import TranscribeTask
 
     source = await TranscribeTask.find_one({"uid": str(uid), "is_deleted": False})
+    segments = getattr(source, "segments", None)
+    if source is None:
+        # A YouTube link has its own task, with subtitle cues in milliseconds.
+        from apps.youtube.models import YoutubeTranscriptTask
+
+        source = await YoutubeTranscriptTask.find_one(
+            {"uid": str(uid), "is_deleted": False}
+        )
+        segments = cues_as_segments(getattr(source, "subtitle_cues", None))
     if source is None or str(source.user_id) != str(user_id):
         return None
-    rows = _usable(getattr(source, "segments", None))
+    rows = _usable(segments)
     size = sum(len(text) for _, text in rows)
     low, high = _LENGTH_RATIO
     if not rows or not low <= size / max(len(content), 1) <= high:
         return None
-    return list(source.segments)
+    return list(segments)

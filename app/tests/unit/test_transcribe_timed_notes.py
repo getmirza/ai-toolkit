@@ -69,9 +69,15 @@ class TestTimedSourceSegments:
 
         from apps.transcribe.timed_notes import timed_source_segments
 
-        with patch(
-            "apps.transcribe.models.TranscribeTask.find_one",
-            AsyncMock(return_value=source),
+        with (
+            patch(
+                "apps.transcribe.models.TranscribeTask.find_one",
+                AsyncMock(return_value=source),
+            ),
+            patch(
+                "apps.youtube.models.YoutubeTranscriptTask.find_one",
+                AsyncMock(return_value=kw.get("youtube")),
+            ),
         ):
             return await timed_source_segments(
                 kw.get("prompt", "structure"),
@@ -94,6 +100,26 @@ class TestTimedSourceSegments:
         assert await self._run(self._source(), meta={}) is None
         assert await self._run(self._source(), content="x" * 500) is None
         assert await self._run(None) is None
+
+    async def test_youtube_link_gets_segments_from_its_subtitle_cues(self) -> None:
+        from types import SimpleNamespace
+
+        cues = [
+            {"start_ms": 80, "end_ms": 2879, "text": "x" * 10},
+            {"start_ms": 95000, "end_ms": 99000, "text": "y" * 10},
+        ]
+        youtube = SimpleNamespace(user_id="u1", subtitle_cues=cues)
+        got = await self._run(None, youtube=youtube)
+        assert got == [
+            {"start": 0.08, "text": "x" * 10},
+            {"start": 95.0, "text": "y" * 10},
+        ]
+        # Another user's link, or a text that is no longer the cues, gets none.
+        other = SimpleNamespace(user_id="u2", subtitle_cues=cues)
+        assert await self._run(None, youtube=other) is None
+        assert await self._run(None, youtube=youtube, content="x" * 500) is None
+        no_cues = SimpleNamespace(user_id="u1", subtitle_cues=None)
+        assert await self._run(None, youtube=no_cues) is None
 
 
 def test_outline_list_lines_get_times_and_no_marker_is_left() -> None:
