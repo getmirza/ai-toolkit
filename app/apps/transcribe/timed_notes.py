@@ -69,7 +69,7 @@ def apply_times(notes: str, segments: Sequence[object] | None) -> str:
 
 
 # Prompts whose result is notes with section headings.
-NOTE_PROMPTS = frozenset({"structure", "format_notes", "outline"})
+NOTE_PROMPTS = frozenset({"structure", "format_notes", "outline", "highlights"})
 # The notes source may be a cleaned copy of the transcript, so lengths differ a
 # little; far apart means it is some other text (a translation, a summary).
 _LENGTH_RATIO = (0.75, 1.33)
