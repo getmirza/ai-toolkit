@@ -19,6 +19,7 @@ _STATUS = {
     "not_allowed": 403,
     "rate_limited": 429,
     "too_large": 422,
+    "source_too_large": 422,
     "source_too_long": 422,
     "no_moments": 422,
     "not_video": 422,

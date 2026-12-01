@@ -84,7 +84,10 @@ def plan_clips(times: list[float], duration: float) -> list[tuple[float, float]]
     for index, moment in enumerate(starts):
         following = starts[index + 1] if index + 1 < len(starts) else duration
         start = max(0.0, moment - LEAD_SECONDS)
-        end = min(moment + CLIP_SECONDS, following, duration)
+        # The next clip starts LEAD_SECONDS before its moment: stop there, so the
+        # joint between two clips replays nothing.
+        stop = following - LEAD_SECONDS if index + 1 < len(starts) else duration
+        end = min(moment + CLIP_SECONDS, stop, duration)
         if end - start >= MIN_CLIP_SECONDS:
             clips.append((round(start, 2), round(end, 2)))
     return clips
@@ -96,7 +99,7 @@ def filter_graph(clips: list[tuple[float, float]]) -> str:
     for i, (start, end) in enumerate(clips):
         parts.append(
             f"[0:v]trim=start={start}:end={end},setpts=PTS-STARTPTS,"
-            f"scale=-2:'min({MAX_HEIGHT},ih)'[v{i}]"
+            f"scale=-2:'min({MAX_HEIGHT},trunc(ih/2)*2)',format=yuv420p[v{i}]"
         )
         parts.append(
             f"[0:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{i}]"
@@ -114,13 +117,14 @@ async def _has_video(path: Path) -> bool:
     return b"video" in out
 
 
-async def cut(source: bytes, times: list[float]) -> tuple[bytes, float, int]:
-    """Cut ``source`` at the moments; return (mp4 bytes, duration, clip count)."""
-    with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
-        src = Path(directory) / "source"
-        dst = Path(directory) / "highlights.mp4"
-        src.write_bytes(source)
-        async with _FFMPEG_SLOTS:
+def _cut(source: bytes, times: list[float]):
+    """Return a coroutine that cuts; the caller holds the single ffmpeg slot."""
+
+    async def run() -> tuple[bytes, float, int]:
+        with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
+            src = Path(directory) / "source"
+            dst = Path(directory) / "highlights.mp4"
+            src.write_bytes(source)
             if not await _has_video(src):
                 raise AudioExportError("not_video")
             duration = await probe_duration_s(src)
@@ -136,11 +140,19 @@ async def cut(source: bytes, times: list[float]) -> tuple[bytes, float, int]:
                 "-maxrate", "2M", "-bufsize", "4M", "-threads", "2",
                 "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(dst),
             )  # fmt: skip
-        data = dst.read_bytes()
-        length = sum(end - start for start, end in clips)
-    if len(data) > Settings.audio_export_max_bytes:
-        raise AudioExportError("too_large")
-    return data, length, len(clips)
+            data = dst.read_bytes()
+            length = sum(end - start for start, end in clips)
+        if len(data) > Settings.audio_export_max_bytes:
+            raise AudioExportError("too_large")
+        return data, length, len(clips)
+
+    return run()
+
+
+async def cut(source: bytes, times: list[float]) -> tuple[bytes, float, int]:
+    """Cut ``source`` at the moments; return (mp4 bytes, duration, clip count)."""
+    async with _FFMPEG_SLOTS:
+        return await _cut(source, times)
 
 
 async def _check_rate(user_id: str) -> None:
@@ -172,7 +184,13 @@ async def export_highlight_clip(task: object, times: list[float]) -> HighlightCl
         "highlight_clip.start task=%s moments=%s user=%s",
         task.uid, len(times), task.user_id,
     )  # fmt: skip
-    data, duration, clips = await cut(await _fetch_media_bytes(url), times)
+    # The source is held in memory only while this request owns the single slot,
+    # so queued requests cost no memory.
+    async with _FFMPEG_SLOTS:
+        source = await _fetch_media_bytes(
+            url, cap=Settings.highlight_clip_max_source_bytes
+        )
+        data, duration, clips = await _cut(source, times)
     name = re.sub(r"[^A-Za-z0-9_-]", "", str(task.uid))[:12] or "video"
     filename = f"highlights_{name}.mp4"
     stored = await upload_file(

@@ -422,6 +422,9 @@ class Settings(config.Settings):
     # source video up to this long.
     highlight_clip_users: str = os.getenv("HIGHLIGHT_CLIP_USERS", "")
     highlight_clip_per_hour: int = int(os.getenv("HIGHLIGHT_CLIP_PER_HOUR", 6))
+    highlight_clip_max_source_bytes: int = int(
+        os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_BYTES", 300 * 1024 * 1024)
+    )
     highlight_clip_max_source_seconds: int = int(
         os.getenv("HIGHLIGHT_CLIP_MAX_SOURCE_SECONDS", 600)
     )
