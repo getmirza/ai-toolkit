@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import BytesIO
+from typing import BinaryIO
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -240,7 +241,7 @@ def parse_media_uid(storage_uri: str) -> str:
 
 
 async def _upload_raw(
-    file: BytesIO,
+    file: BinaryIO,
     *,
     user_id: str,
     workspace_id: str | None = None,
@@ -257,11 +258,17 @@ async def _upload_raw(
     Media reads ``blocking`` from the query string only and drops a form field
     of that name, so it must be sent as a query parameter.
     """
-    async with get_media_client(http_timeout=MEDIA_UPLOAD_TIMEOUT) as media_client:
+    # A large file (a highlight video) needs longer than a voice note: two
+    # seconds per megabyte, never less than the default.
+    position = file.tell()
+    megabytes = (file.seek(0, 2) - position) / (1024 * 1024)
+    file.seek(position)
+    timeout = httpx.Timeout(max(120.0, 2.0 * megabytes), connect=10.0)
+    async with get_media_client(http_timeout=timeout) as media_client:
         data = {"user_id": user_id}
         if workspace_id:
             data["workspace_id"] = workspace_id
-        files: dict[str, BytesIO | tuple[str, BytesIO, str]]
+        files: dict[str, BinaryIO | tuple[str, BinaryIO, str]]
         if filename:
             files = {
                 "file": (
@@ -300,7 +307,7 @@ async def _fetch_signed_url(file_uid: str) -> str:
 
 
 async def upload_file(
-    file: BytesIO,
+    file: BinaryIO,
     *,
     user_id: str,
     workspace_id: str | None = None,
@@ -312,7 +319,7 @@ async def upload_file(
     Upload a private, owned file and return its Media HTTPS URL.
 
     Args:
-        file: BytesIO object containing file data.
+        file: binary file object (BytesIO or an open file) with the data.
         user_id: USSO owner identifier attributed by Media service.
         workspace_id: Optional owning Workspace identifier.
         filename: Optional client filename sent to Media.

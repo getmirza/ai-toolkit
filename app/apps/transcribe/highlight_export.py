@@ -19,8 +19,7 @@ import logging
 import math
 import re
 import tempfile
-from dataclasses import dataclass
-from io import BytesIO
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -46,15 +45,15 @@ FALLBACK_SPAN_SECONDS = 20.0
 MAX_MOMENTS = 60
 MAX_CLIP_SECONDS = 180.0
 MAX_JOINED_CLIP_SECONDS = 300.0  # touching moments joined into one clip
-# The reel has to fit a messenger upload (``audio_export_max_bytes``, 40 MB).
-# The video bit rate is chosen from the reel's length (see ``choose_encoding``);
-# 250 kbit/s is the lowest that still looks like a lecture, which allows
-# about a quarter of an hour.
+# The reel has to fit ``Settings.highlight_clip_max_bytes``. The video bit rate
+# is chosen from the reel's length (see ``choose_encoding``); 250 kbit/s is the
+# lowest that still looks like a lecture, which fixes the longest possible reel
+# (``max_reel_seconds``). There is no other length rule: the model decides what
+# is a key moment and how long it is.
 MIN_VIDEO_KBPS = 250
 MAX_VIDEO_KBPS = 1500
 AUDIO_KBPS = 64
 SIZE_MARGIN = 0.92
-MAX_REEL_SECONDS = 900.0
 MAX_HEIGHT = 720
 LOW_BITRATE_HEIGHT = 480  # below this bit rate 720 lines would be blocky
 LOW_BITRATE_KBPS = 600
@@ -74,6 +73,9 @@ class HighlightClip:
     clips: int
     filename: str
     usage_amount: float = 0.0
+    # Where each requested moment starts in the reel (seconds), in request
+    # order; None for a moment that was dropped.
+    offsets: tuple[float | None, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         """Return the JSON shape sent to clients."""
@@ -84,6 +86,7 @@ class HighlightClip:
             "clips": self.clips,
             "filename": self.filename,
             "usage_amount": self.usage_amount,
+            "offsets": list(self.offsets),
         }
 
 
@@ -101,7 +104,7 @@ def plan_clips(moments: list[Moment], duration: float) -> list[tuple[float, floa
     A moment runs from its start to its end, with a little room on both sides.
     Moments outside the video are dropped, clips that touch are joined, a clip
     too short to watch is dropped, and the reel stops before it passes
-    ``MAX_REEL_SECONDS``.
+    ``max_reel_seconds()``.
     """
     raw: list[tuple[float, float]] = []
     for start, end in moments[:MAX_MOMENTS]:
@@ -124,16 +127,41 @@ def plan_clips(moments: list[Moment], duration: float) -> list[tuple[float, floa
     ]
     # Over the limit: drop the longest clips first, so the reel still covers the
     # whole video instead of stopping where the limit falls.
-    while len(clips) > 1 and sum(e - s for s, e in clips) > MAX_REEL_SECONDS:
+    while len(clips) > 1 and sum(e - s for s, e in clips) > max_reel_seconds():
         clips.remove(max(clips, key=lambda c: c[1] - c[0]))
     return clips
 
 
+def max_reel_seconds() -> float:
+    """Return the longest reel that fits the size limit at the lowest bit rate."""
+    bits = Settings.highlight_clip_max_bytes * 8 * SIZE_MARGIN
+    return bits / ((MIN_VIDEO_KBPS + AUDIO_KBPS) * 1000)
+
+
+def reel_offsets(
+    moments: list[Moment], clips: list[tuple[float, float]]
+) -> tuple[float | None, ...]:
+    """Return where each moment starts in the finished reel, None if it was dropped."""
+    starts: list[float] = []
+    total = 0.0
+    for start, end in clips:
+        starts.append(total)
+        total += end - start
+    found: list[float | None] = []
+    for moment_start, _ in moments:
+        for (start, end), at in zip(clips, starts, strict=True):
+            if start <= moment_start <= end:
+                found.append(round(at + moment_start - start, 1))
+                break
+        else:
+            found.append(None)
+    return tuple(found)
+
+
 def choose_encoding(reel_seconds: float) -> tuple[int, int]:
-    """Return (max height, video kbit/s) so a reel of this length fits an upload."""
-    budget = int(
-        Settings.audio_export_max_bytes * 8 * SIZE_MARGIN / max(reel_seconds, 1) / 1000
-    )
+    """Return (max height, video kbit/s) so a reel of this length fits the limit."""
+    bits = Settings.highlight_clip_max_bytes * 8 * SIZE_MARGIN
+    budget = int(bits / max(reel_seconds, 1) / 1000)
     kbps = max(MIN_VIDEO_KBPS, min(MAX_VIDEO_KBPS, budget - AUDIO_KBPS))
     return (LOW_BITRATE_HEIGHT if kbps < LOW_BITRATE_KBPS else MAX_HEIGHT), kbps
 
@@ -174,6 +202,8 @@ async def _cut_file(src: Path, clips: list[tuple[float, float]], dst: Path) -> N
         "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
         "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(dst),
     )  # fmt: skip
+    for part in [*parts, listing]:
+        part.unlink(missing_ok=True)
 
 
 async def _fetch_to_file(url: str, path: Path) -> None:
@@ -188,7 +218,7 @@ async def _fetch_to_file(url: str, path: Path) -> None:
     try:
         async with (
             httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client,
-            client.stream("GET", url) as response,
+            client.stream("GET", url, headers={"Range": "bytes=0-"}) as response,
         ):
             response.raise_for_status()
             if int(response.headers.get("content-length") or 0) > cap:
@@ -249,66 +279,80 @@ async def export_highlight_clip(task: object, moments: list[Moment]) -> Highligh
         "highlight_clip.start task=%s moments=%s user=%s",
         task.uid, len(moments), task.user_id,
     )  # fmt: skip
-    # The source is on disk only while this request owns the single slot, so a
-    # queue of requests costs neither memory nor disk.
-    try:
-        async with asyncio.timeout(Settings.highlight_clip_timeout_seconds):
-            data, clips, amount = await _cut_under_slot(
-                task, url, moments, workspace_id
-            )
-    except TimeoutError:
-        raise AudioExportError("transcode_timeout") from None
-    if len(data) > Settings.audio_export_max_bytes:
-        raise AudioExportError("too_large")
-    return await _store_and_bill(task, data, clips, amount, workspace_id)
+    # The source and the reel stay on disk, never in memory; the source is
+    # removed as soon as the cut is made.
+    with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
+        dst = Path(directory) / "highlights.mp4"
+        try:
+            # One deadline for the whole export (cut, upload, charge), shorter
+            # than the bot's wait, so a reel is never charged after the bot gave up.
+            async with asyncio.timeout(Settings.highlight_clip_timeout_seconds):
+                clips, amount = await _cut_under_slot(
+                    task, url, moments, workspace_id, Path(directory), dst
+                )
+                if dst.stat().st_size > Settings.highlight_clip_max_bytes:
+                    raise AudioExportError("too_large")
+                stored = await _store_and_bill(task, dst, clips, amount, workspace_id)
+        except TimeoutError:
+            raise AudioExportError("transcode_timeout") from None
+        except httpx.HTTPError as exc:
+            logger.warning("highlight_clip.storage_failed %s", exc)
+            raise AudioExportError("media_unreadable") from exc
+    return replace(stored, offsets=reel_offsets(moments, clips))
 
 
 async def _cut_under_slot(
-    task: object, url: str, moments: list[Moment], workspace_id: str | None
-) -> tuple[bytes, list[tuple[float, float]], float]:
+    task: object,
+    url: str,
+    moments: list[Moment],
+    workspace_id: str | None,
+    directory: Path,
+    dst: Path,
+) -> tuple[list[tuple[float, float]], float]:
     """Fetch, price-check and cut while owning the single ffmpeg slot."""
     async with _FFMPEG_SLOTS:
-        with tempfile.TemporaryDirectory(prefix="highlight-clip-") as directory:
-            src = Path(directory) / "source"
-            dst = Path(directory) / "highlights.mp4"
-            await _fetch_to_file(url, src)
-            if not await _has_video(src):
-                raise AudioExportError("not_video")
-            duration = await probe_duration_s(src)
-            if duration > Settings.highlight_clip_max_source_seconds:
-                raise AudioExportError("source_too_long")
-            clips = plan_clips(moments, duration)
-            if not clips:
-                raise AudioExportError("no_moments")
-            amount = finance.estimate_highlight_clip_cost(duration / 60)
-            quota = await finance.check_quota(
-                str(task.user_id), amount, raise_exception=False,
-                workspace_id=workspace_id,
-            )  # fmt: skip
-            if quota < amount:
-                raise AudioExportError("insufficient_quota")
-            await _cut_file(src, clips, dst)
-            return dst.read_bytes(), clips, amount
+        src = directory / "source"
+        await _fetch_to_file(url, src)
+        if not await _has_video(src):
+            raise AudioExportError("not_video")
+        duration = await probe_duration_s(src)
+        if duration > Settings.highlight_clip_max_source_seconds:
+            raise AudioExportError("source_too_long")
+        clips = plan_clips(moments, duration)
+        if not clips:
+            raise AudioExportError("no_moments")
+        amount = finance.estimate_highlight_clip_cost(duration / 60)
+        quota = await finance.check_quota(
+            str(task.user_id), amount, raise_exception=False,
+            workspace_id=workspace_id,
+        )  # fmt: skip
+        if quota < amount:
+            raise AudioExportError("insufficient_quota")
+        await _cut_file(src, clips, dst)
+        src.unlink(missing_ok=True)
+        return clips, amount
 
 
 async def _store_and_bill(
     task: object,
-    data: bytes,
+    reel_path: Path,
     clips: list[tuple[float, float]],
     amount: float,
     workspace_id: str | None,
 ) -> HighlightClip:
     """Store the reel, wait until it can be read, then charge for it."""
+    size = reel_path.stat().st_size
     reel = sum(end - start for start, end in clips)
     name = re.sub(r"[^A-Za-z0-9_-]", "", str(task.uid))[:12] or "video"
     filename = f"highlights_{name}.mp4"
-    stored = await upload_file(
-        BytesIO(data),
-        user_id=str(task.user_id),
-        workspace_id=workspace_id,
-        filename=filename,
-        content_type="video/mp4",
-    )
+    with reel_path.open("rb") as reel_file:
+        stored = await upload_file(
+            reel_file,
+            user_id=str(task.user_id),
+            workspace_id=workspace_id,
+            filename=filename,
+            content_type="video/mp4",
+        )
     try:
         await wait_until_readable(stored)
     except MediaNotReadableError as exc:
@@ -334,11 +378,11 @@ async def _store_and_bill(
         logger.exception("highlight_clip.metering_failed task=%s", task.uid)
     logger.info(
         "highlight_clip.done task=%s clips=%s reel_s=%s bytes=%s amount=%s",
-        task.uid, len(clips), round(reel, 1), len(data), charged,
+        task.uid, len(clips), round(reel, 1), size, charged,
     )  # fmt: skip
     return HighlightClip(
         url=stored,
-        size_bytes=len(data),
+        size_bytes=size,
         duration_s=round(reel, 1),
         clips=len(clips),
         filename=filename,
