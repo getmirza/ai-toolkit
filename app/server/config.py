@@ -423,7 +423,7 @@ class Settings(config.Settings):
     highlight_clip_users: str = os.getenv("HIGHLIGHT_CLIP_USERS", "")
     # The whole cut (download, probe, ffmpeg) must end within this; the bot waits longer.
     highlight_clip_timeout_seconds: int = int(
-        os.getenv("HIGHLIGHT_CLIP_TIMEOUT_SECONDS", 1500)
+        os.getenv("HIGHLIGHT_CLIP_TIMEOUT_SECONDS", 2400)
     )
     # The reel is sent by the bot's own client, which takes files up to 2 GB; this
     # keeps the whole reel in memory at a size the service can hold.

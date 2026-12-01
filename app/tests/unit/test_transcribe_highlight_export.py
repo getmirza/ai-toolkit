@@ -83,7 +83,7 @@ class TestPlanClips:
 
     def test_the_longest_reel_comes_from_the_size_limit_and_still_fits(self) -> None:
         longest = highlight_export.max_reel_seconds()
-        assert longest > 3600  # a 47 minute reel is possible
+        assert longest > 3600  # a reel of more than an hour is possible
         kbps = highlight_export.choose_encoding(longest)[1]
         size = (kbps + highlight_export.AUDIO_KBPS) * 1000 / 8 * longest
         assert size <= Settings.highlight_clip_max_bytes
@@ -139,7 +139,7 @@ class TestMomentTextHasSpans:
 
 @pytest.mark.unit
 class TestPrice:
-    def test_the_floor_is_one_coin_with_the_markup(self) -> None:
+    def test_the_floor_is_one_coin(self) -> None:
         assert finance.estimate_highlight_clip_cost(0.5) == 1.0
         assert finance.estimate_highlight_clip_cost(10) == 1.0
 

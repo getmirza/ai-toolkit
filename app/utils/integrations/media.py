@@ -257,7 +257,11 @@ async def _upload_raw(
     Media reads ``blocking`` from the query string only and drops a form field
     of that name, so it must be sent as a query parameter.
     """
-    async with get_media_client(http_timeout=MEDIA_UPLOAD_TIMEOUT) as media_client:
+    # A large file (a highlight video) needs longer than a voice note: two
+    # seconds per megabyte, never less than the default.
+    megabytes = file.getbuffer().nbytes / (1024 * 1024)
+    timeout = httpx.Timeout(max(120.0, 2.0 * megabytes), connect=10.0)
+    async with get_media_client(http_timeout=timeout) as media_client:
         data = {"user_id": user_id}
         if workspace_id:
             data["workspace_id"] = workspace_id
