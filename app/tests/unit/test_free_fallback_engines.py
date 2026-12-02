@@ -159,6 +159,46 @@ class TestSttEngine:
         save_error.assert_awaited_once_with(task, "free_fallback_failed: OSError")
         assert task.fallback_state == "failed"
 
+    @pytest.mark.parametrize(
+        ("exc", "code", "is_error"),
+        [
+            (stt_engine.NoClearSpeechError(0, 32.0), "no_clear_speech", False),
+            (
+                stt_engine.UnsupportedLanguageError("de", 40.0),
+                "unsupported_language",
+                False,
+            ),
+            (httpx.ConnectError("down"), None, True),
+        ],
+    )
+    async def test_run_free_task_logs_only_real_failures_as_errors(
+        self, exc: Exception, code: str | None, is_error: bool
+    ) -> None:
+        # AI-TOOLKIT-32: a music-only clip (0 words in 32 s) was refused
+        # correctly and the user was told so, yet it reached GlitchTip as a
+        # crash. Expected refusals must stay below ERROR; real faults must not.
+        task = _queued_task(file_url="https://cdn/a.mp4")
+        task.file_content = AsyncMock(return_value=BytesIO(b"audio"))
+        engine = MagicMock(model="nemo")
+        engine.transcribe_result = AsyncMock(side_effect=exc)
+        services = stt_engine.services
+        with (
+            patch.object(
+                stt_engine.TranscribeTask, "get_by_uid", AsyncMock(return_value=task)
+            ),
+            patch.object(stt_engine, "get_engine", return_value=engine),
+            patch.object(stt_engine.diarizer, "start"),
+            patch.object(services, "save_error", AsyncMock()) as save_error,
+            # The test logging config disables this logger, so check the calls.
+            patch.object(stt_engine, "logger") as logger,
+        ):
+            await stt_engine.run_free_task("task-1")
+
+        assert stt_engine.failure_code(exc) == code
+        save_error.assert_awaited_once()
+        assert (logger.exception.called or logger.error.called) is is_error
+        assert logger.exception.called or logger.info.called or logger.warning.called
+
     def test_grace_tier_skips_paid_auto_structure(self) -> None:
         task = MagicMock(is_free_fallback=True)
         assert should_auto_structure(task, "long transcript") is False

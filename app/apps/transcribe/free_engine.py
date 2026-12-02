@@ -335,7 +335,12 @@ async def run_free_task(uid: str) -> None:
             diarizer.start(task, audio)  # runs while Shenava transcribes
             result = await engine.transcribe_result(audio)
     except Exception as exc:
-        logger.exception("free_fallback.stt_failed task=%s", uid)
+        if failure_code(exc) is None:
+            logger.exception("free_fallback.stt_failed task=%s", uid)
+        else:
+            # An expected refusal (music only, other language): the user is
+            # told why and is not charged, so it is not an error to alert on.
+            logger.info("free_fallback.stt_refused task=%s reason=%s", uid, exc)
         await _fail(task, exc)
         return
 
