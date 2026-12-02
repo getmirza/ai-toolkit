@@ -105,6 +105,8 @@ class TestKeyboardConfig:
         assert config.budget_s <= 1.6  # + 1.2-1.8 s speech-to-text <= 3 s
         assert config.hedge_s < config.budget_s
         assert config.max_tokens <= 1000  # Groq counts it against its limit
+        # The quota estimate prices the first model of the block.
+        assert config.models[0] == fast_cleanup.KEYBOARD_PRICE_MODEL
 
     @pytest.mark.parametrize(
         "block",
@@ -674,6 +676,10 @@ class TestShortTextGuard:
             ("ای پی آی رو دیپلوی کن", "API رو deploy کن."),  # review 2
             ("جی پی تی رو باز کن", "GPT رو باز کن."),
             ("بیست و پنج تا بلیت بگیر", "۲۵ تا بلیت بگیر."),
+            (
+                "سه تا سیب بخر نه پنج تا",
+                "۵ تا سیب بخر.",
+            ),  # re-review: «تا» marks the slot
         ],
     )
     def test_a_correction_or_a_filler_may_go(self, text: str, result: str) -> None:
@@ -690,6 +696,13 @@ class TestShortTextGuard:
             ("اون یکی نه این رو بفرست", "این رو بفرست."),
             ("نه نمی‌آم امشب خسته‌ام", "امشب خسته‌ام."),
             ("من شنبه نه من یکشنبه میام", "من یکشنبه میام."),  # review 2
+            # Re-review: a Latin word or digit does not excuse a real drop.
+            ("دو کیلو سیب و سه کیلو پرتقال بخر", "۲ کیلو پرتقال بخر."),
+            ("ساعت سه یا چهار بیا", "ساعت ۴ بیا."),
+            ("بیست و پنج یا سی تا بلیت بگیر", "۳۰ تا بلیت بگیر."),
+            ("به علی و رضا ایمیل بزن", "به Ali ایمیل بزن."),
+            ("فایل پی دی اف و ورد رو بفرست", "فایل PDF رو بفرست."),
+            ("بیست و پنج و سی تا بلیت بگیر", "۲۵ تا بلیت بگیر."),
         ],
     )
     def test_real_words_without_a_cue_must_stay(self, text: str, result: str) -> None:

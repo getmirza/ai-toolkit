@@ -130,14 +130,130 @@ _FUNCTION = frozenset({
     "که",
     "و",
     "با",
-    "تا",
     "هم",
     "یه",
     "the",
     "a",
     "to",
 })
-_LATIN_OR_DIGIT = re.compile(r"[A-Za-z0-9\u06f0-\u06f9\u0660-\u0669]")
+# Persian names of Latin letters, as ASR writes spelled acronyms.
+_LETTER_NAMES = frozenset({
+    "ای",
+    "بی",
+    "سی",
+    "دی",
+    "ایی",
+    "اف",
+    "جی",
+    "اچ",
+    "آی",
+    "جِی",
+    "کی",
+    "کِی",
+    "ال",
+    "ام",
+    "ان",
+    "او",
+    "پی",
+    "کیو",
+    "آر",
+    "اس",
+    "تی",
+    "یو",
+    "وی",
+    "دبلیو",
+    "اکس",
+    "ایکس",
+    "وای",
+    "زد",
+    "زی",
+})
+_NUMBER_WORDS = {
+    "صفر": 0,
+    "یک": 1,
+    "یه": 1,
+    "دو": 2,
+    "سه": 3,
+    "چهار": 4,
+    "پنج": 5,
+    "شش": 6,
+    "شیش": 6,
+    "هفت": 7,
+    "هشت": 8,
+    "نه": 9,
+    "ده": 10,
+    "یازده": 11,
+    "دوازده": 12,
+    "سیزده": 13,
+    "چهارده": 14,
+    "پانزده": 15,
+    "پونزده": 15,
+    "شانزده": 16,
+    "شونزده": 16,
+    "هفده": 17,
+    "هیفده": 17,
+    "هجده": 18,
+    "هیجده": 18,
+    "نوزده": 19,
+    "بیست": 20,
+    "سی": 30,
+    "چهل": 40,
+    "پنجاه": 50,
+    "شصت": 60,
+    "هفتاد": 70,
+    "هشتاد": 80,
+    "نود": 90,
+    "صد": 100,
+    "یکصد": 100,
+    "دویست": 200,
+    "سیصد": 300,
+    "چهارصد": 400,
+    "پانصد": 500,
+    "پونصد": 500,
+    "ششصد": 600,
+    "هفتصد": 700,
+    "هشتصد": 800,
+    "نهصد": 900,
+}
+_SCALES = {"هزار": 1000, "میلیون": 1_000_000, "میلیارد": 1_000_000_000}
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _spoken_number(words: list[str]) -> int | None:
+    """Return the value of spoken Persian number words («بیست و پنج»), or None."""
+    total = current = 0
+    seen = False
+    for word in words:
+        if word == "و":
+            continue
+        if word == "صد" and 0 < current % 100 < 10:
+            current = current - current % 100 + (current % 100) * 100  # «سه صد»
+        elif word in _NUMBER_WORDS:
+            current += _NUMBER_WORDS[word]
+        elif word in _SCALES:
+            total += max(current, 1) * _SCALES[word]
+            current = 0
+        else:
+            return None
+        seen = True
+    return total + current if seen else None
+
+
+def _same_in_other_script(source: list[str], output: list[str]) -> bool:
+    """
+    Return True when ``output`` writes ``source`` in Latin letters or digits.
+
+    Only spelled letters («ای پی آی» → «API») or one number of the same value
+    («بیست و پنج» → «۲۵»); anything else that went is a drop (review 2).
+    """
+    joined = "".join(output)
+    if source and all(w in _LETTER_NAMES for w in source):
+        return joined.isascii() and joined.isalpha()
+    value = _spoken_number(source)
+    digits = joined.translate(_DIGITS).replace(",", "").replace("٬", "")
+    return value is not None and digits.isdigit() and int(digits) == value
+
+
 # A dropped stretch is a self-correction only next to one of these, or when
 # the same slot is said again right after it (review 2026-12-01).
 _CUES = frozenset({"ببخشید", "منظورم", "اشتباه", "sorry", "mean"})
@@ -196,9 +312,9 @@ def short_cleanup_ok(text: str, result: str) -> bool:
             tag == "replace"
             and "".join(source[i1:i2]) != "".join(output[j1:j2])
             and i2 - i1 > j2 - j1
-            # Latin script or digits for spoken words is an asked-for edit:
-            # «ای پی آی» → «API», «بیست و پنج» → «۲۵».
-            and not any(_LATIN_OR_DIGIT.search(w) for w in output[j1:j2])
+            # Spelled letters or a spoken number written as the prompt asks is
+            # no drop: «ای پی آی» → «API», «بیست و پنج» → «۲۵» (same value).
+            and not _same_in_other_script(source[i1:i2], output[j1:j2])
         ):
             # More words went than came: count the stretch as dropped.
             dropped.extend(range(i1, i2))
