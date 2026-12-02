@@ -4,9 +4,10 @@ A long dictation never comes back cut (owner, 2026-11-27).
 Before: ``/dictation/cleanup`` took 8,000 characters, the cleanup prompts
 allowed 1,000 / 1,500 answer tokens, and the model's stop reason was not
 read. A long answer cut by the token limit came back as a success and
-replaced the dictation. Now the limit fits the longest text, a stop for
-length is a failed (refunded) task, and so is a plain cleanup that kept
-under 60% of the words.
+replaced the dictation. Now the limit fits the longest text, and a stop for
+length or a plain cleanup that kept under 60% of the words is never the
+answer: a rewrite fails (refunded); a plain cleanup gives the raw text back
+(200, cleaned=false) and is refunded too (review 2026-12-01).
 
 The model is the only fake here: the route, the service and promptic run.
 """
@@ -162,37 +163,37 @@ class TestLongCleanup:
         result, error, cancel, _ = await _cleanup(monkeypatch, model, text)
         assert error is None
         assert result == text
+        # Today's apps: one call over the whole text (the parts path is for
+        # apps that send "cleanup": true; test_fast_cleanup_review.py).
+        assert len(model.bodies) == 1
         assert model.bodies[0]["max_tokens"] >= MAX_CLEANUP_CHARS
         cancel.assert_not_awaited()
 
     @pytest.mark.parametrize("finish_reason", ["length", "MAX_TOKENS", "max_tokens"])
-    async def test_an_answer_cut_by_the_token_limit_fails_and_is_refunded(
+    async def test_an_answer_cut_by_the_token_limit_gives_the_raw_text_and_is_refunded(
         self, db: None, monkeypatch: pytest.MonkeyPatch, finish_reason: str
     ) -> None:
         # Cut near the end: only the stop reason says the answer is not whole.
         model = _Model(lambda text: text[:-200], finish_reason)
         text = _long_text()
         result, error, cancel, charge = await _cleanup(monkeypatch, model, text)
-        assert result is None
-        assert error is not None
-        assert error.status_code == 502
-        assert error.error_code == "cleanup_failed"
+        # Review 2026-12-01: the person gets their own words, not an error.
+        assert error is None
+        assert result == text
         task = await _stored_task(text)
         assert task.task_status == TaskStatusEnum.error
         assert task.error == services.CLEANUP_CUT
         assert task.result is None
         assert [c.args[0] for c in cancel.await_args_list] == [charge.uid]
 
-    async def test_an_answer_that_dropped_most_words_fails_and_is_refunded(
+    async def test_an_answer_that_dropped_most_words_gives_the_raw_text_and_is_refunded(
         self, db: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         model = _Model(lambda text: text[: len(text) // 3])
         text = _long_text()
         result, error, cancel, charge = await _cleanup(monkeypatch, model, text)
-        assert result is None
-        assert error is not None
-        assert error.status_code == 502
-        assert error.error_code == "cleanup_failed"
+        assert error is None
+        assert result == text
         task = await _stored_task(text)
         assert task.task_status == TaskStatusEnum.error
         assert task.error == services.CLEANUP_SHORT

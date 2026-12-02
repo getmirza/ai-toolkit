@@ -730,11 +730,21 @@ class ModelChain:
     # is a replacement nobody asked for, so it moves on for any request
     # error, like every later entry (no bad-request stop).
     replaces_failed: bool = False
+    # Seconds one attempt at a chain entry may take ("*": every other entry);
+    # None: only the chain's budget and the model's own timeout apply.
+    attempt_s: Mapping[str, float] | None = None
 
     @property
     def budget_s(self) -> float:
         """Seconds one call through this chain may take in total."""
         return self.deadline_s or Settings.llm_chain_deadline_s
+
+    def attempt_cap(self, model: str, remaining: float) -> float:
+        """Return the time an attempt at ``model`` may take, at most ``remaining``."""
+        if not self.attempt_s:
+            return remaining
+        cap = self.attempt_s.get(model, self.attempt_s.get("*"))
+        return remaining if cap is None else min(cap, remaining)
 
     def __post_init__(self) -> None:
         """Reject an empty list, non-string entries and duplicates."""
@@ -1093,10 +1103,22 @@ def _chain_candidates(chain: ModelChain, *, api_key: str | None) -> list[str]:
     return candidates
 
 
-def _note_rate_limit(model: str, failure: UpstreamFailure | None) -> None:
-    """Start ``model``'s cooldown when it answered 429."""
-    if failure is not None and failure.reason == "rate_limited":
+# A model that ran past its own attempt cap in a chain a person waits on
+# (``attempt_s``) is skipped this long: a hung Groq would otherwise cost every
+# keyboard cleanup its whole cap before the next entry (review 2026-12-01).
+TIMEOUT_COOLDOWN_S: Final = 30.0
+
+
+def _note_rate_limit(
+    model: str, failure: UpstreamFailure | None, chain: ModelChain | None = None
+) -> None:
+    """Start ``model``'s cooldown when it answered 429, or hit a waiting chain's cap."""
+    if failure is None:
+        return
+    if failure.reason == "rate_limited":
         MODEL_COOLDOWNS.start(model, Settings.llm_model_cooldown_s)
+    elif failure is _DEADLINE_FAILURE and chain is not None and chain.attempt_s:
+        MODEL_COOLDOWNS.start(model, TIMEOUT_COOLDOWN_S)
 
 
 def _without_cooling(candidates: list[str], report: "_ChainReport") -> list[str]:
@@ -1655,9 +1677,14 @@ def _attempt_failure(error: object, route: _Route) -> UpstreamFailure | None:
     parameters they accept, so one rejecting a request says nothing about
     the next. So does its 401/403: a revoked or restricted key of one
     provider must not stop the chain (the cleanup chain starts on Groq).
+    A 413 (request too large for this provider, e.g. Groq's tokens-per-minute
+    limit counting max_tokens) moves on from any route: the next model may
+    take it.
     """
     failure = chain_failure(error)
     status = getattr(error, "status_code", None)
+    if failure is None and status == 413:
+        return UpstreamFailure(413, "too_large")
     if failure is None and route.direct and status in {400, 401, 403, 422}:
         return UpstreamFailure(status, "direct_rejected")
     return failure
@@ -1834,6 +1861,7 @@ async def _complete_with_chain(
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
+        remaining = chain.attempt_cap(model, remaining)
         try:
             data = await _post_route(
                 route, body, http_timeout=http_timeout, step=step, remaining=remaining
@@ -1841,7 +1869,7 @@ async def _complete_with_chain(
         except OpenRouterRequestError as error:
             failure = _attempt_failure(error, route)
             report.failed(model, error, failure)
-            _note_rate_limit(model, failure)
+            _note_rate_limit(model, failure, chain)
             if first_error is None:
                 first_error = error
                 if failure is None and not chain.replaces_failed:
@@ -2230,6 +2258,7 @@ async def _stream_with_model_chain[T](
         # The first attempt always runs; later ones only within the budget.
         if first_error is not None and report.out_of_time(remaining):
             break
+        remaining = chain.attempt_cap(model, remaining)
         started = False
         items = _logged_stream(
             open_stream,

@@ -84,6 +84,39 @@ def parse_model_list(value: object, *, source: Path | str = "prompt") -> list[st
     return models
 
 
+def _positive_seconds(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _time_caps(main_config: dict, *, source: Path | str) -> dict:
+    """
+    Return a prompt's ``deadline_s`` and ``attempt_s`` time caps, checked.
+
+    ``deadline_s`` bounds one call through the whole ``models:`` chain;
+    ``attempt_s`` maps a chain entry (``"*"`` for the others) to the time one
+    attempt at it may take. Both apply only to calls a person waits for.
+    """
+    caps: dict = {}
+    name = Path(source).name
+    if "deadline_s" in main_config:
+        if not _positive_seconds(main_config["deadline_s"]):
+            error = PromptDataError(f"{name}: deadline_s must be a positive number")
+            raise error
+        caps["deadline_s"] = float(main_config["deadline_s"])
+    if "attempt_s" in main_config:
+        attempts = main_config["attempt_s"]
+        if not isinstance(attempts, dict) or not all(
+            isinstance(key, str) and _positive_seconds(value)
+            for key, value in attempts.items()
+        ):
+            error = PromptDataError(
+                f"{name}: attempt_s must map chain entries to positive seconds"
+            )
+            raise error
+        caps["attempt_s"] = {key: float(value) for key, value in attempts.items()}
+    return caps
+
+
 def extract_model_config(main_config: dict, *, source: Path | str = "prompt") -> dict:
     """
     Return the model keys of an already loaded prompt mapping.
@@ -115,6 +148,7 @@ def extract_model_config(main_config: dict, *, source: Path | str = "prompt") ->
             raise error
         config["models"] = models
         config["model"] = models[0]
+    config.update(_time_caps(main_config, source=source))
     policy = main_config.get("output_language")
     if policy is not None:
         if policy != "source":

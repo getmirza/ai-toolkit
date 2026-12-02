@@ -1570,7 +1570,8 @@ def test_cleanup_chain_has_no_model_that_returns_the_text_unchanged() -> None:
     # nothing (similarity 0.97 vs 0.59 for gpt-6-luna on real dictations).
     chain = PromptEngine().load_model_config(PROMPTS_DIR / "cleanup.yaml")["models"]
     assert "direct:groq/qwen/qwen3.8-27b" not in chain
-    assert chain[0] == "codex/gpt-6-luna"
+    # Owner 2026-12-01: the fastest model first (tests/unit/test_fast_cleanup.py).
+    assert chain[0] == "direct:groq/openai/gpt-oss-120b"
 
 
 @pytest.mark.unit

@@ -695,13 +695,15 @@ def test_cheap_chains_start_their_direct_section_with_openai_luna(
     raw = yaml.safe_load(prompt.read_text(encoding="utf-8"))
     if raw["cost_tier"] != "cheap":
         pytest.skip("quality prompt")
-    # A fast direct head in front of the router entries (cleanup: Groq qwen,
-    # owner 2026-11-15) is not the Omniroute-down section: look behind it.
+    # A fast Groq head in front of the rest (cleanup: gpt-oss-120b, owner
+    # 2026-12-01) is not the Omniroute-down section: the first other direct
+    # entry, wherever it sits, is the one that serves when Omniroute is down.
     models = PromptEngine().load_model_config(prompt)["models"]
-    behind_head = models[
-        next(i for i, m in enumerate(models) if not direct.is_direct(m)) :
-    ]
-    first_direct = next(m for m in behind_head if direct.is_direct(m))
+    first_direct = next(
+        m
+        for m in models
+        if direct.is_direct(m) and direct.split_direct(m)[0] != "groq"
+    )
     assert first_direct == "direct:openai/gpt-6-luna"
 
 

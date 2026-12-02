@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -281,6 +283,23 @@ def _parse_document_context(raw: str) -> tuple[str, str]:
     return briefing, glossary
 
 
+# Set while a person waits for the answer (the keyboard after the stop tap):
+# only then does a prompt's ``deadline_s``/``attempt_s`` apply. The bot runs the
+# same ``cleanup`` prompt on whole transcripts and must not be cut at a
+# keyboard's 12 s (review 2026-12-01).
+_WAITING: ContextVar[bool] = ContextVar("promptic_waiting", default=False)
+
+
+@contextmanager
+def waiting() -> Iterator[None]:
+    """Apply the prompt's time caps to calls made inside (a person waits)."""
+    token = _WAITING.set(True)
+    try:
+        yield
+    finally:
+        _WAITING.reset(token)
+
+
 def prompt_model_chain(
     model_cfg: dict, prompt_name: str, *, background: bool = False
 ) -> ModelChain | None:
@@ -291,13 +310,24 @@ def prompt_model_chain(
     to the model that served its earlier parts (see ModelChain.served).
     ``background`` work nobody waits on interactively (chunk parts,
     translate tasks) gets LLM_CHAIN_BACKGROUND_DEADLINE_S per call instead
-    of LLM_CHAIN_DEADLINE_S.
+    of LLM_CHAIN_DEADLINE_S. Inside ``waiting()`` (the keyboard's cleanup of
+    today's apps) a call takes the prompt's own ``deadline_s`` and
+    ``attempt_s`` caps; any other caller keeps the default budget.
     """
     models = model_cfg.get("models")
     if not models:
         return None
-    deadline = Settings.llm_chain_background_deadline_s if background else None
-    return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
+    if background:
+        deadline = Settings.llm_chain_background_deadline_s
+        return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
+    if not _WAITING.get():
+        return ModelChain(tuple(models), name=prompt_name)
+    return ModelChain(
+        tuple(models),
+        name=prompt_name,
+        deadline_s=model_cfg.get("deadline_s"),
+        attempt_s=model_cfg.get("attempt_s"),
+    )
 
 
 async def _build_document_context(
@@ -667,16 +697,21 @@ async def process_promptic(
         # completes for the user; the estimated amount is kept on the task
         # for later reconciliation even though it wasn't actually recorded.
         try:
-            metered = await finance.meter_cost(
-                task.user_id,
-                amount,
-                meta_data={
-                    "service": "promptic",
-                    "prompt": task.prompt_name,
-                    "provider_meta": provider_meta,
-                    "task_uid": task.uid,
-                },
-                workspace_id=task.workspace_id,
+            # Shielded: a caller that stops waiting (the keyboard's cleanup
+            # wait) must not cut the charge from its ledger row; with the row
+            # written, the refund sweep gives a failed task's charge back.
+            metered = await asyncio.shield(
+                finance.meter_cost(
+                    task.user_id,
+                    amount,
+                    meta_data={
+                        "service": "promptic",
+                        "prompt": task.prompt_name,
+                        "provider_meta": provider_meta,
+                        "task_uid": task.uid,
+                    },
+                    workspace_id=task.workspace_id,
+                )
             )
         except Exception:
             logger.exception("Failed to meter promptic usage for task %s", task.uid)
