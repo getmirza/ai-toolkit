@@ -572,14 +572,15 @@ async def cleanup(
         )
         raise
     done = task.task_status == TaskStatusEnum.completed and bool(task.result)
-    late = task.error == services.CLEANUP_TIMEOUT
+    late = data.style is None and task.error in services.RAW_TEXT_ERRORS
     metrics.CLEANUP_SECONDS.observe(
         time.monotonic() - started,
         outcome="ok" if done else "raw" if late else "error",
         length_bucket=bucket,
     )
     if late:
-        # Not back in time: the person gets their own words now, not an error.
+        # Not back in time, or no part came back whole: the person gets their
+        # own words now, not an error.
         raw = str(task.input_variables.get("content") or data.text)
         return CleanupResponse(
             uid=str(task.uid), text=raw, raw_text=data.text, cleaned=False

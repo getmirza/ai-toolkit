@@ -33,14 +33,31 @@ models:
   - codex/gpt-6-luna
   - auto/best-free
   - direct:openrouter/openrouter/free
-# The person waits for this answer with the keyboard open. Each attempt gets at
-# most attempt_s (by chain entry, "*" for the rest). A plain cleanup that is not
-# back after dictation services.CLEANUP_WAIT_S (10 s) gives the raw text back at
-# once; deadline_s only backs that up.
-deadline_s: 12
-attempt_s:
-  direct:groq/openai/gpt-oss-120b: 5
-  "*": 8
+# The keyboard's plain cleanup (apps/dictation/fast_cleanup.py) does not use
+# models: above. Owner 2026-12-02: the cleaned text in the keyboard within 3 s
+# (p90) of the stop tap, any length; speech-to-text alone needs 1.2-1.8 s of
+# that. The text is cut into parts of about part_chars at sentence ends, all
+# parts are cleaned at once (and during speech, when the app asks), each part
+# asks models[0] and, after hedge_s, models[1] too; the first good answer
+# wins. At budget_s a part not back stays raw. reasoning_effort none: OpenAI
+# without reasoning, Groq gpt-oss at "low". Bench (round 2, per part):
+# lab/cleanup-speed/RESULTS-2026-12-01.md. The bot's «پاک‌نویس» and the
+# accuracy mode keep models: without these caps.
+keyboard:
+  models:
+    - direct:groq/openai/gpt-oss-120b
+    - direct:openai/gpt-6-luna
+  reasoning_effort: none
+  hedge_s: 0.25
+  budget_s: 1.5
+  attempt_s:
+    "*": 1.5
+  part_chars: 250
+  # 8000 characters (MAX_CLEANUP_CHARS) are about 32 parts: one wave.
+  max_parallel: 32
+  # A part is at most ~500 characters (~250 tokens) plus a short reasoning;
+  # Groq counts max_tokens against its tokens-per-minute limit (413 above it).
+  max_tokens: 1000
 temperature: 0.1
 # The cleaned text is about as long as the dictation, and the dictation can
 # be 8000 characters (MAX_CLEANUP_CHARS). Measured 2026-11-27: 8000 Persian
@@ -87,21 +104,26 @@ system: |
   words where the old ones were.
   - «ساعت سه، نه ببخشید چهار» → «ساعت چهار»
   - «پنج‌شنبه، نه منظورم جمعه می‌رسم» → «جمعه می‌رسم»
-  - «به مریم زنگ بزن، یعنی به سارا زنگ بزن» → «به سارا زنگ بزن»
-  - «قرمزه نه، آبیه رو بیار» → «آبیه رو بیار»
+  - «به مریم زنگ بزن، یعنی نه، به سارا زنگ بزن» → «به سارا زنگ بزن»
   - «اجاره‌ش ده میلیون، نه نه، دوازده میلیون تومنه» → «اجاره‌ش دوازده میلیون تومنه»
   - «یه لیتر شیر بخر، نه دو لیتر، با نون» → «دو لیتر شیر بخر، با نون»
   - "call him at five, sorry, six" → "call him at six"
-  Correction words: «نه»، «نه نه»، «ببخشید»، «منظورم»، «یعنی»، «اشتباه گفتم»،
-  «نه اون»، "I mean", "sorry", "no".
-  It is a correction only when the new words replace words said just before.
-  Otherwise these words are part of the message. Keep them:
+  It is a correction only with a clear cue right after the old words:
+  «ببخشید»، «اشتباه گفتم»، «منظورم»، «نه نه»، «یعنی نه»، "sorry", "I mean",
+  or a single «نه» followed by the same word said again with a new value
+  («دو لیتر … نه، سه لیتر»: «لیتر» is said again).
+  Correction words: «نه نه»، «ببخشید»، «منظورم»، «یعنی نه»، «اشتباه گفتم»، "I mean", "sorry".
+  Without such a cue, keep every word. These are part of the message:
   - «نه، نمی‌آم» (an answer)
+  - «شنبه نه، یکشنبه بیا» (a contrast: both days stay)
+  - «اون یکی نه، این رو بفرست» (a contrast)
+  - «فردا میام، یعنی بعدازظهر» («یعنی» explains; nothing is replaced)
   - «ببخشید که دیر جواب دادم» (an apology)
   - «یعنی چی؟» (a question)
   - «منظورم اینه که باید زودتر شروع کنیم» (an explanation; nothing is replaced)
   - «نه تنها گرونه، بلکه دیر هم می‌رسه»
   - «آره، پنج‌شنبه بهتره» (an answer)
+  - «آها» alone, or at the start, stays.
 
   If you are unsure whether an edit is needed, do not make it.
   Never return an empty answer: if nothing needs editing, return the input unchanged.

@@ -145,6 +145,7 @@ def direct_target(entry: str) -> DirectTarget | None:
 # ("Use 'max_completion_tokens' instead") and any temperature but the
 # default 1 (verified live against the OpenAI API, 2026-10-24).
 _GROQ_QWEN = re.compile(r"^qwen/qwen3")
+_GROQ_GPT_OSS = re.compile(r"^openai/gpt-oss-")
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|gpt-6|o\d)")
 # Of those, only the GPT-6 family takes reasoning_effort "none"; GPT-5 and
 # the o-series answer 400 to it.
@@ -154,6 +155,14 @@ _OPENAI_REASONING_OFF = re.compile(r"^gpt-6")
 MIN_REASONING_COMPLETION_TOKENS: Final = 2048
 # Providers that report usage in a stream only when asked.
 _STREAM_USAGE_OPTION: Final = frozenset({"openai", "openrouter"})
+
+
+def _groq_effort(request: dict, provider: str, model: str, effort: object) -> None:
+    """Keep a caller's reasoning effort for Groq gpt-oss ("none" as "low")."""
+    if provider == "groq" and effort and _GROQ_GPT_OSS.match(model):
+        # gpt-oss always reasons; "low" is its least (the keyboard's cleanup,
+        # lab/cleanup-speed/RESULTS-2026-12-01.md round 2).
+        request["reasoning_effort"] = "low" if effort in {"none", "minimal"} else effort
 
 
 def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dict:
@@ -166,14 +175,17 @@ def adapt_request(provider: str, model: str, body: dict, *, stream: bool) -> dic
       ``reasoning_effort: none`` unless the caller set one.
     - streams to openai/openrouter ask for usage (``stream_options``).
     - groq qwen3: ``reasoning_effort: none`` (thinking off).
+    - groq gpt-oss: a caller's ``reasoning_effort`` is kept, "none" as "low".
     - gemini, groq, openrouter, cerebras, mistral, deepseek: accepted as
       sent (OpenAI-compatible ``max_tokens``, ``temperature``,
       ``response_format``).
     """
     request = {**body, "model": model}
+    effort = request.get("reasoning_effort")
     if provider != "openai":
         # OpenAI's values ("none") are not portable: Gemini 3.5 answers 400.
         request.pop("reasoning_effort", None)
+    _groq_effort(request, provider, model, effort)
     if provider == "groq" and _GROQ_QWEN.match(model):
         # Qwen3 thinks by default; "none" is what the speed bench used (0.18 s).
         request["reasoning_effort"] = "none"

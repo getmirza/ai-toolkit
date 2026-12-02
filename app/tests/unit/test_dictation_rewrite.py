@@ -34,6 +34,9 @@ class _FakeTask:
 
     def __init__(self) -> None:
         self.uid = "p1"
+        self.user_id = "u1"
+        self.workspace_id = "ws1"
+        self.prompt_name = "cleanup"
         self.task_status = TaskStatusEnum.init
         self.result: str | None = None
         self.error: str | None = None
@@ -55,6 +58,7 @@ async def _run_service(style: str | None, text: str = "سلام خوبی") -> di
             services.PrompticTask, "create_item", AsyncMock(return_value=task)
         ) as create_item,
         patch.object(services.promptic_services, "process_promptic", AsyncMock()),
+        patch.object(services, "_keyboard_cleanup", AsyncMock()),
     ):
         await services.cleanup_dictation(
             text=text, tenant_id="t", user_id="u", workspace_id="ws", style=style
@@ -216,6 +220,21 @@ class TestRewriteRoute:
             patch.object(
                 services.promptic_services, "process_promptic", AsyncMock(wraps=answer)
             ),
+            # The plain cleanup asks the model itself (fast_cleanup).
+            patch.object(
+                services.promptic_services.openrouter_client,
+                "complete_chat_json",
+                AsyncMock(
+                    return_value={
+                        "model": "direct:openai/gpt-6-luna",
+                        "choices": [
+                            {"message": {"content": result}, "finish_reason": "stop"}
+                        ],
+                    }
+                ),
+            ),
+            patch("utils.billing.finance.check_quota", AsyncMock(return_value=1e9)),
+            patch("utils.billing.finance.meter_cost", AsyncMock(return_value=None)),
         ):
             self.task = task
             resp = await routes.cleanup(

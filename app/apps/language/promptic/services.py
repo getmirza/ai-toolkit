@@ -291,21 +291,13 @@ def prompt_model_chain(
     to the model that served its earlier parts (see ModelChain.served).
     ``background`` work nobody waits on interactively (chunk parts,
     translate tasks) gets LLM_CHAIN_BACKGROUND_DEADLINE_S per call instead
-    of LLM_CHAIN_DEADLINE_S. Other calls take the prompt's own ``deadline_s``
-    and ``attempt_s`` caps when it has them (cleanup: a person waits).
+    of LLM_CHAIN_DEADLINE_S.
     """
     models = model_cfg.get("models")
     if not models:
         return None
-    if background:
-        deadline = Settings.llm_chain_background_deadline_s
-        return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
-    return ModelChain(
-        tuple(models),
-        name=prompt_name,
-        deadline_s=model_cfg.get("deadline_s"),
-        attempt_s=model_cfg.get("attempt_s"),
-    )
+    deadline = Settings.llm_chain_background_deadline_s if background else None
+    return ModelChain(tuple(models), name=prompt_name, deadline_s=deadline)
 
 
 async def _build_document_context(
@@ -675,16 +667,21 @@ async def process_promptic(
         # completes for the user; the estimated amount is kept on the task
         # for later reconciliation even though it wasn't actually recorded.
         try:
-            metered = await finance.meter_cost(
-                task.user_id,
-                amount,
-                meta_data={
-                    "service": "promptic",
-                    "prompt": task.prompt_name,
-                    "provider_meta": provider_meta,
-                    "task_uid": task.uid,
-                },
-                workspace_id=task.workspace_id,
+            # Shielded: a caller that stops waiting (the keyboard's cleanup
+            # wait) must not cut the charge from its ledger row; with the row
+            # written, the refund sweep gives a failed task's charge back.
+            metered = await asyncio.shield(
+                finance.meter_cost(
+                    task.user_id,
+                    amount,
+                    meta_data={
+                        "service": "promptic",
+                        "prompt": task.prompt_name,
+                        "provider_meta": provider_meta,
+                        "task_uid": task.uid,
+                    },
+                    workspace_id=task.workspace_id,
+                )
             )
         except Exception:
             logger.exception("Failed to meter promptic usage for task %s", task.uid)

@@ -3,15 +3,16 @@ The dictation cleanup is fast (owner, 2026-12-01).
 
 «مدل دیفالت برای بازنویسی خیلی خیلی سریع باشه»: the person waits for this
 answer after the stop tap. Groq gpt-oss-120b is first, Gemini (long
-reasoning) is out of the chain, every attempt has its own short cap, and a
-plain cleanup that is not back within CLEANUP_WAIT_S gives the person their
-raw text at once instead of an error.
+reasoning) is out of the chain, a capped attempt is cut at its own cap, and a
+keyboard cleanup not back within its budget (apps/dictation/fast_cleanup.py)
+gives the person their raw text at once instead of an error.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -22,11 +23,10 @@ import pytest_asyncio
 from beanie.exceptions import CollectionWasNotInitialized
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
-from apps.dictation import routes, services
+from apps.dictation import fast_cleanup, routes, services
 from apps.dictation.schemas import CleanupRequest
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.engine import PromptEngine
-from apps.language.promptic.engine.engine import PromptDataError, extract_model_config
 from apps.language.promptic.models import PrompticTask
 from server.config import Settings
 from utils.integrations import openrouter as or_client
@@ -71,45 +71,6 @@ class TestCleanupChain:
 
     def test_no_long_reasoning_gemini_in_the_chain(self) -> None:
         assert not [m for m in _cleanup_cfg()["models"] if "gemini" in m]
-
-    def test_each_attempt_and_the_whole_chain_are_capped(self) -> None:
-        cfg = _cleanup_cfg()
-        assert cfg["attempt_s"][GROQ] == 5
-        assert cfg["attempt_s"]["*"] == 8
-        assert cfg["deadline_s"] <= 12
-        assert services.CLEANUP_WAIT_S <= 10
-
-    def test_the_prompt_chain_carries_the_caps(self) -> None:
-        chain = promptic_services.prompt_model_chain(_cleanup_cfg(), "cleanup")
-        assert chain is not None
-        assert chain.budget_s == _cleanup_cfg()["deadline_s"]
-        assert chain.attempt_cap(GROQ, 60.0) == 5
-        assert chain.attempt_cap("codex/gpt-6-luna", 60.0) == 8
-        assert chain.attempt_cap("codex/gpt-6-luna", 3.0) == 3
-
-    def test_background_work_keeps_its_long_budget(self) -> None:
-        chain = promptic_services.prompt_model_chain(
-            _cleanup_cfg(), "cleanup", background=True
-        )
-        assert chain is not None
-        assert chain.attempt_cap(GROQ, 60.0) == pytest.approx(60.0)
-        assert chain.budget_s > _cleanup_cfg()["deadline_s"]
-
-
-@pytest.mark.unit
-class TestConfigCheck:
-    @pytest.mark.parametrize(
-        "bad",
-        [
-            {"deadline_s": 0},
-            {"deadline_s": "ten"},
-            {"attempt_s": 5},
-            {"attempt_s": {"x": -1}},
-        ],
-    )
-    def test_a_bad_time_cap_is_refused(self, bad: dict) -> None:
-        with pytest.raises(PromptDataError):
-            extract_model_config({"models": ["codex/gpt-6-luna"], **bad})
 
 
 @pytest.mark.unit
@@ -162,18 +123,24 @@ async def _cleanup_route(
 
 @pytest.mark.unit
 class TestWaitCap:
-    async def test_a_cleanup_past_the_wait_gives_the_raw_text_at_once(
+    @pytest.fixture(autouse=True)
+    def _quick(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config = dataclasses.replace(
+            fast_cleanup.load_config(), budget_s=0.1, hedge_s=0.05
+        )
+        monkeypatch.setattr(fast_cleanup, "load_config", lambda: config)
+
+    async def test_a_cleanup_past_the_budget_gives_the_raw_text_at_once(
         self, db: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def slow(body: dict, **_: object) -> dict:
             await asyncio.sleep(5)
             return {"choices": [{"message": {"content": "late"}}]}
 
-        monkeypatch.setattr(services, "CLEANUP_WAIT_S", 0.1)
         text = f"سلام {MARK} {uuid4()} خب من فردا نمی‌تونم بیام"
         started = asyncio.get_running_loop().time()
         resp, error = await _cleanup_route(monkeypatch, slow, text)
-        assert asyncio.get_running_loop().time() - started < 2
+        assert asyncio.get_running_loop().time() - started < 1
         assert error is None
         assert resp.text == text
         assert resp.raw_text == text
@@ -186,7 +153,6 @@ class TestWaitCap:
             await asyncio.sleep(5)
             return {"choices": [{"message": {"content": "late"}}]}
 
-        monkeypatch.setattr(services, "CLEANUP_WAIT_S", 0.1)
         text = f"سلام {MARK} {uuid4()} دیر"
         await _cleanup_route(monkeypatch, slow, text)
         tasks = await PrompticTask.find({"input_variables.content": text}).to_list()
@@ -197,14 +163,18 @@ class TestWaitCap:
     async def test_a_fast_cleanup_is_marked_cleaned(
         self, db: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        text = f"سلام {MARK} {uuid4()}"
+
         async def fast(body: dict, **_: object) -> dict:
             return {
-                "model": "codex/gpt-6-luna",
+                "model": "direct:openai/gpt-6-luna",
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                "choices": [{"message": {"content": "سلام."}, "finish_reason": "stop"}],
+                "choices": [
+                    {"message": {"content": text + "."}, "finish_reason": "stop"}
+                ],
             }
 
-        resp, error = await _cleanup_route(monkeypatch, fast, f"سلام {MARK} {uuid4()}")
+        resp, error = await _cleanup_route(monkeypatch, fast, text)
         assert error is None
-        assert resp.text == "سلام."
+        assert resp.text == text + "."
         assert resp.cleaned is True

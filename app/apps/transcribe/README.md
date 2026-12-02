@@ -163,6 +163,13 @@ for browsers that cannot set headers, query params `?access_token=<jwt>` /
    (see [Dictation subscription](#dictation-subscription)). Any other value
    is ignored.
 
+   The keyboard may add `"cleanup": true` (never sent to the provider) when
+   it will ask `POST /dictation/cleanup` for a plain cleanup of this text:
+   the server then cleans each finished part of the text while the person
+   speaks, and the last part as soon as its final words arrive after the
+   stop, so the cleanup request finds them ready
+   (`apps/dictation/fast_cleanup.py`). Without it nothing changes.
+
 2. Then stream **raw binary audio frames**. Optional text control messages:
    `{"type":"end"}`, `{"type":"finalize"}`, `{"type":"keepalive"}`.
 

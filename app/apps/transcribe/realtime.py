@@ -940,6 +940,9 @@ class _Session:
     # The client said ``purpose: "dictation"`` (and is no meeting link).
     declared: bool = False
     first_audio_at: float | None = None
+    # The app asked for its cleanup (``cleanup: true``): finished parts are
+    # cleaned while the person speaks (apps/dictation/fast_cleanup.py).
+    precleaner: Any = None
 
     def live_audio_ms(self) -> float:
         """Audio so far: measured for raw audio, else the time since it began."""
@@ -1035,6 +1038,10 @@ async def _open_session(
         attempt_mode=clean_attempt_mode(client_config.get("attempt_mode")),
         subscription=subscription,
     )
+    if client_config.get("cleanup") is True:
+        from apps.dictation.fast_cleanup import Precleaner
+
+        session.precleaner = Precleaner(str(user.uid), vocabulary)
     logger.info(
         "Realtime session start session=%s user=%s audio_format=%s sample_rate=%s "
         "channels=%s save_audio=%s vocab_terms=%d attempt=%s attempt_mode=%s",
@@ -1437,6 +1444,19 @@ def _close_detail(exc: ConnectionClosed) -> str:
     return f"code={rcvd.code} reason={(rcvd.reason or '')[:200]}"
 
 
+def _preclean(session: _Session) -> None:
+    """Start the cleanup of the finished parts of the text so far (never raises)."""
+    if session.precleaner is None:
+        return
+    try:
+        session.precleaner.feed(
+            "".join(session.final_text_parts), stopped=session.end_requested
+        )
+    except Exception:
+        logger.exception("Realtime preclean failed session=%s", session.session_id)
+        session.precleaner = None
+
+
 async def _read_provider(
     session: _Session, stream: _ProviderStream, ws: ClientConnection
 ) -> None:
@@ -1450,6 +1470,7 @@ async def _read_provider(
             for message in messages:
                 if message["type"] == "final":
                     session.final_text_parts.append(str(message.get("text") or ""))
+                    _preclean(session)
                     if stream.name == "soniox" and session.save_audio:
                         session.timed_words.extend(
                             live_speakers.timed_words(

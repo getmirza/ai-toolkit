@@ -1,0 +1,441 @@
+"""
+The keyboard's plain cleanup, within 3 s of the stop tap (owner 2026-12-02).
+
+A 10 s wait is not acceptable: the cleaned text must be in the keyboard
+within 3 s (p90) of the stop tap, for any length. Speech-to-text alone takes 1.2-1.8 s
+after the stop to send its last words, so the cleanup gets about 1.5 s.
+
+How:
+- The text is cut into parts at sentence ends (``split_parts``), and all
+  parts are cleaned at once (the ``keyboard:`` block of prompts/cleanup.yaml).
+  A long text then takes as long as its slowest part, not as the sum.
+- Each part asks the fastest model first and, when it is not back within
+  ``hedge_s``, the next one too; the first good answer wins (``clean_part``).
+- While the person speaks, the live link cleans each finished part
+  (``Precleaner``), when the app asked for it (``cleanup: true`` in the
+  session config). After the stop it also starts the last part as soon as
+  its final words arrive, so its cleanup runs while the app still waits for
+  the end of the speech-to-text and sends its request.
+- At ``budget_s`` the answer is the parts cleaned so far and the raw text of
+  the others. A part whose answer is cut, too short or drops a real word
+  (services.output_failure) is also kept raw.
+
+Bench: lab/cleanup-speed/RESULTS-2026-12-01.md (round 2).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import hashlib
+import logging
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from apps.language.promptic.engine import PromptEngine
+from server.config import Settings
+from utils.integrations import openrouter as openrouter_client
+from utils.integrations.openrouter import ModelChain
+
+logger = logging.getLogger(__name__)
+
+PROMPT = "cleanup"
+# A word that ends a sentence: the only place a part may close (a closed part
+# does not change when more speech follows; see split_parts).
+_SENTENCE_END = re.compile(r"[.!?؟…]$")
+_WORD = re.compile(r"\S+\s*")
+# Kept this long after the last use; an unused entry is a part the person
+# never sent for cleanup (cleanup off, or the dictation was cancelled).
+CACHE_TTL_S = 600.0
+CACHE_MAX = 2000
+# A part cleaned during speech may take this long (nobody waits for it yet).
+SPEECH_BUDGET_S = 8.0
+
+
+@dataclass(frozen=True, slots=True)
+class KeyboardConfig:
+    """The ``keyboard:`` block of prompts/cleanup.yaml."""
+
+    models: tuple[str, ...]
+    attempt_s: dict[str, float]
+    budget_s: float
+    part_chars: int
+    max_parallel: int
+    reasoning_effort: str | None
+    hedge_s: float
+    max_tokens: int
+    temperature: float
+
+
+def _positive(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def parse_config(raw: dict) -> KeyboardConfig:
+    """Check and return a prompt's ``keyboard:`` block."""
+    block = raw.get("keyboard")
+    if not isinstance(block, dict):
+        error = ValueError("cleanup.yaml: keyboard block missing")
+        raise error
+    models = block.get("models")
+    attempts = block.get("attempt_s")
+    if (
+        not isinstance(models, list)
+        or not models
+        or not all(isinstance(m, str) for m in models)
+        or len(set(models)) != len(models)
+    ):
+        error = ValueError("keyboard.models must be a list of distinct names")
+        raise error
+    if not isinstance(attempts, dict) or not all(
+        isinstance(k, str) and _positive(v) for k, v in attempts.items()
+    ):
+        error = ValueError("keyboard.attempt_s must map entries to seconds")
+        raise error
+    for key in ("budget_s", "part_chars", "max_parallel", "hedge_s", "max_tokens"):
+        if not _positive(block.get(key)):
+            error = ValueError(f"keyboard.{key} must be a positive number")
+            raise error
+    effort = block.get("reasoning_effort")
+    return KeyboardConfig(
+        models=tuple(models),
+        attempt_s={k: float(v) for k, v in attempts.items()},
+        budget_s=float(block["budget_s"]),
+        part_chars=int(block["part_chars"]),
+        max_parallel=int(block["max_parallel"]),
+        reasoning_effort=str(effort) if effort else None,
+        hedge_s=float(block["hedge_s"]),
+        max_tokens=int(block.get("max_tokens") or 1000),
+        temperature=float(raw.get("temperature", 0.1)),
+    )
+
+
+_config_cache: dict[Path, tuple[float, KeyboardConfig]] = {}
+
+
+def prompt_path() -> Path:
+    """Return the cleanup prompt file (read from the shared prompts folder)."""
+    return Settings.prompts_dir / f"{PROMPT}.yaml"
+
+
+def load_config() -> KeyboardConfig:
+    """Return the keyboard config, read again when the file changed."""
+    path = prompt_path()
+    mtime = path.stat().st_mtime
+    cached = _config_cache.get(path)
+    if cached is None or cached[0] != mtime:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cached = (mtime, parse_config(raw))
+        _config_cache[path] = cached
+    return cached[1]
+
+
+def split_parts(text: str, part_chars: int) -> list[str]:
+    """
+    Cut ``text`` into parts of about ``part_chars``, at sentence ends.
+
+    A part closes after the first sentence end at or past ``part_chars``
+    characters; a sentence with no end closes at twice that, after a word.
+    The cut depends only on the text before it, so the parts of the start of
+    a dictation stay the same while it grows: a part cleaned during speech is
+    found again at the stop. ``"".join(parts) == text``.
+    """
+    lead = text[: len(text) - len(text.lstrip())]
+    parts: list[str] = []
+    current = lead
+    for word in _WORD.findall(text):
+        current += word
+        size = len(current.strip())
+        ends = _SENTENCE_END.search(word.rstrip()) is not None
+        if (size >= part_chars and ends) or size >= 2 * part_chars:
+            parts.append(current)
+            current = ""
+    if current:
+        parts.append(current)
+    return parts
+
+
+def part_key(user_id: str, part: str) -> str:
+    """Return the cache key of one part of one person's dictation."""
+    normal = " ".join(part.split())
+    return hashlib.sha256(f"{user_id}\n{normal}".encode()).hexdigest()
+
+
+@dataclass(slots=True)
+class PartResult:
+    """One cleaned part: its text (None: keep it raw) and the call's meta."""
+
+    text: str | None
+    meta: dict[str, object] = field(default_factory=dict)
+    reason: str | None = None
+    seconds: float = 0.0
+
+
+def _render(part: str, terms: list[str]) -> tuple[str, str]:
+    variables = {
+        "content": part,
+        "terms": "\n".join(f"- {term}" for term in terms),
+        "language": "Persian",
+    }
+    system, user, _ = PromptEngine().generate(prompt_path(), variables)
+    return system, user
+
+
+def _cap(config: KeyboardConfig, model: str) -> float:
+    return config.attempt_s.get(model, config.attempt_s.get("*", config.budget_s))
+
+
+async def _ask(model: str, body: dict, config: KeyboardConfig) -> PartResult:
+    """One model's answer to one part (text None on any failure)."""
+    chain = ModelChain(
+        (model,),
+        name="cleanup_keyboard",
+        deadline_s=config.budget_s,
+        attempt_s={model: _cap(config, model)},
+    )
+    try:
+        data = await openrouter_client.complete_chat_json(
+            {**body, "model": model}, fallback_models=chain
+        )
+    except openrouter_client.OpenRouterRequestError as error:
+        status = getattr(error, "status_code", None) or "-"
+        return PartResult(None, reason=f"{model}:error:{status}")
+    choices = data.get("choices") or [{}]
+    content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    meta = openrouter_client.extract_provider_meta(data, provider="openrouter")
+    meta["finish_reason"] = choices[0].get("finish_reason")
+    meta[openrouter_client.CHAIN_MODEL_KEY] = data.get(
+        openrouter_client.CHAIN_MODEL_KEY, model
+    )
+    return PartResult(content, meta)
+
+
+async def clean_part(part: str, terms: list[str], config: KeyboardConfig) -> PartResult:
+    """
+    Clean one part; never raises for a model failure.
+
+    The models are hedged: the first starts at once, each next one after
+    ``hedge_s`` more, or at once when the ones before failed. The first
+    answer that passes the output checks wins; the other calls are stopped.
+    """
+    from . import services  # the output checks live with the other cleanup rules
+
+    started = time.monotonic()
+    system, user = _render(part.strip(), terms)
+    body: dict = {
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+    }
+    if config.reasoning_effort:
+        body["reasoning_effort"] = config.reasoning_effort
+    waiting: set[asyncio.Task[PartResult]] = set()
+    reasons: list[str] = []
+    following = list(config.models)
+
+    def start_next() -> None:
+        model = following.pop(0)
+        waiting.add(asyncio.create_task(_ask(model, body, config)))
+
+    start_next()
+    next_at = started + config.hedge_s
+    try:
+        while waiting:
+            timeout = max(0.0, next_at - time.monotonic()) if following else None
+            done, _ = await asyncio.wait(
+                waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            for job in done:
+                waiting.discard(job)
+                answer = job.result()
+                reason = answer.reason or services.part_failure(
+                    part, answer.text or "", answer.meta
+                )
+                if reason is None:
+                    answer.seconds = time.monotonic() - started
+                    return answer
+                reasons.append(reason)
+            if following and (not done or not waiting):
+                start_next()
+                next_at = time.monotonic() + config.hedge_s
+    finally:
+        for job in waiting:
+            job.cancel()
+    seconds = time.monotonic() - started
+    return PartResult(None, reason=";".join(reasons), seconds=seconds)
+
+
+class _Cache:
+    """Cleanups of finished parts started during speech, by part_key."""
+
+    def __init__(self) -> None:
+        """Start empty."""
+        self.items: OrderedDict[str, tuple[float, asyncio.Task[PartResult]]] = (
+            OrderedDict()
+        )
+
+    def get(self, key: str) -> asyncio.Task[PartResult] | None:
+        self._expire()
+        item = self.items.get(key)
+        return item[1] if item else None
+
+    def put(self, key: str, job: asyncio.Task[PartResult]) -> None:
+        self._expire()
+        self.items[key] = (time.monotonic(), job)
+        while len(self.items) > CACHE_MAX:
+            _, (_, old) = self.items.popitem(last=False)
+            old.cancel()
+
+    def pop(self, key: str) -> None:
+        self.items.pop(key, None)
+
+    def _expire(self) -> None:
+        limit = time.monotonic() - CACHE_TTL_S
+        while self.items:
+            key, (at, job) = next(iter(self.items.items()))
+            if at >= limit:
+                break
+            self.items.pop(key)
+            job.cancel()
+
+    def clear(self) -> None:
+        for _, job in self.items.values():
+            job.cancel()
+        self.items.clear()
+
+
+CACHE = _Cache()
+
+
+class Precleaner:
+    """
+    Cleans the finished parts of one live dictation while the person speaks.
+
+    ``feed`` gets the final text so far; every closed part (all but the last,
+    which can still grow) not yet started is cleaned in the background and
+    kept in CACHE for the cleanup request at the stop.
+    """
+
+    def __init__(self, user_id: str, terms: list[str]) -> None:
+        """Clean for ``user_id`` with their vocabulary ``terms``."""
+        self.user_id = user_id
+        self.terms = list(terms)
+        self.started: set[str] = set()
+
+    def feed(self, text: str, *, stopped: bool = False) -> int:
+        """
+        Start cleanups for the new closed parts of ``text``; return how many.
+
+        After the stop (``stopped``) the last part is final too: it starts at
+        once, before the app has the text and asks for its cleanup.
+        """
+        # Nobody waits yet: a slow model may finish (the stop retries a failure).
+        config = dataclasses.replace(
+            load_config(), budget_s=SPEECH_BUDGET_S, attempt_s={"*": SPEECH_BUDGET_S}
+        )
+        new = 0
+        parts = split_parts(text, config.part_chars)
+        for part in parts if stopped else parts[:-1]:
+            key = part_key(self.user_id, part)
+            if key in self.started or not part.strip():
+                continue
+            self.started.add(key)
+            if CACHE.get(key) is None:
+                job = asyncio.create_task(clean_part(part, self.terms, config))
+                CACHE.put(key, job)
+                new += 1
+        return new
+
+
+@dataclass(slots=True)
+class Outcome:
+    """The joined text and what made it."""
+
+    text: str
+    parts: list[PartResult]
+    total: int
+    cleaned: int
+    precleaned: int
+
+
+async def clean_text(user_id: str, text: str, terms: list[str]) -> Outcome:
+    """
+    Clean ``text`` within the keyboard budget; raw text for unfinished parts.
+
+    Parts cleaned during speech are taken from CACHE; the others start now,
+    at most ``max_parallel`` at once. Whatever is not back at ``budget_s``
+    stays raw and its call is stopped.
+    """
+    config = load_config()
+    started = time.monotonic()
+    parts = split_parts(text, config.part_chars)
+    gate = asyncio.Semaphore(config.max_parallel)
+
+    async def run(part: str) -> PartResult:
+        async with gate:
+            return await clean_part(part, terms, config)
+
+    jobs: list[asyncio.Task[PartResult] | None] = []
+    own: list[asyncio.Task[PartResult]] = []
+    precleaned = 0
+    for part in parts:
+        if not part.strip():
+            jobs.append(None)
+            continue
+        key = part_key(user_id, part)
+        job = CACHE.get(key)
+        CACHE.pop(key)
+        if job is not None and not _failed(job):
+            precleaned += 1
+        else:
+            job = asyncio.create_task(run(part))
+            own.append(job)
+        jobs.append(job)
+    pending = [job for job in jobs if job is not None]
+    if pending:
+        remaining = config.budget_s - (time.monotonic() - started)
+        await asyncio.wait(pending, timeout=max(0.0, remaining))
+    results = [_result_of(job) for job in jobs]
+    pieces = [
+        _joined_piece(part, result.text)
+        for part, result in zip(parts, results, strict=True)
+    ]
+    for job in own:
+        if not job.done():
+            job.cancel()
+    cleaned = sum(1 for r in results if r.text is not None)
+    total = sum(1 for part in parts if part.strip())
+    return Outcome("".join(pieces).strip(), results, total, cleaned, precleaned)
+
+
+def _failed(job: asyncio.Task[PartResult]) -> bool:
+    """Return True for a finished cleanup during speech that gave no text."""
+    return job.done() and _result_of(job).text is None
+
+
+def _result_of(job: asyncio.Task[PartResult] | None) -> PartResult:
+    """Return a part's result: raw (text None) when it is empty, late or failed."""
+    if job is None:
+        return PartResult(None, reason="empty")
+    if not job.done():
+        return PartResult(None, reason="late")
+    if job.cancelled() or job.exception() is not None:
+        return PartResult(None, reason="error")
+    return job.result()
+
+
+def _joined_piece(part: str, cleaned: str | None) -> str:
+    """Return the part's text for the answer, with the space that followed it."""
+    if cleaned is None:
+        return part
+    tail = part[len(part.rstrip()) :]
+    space = "\n" if "\n" in tail else " " if tail else ""
+    return cleaned + space

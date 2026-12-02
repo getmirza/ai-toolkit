@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
+import itertools
 import logging
 import re
 from datetime import UTC, datetime
@@ -14,7 +16,9 @@ from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
+from utils.billing import finance
 
+from . import fast_cleanup
 from .models import DictationVocabulary
 from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
 
@@ -26,9 +30,15 @@ REWRITE_FAILED = "rewrite_failed"
 CLEANUP_CUT = "cleanup_cut"
 CLEANUP_SHORT = "cleanup_short"
 CLEANUP_TIMEOUT = "cleanup_timeout"
-# The person waits for a plain cleanup after the stop tap (owner 2026-12-01:
-# «خیلی خیلی سریع»). Past this, they get their raw text back at once.
-CLEANUP_WAIT_S = 10.0
+CLEANUP_DROPPED = "cleanup_dropped"
+# A keyboard cleanup that ended with one of these gives the raw text back
+# (200, cleaned=false), never an error.
+RAW_TEXT_ERRORS = frozenset({
+    CLEANUP_TIMEOUT,
+    CLEANUP_CUT,
+    CLEANUP_SHORT,
+    CLEANUP_DROPPED,
+})
 # What a model reports when its answer hit max_tokens (OpenAI-compatible
 # "length"; "max_tokens" as Gemini and Anthropic name it).
 LENGTH_STOPS = frozenset({"length", "max_tokens"})
@@ -98,6 +108,79 @@ def kept_enough_words(text: str, result: str) -> bool:
     return words < MIN_CHECKED_WORDS or _word_count(result) >= MIN_KEPT_WORDS * words
 
 
+# Words a cleanup may drop anywhere (normalised: no diacritics, no ZWNJ).
+_FILLERS = frozenset({"ام", "آآ", "اوم", "اه", "خب", "ببین", "یعنی", "um", "uh"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
+# A dropped stretch is a self-correction only next to one of these, or when
+# the same slot is said again right after it (review 2026-12-01).
+_CUES = frozenset({"ببخشید", "منظورم", "اشتباه", "sorry", "mean"})
+
+
+def _norm_words(text: str) -> list[str]:
+    text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
+    text = text.replace("\u064a", "\u06cc").replace("\u0643", "\u06a9").lower()
+    text = re.sub(r"[^\w\s\u200c]", " ", text)
+    return [w for w in text.replace("\u200c", " ").split() if w]
+
+
+def _correction_cue(words: list[str], first: int, last: int) -> bool:
+    """Return True when words[first..last], dropped, reads as a self-correction."""
+    run = words[first : last + 1]
+    if any(w in _CUES for w in run):
+        return True
+    pairs = list(itertools.pairwise(run))
+    if any(a == b == "نه" for a, b in pairs):
+        return True  # «نه نه»
+    if any(a == "یعنی" and b in {"نه", "منظورم"} for a, b in pairs):
+        return True
+    after = words[last + 1 : last + 5]
+    if after and run[0] == after[0]:
+        return True  # a restart: «من دارم، من فکر کنم»، «دو تا، دو تا»
+    for i, word in enumerate(words):
+        # «X نه Y» with the same slot on both sides: «دو کیلو … نه سه کیلو»
+        if word == "نه" and first <= i + 1 and i - 1 <= last:
+            left = set(words[max(0, i - 4) : i]) - _FILLERS - {"نه"}
+            right = set(words[i + 1 : i + 5]) - _FILLERS - {"نه"}
+            if left & right:
+                return True
+    return False
+
+
+def short_cleanup_ok(text: str, result: str) -> bool:
+    """
+    Check that a cleanup of a short text dropped no real word without a cue.
+
+    Under MIN_CHECKED_WORDS the word count cannot tell a dropped «آها» or a
+    «شنبه نه، یکشنبه بیا» turned into «یکشنبه بیا». The only words that may
+    go are fillers and one stretch that reads as a self-correction (a cue
+    such as «ببخشید»/«منظورم»/«نه نه», a restart, or the same slot said
+    again). A long text is left to kept_enough_words.
+    """
+    source = _norm_words(text)
+    if len(source) >= MIN_CHECKED_WORDS:
+        return True
+    output = _norm_words(result)
+    dropped: list[int] = []
+    matcher = difflib.SequenceMatcher(None, source, output, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "delete":
+            dropped.extend(range(i1, i2))
+        elif (
+            tag == "replace"
+            and "".join(source[i1:i2]) != "".join(output[j1:j2])
+            and i2 - i1 > j2 - j1
+        ):
+            # More words went than came: count the stretch as dropped.
+            dropped.extend(range(i1, i2))
+    real = [i for i in dropped if source[i] not in _FILLERS]
+    if not real:
+        return True
+    first, last = min(real), max(real)
+    between = [i for i in range(first, last + 1) if source[i] not in _FILLERS]
+    if set(between) != set(real):
+        return False  # real words dropped in two places
+    return _correction_cue(source, first, last)
+
+
 def output_failure(style: str | None, text: str, task: PrompticTask) -> str | None:
     """
     Return why a finished answer must not reach the person, or None.
@@ -112,6 +195,8 @@ def output_failure(style: str | None, text: str, task: PrompticTask) -> str | No
         reason = CLEANUP_CUT
     elif style is None and not kept_enough_words(text, result):
         reason = CLEANUP_SHORT
+    elif style is None and not short_cleanup_ok(text, result):
+        reason = CLEANUP_DROPPED
     elif not rewrite_output_ok(style, text, result):
         reason = REWRITE_FAILED
     else:
@@ -127,6 +212,20 @@ def output_failure(style: str | None, text: str, task: PrompticTask) -> str | No
         _word_count(result),
     )
     return REWRITE_FAILED if style else reason
+
+
+def part_failure(part: str, result: str, meta: dict[str, object]) -> str | None:
+    """Return why one cleaned part of a keyboard cleanup must stay raw, or None."""
+    finish = str(meta.get("finish_reason") or "").lower()
+    if not result:
+        return "empty"
+    if finish in LENGTH_STOPS:
+        return CLEANUP_CUT
+    if not kept_enough_words(part, result):
+        return CLEANUP_SHORT
+    if not short_cleanup_ok(part, result):
+        return CLEANUP_DROPPED
+    return None
 
 
 async def get_vocabulary_terms(*, tenant_id: str, user_id: str) -> list[str]:
@@ -169,6 +268,114 @@ def merge_context_terms(context: object, terms: list[str]) -> object:
     base = [str(t) for t in existing] if isinstance(existing, list) else []
     merged["terms"] = normalize_terms([*base, *terms])
     return merged
+
+
+# Charges of keyboard cleanups still being written (kept so they are not
+# collected; the answer does not wait for them).
+_CHARGES: set[asyncio.Task] = set()
+
+
+async def _keyboard_cleanup(task: PrompticTask, text: str, terms: list[str]) -> None:
+    """
+    Run a plain keyboard cleanup within the 3 s target (fast_cleanup).
+
+    The quota check runs beside the model calls. The parts that came back
+    clean are charged after the answer, in the background, shielded with
+    their ledger row. With no part cleaned the task fails (CLEANUP_TIMEOUT)
+    and the route gives the raw text back.
+    """
+    estimated = finance.estimate_text_cost(
+        model=fast_cleanup.load_config().models[0],
+        usage={"total_tokens": len(text) // 2 + 1500},
+    )
+    quota_job = asyncio.create_task(
+        finance.check_quota(
+            task.user_id,
+            estimated,
+            raise_exception=False,
+            workspace_id=task.workspace_id,
+        )
+    )
+    outcome = await fast_cleanup.clean_text(str(task.user_id), text, terms)
+    try:
+        quota = await quota_job
+    except Exception:
+        logger.exception("dictation.cleanup quota check failed task=%s", task.uid)
+        quota = estimated
+    used = [part.meta for part in outcome.parts if part.text is not None]
+    meta: dict[str, object] = {
+        "chunk_mode": "keyboard_parts",
+        "chunks": used,
+        "parts": outcome.total,
+        "cleaned_parts": outcome.cleaned,
+        "precleaned_parts": outcome.precleaned,
+        "part_reasons": [part.reason for part in outcome.parts if part.reason],
+    }
+    logger.info(
+        "dictation.cleanup_parts task=%s chars=%d parts=%d cleaned=%d precleaned=%d "
+        "reasons=%s",
+        task.uid,
+        len(text),
+        outcome.total,
+        outcome.cleaned,
+        outcome.precleaned,
+        ",".join(str(r) for r in meta["part_reasons"]) or "-",
+    )
+    if quota < estimated:
+        await task.update_and_emit(
+            error="insufficient_quota", task_status=TaskStatusEnum.error
+        )
+        return
+    if not outcome.cleaned:
+        # Nothing is charged (only cleaned parts are); the route gives the raw text.
+        await task.update_and_emit(
+            result=None,
+            provider_meta=meta,
+            error=_raw_reason(outcome),
+            task_status=TaskStatusEnum.error,
+        )
+        return
+    await task.update_and_emit(
+        result=outcome.text, provider_meta=meta, task_status=TaskStatusEnum.completed
+    )
+    amount = sum(promptic_services._cost_for(m) for m in used)
+    if amount > 0:
+        job = asyncio.create_task(_charge(task, amount, meta))
+        _CHARGES.add(job)
+        job.add_done_callback(_CHARGES.discard)
+
+
+def _raw_reason(outcome: fast_cleanup.Outcome) -> str:
+    """Name why no part came back clean: a rejected answer, else too late."""
+    for name in (CLEANUP_CUT, CLEANUP_SHORT, CLEANUP_DROPPED):
+        if any(name in str(part.reason) for part in outcome.parts):
+            return name
+    return CLEANUP_TIMEOUT
+
+
+async def _charge(task: PrompticTask, amount: float, meta: dict[str, object]) -> None:
+    """Charge a finished keyboard cleanup; shielded so its ledger row is written."""
+    try:
+        metered = await asyncio.shield(
+            finance.meter_cost(
+                task.user_id,
+                amount,
+                meta_data={
+                    "service": "promptic",
+                    "prompt": task.prompt_name,
+                    "provider_meta": meta,
+                    "task_uid": task.uid,
+                },
+                workspace_id=task.workspace_id,
+            )
+        )
+    except Exception:
+        logger.exception("Failed to meter keyboard cleanup for task %s", task.uid)
+        return
+    await task.update_and_emit(
+        usage_amount=float(metered.amount) if metered else amount,
+        usage_id=metered.uid if metered else None,
+    )
 
 
 async def cleanup_dictation(
@@ -231,25 +438,9 @@ async def cleanup_dictation(
     })
     task.task_status = TaskStatusEnum.processing
     if prompt_name == CLEANUP_PROMPT and not style:
-        try:
-            await asyncio.wait_for(
-                promptic_services.process_promptic(task, sync=True), CLEANUP_WAIT_S
-            )
-        except TimeoutError:
-            # Nothing was charged yet (the charge follows the answer); a failed
-            # task gives back any charge that did land (utils/billing/refunds.py).
-            logger.warning(
-                "dictation.cleanup_timeout task=%s chars=%d wait_s=%.1f",
-                task.uid,
-                len(cleaned_input),
-                CLEANUP_WAIT_S,
-            )
-            await task.update_and_emit(
-                result=None, error=CLEANUP_TIMEOUT, task_status=TaskStatusEnum.error
-            )
-            return task
-    else:
-        await promptic_services.process_promptic(task, sync=True)
+        await _keyboard_cleanup(task, cleaned_input, terms)
+        return task
+    await promptic_services.process_promptic(task, sync=True)
     if task.task_status == TaskStatusEnum.completed and task.result:
         failure = output_failure(style, text, task)
         if failure:
