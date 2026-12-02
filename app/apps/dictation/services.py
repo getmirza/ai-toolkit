@@ -223,9 +223,14 @@ def _spoken_number(words: list[str]) -> int | None:
     """Return the value of spoken Persian number words («بیست و پنج»), or None."""
     total = current = 0
     seen = False
+    joined = True  # a number word must follow «و» or a scale word, or start
     for word in words:
         if word == "و":
+            joined = True
             continue
+        if seen and not joined and word not in _SCALES and word != "صد":
+            return None  # «سه چهار»: two choices, not one number
+        joined = word in _SCALES
         if word == "صد" and 0 < current % 100 < 10:
             current = current - current % 100 + (current % 100) * 100  # «سه صد»
         elif word in _NUMBER_WORDS:
@@ -246,9 +251,11 @@ def _same_in_other_script(source: list[str], output: list[str]) -> bool:
     Only spelled letters («ای پی آی» → «API») or one number of the same value
     («بیست و پنج» → «۲۵»); anything else that went is a drop (review 2).
     """
+    source = [w for w in source if w not in _FILLERS]  # «اوم ای پی آی»
     joined = "".join(output)
     if source and all(w in _LETTER_NAMES for w in source):
-        return joined.isascii() and joined.isalpha()
+        # One letter per spelled name: «ای پی آی اس دی کی» is not «API».
+        return joined.isascii() and joined.isalpha() and len(joined) == len(source)
     value = _spoken_number(source)
     digits = joined.translate(_DIGITS).replace(",", "").replace("٬", "")
     return value is not None and digits.isdigit() and int(digits) == value
