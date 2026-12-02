@@ -33,16 +33,25 @@ models:
   - codex/gpt-6-luna
   - auto/best-free
   - direct:openrouter/openrouter/free
-# The keyboard's plain cleanup (apps/dictation/fast_cleanup.py) does not use
-# models: above. Owner 2026-12-02: the cleaned text in the keyboard within 3 s
-# (p90) of the stop tap, any length; speech-to-text alone needs 1.2-1.8 s of
-# that. The text is cut into parts of about part_chars at sentence ends, all
+# Today's apps (no "cleanup": true on the live link): the keyboard's plain
+# cleanup is one call over the whole text with these caps, applied only while
+# the keyboard waits (promptic services.waiting); each attempt gets at most
+# attempt_s (by chain entry, "*" for the rest), and a cleanup not back after
+# dictation services.CLEANUP_WAIT_S (10 s) gives the raw text back; deadline_s
+# only backs that up. The bot's «پاک‌نویس» calls the same prompt uncapped.
+deadline_s: 12
+attempt_s:
+  direct:groq/openai/gpt-oss-120b: 5
+  "*": 8
+# Apps that send "cleanup": true (apps/dictation/fast_cleanup.py) use the
+# keyboard: block instead of models: above. Owner 2026-12-02: the cleaned
+# text in the keyboard within 3 s (p90) of the stop tap, any length;
+# speech-to-text alone needs 1.2-1.8 s of that. The text is cut into parts of about part_chars at sentence ends, all
 # parts are cleaned at once (and during speech, when the app asks), each part
 # asks models[0] and, after hedge_s, models[1] too; the first good answer
 # wins. At budget_s a part not back stays raw. reasoning_effort none: OpenAI
 # without reasoning, Groq gpt-oss at "low". Bench (round 2, per part):
-# lab/cleanup-speed/RESULTS-2026-12-01.md. The bot's «پاک‌نویس» and the
-# accuracy mode keep models: without these caps.
+# lab/cleanup-speed/RESULTS-2026-12-02.md.
 keyboard:
   models:
     - direct:groq/openai/gpt-oss-120b

@@ -16,6 +16,8 @@ How:
   session config). After the stop it also starts the last part as soon as
   its final words arrive, so its cleanup runs while the app still waits for
   the end of the speech-to-text and sends its request.
+- Only apps that send that flag take this path at all (``wants_parts``):
+  today's apps keep the 0.1.183 whole-text cleanup (owner 2026-12-02).
 - At ``budget_s`` the answer is the parts cleaned so far and the raw text of
   the others. A part whose answer is cut, too short or drops a real word
   (services.output_failure) is also kept raw.
@@ -176,14 +178,32 @@ class PartResult:
     seconds: float = 0.0
 
 
+_SLOT = "\u0000PART\u0000"
+_rendered: dict[tuple[float, tuple[str, ...]], tuple[str, str]] = {}
+
+
 def _render(part: str, terms: list[str]) -> tuple[str, str]:
-    variables = {
-        "content": part,
-        "terms": "\n".join(f"- {term}" for term in terms),
-        "language": "Persian",
-    }
-    system, user, _ = PromptEngine().generate(prompt_path(), variables)
-    return system, user
+    """
+    Return the (system, user) prompt for one part.
+
+    The prompt file is read and rendered once per file version and
+    vocabulary, with a slot where the part goes: a dictation of 32 parts does
+    not render the template 32 times on the event loop.
+    """
+    path = prompt_path()
+    key = (path.stat().st_mtime, tuple(terms))
+    if key not in _rendered:
+        if len(_rendered) > 256:
+            _rendered.clear()
+        variables = {
+            "content": _SLOT,
+            "terms": "\n".join(f"- {term}" for term in terms),
+            "language": "Persian",
+        }
+        system, user, _ = PromptEngine().generate(path, variables)
+        _rendered[key] = (system, user)
+    system, user = _rendered[key]
+    return system, user.replace(_SLOT, part)
 
 
 def _cap(config: KeyboardConfig, model: str) -> float:
@@ -315,6 +335,28 @@ class _Cache:
 CACHE = _Cache()
 
 
+# Users whose live session asked for the parts cleanup (``cleanup: true``),
+# until when (monotonic). Only their /dictation/cleanup takes the parts path;
+# today's apps keep the 0.1.183 whole-text cleanup. One process (uvicorn
+# workers: 1), so memory is enough.
+PARTS_TTL_S = 900.0
+_PARTS_USERS: dict[str, float] = {}
+
+
+def mark_parts_user(user_id: str) -> None:
+    """Remember that ``user_id``'s app asked for the parts cleanup."""
+    now = time.monotonic()
+    for key in [k for k, until in _PARTS_USERS.items() if until < now]:
+        del _PARTS_USERS[key]
+    _PARTS_USERS[user_id] = now + PARTS_TTL_S
+
+
+def wants_parts(user_id: str) -> bool:
+    """Return True when ``user_id``'s app asked for the parts cleanup lately."""
+    until = _PARTS_USERS.get(user_id)
+    return until is not None and until >= time.monotonic()
+
+
 class Precleaner:
     """
     Cleans the finished parts of one live dictation while the person speaks.
@@ -326,6 +368,7 @@ class Precleaner:
 
     def __init__(self, user_id: str, terms: list[str]) -> None:
         """Clean for ``user_id`` with their vocabulary ``terms``."""
+        mark_parts_user(user_id)
         self.user_id = user_id
         self.terms = list(terms)
         self.started: set[str] = set()
@@ -337,6 +380,7 @@ class Precleaner:
         After the stop (``stopped``) the last part is final too: it starts at
         once, before the app has the text and asks for its cleanup.
         """
+        mark_parts_user(self.user_id)
         # Nobody waits yet: a slow model may finish (the stop retries a failure).
         config = dataclasses.replace(
             load_config(), budget_s=SPEECH_BUDGET_S, attempt_s={"*": SPEECH_BUDGET_S}

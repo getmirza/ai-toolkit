@@ -163,7 +163,6 @@ class TestCleanupService:
             patch.object(
                 services.promptic_services, "process_promptic", AsyncMock()
             ) as process,
-            patch.object(services, "_keyboard_cleanup", AsyncMock()) as keyboard,
         ):
             result = await services.cleanup_dictation(
                 text="خب سلام",
@@ -184,9 +183,7 @@ class TestCleanupService:
             "transcribe_task_uid": "tr1",
             "mode": "speed",
         }
-        # A plain cleanup is the keyboard's fast path (fast_cleanup), with the terms.
-        keyboard.assert_awaited_once_with(task, "خب سلام", ["میرزا"])
-        process.assert_not_awaited()
+        process.assert_awaited_once_with(task, sync=True)
 
 
 @pytest.mark.unit

@@ -49,9 +49,11 @@ SENTENCE = "این یک جمله‌ی آزمایشی درباره‌ی جلسه�
 async def _clean() -> object:
     or_client.MODEL_COOLDOWNS.reset()
     fast_cleanup.CACHE.clear()
+    fast_cleanup._PARTS_USERS.clear()
     yield
     or_client.MODEL_COOLDOWNS.reset()
     fast_cleanup.CACHE.clear()
+    fast_cleanup._PARTS_USERS.clear()
     with contextlib.suppress(CollectionWasNotInitialized):
         await PrompticTask.find({"input_variables.content": {"$regex": MARK}}).delete()
 
@@ -158,6 +160,63 @@ class TestBotPathIsNotCapped:
         await promptic_services.process_promptic(task, sync=True)
         assert chains[0].attempt_cap(GROQ, 120.0) == pytest.approx(120.0)
         assert chains[0].budget_s > 60
+
+
+@pytest.mark.unit
+class TestTodaysAppsKeep0183:
+    """Without ``cleanup: true`` on the live link: the 0.1.183 path, unchanged."""
+
+    async def test_no_flag_gives_the_0183_chain_and_whole_text_cleanup(
+        self, db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[dict, object]] = []
+
+        async def model(body: dict, **kwargs: object) -> dict:
+            calls.append((body, kwargs.get("fallback_models")))
+            return _answer(_content(body), body["model"])
+
+        text = f"{MARK} " + SENTENCE * 40  # many parts' worth: still one call
+        resp, error = await _route(monkeypatch, model, text, parts=False)
+        assert error is None
+        assert resp.cleaned is True
+        assert len(calls) == 1
+        body, chain = calls[0]
+        assert _content(body) == text.strip()
+        assert body["max_tokens"] == _cfg()["max_tokens"]
+        assert "reasoning_effort" not in body
+        assert chain.models == tuple(_cfg()["models"])
+        assert chain.budget_s == _cfg()["deadline_s"]
+        assert chain.attempt_cap(GROQ, 60.0) == 5
+        assert chain.attempt_cap(LUNA, 60.0) == 8
+
+    async def test_the_flag_takes_the_parts_path(
+        self, db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict] = []
+
+        async def model(body: dict, **kwargs: object) -> dict:
+            calls.append(body)
+            return _answer(_content(body), body["model"])
+
+        text = f"{MARK} " + SENTENCE * 40
+        resp, error = await _route(monkeypatch, model, text, parts=True)
+        assert error is None
+        assert resp.cleaned is True
+        assert len(calls) > 5
+        assert all(c["max_tokens"] <= 1000 for c in calls)
+
+    def test_the_flag_is_remembered_from_the_live_session(self) -> None:
+        user = str(uuid4())
+        assert not fast_cleanup.wants_parts(user)
+        fast_cleanup.Precleaner(user, [])
+        assert fast_cleanup.wants_parts(user)
+
+    def test_the_flag_expires(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        user = str(uuid4())
+        fast_cleanup.mark_parts_user(user)
+        now = time.monotonic() + fast_cleanup.PARTS_TTL_S + 1
+        monkeypatch.setattr(fast_cleanup.time, "monotonic", lambda: now)
+        assert not fast_cleanup.wants_parts(user)
 
 
 @pytest.mark.unit
@@ -634,6 +693,7 @@ async def _route(
     text: str,
     *,
     meter: object | None = None,
+    parts: bool = True,
 ) -> tuple[object, Exception | None]:
     monkeypatch.setattr(
         "utils.billing.finance.check_quota", AsyncMock(return_value=1e9)
@@ -647,6 +707,8 @@ async def _route(
         promptic_services.openrouter_client, "complete_chat_json", model
     )
     user = SimpleNamespace(uid=str(uuid4()), tenant_id="t1", workspace_id="ws1")
+    if parts:  # the app's live session sent "cleanup": true
+        fast_cleanup.mark_parts_user(user.uid)
     with patch.object(services, "get_vocabulary_terms", AsyncMock(return_value=[])):
         try:
             return await routes.cleanup(CleanupRequest(text=text), user=user), None

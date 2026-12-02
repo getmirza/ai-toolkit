@@ -31,6 +31,9 @@ CLEANUP_CUT = "cleanup_cut"
 CLEANUP_SHORT = "cleanup_short"
 CLEANUP_TIMEOUT = "cleanup_timeout"
 CLEANUP_DROPPED = "cleanup_dropped"
+# Apps without ``cleanup: true`` (0.1.183 path): past this the person gets
+# their raw text back at once (owner 2026-12-01: «خیلی خیلی سریع»).
+CLEANUP_WAIT_S = 10.0
 # A keyboard cleanup that ended with one of these gives the raw text back
 # (200, cleaned=false), never an error.
 RAW_TEXT_ERRORS = frozenset({
@@ -270,6 +273,36 @@ def merge_context_terms(context: object, terms: list[str]) -> object:
     return merged
 
 
+async def _whole_text_cleanup(task: PrompticTask, chars: int) -> bool:
+    """
+    Run a plain cleanup as 0.1.183 did (apps without ``cleanup: true``).
+
+    One call over the whole text with the prompt's own caps (``waiting``);
+    not back within CLEANUP_WAIT_S, the task fails with CLEANUP_TIMEOUT and
+    the route gives the raw text. Return False then.
+    """
+    try:
+        with promptic_services.waiting():
+            await asyncio.wait_for(
+                promptic_services.process_promptic(task, sync=True), CLEANUP_WAIT_S
+            )
+    except TimeoutError:
+        # The charge follows the answer and is shielded with its ledger row,
+        # so a charge that did land is on the ledger; the failed task gets it
+        # back (utils/billing/refunds.py: after_final or the sweep).
+        logger.warning(
+            "dictation.cleanup_timeout task=%s chars=%d wait_s=%.1f",
+            task.uid,
+            chars,
+            CLEANUP_WAIT_S,
+        )
+        await task.update_and_emit(
+            result=None, error=CLEANUP_TIMEOUT, task_status=TaskStatusEnum.error
+        )
+        return False
+    return True
+
+
 # Charges of keyboard cleanups still being written (kept so they are not
 # collected; the answer does not wait for them).
 _CHARGES: set[asyncio.Task] = set()
@@ -399,7 +432,7 @@ async def cleanup_dictation(
     # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
     cleaned_input = text
     if style is None:
-        without_marker = re.sub(r'(?i)\b(?:end|<end>|\[end\])\b[.\s]*$', '', text)
+        without_marker = re.sub(r"(?i)\b(?:end|<end>|\[end\])\b[.\s]*$", "", text)
         cleaned_input = without_marker.strip() or text
 
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
@@ -438,9 +471,13 @@ async def cleanup_dictation(
     })
     task.task_status = TaskStatusEnum.processing
     if prompt_name == CLEANUP_PROMPT and not style:
-        await _keyboard_cleanup(task, cleaned_input, terms)
-        return task
-    await promptic_services.process_promptic(task, sync=True)
+        if fast_cleanup.wants_parts(user_id):
+            await _keyboard_cleanup(task, cleaned_input, terms)
+            return task
+        if not await _whole_text_cleanup(task, len(cleaned_input)):
+            return task
+    else:
+        await promptic_services.process_promptic(task, sync=True)
     if task.task_status == TaskStatusEnum.completed and task.result:
         failure = output_failure(style, text, task)
         if failure:
