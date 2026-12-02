@@ -16,8 +16,9 @@ How:
   session config). After the stop it also starts the last part as soon as
   its final words arrive, so its cleanup runs while the app still waits for
   the end of the speech-to-text and sends its request.
-- Only apps that send that flag take this path at all (``wants_parts``):
-  today's apps keep the 0.1.183 whole-text cleanup (owner 2026-12-02).
+- Only a cleanup request naming the task of such a live session takes this
+  path at all (``wants_parts``); every other request keeps the 0.1.183
+  whole-text cleanup (owner 2026-12-02).
 - At ``budget_s`` the answer is the parts cleaned so far and the raw text of
   the others. A part whose answer is cut, too short or drops a real word
   (services.output_failure) is also kept raw.
@@ -47,6 +48,8 @@ from utils.integrations.openrouter import ModelChain
 logger = logging.getLogger(__name__)
 
 PROMPT = "cleanup"
+# Prices the quota estimate of a parts cleanup (the keyboard block's first model).
+KEYBOARD_PRICE_MODEL = "direct:groq/openai/gpt-oss-120b"
 # A word that ends a sentence: the only place a part may close (a closed part
 # does not change when more speech follows; see split_parts).
 _SENTENCE_END = re.compile(r"[.!?؟…]$")
@@ -225,8 +228,15 @@ async def _ask(model: str, body: dict, config: KeyboardConfig) -> PartResult:
     except openrouter_client.OpenRouterRequestError as error:
         status = getattr(error, "status_code", None) or "-"
         return PartResult(None, reason=f"{model}:error:{status}")
-    choices = data.get("choices") or [{}]
-    content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    except Exception as error:  # e.g. no key (ModelChainError): try the next model
+        logger.warning("dictation.part model=%s failed: %r", model, error)
+        return PartResult(None, reason=f"{model}:error:{type(error).__name__}")
+    try:
+        choices = data.get("choices") or [{}]
+        message = choices[0].get("message") or {}
+        content = str(message.get("content") or "").strip()
+    except (AttributeError, IndexError, TypeError):
+        return PartResult(None, reason=f"{model}:bad_reply")
     meta = openrouter_client.extract_provider_meta(data, provider="openrouter")
     meta["finish_reason"] = choices[0].get("finish_reason")
     meta[openrouter_client.CHAIN_MODEL_KEY] = data.get(
@@ -335,25 +345,26 @@ class _Cache:
 CACHE = _Cache()
 
 
-# Users whose live session asked for the parts cleanup (``cleanup: true``),
-# until when (monotonic). Only their /dictation/cleanup takes the parts path;
-# today's apps keep the 0.1.183 whole-text cleanup. One process (uvicorn
-# workers: 1), so memory is enough.
+# Live sessions (their transcribe task uid) that sent ``cleanup: true``, until
+# when (monotonic). Only a /dictation/cleanup that names such a task takes the
+# parts path; every other request, from today's apps or from another app of the
+# same person, keeps the 0.1.183 whole-text cleanup (owner 2026-12-02; review
+# 2: per app session, not per user). One process (uvicorn workers: 1).
 PARTS_TTL_S = 900.0
-_PARTS_USERS: dict[str, float] = {}
+_PARTS_TASKS: dict[str, float] = {}
 
 
-def mark_parts_user(user_id: str) -> None:
-    """Remember that ``user_id``'s app asked for the parts cleanup."""
+def mark_parts_task(task_uid: str) -> None:
+    """Remember that the live session of ``task_uid`` asked for the parts cleanup."""
     now = time.monotonic()
-    for key in [k for k, until in _PARTS_USERS.items() if until < now]:
-        del _PARTS_USERS[key]
-    _PARTS_USERS[user_id] = now + PARTS_TTL_S
+    for key in [k for k, until in _PARTS_TASKS.items() if until < now]:
+        del _PARTS_TASKS[key]
+    _PARTS_TASKS[task_uid] = now + PARTS_TTL_S
 
 
-def wants_parts(user_id: str) -> bool:
-    """Return True when ``user_id``'s app asked for the parts cleanup lately."""
-    until = _PARTS_USERS.get(user_id)
+def wants_parts(task_uid: str | None) -> bool:
+    """Return True when ``task_uid`` is a live session that sent ``cleanup: true``."""
+    until = _PARTS_TASKS.get(task_uid or "")
     return until is not None and until >= time.monotonic()
 
 
@@ -368,10 +379,13 @@ class Precleaner:
 
     def __init__(self, user_id: str, terms: list[str]) -> None:
         """Clean for ``user_id`` with their vocabulary ``terms``."""
-        mark_parts_user(user_id)
         self.user_id = user_id
         self.terms = list(terms)
         self.started: set[str] = set()
+
+    def finished(self, task_uid: str) -> None:
+        """Mark the session's task: its cleanup request takes the parts path."""
+        mark_parts_task(task_uid)
 
     def feed(self, text: str, *, stopped: bool = False) -> int:
         """
@@ -380,10 +394,13 @@ class Precleaner:
         After the stop (``stopped``) the last part is final too: it starts at
         once, before the app has the text and asks for its cleanup.
         """
-        mark_parts_user(self.user_id)
-        # Nobody waits yet: a slow model may finish (the stop retries a failure).
+        # Nobody waits yet: a slow model may finish (the stop retries a
+        # failure), and the second model is asked only when the first is slow.
         config = dataclasses.replace(
-            load_config(), budget_s=SPEECH_BUDGET_S, attempt_s={"*": SPEECH_BUDGET_S}
+            load_config(),
+            budget_s=SPEECH_BUDGET_S,
+            attempt_s={"*": SPEECH_BUDGET_S},
+            hedge_s=SPEECH_BUDGET_S / 2,
         )
         new = 0
         parts = split_parts(text, config.part_chars)

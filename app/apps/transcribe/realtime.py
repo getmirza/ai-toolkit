@@ -2078,6 +2078,9 @@ async def _finish_session(
         },
         upload_later=upload_later,
     )
+    if session.precleaner is not None and task is not None:
+        # The cleanup request names this task: only it takes the parts path.
+        session.precleaner.finished(str(task.uid))
     timing["record_ms"] = _ms_since(record_started)
     if provider in PROVIDERS:
         outcome = "failed" if failed else "completed"

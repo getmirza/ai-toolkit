@@ -113,6 +113,31 @@ def kept_enough_words(text: str, result: str) -> bool:
 
 # Words a cleanup may drop anywhere (normalised: no diacritics, no ZWNJ).
 _FILLERS = frozenset({"ام", "آآ", "اوم", "اه", "خب", "ببین", "یعنی", "um", "uh"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
+# Words that say nothing about the slot «X نه، Y» replaces (review 2).
+_FUNCTION = frozenset({
+    "من",
+    "تو",
+    "او",
+    "ما",
+    "شما",
+    "اونا",
+    "اون",
+    "این",
+    "رو",
+    "را",
+    "به",
+    "از",
+    "که",
+    "و",
+    "با",
+    "تا",
+    "هم",
+    "یه",
+    "the",
+    "a",
+    "to",
+})
+_LATIN_OR_DIGIT = re.compile(r"[A-Za-z0-9\u06f0-\u06f9\u0660-\u0669]")
 # A dropped stretch is a self-correction only next to one of these, or when
 # the same slot is said again right after it (review 2026-12-01).
 _CUES = frozenset({"ببخشید", "منظورم", "اشتباه", "sorry", "mean"})
@@ -136,13 +161,13 @@ def _correction_cue(words: list[str], first: int, last: int) -> bool:
     if any(a == "یعنی" and b in {"نه", "منظورم"} for a, b in pairs):
         return True
     after = words[last + 1 : last + 5]
-    if after and run[0] == after[0]:
+    if after and run[0] == after[0] and "نه" not in run:
         return True  # a restart: «من دارم، من فکر کنم»، «دو تا، دو تا»
     for i, word in enumerate(words):
         # «X نه Y» with the same slot on both sides: «دو کیلو … نه سه کیلو»
         if word == "نه" and first <= i + 1 and i - 1 <= last:
-            left = set(words[max(0, i - 4) : i]) - _FILLERS - {"نه"}
-            right = set(words[i + 1 : i + 5]) - _FILLERS - {"نه"}
+            left = set(words[max(0, i - 4) : i]) - _FILLERS - _FUNCTION - {"نه"}
+            right = set(words[i + 1 : i + 5]) - _FILLERS - _FUNCTION - {"نه"}
             if left & right:
                 return True
     return False
@@ -171,6 +196,9 @@ def short_cleanup_ok(text: str, result: str) -> bool:
             tag == "replace"
             and "".join(source[i1:i2]) != "".join(output[j1:j2])
             and i2 - i1 > j2 - j1
+            # Latin script or digits for spoken words is an asked-for edit:
+            # «ای پی آی» → «API», «بیست و پنج» → «۲۵».
+            and not any(_LATIN_OR_DIGIT.search(w) for w in output[j1:j2])
         ):
             # More words went than came: count the stretch as dropped.
             dropped.extend(range(i1, i2))
@@ -303,6 +331,8 @@ async def _whole_text_cleanup(task: PrompticTask, chars: int) -> bool:
     return True
 
 
+# The parts path waits this long for the quota check after the cleanup.
+QUOTA_WAIT_S = 0.5
 # Charges of keyboard cleanups still being written (kept so they are not
 # collected; the answer does not wait for them).
 _CHARGES: set[asyncio.Task] = set()
@@ -318,7 +348,7 @@ async def _keyboard_cleanup(task: PrompticTask, text: str, terms: list[str]) -> 
     and the route gives the raw text back.
     """
     estimated = finance.estimate_text_cost(
-        model=fast_cleanup.load_config().models[0],
+        model=fast_cleanup.KEYBOARD_PRICE_MODEL,
         usage={"total_tokens": len(text) // 2 + 1500},
     )
     quota_job = asyncio.create_task(
@@ -329,11 +359,21 @@ async def _keyboard_cleanup(task: PrompticTask, text: str, terms: list[str]) -> 
             workspace_id=task.workspace_id,
         )
     )
-    outcome = await fast_cleanup.clean_text(str(task.user_id), text, terms)
     try:
-        quota = await quota_job
+        outcome = await fast_cleanup.clean_text(str(task.user_id), text, terms)
     except Exception:
-        logger.exception("dictation.cleanup quota check failed task=%s", task.uid)
+        # Never a 500 for the keyboard: the route gives the raw text.
+        logger.exception("dictation.cleanup_parts failed task=%s", task.uid)
+        quota_job.cancel()
+        await task.update_and_emit(
+            result=None, error=CLEANUP_TIMEOUT, task_status=TaskStatusEnum.error
+        )
+        return
+    try:
+        # A slow Finance must not hold the keyboard past its 3 s.
+        quota = await asyncio.wait_for(quota_job, QUOTA_WAIT_S)
+    except Exception:
+        logger.warning("dictation.cleanup quota check slow or failed task=%s", task.uid)
         quota = estimated
     used = [part.meta for part in outcome.parts if part.text is not None]
     meta: dict[str, object] = {
@@ -471,7 +511,7 @@ async def cleanup_dictation(
     })
     task.task_status = TaskStatusEnum.processing
     if prompt_name == CLEANUP_PROMPT and not style:
-        if fast_cleanup.wants_parts(user_id):
+        if fast_cleanup.wants_parts(transcribe_task_uid):
             await _keyboard_cleanup(task, cleaned_input, terms)
             return task
         if not await _whole_text_cleanup(task, len(cleaned_input)):

@@ -49,11 +49,11 @@ SENTENCE = "این یک جمله‌ی آزمایشی درباره‌ی جلسه�
 async def _clean() -> object:
     or_client.MODEL_COOLDOWNS.reset()
     fast_cleanup.CACHE.clear()
-    fast_cleanup._PARTS_USERS.clear()
+    fast_cleanup._PARTS_TASKS.clear()
     yield
     or_client.MODEL_COOLDOWNS.reset()
     fast_cleanup.CACHE.clear()
-    fast_cleanup._PARTS_USERS.clear()
+    fast_cleanup._PARTS_TASKS.clear()
     with contextlib.suppress(CollectionWasNotInitialized):
         await PrompticTask.find({"input_variables.content": {"$regex": MARK}}).delete()
 
@@ -205,18 +205,86 @@ class TestTodaysAppsKeep0183:
         assert len(calls) > 5
         assert all(c["max_tokens"] <= 1000 for c in calls)
 
-    def test_the_flag_is_remembered_from_the_live_session(self) -> None:
-        user = str(uuid4())
-        assert not fast_cleanup.wants_parts(user)
-        fast_cleanup.Precleaner(user, [])
-        assert fast_cleanup.wants_parts(user)
+    def test_the_flag_is_remembered_for_the_session_task(self) -> None:
+        task_uid = str(uuid4())
+        cleaner = fast_cleanup.Precleaner("u1", [])
+        assert not fast_cleanup.wants_parts(task_uid)
+        cleaner.finished(task_uid)
+        assert fast_cleanup.wants_parts(task_uid)
+        assert not fast_cleanup.wants_parts(None)
+
+    async def test_another_app_of_the_same_person_keeps_0183(
+        self, db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review 2: the phone's flagged session must not switch the person's
+        # other (old) app to the parts path.
+        calls: list[dict] = []
+
+        async def model(body: dict, **kwargs: object) -> dict:
+            calls.append(body)
+            return _answer(_content(body), body["model"])
+
+        fast_cleanup.mark_parts_task("phone-session-task")
+        text = f"{MARK} " + SENTENCE * 40
+        resp, error = await _route(monkeypatch, model, text, parts=False)
+        assert error is None
+        assert resp.cleaned is True
+        assert len(calls) == 1
 
     def test_the_flag_expires(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        user = str(uuid4())
-        fast_cleanup.mark_parts_user(user)
+        task_uid = str(uuid4())
+        fast_cleanup.mark_parts_task(task_uid)
         now = time.monotonic() + fast_cleanup.PARTS_TTL_S + 1
         monkeypatch.setattr(fast_cleanup.time, "monotonic", lambda: now)
-        assert not fast_cleanup.wants_parts(user)
+        assert not fast_cleanup.wants_parts(task_uid)
+
+
+@pytest.mark.unit
+class TestReview2:
+    async def test_a_hung_quota_check_does_not_hold_the_keyboard(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+        quick: fast_cleanup.KeyboardConfig,
+    ) -> None:
+        async def hung(*args: object, **kwargs: object) -> float:
+            await asyncio.sleep(10)
+            return 1e9
+
+        monkeypatch.setattr(services, "QUOTA_WAIT_S", 0.1)
+        started = time.monotonic()
+        text = f"سلام {MARK} {uuid4()}"
+        resp, error = await _route(monkeypatch, _echo(), text, quota=hung)
+        assert error is None
+        assert resp.cleaned is True
+        assert time.monotonic() - started < 1.5
+
+    async def test_a_non_request_error_still_tries_the_next_model(
+        self, quick: fast_cleanup.KeyboardConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def model(body: dict, **kwargs: object) -> dict:
+            if body["model"] == GROQ:
+                error = ValueError("no key for direct:groq")
+                raise error
+            return _answer("سلام.", body["model"])
+
+        monkeypatch.setattr(or_client, "complete_chat_json", model)
+        result = await fast_cleanup.clean_part("سلام", [], quick)
+        assert result.text == "سلام."
+
+    async def test_a_broken_keyboard_config_gives_the_raw_text(
+        self, db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def broken() -> fast_cleanup.KeyboardConfig:
+            error = ValueError("keyboard block missing")
+            raise error
+
+        monkeypatch.setattr(fast_cleanup, "load_config", broken)
+        text = f"سلام {MARK} {uuid4()}"
+        resp, error = await _route(monkeypatch, _echo(), text)
+        assert error is None
+        assert resp.text == text
+        assert resp.cleaned is False
 
 
 @pytest.mark.unit
@@ -603,6 +671,9 @@ class TestShortTextGuard:
             ("send it on Monday sorry Tuesday", "Send it on Tuesday."),
             ("سلام خب من می خوام بیام", "سلام، من می‌خوام بیام."),
             ("به علی بگو یعنی نه به رضا بگو", "به رضا بگو."),
+            ("ای پی آی رو دیپلوی کن", "API رو deploy کن."),  # review 2
+            ("جی پی تی رو باز کن", "GPT رو باز کن."),
+            ("بیست و پنج تا بلیت بگیر", "۲۵ تا بلیت بگیر."),
         ],
     )
     def test_a_correction_or_a_filler_may_go(self, text: str, result: str) -> None:
@@ -618,6 +689,7 @@ class TestShortTextGuard:
             ("آها مومنت رو گرفتم", "مومنت رو گرفتم."),
             ("اون یکی نه این رو بفرست", "این رو بفرست."),
             ("نه نمی‌آم امشب خسته‌ام", "امشب خسته‌ام."),
+            ("من شنبه نه من یکشنبه میام", "من یکشنبه میام."),  # review 2
         ],
     )
     def test_real_words_without_a_cue_must_stay(self, text: str, result: str) -> None:
@@ -694,9 +766,10 @@ async def _route(
     *,
     meter: object | None = None,
     parts: bool = True,
+    quota: object | None = None,
 ) -> tuple[object, Exception | None]:
     monkeypatch.setattr(
-        "utils.billing.finance.check_quota", AsyncMock(return_value=1e9)
+        "utils.billing.finance.check_quota", quota or AsyncMock(return_value=1e9)
     )
     charge = SimpleNamespace(uid=str(uuid4()), amount=0.1)
     monkeypatch.setattr(
@@ -707,10 +780,12 @@ async def _route(
         promptic_services.openrouter_client, "complete_chat_json", model
     )
     user = SimpleNamespace(uid=str(uuid4()), tenant_id="t1", workspace_id="ws1")
+    session_task = str(uuid4())
     if parts:  # the app's live session sent "cleanup": true
-        fast_cleanup.mark_parts_user(user.uid)
+        fast_cleanup.mark_parts_task(session_task)
+    request = CleanupRequest(text=text, transcribe_task_uid=session_task)
     with patch.object(services, "get_vocabulary_terms", AsyncMock(return_value=[])):
         try:
-            return await routes.cleanup(CleanupRequest(text=text), user=user), None
+            return await routes.cleanup(request, user=user), None
         except Exception as error:
             return None, error
