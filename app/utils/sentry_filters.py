@@ -113,6 +113,33 @@ def drop_http_402_event(event: Event, hint: Hint) -> Event | None:
     return event
 
 
+# ------------------------------------------------ expected user outcomes
+
+# A user sending a file with no speech, a language we do not serve or a file
+# type we do not read is an answer to tell the user, not a fault of ours.
+# Matched by class name so this module imports nothing from the apps; the
+# guard test in tests/unit/test_sentry_filters.py checks every name resolves.
+EXPECTED_OUTCOME_EXCEPTIONS = frozenset(
+    {"NoClearSpeechError", "UnsupportedLanguageError"}
+)
+
+
+def event_is_expected_user_outcome(event: Event, hint: Hint | None) -> bool:
+    """Return True when the event is a normal user outcome, not an error."""
+    exc = _exception_from_hint(hint)
+    if exc is not None and any(
+        cls.__name__ in EXPECTED_OUTCOME_EXCEPTIONS for cls in type(exc).__mro__
+    ):
+        return True
+    exception = event.get("exception") or {}
+    values = exception.get("values") if isinstance(exception, dict) else None
+    # Only the outermost exception (last value): earlier values are its
+    # causes/contexts, and a real fault raised while handling a user outcome
+    # must still be reported.
+    last = values[-1] if values else None
+    return isinstance(last, dict) and last.get("type") in EXPECTED_OUTCOME_EXCEPTIONS
+
+
 # ------------------------------------------------------------ lifespan noise
 
 
@@ -303,6 +330,8 @@ def shrink_oversized_event(event: Event, limit: int = MAX_EVENT_CHARS) -> None:
 
 
 def _process_event(event: Event, hint: Hint) -> Event | None:
+    if event_is_expected_user_outcome(event, hint):
+        return None
     if event_is_lifespan_shutdown_cancel(event, hint):
         return None
     if event_is_duplicate_handler_log(event, hint):
