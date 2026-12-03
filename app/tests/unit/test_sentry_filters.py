@@ -161,7 +161,6 @@ def test_install_attaches_processor_when_sentry_active(monkeypatch: object) -> N
 
 def test_expected_outcome_names_match_real_classes() -> None:
     """Renaming an exception must not silently re-open its alerts."""
-    from apps.ocr.document_intelligence.loader import UnsupportedFileTypeError
     from apps.transcribe.free_engine import (
         NoClearSpeechError,
         UnsupportedLanguageError,
@@ -170,7 +169,7 @@ def test_expected_outcome_names_match_real_classes() -> None:
 
     real = {
         cls.__name__
-        for cls in (NoClearSpeechError, UnsupportedLanguageError, UnsupportedFileTypeError)
+        for cls in (NoClearSpeechError, UnsupportedLanguageError)
     }
     assert real == EXPECTED_OUTCOME_EXCEPTIONS
 
@@ -188,3 +187,15 @@ def test_user_outcomes_are_not_reported_but_real_errors_are() -> None:
     )
     assert not event_is_expected_user_outcome({}, hint(TimeoutError("redis")))
     assert not event_is_expected_user_outcome({}, hint(RuntimeError("boom")))
+
+
+def test_real_fault_raised_while_handling_a_user_outcome_is_kept() -> None:
+    """A chained cause/context that is a user outcome must not hide the fault."""
+    from utils.sentry_filters import event_is_expected_user_outcome
+
+    event = {
+        "exception": {
+            "values": [{"type": "NoClearSpeechError"}, {"type": "ConnectionError"}]
+        }
+    }
+    assert not event_is_expected_user_outcome(event, None)

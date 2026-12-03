@@ -120,7 +120,7 @@ def drop_http_402_event(event: Event, hint: Hint) -> Event | None:
 # Matched by class name so this module imports nothing from the apps; the
 # guard test in tests/unit/test_sentry_filters.py checks every name resolves.
 EXPECTED_OUTCOME_EXCEPTIONS = frozenset(
-    {"NoClearSpeechError", "UnsupportedLanguageError", "UnsupportedFileTypeError"}
+    {"NoClearSpeechError", "UnsupportedLanguageError"}
 )
 
 
@@ -133,10 +133,11 @@ def event_is_expected_user_outcome(event: Event, hint: Hint | None) -> bool:
         return True
     exception = event.get("exception") or {}
     values = exception.get("values") if isinstance(exception, dict) else None
-    return any(
-        isinstance(v, dict) and v.get("type") in EXPECTED_OUTCOME_EXCEPTIONS
-        for v in values or []
-    )
+    # Only the outermost exception (last value): earlier values are its
+    # causes/contexts, and a real fault raised while handling a user outcome
+    # must still be reported.
+    last = values[-1] if values else None
+    return isinstance(last, dict) and last.get("type") in EXPECTED_OUTCOME_EXCEPTIONS
 
 
 # ------------------------------------------------------------ lifespan noise
