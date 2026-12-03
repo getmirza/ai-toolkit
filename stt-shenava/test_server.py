@@ -300,6 +300,7 @@ def test_persian_goes_whole_to_the_worker_pool(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(server, "recognizer", lambda: Pool())
     text, words = server.transcribe_samples(np.zeros(100 * SR, dtype=np.float32))
     assert (text, seen, words[0]["word"]) == ("سلام", [100 * SR], "سلام")
+    assert words[0]["end"] == 0.5
 
 
 def test_persian_sliver_is_not_sent_to_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:

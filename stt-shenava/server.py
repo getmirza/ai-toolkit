@@ -338,7 +338,10 @@ def transcribe_samples(
     """Transcribe in order; return the joined text and its words."""
     if language != "en":
         pcm = audio if len(audio) >= MIN_CHUNK_SAMPLES else np.zeros(0, dtype=np.float32)
-        return recognizer().transcribe(pcm) if len(pcm) else ("", [])
+        if not len(pcm):
+            return "", []
+        text, words = recognizer().transcribe(pcm)
+        return text, close_word_gaps(words)  # tinyasr word ends are short, like the old token times
     model = english_recognizer()
     parts = []
     words: list[dict[str, object]] = []
