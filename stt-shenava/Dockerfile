@@ -1,6 +1,19 @@
-# Free STT engine: Shenava Koochik v1.0 (sherpa-onnx CTC) on CPU.
-# The model is baked into the image, so the container never needs Hugging Face
+# Free STT engine: Persian = Shenava Rizeh v1.5 on the tinyasr engine (GPL-3.0-or-later), English =
+# Parakeet and a Whisper language check (sherpa-onnx), all on CPU.
+# The models are baked into the image, so the container never needs Hugging Face
 # at runtime and survives restarts without network access.
+
+# Stage 1: build rizeh-worker (a small program linking tinyasr; pinned commit, no other dependencies).
+FROM rust:1-slim-bookworm AS worker
+ARG TINYASR_COMMIT=5144cc9dc6251fc6f451d59f3431e1664ab07fc3
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /build && cd /build \
+    && curl -fsSL "https://github.com/dkaraush/tinyasr/archive/${TINYASR_COMMIT}.tar.gz" | tar xz \
+    && mv tinyasr-${TINYASR_COMMIT} tinyasr
+COPY rizeh-worker /build/rizeh-worker
+RUN cd /build/rizeh-worker && cargo build --release && cp target/release/rizeh-worker /rizeh-worker
+
 FROM python:3.12-slim
 
 RUN apt-get update \
@@ -11,9 +24,15 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-ARG MODEL_REPO=PersianML/Shenava-Koochik-v1.0-sherpa-onnx
-ARG MODEL_REVISION=103ab95b7a3918031537d0b26f2cfa45a21831d5
-RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${MODEL_REPO}', revision='${MODEL_REVISION}', local_dir='/models/shenava-koochik', allow_patterns=['model.onnx', 'tokens.txt', 'LICENSE'])"
+ARG MODEL_REPO=Reza2kn/Shenava-Rizeh-v1.5
+ARG MODEL_REVISION=1ffa079afe0f093ce9074f1a5cebf8b7101d9813
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('${MODEL_REPO}', revision='${MODEL_REVISION}', local_dir='/models/shenava-rizeh', allow_patterns=['shenava-rizeh-v1.5.tzf', 'silero_vad.onnx', 'README.md'])" \
+    && cd /models/shenava-rizeh && mv shenava-rizeh-v1.5.tzf model.tzf && rm -rf .cache \
+    && printf '%s\n' \
+       "e04254685527e8d8a708d0cfd2e0dc18d1a589a002e9beb898057c6904dfd78a  model.tzf" \
+       "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31  silero_vad.onnx" \
+       | sha256sum -c -
+COPY --from=worker /rizeh-worker /usr/local/bin/rizeh-worker
 
 # English model (NVIDIA Parakeet TDT 0.6B v2, int8) and the Whisper small
 # language check (int8), both from the sherpa-onnx model releases. Only the
