@@ -480,6 +480,81 @@ class TestWebDownloader:
         assert mock_client.get.await_count == 6
         assert sleeps == [1, 2, 4, 8, 15.0]
 
+    async def test_download_bytes_waits_out_a_slow_storage_write(self) -> None:
+        """
+        Production evidence 2026-12-03 (AI-TOOLKIT-33): media answered 503
+        storage_not_ready (Retry-After: 1) while a voice note's storage write
+        took 5.3s. The old loop slept 1+1+1 = 3s and failed the dictation.
+        """
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        clock = {"now": 0.0}
+        write_done_at = 5.4
+
+        async def media_get(_url: str) -> httpx.Response:
+            if clock["now"] < write_done_at:
+                return httpx.Response(
+                    503,
+                    headers={"retry-after": "1", "cache-control": "no-store"},
+                    json={"error_code": "storage_not_ready"},
+                    request=req,
+                )
+            return httpx.Response(
+                200,
+                headers={"content-length": "2"},
+                content=b"ok",
+                request=req,
+            )
+
+        async def advance_clock(seconds: float) -> None:
+            clock["now"] += seconds
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=media_get)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch(
+                "utils.downloaders.web.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+            patch("utils.downloaders.web.asyncio.sleep", side_effect=advance_clock),
+        ):
+            buf = await web_downloader.download_bytes(
+                "https://media.example/dictation.wav"
+            )
+
+        assert buf.read() == b"ok"
+
+    async def test_download_bytes_gives_up_on_a_503_that_never_clears(self) -> None:
+        """A storage write that never lands still fails, within ~30s."""
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        unavailable = httpx.Response(503, headers={"retry-after": "1"}, request=req)
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=unavailable)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        sleeps: list[float] = []
+
+        async def record_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch(
+                "utils.downloaders.web.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+            patch("utils.downloaders.web.asyncio.sleep", side_effect=record_sleep),
+            pytest.raises(httpx.HTTPStatusError),
+        ):
+            await web_downloader.download_bytes("https://media.example/dictation.wav")
+
+        assert 20 <= sum(sleeps) <= 40
+
     async def test_fetch_with_404_retries_window_at_least_90s(self) -> None:
         """The total 404 retry window must cover ~90s of storage lag."""
         total = sum(

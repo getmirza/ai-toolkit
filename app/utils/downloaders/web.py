@@ -72,6 +72,33 @@ async def _fetch_with_404_retries(
     return response
 
 
+# Media answers 503 storage_not_ready (Retry-After: 1) while an upload's
+# storage write is still running; it is normal flow control, not an outage.
+# Production evidence (2026-12-03, AI-TOOLKIT-33): a 41 KB voice note took
+# 5.3s to store, and the old loop (sleeps capped at Retry-After, 1+1+1 = 3s)
+# failed the dictation 0.3s before it landed. Back off from Retry-After up to
+# 15s per sleep, ~30s in total (1+2+4+8+15), well inside media's own 120s
+# lost-write limit.
+_503_RETRY_ATTEMPTS = 5
+_503_RETRY_MAX_SLEEP_SECONDS = 15.0
+
+
+async def _fetch_until_stored(
+    fetch: Callable[[str], Awaitable[httpx.Response]],
+    target: str,
+) -> httpx.Response:
+    response = await _fetch_with_404_retries(fetch, target)
+    for attempt in range(_503_RETRY_ATTEMPTS):
+        if response.status_code != 503:
+            break
+        retry_after = int(response.headers.get("retry-after", "1") or "1")
+        await asyncio.sleep(
+            min(max(retry_after, 2**attempt), _503_RETRY_MAX_SLEEP_SECONDS)
+        )
+        response = await _fetch_with_404_retries(fetch, target)
+    return response
+
+
 def _incomplete_body_error(
     response: httpx.Response,
     body: bytes,
@@ -84,14 +111,9 @@ async def _download_with_retries(
     download_url: str,
 ) -> tuple[httpx.Response, bytes]:
     for attempt in range(_TRANSIENT_DOWNLOAD_ATTEMPTS):
-        response = await _fetch_with_404_retries(fetch, download_url)
-
-        if response.status_code == 503:
-            if attempt + 1 >= _TRANSIENT_DOWNLOAD_ATTEMPTS:
-                response.raise_for_status()
-            retry_after = int(response.headers.get("retry-after", "1") or "1")
-            await asyncio.sleep(min(retry_after, 2**attempt))
-            continue
+        # A 503 still left here has outlasted its own retry window, so
+        # raise_for_status below reports it.
+        response = await _fetch_until_stored(fetch, download_url)
 
         try:
             response.raise_for_status()
