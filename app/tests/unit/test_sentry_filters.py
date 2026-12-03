@@ -154,3 +154,37 @@ def test_install_attaches_processor_when_sentry_active(monkeypatch: object) -> N
         assert added == [sentry_filters.drop_http_402_event]
     finally:
         sentry_filters._INSTALLED = False
+
+
+# ------------------------------------------------ expected user outcomes
+
+
+def test_expected_outcome_names_match_real_classes() -> None:
+    """Renaming an exception must not silently re-open its alerts."""
+    from apps.ocr.document_intelligence.loader import UnsupportedFileTypeError
+    from apps.transcribe.free_engine import (
+        NoClearSpeechError,
+        UnsupportedLanguageError,
+    )
+    from utils.sentry_filters import EXPECTED_OUTCOME_EXCEPTIONS
+
+    real = {
+        cls.__name__
+        for cls in (NoClearSpeechError, UnsupportedLanguageError, UnsupportedFileTypeError)
+    }
+    assert real == EXPECTED_OUTCOME_EXCEPTIONS
+
+
+def test_user_outcomes_are_not_reported_but_real_errors_are() -> None:
+    from apps.transcribe.free_engine import NoClearSpeechError
+    from utils.sentry_filters import event_is_expected_user_outcome
+
+    def hint(exc: BaseException) -> dict:
+        return {"exc_info": (type(exc), exc, None)}
+
+    assert event_is_expected_user_outcome({}, hint(NoClearSpeechError(0, 32.0)))
+    assert event_is_expected_user_outcome(
+        {"exception": {"values": [{"type": "NoClearSpeechError"}]}}, None
+    )
+    assert not event_is_expected_user_outcome({}, hint(TimeoutError("redis")))
+    assert not event_is_expected_user_outcome({}, hint(RuntimeError("boom")))
