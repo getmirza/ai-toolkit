@@ -376,6 +376,71 @@ class TestWebDownloader:
         assert buf.read() == b"0123456789"
         assert mock_client.get.await_count == 3
 
+    async def test_download_bytes_waits_for_media_still_writing(self) -> None:
+        """503 without Retry-After: 23 s of patience, not 3 s (file was being stored)."""
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        unavailable = httpx.Response(503, request=req)
+        complete = httpx.Response(
+            200, headers={"content-length": "4"}, content=b"RIFF", request=req
+        )
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[unavailable] * 5 + [complete])
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        sleep = AsyncMock()
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch("utils.downloaders.web.httpx.AsyncClient", return_value=mock_client),
+            patch("utils.downloaders.web.asyncio.sleep", new=sleep),
+        ):
+            buf = await web_downloader.download_bytes(
+                "https://media.example/dictation.wav"
+            )
+        assert buf.read() == b"RIFF"
+        assert [c.args[0] for c in sleep.await_args_list] == [1, 2, 4, 8, 8]
+
+    async def test_download_bytes_gives_up_on_a_media_that_stays_503(self) -> None:
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(
+            side_effect=[httpx.Response(503, request=req) for _ in range(6)]
+        )
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch("utils.downloaders.web.httpx.AsyncClient", return_value=mock_client),
+            patch("utils.downloaders.web.asyncio.sleep", new=AsyncMock()),
+            pytest.raises(httpx.HTTPStatusError),
+        ):
+            await web_downloader.download_bytes("https://media.example/dictation.wav")
+        assert mock_client.get.await_count == 6
+
+    async def test_download_bytes_ignores_odd_retry_after(self) -> None:
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        odd = httpx.Response(503, headers=[(b"retry-after", "²".encode("latin-1"))], request=req)
+        complete = httpx.Response(
+            200, headers={"content-length": "4"}, content=b"RIFF", request=req
+        )
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[odd, complete])
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        sleep = AsyncMock()
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch("utils.downloaders.web.httpx.AsyncClient", return_value=mock_client),
+            patch("utils.downloaders.web.asyncio.sleep", new=sleep),
+        ):
+            buf = await web_downloader.download_bytes(
+                "https://media.example/dictation.wav"
+            )
+        assert buf.read() == b"RIFF"
+        assert [c.args[0] for c in sleep.await_args_list] == [1]
+
     async def test_download_bytes_retries_remote_protocol_error(self) -> None:
         req = httpx.Request("GET", "https://media.example/file.pdf")
         broken = httpx.Response(200, request=req)
