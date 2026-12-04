@@ -1,5 +1,6 @@
 """Failed OCR pages: retried, never checkpointed, never charged."""
 
+import asyncio
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -215,3 +216,38 @@ async def test_degraded_pages_are_named_and_not_charged(tmp_path: Path) -> None:
     assert output.provider_meta["degraded_pages"] == [2]
     assert "کیفیت" in output.result.splitlines()[0]
     assert "۲" in output.result.splitlines()[0]
+
+
+@pytest.mark.document_intelligence
+async def test_page_saves_stay_within_the_page_limit() -> None:
+    # 2026-11-30 (AI-TOOLKIT-31): a 116-page PDF read in native mode finished
+    # pages faster than Redis saved them; ~100 saves ran at once and filled
+    # the Redis connection pool ("Too many connections"), so no page was saved.
+    in_flight = 0
+    peak = 0
+
+    async def slow_save(*_args) -> None:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+
+    async def instant(_self, page):
+        return _ok(page)
+
+    pipe = DocumentIntelligencePipeline(max_concurrent_pages=2)
+    with (
+        patch.object(DocumentIntelligencePipeline, "_process_page", instant),
+        patch(
+            "apps.ocr.document_intelligence.pipeline.checkpoint_store.load_pages",
+            AsyncMock(return_value={}),
+        ),
+        patch(
+            "apps.ocr.document_intelligence.pipeline.checkpoint_store.save_page",
+            slow_save,
+        ),
+    ):
+        await pipe.process(_pdf(20), "doc.pdf", task_uid="t1")
+    pipe.cleanup()
+    assert peak <= 2
