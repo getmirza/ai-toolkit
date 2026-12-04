@@ -420,7 +420,7 @@ class TestWebDownloader:
 
     async def test_download_bytes_ignores_odd_retry_after(self) -> None:
         req = httpx.Request("GET", "https://media.example/dictation.wav")
-        odd = httpx.Response(503, headers={"retry-after": "²"}, request=req)
+        odd = httpx.Response(503, headers=[(b"retry-after", "²".encode("latin-1"))], request=req)
         complete = httpx.Response(
             200, headers={"content-length": "4"}, content=b"RIFF", request=req
         )
