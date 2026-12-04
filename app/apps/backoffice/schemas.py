@@ -68,6 +68,9 @@ class TaskRow(BaseModel):
     prompt_name: str | None
     cost: float
     refunded: bool
+    # "needs_review" / "pending" (refund not accepted by saas yet) / "refunded".
+    refund_state: str | None = None
+    refund_error: str | None = None
     error: str | None
 
 

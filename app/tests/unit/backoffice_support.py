@@ -124,7 +124,15 @@ async def seed_task(
     return uid
 
 
-async def seed_charge(task_uid: str, amount: float, *, refunded: bool = False) -> None:
+async def seed_charge(
+    task_uid: str,
+    amount: float,
+    *,
+    refunded: bool = False,
+    refund_state: str | None = None,
+    error_code: str | None = None,
+    amounts: tuple[str, str, str] | None = None,
+) -> None:
     """Insert a refund-ledger row for one task, as production writes it."""
     doc = {
         "_id": str(uuid4()),
@@ -135,6 +143,12 @@ async def seed_charge(task_uid: str, amount: float, *, refunded: bool = False) -
         "kept": not refunded,
         "refunded_at": hours_ago(0.5) if refunded else None,
     }
+    if refund_state:
+        doc["refund_state"] = refund_state
+        doc["last_refund_error"] = {"status_code": 409, "error_code": error_code}
+    if amounts:  # (returned, manual, unusable), as the refund pass stores them
+        doc["refund_returned_amount"], doc["refund_manual_amount"] = amounts[:2]
+        doc["refund_unusable_amount"] = amounts[2]
     await _insert("task_charges", doc)
 
 

@@ -345,7 +345,84 @@ async def _change_part(
         if result.modified_count:
             return amount
     logger.error("billing.attempt_update_failed attempt=%s key=%s", attempt_id, key)
-    return None
+    msg = "attempt ledger kept changing"
+    raise RuntimeError(msg)
+
+
+async def _lower_part(user_id: str, attempt_id: str, key: str, returned: float) -> None:
+    """
+    Lower the part ``key`` to what is still charged after ``returned`` coins came back.
+
+    Idempotent per charge: the part remembers how much it already gave back
+    (``returned``), so a repeat only lowers it by the difference (none).
+    """
+    ledger = _ledger()
+    doc_id = _doc_id(user_id, attempt_id)
+    for _ in range(_MAX_TRIES):
+        doc = await ledger.find_one({"_id": doc_id})
+        if doc is None:
+            return
+        parts = doc.get("parts") or []
+        index = next(
+            (i for i, p in enumerate(parts) if p.get("key") == key and _active(p)),
+            None,
+        )
+        if index is None:
+            return
+        part = parts[index]
+        already = float(part.get("returned") or 0.0)
+        delta = min(returned - already, float(part.get("charged") or 0.0))
+        if delta <= 1e-9:
+            return
+        result = await ledger.update_one(
+            {"_id": doc_id, "version": doc.get("version", 0)},
+            {
+                "$inc": {
+                    "version": 1,
+                    "charged": -delta,
+                    f"parts.{index}.charged": -delta,
+                },
+                "$set": {
+                    f"parts.{index}.returned": already + delta,
+                    "updated_at": _now(),
+                },
+            },
+        )
+        if result.modified_count:
+            return
+    logger.error("billing.attempt_update_failed attempt=%s key=%s", attempt_id, key)
+    msg = "attempt ledger kept changing"
+    raise RuntimeError(msg)
+
+
+async def partly_refunded(row: dict[str, Any], returned: object) -> bool:
+    """
+    Count only the coins that really came back. Never raises.
+
+    Used when saas gave part of a charge back and left the rest for a person:
+    the attempt stays charged for that rest. Safe to repeat. Returns False only
+    when the ledger could not be written; the caller then keeps the refund
+    pending and calls this again.
+    """
+    attempt_id, user_id, key = (
+        row.get("attempt_id"),
+        row.get("user_id"),
+        row.get("charge_key"),
+    )
+    try:
+        amount = float(str(returned))
+    except ValueError:
+        amount = 0.0
+    if not (attempt_id and user_id and key) or amount <= 0:
+        return True
+    try:
+        await _lower_part(str(user_id), str(attempt_id), str(key), amount)
+    except Exception:
+        logger.exception(
+            "billing.attempt_partial_refund_not_saved attempt=%s", attempt_id
+        )
+        return False
+    return True
 
 
 async def release(user_id: str, attempt_id: str, key: str) -> None:
@@ -376,19 +453,27 @@ async def remember_usage(
         logger.exception("billing.attempt_usage_not_saved attempt=%s", attempt_id)
 
 
-async def refunded(row: dict[str, Any]) -> None:
-    """Stop counting a refunded charge of an attempt. Never raises."""
+async def refunded(row: dict[str, Any]) -> bool:
+    """
+    Stop counting a refunded charge of an attempt. Never raises.
+
+    Safe to repeat: a part already marked refunded is left alone, so it is
+    never given back twice. Returns False only when the ledger could not be
+    written; the caller then keeps the charge open and calls this again.
+    """
     attempt_id, user_id, key = (
         row.get("attempt_id"),
         row.get("user_id"),
         row.get("charge_key"),
     )
     if not (attempt_id and user_id and key):
-        return
+        return True
     try:
         await _change_part(str(user_id), str(attempt_id), str(key), "refunded_at")
     except Exception:
         logger.exception("billing.attempt_refund_not_saved attempt=%s", attempt_id)
+        return False
+    return True
 
 
 async def init_indexes() -> None:

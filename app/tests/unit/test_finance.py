@@ -733,15 +733,17 @@ class TestCancelUsage:
         result = await cancel_usage("")
         assert result is None
 
-    async def test_returns_none_when_no_api_key(self) -> None:
-        """Should return None when finance API key is not set."""
-        from utils.billing.finance import cancel_usage
+    async def test_without_api_key_the_refund_is_not_done(self) -> None:
+        """No key means no HTTP request, so the coins are NOT back: not success."""
+        from utils.billing.finance import RefundNotDoneError, cancel_usage
 
         with patch("utils.billing.finance.Settings") as mock_settings:
             mock_settings.finance_api_key = None
-            result = await cancel_usage("usage_123")
+            with pytest.raises(RefundNotDoneError) as info:
+                await cancel_usage("usage_123")
 
-        assert result is None
+        assert info.value.retryable is True
+        assert info.value.error_code == "finance_key_missing"
 
     async def test_returns_none_when_usage_id_is_none(self) -> None:
         from utils.billing.finance import cancel_usage
@@ -753,7 +755,21 @@ class TestCancelUsage:
         from utils.billing.finance import cancel_usage
 
         mock_client = AsyncMock()
-        mock_client.post = AsyncMock()
+        mock_client.post = AsyncMock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "refund_contract": 1,
+                    "outcome": "restored",
+                    "usable": True,
+                    "returned_coins": "1",
+                    "manual_credit_coins": "0",
+                    "unusable_coins": "0",
+                    "amount": "1",
+                    "replay_of": None,
+                },
+            )
+        )
 
         with (
             patch("utils.billing.finance.Settings") as mock_settings,

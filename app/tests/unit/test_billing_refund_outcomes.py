@@ -9,6 +9,7 @@ marked refunded, so the refund was lost for good.
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -26,18 +27,57 @@ TRACE = "0198f7a2-5b1c-7d3e-8a4f-0123456789ab"
 Reply = httpx.Response | Exception
 
 
+def _coins(value: object) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except ArithmeticError:
+        return Decimal(0)
+
+
+def ok(coins: str = "2.4", **over: object) -> httpx.Response:
+    """
+    Return saas's cancel answer (contract 1); by default all coins are back.
+
+    ``amount`` (the refund amount) defaults to the sum of the three parts,
+    which is the contract's invariant; override it to break the invariant.
+    """
+    body: dict[str, object] = {
+        "refund_contract": 1,
+        "outcome": "restored",
+        "usable": True,
+        "returned_coins": coins,
+        "manual_credit_coins": "0",
+        "unusable_coins": "0",
+        "replay_of": None,
+        "uid": "reversal-1",
+    }
+    body.update(over)
+    if "amount" not in over:
+        parts = (
+            body["returned_coins"],
+            body["manual_credit_coins"],
+            body["unusable_coins"],
+        )
+        body["amount"] = str(sum((_coins(part) for part in parts), Decimal(0)))
+    return httpx.Response(200, json=body)
+
+
 class FakeSaas:
     """Scripted answers of ``POST /usages/{id}/cancel``; the last one repeats."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.replies: list[Reply] = [httpx.Response(200, json={})]
+        self.replies: list[Reply] = [ok()]
         self.calls: list[str] = []
         self.pauses: list[float] = []
         self.clock = [NOW]
+        self.mono = [1000.0]
         monkeypatch.setattr(finance.Settings, "finance_api_key", "test-key")
         monkeypatch.setattr(refunds.Settings, "refund_failed_tasks_enabled", True)
         monkeypatch.setattr(finance, "get_ufaas_client", self._client)
         monkeypatch.setattr(finance, "_pause", self._pause)
+        monkeypatch.setattr(finance, "jitter", lambda seconds: seconds)
+        monkeypatch.setattr(finance, "_clock", lambda: self.mono[0])
+        finance.reset_cancel_breaker()
         monkeypatch.setattr(refunds, "_now", lambda: self.clock[0])
 
     def answer(self, *replies: Reply) -> None:
@@ -61,7 +101,21 @@ class FakeSaas:
         self.pauses.append(seconds)
 
     def later(self, **delta: float) -> None:
-        self.clock[0] += timedelta(**delta)
+        step = timedelta(**delta)
+        self.clock[0] += step
+        self.mono[0] += step.total_seconds()
+
+
+@pytest.fixture(autouse=True)
+async def clean_ledgers(db: None):
+    """Empty the shared ledgers before and after each test."""
+    from utils.billing import attempts
+
+    for ledger in (refunds._ledger(), attempts._ledger()):
+        await ledger.delete_many({})
+    yield
+    for ledger in (refunds._ledger(), attempts._ledger()):
+        await ledger.delete_many({})
 
 
 @pytest.fixture
@@ -107,7 +161,7 @@ async def test_a_cancel_that_saas_accepts_marks_the_row_refunded(
     db: None, saas: FakeSaas
 ) -> None:
     task, usage = await _charged()
-    saas.answer(httpx.Response(200, json={"uid": "reversal-1"}))
+    saas.answer(ok())
 
     assert await refunds.refund_task(task, reason="task_failed") == 1
 
@@ -122,7 +176,7 @@ async def test_a_repeated_cancel_returns_the_first_reversal_and_counts_once(
 ) -> None:
     # saas answers a second cancel of the same usage with the existing reversal.
     task, usage = await _charged()
-    saas.answer(httpx.Response(200, json={"uid": "reversal-1", "repeat": True}))
+    saas.answer(ok(outcome="replay", replay_of="restored"))
 
     assert await refunds.refund_task(task, reason="task_failed") == 1
     assert await refunds.refund_task(task, reason="task_failed") == 0
@@ -130,16 +184,22 @@ async def test_a_repeated_cancel_returns_the_first_reversal_and_counts_once(
     assert saas.calls == [f"/usages/{usage}/cancel"]  # no second call at all
 
 
-async def test_an_old_saas_without_409_or_503_still_works(
-    db: None, saas: FakeSaas
+async def test_an_old_saas_without_the_refund_contract_stays_pending(
+    db: None, saas: FakeSaas, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Old saas: a plain 200, with a legacy body or none at all.
+    # saas 0.1.19 answers 200 even when the debt did not change, so a 200 alone
+    # proves nothing: without "refund_contract" the row waits (never done).
     for reply in (httpx.Response(200, json={"uid": "x"}), httpx.Response(204)):
         task, usage = await _charged()
         saas.answer(reply)
-        assert await refunds.refund_task(task, reason="task_failed") == 1
-        assert (await _row(usage))["refund_state"] == "refunded"
-    assert saas.pauses == []
+        with caplog.at_level("WARNING", logger=refunds.__name__):
+            assert await refunds.refund_task(task, reason="task_failed") == 0
+        row = await _row(usage)
+        assert row["refunded_at"] is None
+        assert row["refund_state"] == "pending"
+        assert row["last_refund_error"]["error_code"] == "refund_contract_missing"
+    assert "deploy saas first" in caplog.text
+    assert saas.pauses == []  # the same answer again would change nothing
 
 
 # --- retryable: 503, 5xx, timeout, lost connection ------------------------
@@ -191,7 +251,7 @@ async def test_503_that_clears_on_the_second_try_is_refunded_without_pending(
     db: None, saas: FakeSaas
 ) -> None:
     task, usage = await _charged()
-    saas.answer(_busy("1"), httpx.Response(200, json={"uid": "r"}))
+    saas.answer(_busy("1"), ok())
 
     assert await refunds.refund_task(task, reason="task_failed") == 1
 
@@ -237,7 +297,7 @@ async def test_a_pending_row_waits_for_its_time_then_refunds_exactly_once(
 
     # Due, and saas is healthy again: refunded, and counted once.
     saas.later(hours=1)
-    saas.answer(httpx.Response(200, json={"uid": "r"}))
+    saas.answer(ok())
     assert await refunds.refund_task(task, reason="sweep") == 1
     assert await refunds.refund_task(task, reason="sweep") == 0
 
@@ -258,7 +318,7 @@ async def test_the_sweep_retries_a_pending_row_even_when_it_was_kept(
     assert await refunds.refund_task(task, reason="undelivered", include_kept=True) == 0
 
     saas.later(hours=1)
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     counts = await refunds.sweep_once(now=saas.clock[0])
 
     assert counts["retried"] == 1
@@ -334,7 +394,7 @@ async def test_a_failed_refund_does_not_stop_the_other_charges_of_the_task(
     task, _first = await _charged()
     usage = SimpleNamespace(uid=str(uuid4()), amount=1.0)
     await refunds.remember_charge(usage, {"service": "ocr", "task_uid": task})
-    saas.answer(_conflict(), httpx.Response(200, json={}))
+    saas.answer(_conflict(), ok())
 
     assert await refunds.refund_task(task, reason="task_failed") == 1
 
@@ -356,7 +416,7 @@ async def test_the_attempt_part_is_given_back_only_after_saas_accepts(
     given_back.assert_not_awaited()
 
     saas.later(hours=1)
-    saas.answer(httpx.Response(200, json={}))
+    saas.answer(ok())
     await refunds.refund_task(task, reason="task_failed")
     given_back.assert_awaited_once()
 
