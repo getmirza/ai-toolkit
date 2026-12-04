@@ -15,7 +15,7 @@ from .gdrive import (
 )
 from .url_safety import assert_safe_url
 
-# Incomplete body / protocol error: 4 attempts. A 503 from Media means the file is still being
+# Incomplete body / protocol error: stop at attempt 4 (one counter is shared, so earlier 503s use it up). A 503 from Media means the file is still being
 # written (2026-12-03: a 41 KB dictation took 5.3 s to store under load; 3 s of waiting failed
 # the task): 6 attempts, waits 1+2+4+8+8 = 23 s unless the server sends Retry-After.
 _TRANSIENT_DOWNLOAD_ATTEMPTS = 4
@@ -97,7 +97,7 @@ async def _download_with_retries(
             retry_after = response.headers.get("retry-after")
             wait = (
                 min(int(retry_after), 2**attempt)
-                if retry_after and retry_after.isdigit()
+                if retry_after and retry_after.isascii() and retry_after.isdigit()
                 else min(2**attempt, _UNAVAILABLE_MAX_WAIT_S)
             )
             await asyncio.sleep(wait)

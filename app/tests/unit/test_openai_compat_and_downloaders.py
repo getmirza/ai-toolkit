@@ -418,6 +418,29 @@ class TestWebDownloader:
             await web_downloader.download_bytes("https://media.example/dictation.wav")
         assert mock_client.get.await_count == 6
 
+    async def test_download_bytes_ignores_odd_retry_after(self) -> None:
+        req = httpx.Request("GET", "https://media.example/dictation.wav")
+        odd = httpx.Response(503, headers={"retry-after": "²"}, request=req)
+        complete = httpx.Response(
+            200, headers={"content-length": "4"}, content=b"RIFF", request=req
+        )
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(side_effect=[odd, complete])
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        sleep = AsyncMock()
+        with (
+            patch("utils.downloaders.web.assert_safe_url"),
+            patch("utils.downloaders.web.is_gdrive_url", return_value=False),
+            patch("utils.downloaders.web.httpx.AsyncClient", return_value=mock_client),
+            patch("utils.downloaders.web.asyncio.sleep", new=sleep),
+        ):
+            buf = await web_downloader.download_bytes(
+                "https://media.example/dictation.wav"
+            )
+        assert buf.read() == b"RIFF"
+        assert [c.args[0] for c in sleep.await_args_list] == [1]
+
     async def test_download_bytes_retries_remote_protocol_error(self) -> None:
         req = httpx.Request("GET", "https://media.example/file.pdf")
         broken = httpx.Response(200, request=req)
