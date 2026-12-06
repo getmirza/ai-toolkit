@@ -1,4 +1,5 @@
-"""Keyboard quality telemetry: schema, Prometheus counters, Rybbit forwarding.
+"""
+Keyboard quality telemetry: schema, Prometheus counters, Rybbit forwarding.
 
 Contract: keyboard/QUALITY_TELEMETRY.md in the Mirza workspace ("Schema v1",
 "Never in telemetry", "Backend"). Summaries carry counters, durations and
@@ -39,7 +40,10 @@ logger = logging.getLogger(__name__)
 MAX_ITEMS = 20
 MAX_COUNT = 1_000_000
 MAX_MS = 86_400_000  # one day
-UUID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+UUID_PATTERN = (
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 Stage = Literal[
     "start",
@@ -64,6 +68,8 @@ Uuid = Annotated[str, StringConstraints(pattern=UUID_PATTERN)]
 
 
 class _Summary(BaseModel):
+    """Fields every summary carries (contract "Schema v1", common section)."""
+
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_version: Literal[1] = Field(alias="schema")
@@ -75,6 +81,8 @@ class _Summary(BaseModel):
 
 
 class TypingSummary(_Summary):
+    """One summary per input context (contract "kind = typing")."""
+
     kind: Literal["typing"]
     typed_chars: Count
     deleted_chars: Count
@@ -96,6 +104,8 @@ class TypingSummary(_Summary):
 
 
 class VoiceSummary(_Summary):
+    """One summary per dictation turn (contract "kind = voice")."""
+
     kind: Literal["voice"]
     turn: Uuid
     stages: list[Stage] = Field(min_length=1, max_length=8)
@@ -106,14 +116,16 @@ class VoiceSummary(_Summary):
     @classmethod
     def _stages_unique(cls, value: list[str]) -> list[str]:
         if len(set(value)) != len(value):
-            raise ValueError("stages must be unique")
+            raise ValueError("stages must be unique")  # noqa: TRY003
         return value
 
 
-QualityItem = Annotated[Union[TypingSummary, VoiceSummary], Field(discriminator="kind")]
+QualityItem = Annotated[TypingSummary | VoiceSummary, Field(discriminator="kind")]
 
 
 class QualityBatch(BaseModel):
+    """Request body of POST /dictation/quality."""
+
     model_config = ConfigDict(extra="forbid")
 
     items: list[QualityItem] = Field(min_length=1, max_length=MAX_ITEMS)
@@ -123,6 +135,7 @@ class NoEchoRoute(APIRoute):
     """Route whose 422 response and log line carry no submitted values."""
 
     def get_route_handler(self) -> Callable[[Request], Any]:
+        """Wrap the route so a validation failure becomes a value-free 422."""
         handler = super().get_route_handler()
 
         async def no_echo_handler(request: Request) -> Response:
@@ -164,7 +177,7 @@ class _KeyboardCounter(Counter):
 
     def _key(self, values: dict[str, str]) -> tuple[str, ...]:
         if set(values) != set(self.label_names):
-            raise ValueError(f"{self.name}: labels must be {self.label_names}")
+            raise ValueError(f"{self.name}: labels must be {self.label_names}")  # noqa: TRY003
         out = []
         for name in self.label_names:
             value = str(values[name])
@@ -184,6 +197,7 @@ _BASE_LABELS: dict[str, tuple[str, ...]] = {
 
 
 def _counter(name: str, doc: str, **extra: tuple[str, ...]) -> _KeyboardCounter:
+    """Register a keyboard counter labelled by platform, app_version, keyboard."""
     return REGISTRY.register(_KeyboardCounter(name, doc, {**_BASE_LABELS, **extra}))
 
 
@@ -252,7 +266,8 @@ def record_metrics(items: list[TypingSummary | VoiceSummary]) -> None:
             INSERTED_CHARS.inc(item.paste_chars, source="paste", **labels)
             INSERTED_CHARS.inc(item.voice_chars, source="voice", **labels)
             for event in SWIPE_EVENTS:
-                SWIPE_EVENTS_TOTAL.inc(getattr(item, f"swipe_{event}"), event=event, **labels)
+                count = getattr(item, f"swipe_{event}")
+                SWIPE_EVENTS_TOTAL.inc(count, event=event, **labels)
             continue
         for stage in item.stages:
             VOICE_STAGES.inc(stage=stage, **labels)
@@ -275,12 +290,14 @@ class Dedupe:
         max_size: int = DEDUPE_MAX,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Set the TTL, size bound and clock (tests inject a fake clock)."""
         self._ttl = ttl
         self._max = max_size
         self._clock = clock
         self._seen: collections.OrderedDict[str, float] = collections.OrderedDict()
 
     def first_time(self, key: str) -> bool:
+        """Return True the first time a key is seen within the TTL."""
         now = self._clock()
         while self._seen:
             oldest_at = next(iter(self._seen.values()))
@@ -309,12 +326,14 @@ class RateLimiter:
         window: float = RATE_WINDOW_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Set the per-window limit and clock (tests inject a fake clock)."""
         self._limit = limit
         self._window = window
         self._clock = clock
         self._hits: dict[str, collections.deque[float]] = {}
 
     def allow(self, user_id: str) -> bool:
+        """Record a batch for this user; False when the window is full."""
         now = self._clock()
         key = hashlib.sha256(user_id.encode()).hexdigest()
         if key not in self._hits and len(self._hits) >= RATE_MAX_KEYS:
@@ -369,12 +388,17 @@ TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 
 class RybbitError(Exception):
+    """Rybbit answered with a non-2xx status (only the status is kept)."""
+
     def __init__(self, status: int) -> None:
+        """Keep the HTTP status only, never the response body."""
         super().__init__(f"status {status}")
         self.status = status
 
 
-def _event(name: str, anonymous_id: str, keyboard: str, props: dict[str, Any]) -> dict[str, Any] | None:
+def _event(
+    name: str, anonymous_id: str, keyboard: str, props: dict[str, Any]
+) -> dict[str, Any] | None:
     properties = json.dumps(props, separators=(",", ":"), sort_keys=True)
     if len(properties) > RYBBIT_PROPERTY_LIMIT:
         FORWARDS.inc(outcome="dropped")
@@ -393,7 +417,7 @@ def _event(name: str, anonymous_id: str, keyboard: str, props: dict[str, Any]) -
 def rybbit_events(items: list[TypingSummary | VoiceSummary]) -> list[dict[str, Any]]:
     """Map accepted summaries to Rybbit custom events (contract: "Backend")."""
     events: list[dict[str, Any] | None] = []
-    for item in items:
+    for item in items:  # one Rybbit event per voice stage, one per typing summary
         base: dict[str, Any] = {
             "platform": item.platform,
             "app_version": version_label(item.app_version),
@@ -433,11 +457,13 @@ class Forwarder:
     """Bounded asyncio queue drained by one background task. Never raises into requests."""
 
     def __init__(self, maxsize: int = QUEUE_MAX) -> None:
+        """Create an idle forwarder; the worker starts on the first submit."""
         self._maxsize = maxsize
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._task: asyncio.Task[None] | None = None
 
     def submit(self, events: list[dict[str, Any]]) -> None:
+        """Queue events for Rybbit; never raises and never waits."""
         if not events:
             return
         if not _rybbit_configured():
@@ -459,11 +485,15 @@ class Forwarder:
         if self._task is None or self._task.done() or self._task.get_loop() is not loop:
             self._queue = asyncio.Queue(self._maxsize)
             self._task = loop.create_task(self._run(self._queue))
-        assert self._queue is not None
+        if self._queue is None:
+            raise RuntimeError("forwarder queue missing")
         return self._queue
 
     async def _run(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        async with httpx.AsyncClient(timeout=RYBBIT_TIMEOUT_S, transport=TRANSPORT) as client:
+        """Drain the queue, one POST per event; failures are counted and logged."""
+        async with httpx.AsyncClient(
+            timeout=RYBBIT_TIMEOUT_S, transport=TRANSPORT
+        ) as client:
             while True:
                 event = await queue.get()
                 try:
@@ -471,8 +501,14 @@ class Forwarder:
                     FORWARDS.inc(outcome="sent")
                 except Exception as exc:  # the body is never logged, only the failure kind
                     FORWARDS.inc(outcome="failed")
-                    detail = f"status {exc.status}" if isinstance(exc, RybbitError) else type(exc).__name__
-                    logger.warning("Rybbit keyboard quality forward failed: %s", detail)
+                    detail = (
+                        f"status {exc.status}"
+                        if isinstance(exc, RybbitError)
+                        else type(exc).__name__
+                    )
+                    logger.warning(
+                        "Rybbit keyboard quality forward failed: %s", detail
+                    )
                 finally:
                     queue.task_done()
 
@@ -482,8 +518,10 @@ class Forwarder:
             await self._queue.join()
 
     async def aclose(self) -> None:
+        """Stop the background worker (tests and shutdown)."""
         task = self._task
-        if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
+        same_loop = task is not None and task.get_loop() is asyncio.get_running_loop()
+        if task is not None and not task.done() and same_loop:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
