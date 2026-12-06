@@ -1,0 +1,10 @@
+# Grafana data source for the server's Prometheus (the keyboard quality dashboard needs it).
+# Install at /opt/projects/monitoring/grafana/provisioning/datasources/ and restart grafana.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    editable: false
