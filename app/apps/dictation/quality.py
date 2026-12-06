@@ -172,12 +172,16 @@ def version_label(value: str) -> str:
     return value
 
 
+class UnknownLabelError(ValueError):
+    """A metric was called with labels it does not declare."""
+
+
 class _KeyboardCounter(Counter):
     """Counter whose app_version label is sanitised and capped (see version_label)."""
 
     def _key(self, values: dict[str, str]) -> tuple[str, ...]:
         if set(values) != set(self.label_names):
-            raise ValueError(f"{self.name}: unknown labels")
+            raise UnknownLabelError(self.name)
         out = []
         for name in self.label_names:
             value = str(values[name])
@@ -461,7 +465,7 @@ class Forwarder:
     def __init__(self, maxsize: int = QUEUE_MAX) -> None:
         """Create an idle forwarder; the worker starts on the first submit."""
         self._maxsize = maxsize
-        self._queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize)
         self._task: asyncio.Task[None] | None = None
 
     def submit(self, events: list[dict[str, Any]]) -> None:
@@ -487,8 +491,6 @@ class Forwarder:
         if self._task is None or self._task.done() or self._task.get_loop() is not loop:
             self._queue = asyncio.Queue(self._maxsize)
             self._task = loop.create_task(self._run(self._queue))
-        if self._queue is None:
-            raise RuntimeError("no queue")
         return self._queue
 
     async def _run(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
@@ -516,8 +518,7 @@ class Forwarder:
 
     async def flush(self) -> None:
         """Wait until every queued event has been attempted (tests and shutdown)."""
-        if self._queue is not None:
-            await self._queue.join()
+        await self._queue.join()
 
     async def aclose(self) -> None:
         """Stop the background worker (tests and shutdown)."""
