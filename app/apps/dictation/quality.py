@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from typing import Annotated, Any, Literal, Union, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import httpx
 from fastapi import Request
@@ -116,7 +116,7 @@ class VoiceSummary(_Summary):
     @classmethod
     def _stages_unique(cls, value: list[str]) -> list[str]:
         if len(set(value)) != len(value):
-            raise ValueError("stages must be unique")  # noqa: TRY003
+            raise ValueError("stages must be unique")
         return value
 
 
@@ -162,7 +162,7 @@ _seen_versions: set[str] = set()
 
 
 def version_label(value: str) -> str:
-    """Return the version if it looks like one and the label cap allows it, else other."""
+    """Return the version if well formed and under the label cap, else other."""
     if len(value) > 32 or not _VERSION_RE.fullmatch(value):
         return OTHER
     if value not in _seen_versions:
@@ -177,7 +177,7 @@ class _KeyboardCounter(Counter):
 
     def _key(self, values: dict[str, str]) -> tuple[str, ...]:
         if set(values) != set(self.label_names):
-            raise ValueError(f"{self.name}: labels must be {self.label_names}")  # noqa: TRY003
+            raise ValueError(f"{self.name}: unknown labels")
         out = []
         for name in self.label_names:
             value = str(values[name])
@@ -352,7 +352,7 @@ class RateLimiter:
         ]:
             del self._hits[key]
         if len(self._hits) >= RATE_MAX_KEYS:
-            self._hits.clear()  # fail open for rate limiting rather than grow without bound
+            self._hits.clear()  # fail open rather than grow without bound
 
 
 # --- Rybbit ----------------------------------------------------------------
@@ -370,18 +370,16 @@ ALLOWED_PROPERTY_KEYS = frozenset(
     {"platform", "app_version", "keyboard", "schema", "window_ms", "change_pct_bucket"}
     | set(TYPING_FIELDS)
 )
-ALLOWED_PAYLOAD_KEYS = frozenset(
-    {
-        "site_id",
-        "type",
-        "event_name",
-        "properties",
-        "anonymous_id",
-        "hostname",
-        "pathname",
-        "user_agent",
-    }
-)
+ALLOWED_PAYLOAD_KEYS = frozenset({
+    "site_id",
+    "type",
+    "event_name",
+    "properties",
+    "anonymous_id",
+    "hostname",
+    "pathname",
+    "user_agent",
+})
 
 # Tests replace this with an httpx mock transport.
 TRANSPORT: httpx.AsyncBaseTransport | None = None
@@ -431,14 +429,18 @@ def rybbit_events(items: list[TypingSummary | VoiceSummary]) -> list[dict[str, A
             continue
         if item.change_pct_bucket is not None:
             base["change_pct_bucket"] = item.change_pct_bucket
-        for stage in item.stages:
-            events.append(_event(f"voice_{stage}", item.turn, item.keyboard, base))
+        events.extend(
+            _event(f"voice_{stage}", item.turn, item.keyboard, base)
+            for stage in item.stages
+        )
     return [event for event in events if event is not None]
 
 
 def _rybbit_configured() -> bool:
     return bool(
-        Settings.rybbit_url and Settings.rybbit_api_key and Settings.rybbit_quality_site_id
+        Settings.rybbit_url
+        and Settings.rybbit_api_key
+        and Settings.rybbit_quality_site_id
     )
 
 
@@ -454,7 +456,7 @@ async def _send(client: httpx.AsyncClient, event: dict[str, Any]) -> None:
 
 
 class Forwarder:
-    """Bounded asyncio queue drained by one background task. Never raises into requests."""
+    """Bounded asyncio queue drained by one background task; never raises."""
 
     def __init__(self, maxsize: int = QUEUE_MAX) -> None:
         """Create an idle forwarder; the worker starts on the first submit."""
@@ -486,7 +488,7 @@ class Forwarder:
             self._queue = asyncio.Queue(self._maxsize)
             self._task = loop.create_task(self._run(self._queue))
         if self._queue is None:
-            raise RuntimeError("forwarder queue missing")
+            raise RuntimeError("no queue")
         return self._queue
 
     async def _run(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
@@ -499,16 +501,16 @@ class Forwarder:
                 try:
                     await _send(client, event)
                     FORWARDS.inc(outcome="sent")
-                except Exception as exc:  # the body is never logged, only the failure kind
+                except (
+                    Exception
+                ) as exc:  # the body is never logged, only the failure kind
                     FORWARDS.inc(outcome="failed")
                     detail = (
                         f"status {exc.status}"
                         if isinstance(exc, RybbitError)
                         else type(exc).__name__
                     )
-                    logger.warning(
-                        "Rybbit keyboard quality forward failed: %s", detail
-                    )
+                    logger.warning("Rybbit keyboard quality forward failed: %s", detail)
                 finally:
                     queue.task_done()
 

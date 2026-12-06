@@ -104,13 +104,11 @@ def rybbit(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     sent: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        sent.append(
-            {
-                "url": str(request.url),
-                "auth": request.headers.get("authorization"),
-                "json": json.loads(request.content),
-            }
-        )
+        sent.append({
+            "url": str(request.url),
+            "auth": request.headers.get("authorization"),
+            "json": json.loads(request.content),
+        })
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(quality, "TRANSPORT", httpx.MockTransport(handler))
@@ -144,13 +142,22 @@ def _post(client: httpx.AsyncClient, items: list) -> httpx.Response:
     return client.post("/dictation/quality", json={"items": items})
 
 
-async def test_valid_typing_and_voice_batch_is_accepted_and_counted(client, rybbit) -> None:
-    typed_before = quality.TYPED_CHARS.value(platform="android", app_version="1.4.2", keyboard="full")
+async def test_valid_typing_and_voice_batch_is_accepted_and_counted(
+    client, rybbit
+) -> None:
+    typed_before = quality.TYPED_CHARS.value(
+        platform="android", app_version="1.4.2", keyboard="full"
+    )
     response = await _post(client, [typing_item(), voice_item()])
     assert response.status_code == 204, response.text
     await quality.FORWARDER.flush()
 
-    assert quality.TYPED_CHARS.value(platform="android", app_version="1.4.2", keyboard="full") == typed_before + 40
+    assert (
+        quality.TYPED_CHARS.value(
+            platform="android", app_version="1.4.2", keyboard="full"
+        )
+        == typed_before + 40
+    )
     stage_count = quality.VOICE_STAGES.value(
         platform="android", app_version="1.4.2", keyboard="full", stage="insert_edited"
     )
@@ -158,21 +165,41 @@ async def test_valid_typing_and_voice_batch_is_accepted_and_counted(client, rybb
     names = sorted(r["json"]["event_name"] for r in rybbit)
     assert names == sorted(
         ["typing_summary"]
-        + [f"voice_{s}" for s in ("start", "result", "edit_enter", "back_to_typing", "insert_edited")]
+        + [
+            f"voice_{s}"
+            for s in (
+                "start",
+                "result",
+                "edit_enter",
+                "back_to_typing",
+                "insert_edited",
+            )
+        ]
     )
 
 
-async def test_voice_only_turn_maps_stage_events_with_turn_as_anonymous_id(client, rybbit) -> None:
-    item = voice_item(keyboard="voice", stages=["start", "result", "insert"], change_pct_bucket=None)
+async def test_voice_only_turn_maps_stage_events_with_turn_as_anonymous_id(
+    client, rybbit
+) -> None:
+    item = voice_item(
+        keyboard="voice", stages=["start", "result", "insert"], change_pct_bucket=None
+    )
     assert (await _post(client, [item])).status_code == 204
     await quality.FORWARDER.flush()
-    assert [r["json"]["event_name"] for r in rybbit] == ["voice_start", "voice_result", "voice_insert"]
+    assert [r["json"]["event_name"] for r in rybbit] == [
+        "voice_start",
+        "voice_result",
+        "voice_insert",
+    ]
     assert {r["json"]["anonymous_id"] for r in rybbit} == {item["turn"]}
 
 
 @pytest.mark.parametrize("key", FORBIDDEN_KEYS)
 async def test_raw_or_identifying_fields_are_rejected(client, rybbit, key: str) -> None:
-    for item in (typing_item(**{key: "secret value"}), voice_item(**{key: "secret value"})):
+    for item in (
+        typing_item(**{key: "secret value"}),
+        voice_item(**{key: "secret value"}),
+    ):
         response = await _post(client, [item])
         assert response.status_code == 422, key
     await quality.FORWARDER.flush()
@@ -180,7 +207,9 @@ async def test_raw_or_identifying_fields_are_rejected(client, rybbit, key: str) 
 
 
 def _schema_keys(model: type) -> set[str]:
-    return {"schema" if name == "schema_version" else name for name in model.model_fields}
+    return {
+        "schema" if name == "schema_version" else name for name in model.model_fields
+    }
 
 
 def test_models_accept_exactly_the_contract_keys() -> None:
@@ -209,7 +238,9 @@ def test_models_accept_exactly_the_contract_keys() -> None:
         {"window_ms": -5},
     ],
 )
-async def test_out_of_range_or_wrong_type_is_rejected(client, rybbit, change: dict) -> None:
+async def test_out_of_range_or_wrong_type_is_rejected(
+    client, rybbit, change: dict
+) -> None:
     response = await _post(client, [typing_item(**change)])
     assert response.status_code == 422, change
     await quality.FORWARDER.flush()
@@ -244,7 +275,9 @@ async def test_anonymous_request_is_rejected(anonymous_client, rybbit) -> None:
     assert rybbit == []
 
 
-async def test_flag_off_answers_204_and_sends_nothing(client, rybbit, monkeypatch) -> None:
+async def test_flag_off_answers_204_and_sends_nothing(
+    client, rybbit, monkeypatch
+) -> None:
     monkeypatch.setattr(Settings, "quality_telemetry_enabled", False)
     disabled_before = quality.BATCHES.value(outcome="disabled")
     response = await _post(client, [typing_item(), voice_item()])
@@ -276,7 +309,15 @@ def test_dedupe_expires_after_ttl_and_is_bounded() -> None:
 
 async def test_outgoing_payload_has_only_allowed_fields(client, rybbit) -> None:
     item = typing_item()
-    assert (await _post(client, [item, voice_item(keyboard="voice", stages=["start"], change_pct_bucket=None)])).status_code == 204
+    assert (
+        await _post(
+            client,
+            [
+                item,
+                voice_item(keyboard="voice", stages=["start"], change_pct_bucket=None),
+            ],
+        )
+    ).status_code == 204
     await quality.FORWARDER.flush()
 
     assert len(rybbit) == 2
@@ -318,7 +359,9 @@ async def test_validation_errors_and_logs_never_echo_the_body(client, caplog) ->
 async def test_non_json_body_is_rejected_without_echo(client, caplog) -> None:
     caplog.set_level(logging.DEBUG)
     response = await client.post(
-        "/dictation/quality", content=b'{"items": [{"text": "PRIVATE-XYZ"', headers={"content-type": "application/json"}
+        "/dictation/quality",
+        content=b'{"items": [{"text": "PRIVATE-XYZ"',
+        headers={"content-type": "application/json"},
     )
     assert response.status_code == 422
     assert "PRIVATE-XYZ" not in response.text
@@ -326,7 +369,9 @@ async def test_non_json_body_is_rejected_without_echo(client, caplog) -> None:
 
 
 @pytest.mark.parametrize("failure", ["status", "exception"])
-async def test_rybbit_failure_still_answers_2xx(client, monkeypatch, caplog, failure: str) -> None:
+async def test_rybbit_failure_still_answers_2xx(
+    client, monkeypatch, caplog, failure: str
+) -> None:
     caplog.set_level(logging.DEBUG)
 
     def handler(request: httpx.Request) -> httpx.Response:
