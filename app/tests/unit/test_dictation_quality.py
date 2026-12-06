@@ -410,6 +410,7 @@ def test_app_version_label_is_sanitised_and_capped(monkeypatch) -> None:
     assert quality.version_label("1.4.2-beta.1") == "1.4.2-beta.1"
     assert quality.version_label("user-42@example") == "other"
     assert quality.version_label("9" * 40) == "other"
+    assert quality.version_label("1.0.37-alpha80-lmtest") == "1.0.37-alpha80-lmtest"
     for n in range(quality.MAX_VERSION_LABELS):
         quality.version_label(f"2.0.{n}")
     assert quality.version_label("3.0.0") == "other"

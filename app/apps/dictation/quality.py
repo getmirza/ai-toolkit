@@ -156,7 +156,7 @@ class NoEchoRoute(APIRoute):
 
 # --- Prometheus -------------------------------------------------------------
 
-_VERSION_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){1,3}([-+][0-9A-Za-z.]{1,16})?$")
+_VERSION_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){1,3}(-[0-9A-Za-z.]{1,16}){0,2}$")
 MAX_VERSION_LABELS = 64
 _seen_versions: set[str] = set()
 
