@@ -12,6 +12,11 @@ socket, then the raw transcript is turned into typed text.
   `{"uid", "text", "raw_text"}`. Runs the `cleanup` prompt synchronously and
   meters it like any Promptic run. `402` on insufficient quota, `502` on
   provider failure.
+- `POST /api/ai/v1/dictation/quality` — keyboard quality summaries
+  (`{"items": [<=20]}`, counters only, auth required). `204` always; dropped
+  unless `QUALITY_TELEMETRY_ENABLED=true`. Forwarded to Rybbit when
+  `RYBBIT_URL`, `RYBBIT_API_KEY` and `RYBBIT_QUALITY_SITE_ID` are set.
+  Contract: `keyboard/QUALITY_TELEMETRY.md` (Mirza workspace).
 - `POST /api/ai/v1/dictation/cleanup/{uid}/feedback` — `{"rating": "good"|"bad",
   "note"?}`; stored in the PrompticTask `meta_data.feedback`.
 
