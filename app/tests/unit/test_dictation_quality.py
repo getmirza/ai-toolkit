@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
+from usso.exceptions import USSOException
+from usso.integrations.fastapi import usso_exception_handler
 
 from apps.dictation import quality, routes
 from server.config import Settings
@@ -117,6 +119,7 @@ def rybbit(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
 
 def _app(uid: str | None) -> FastAPI:
     app = FastAPI()
+    app.add_exception_handler(USSOException, usso_exception_handler)
     app.include_router(routes.router)
     if uid is not None:
         app.dependency_overrides[routes.auth] = lambda: SimpleNamespace(uid=uid)
