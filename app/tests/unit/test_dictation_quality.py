@@ -1,8 +1,11 @@
 """Keyboard quality telemetry: POST /dictation/quality and the Rybbit forwarder."""
 
+import collections
+import copy
 import json
 import logging
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -419,3 +422,195 @@ def test_metrics_are_exposed_in_the_registry() -> None:
     assert "mirza_toolkit_keyboard_swipe_total" in rendered
     assert "mirza_toolkit_keyboard_voice_stage_total" in rendered
     assert "mirza_toolkit_keyboard_change_bucket_total" in rendered
+
+
+# --- Device contract fixtures ------------------------------------------------
+# The bodies come from the keyboard side (QualityContractFixtureTest in the flow repo,
+# dictation/src/test/resources/quality-fixtures/). The copies in fixtures/quality/ are
+# identical. To regenerate, follow the "regenerate" key in each file and copy both sides.
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "quality"
+FIXTURES = sorted(FIXTURE_DIR.glob("*.json"))
+SWIPE_EVENTS = ("attempts", "inserted", "accepted", "corrected", "deleted", "unknown")
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _delivered_bodies(doc: dict) -> list[dict]:
+    """Bodies the device got a 2xx for. Failed attempts never reached the server."""
+    return [post["body"] for post in doc["posts"] if post["delivered"]]
+
+
+def _delivered_items(doc: dict) -> list[dict]:
+    return [item for body in _delivered_bodies(doc) for item in body["items"]]
+
+
+def _expected_events(item: dict) -> list[tuple[str, str]]:
+    """(event_name, anonymous_id) for each Rybbit event one summary must produce."""
+    if item["kind"] == "typing":
+        return [("typing_summary", item["id"])]
+    return [(f"voice_{stage}", item["turn"]) for stage in item["stages"]]
+
+
+def _expected_moves(items: list[dict]) -> collections.Counter:
+    """Counter increments one batch must cause, keyed by (counter, sorted labels)."""
+    moves: collections.Counter = collections.Counter()
+
+    def add(counter, labels: dict[str, str], amount: float) -> None:
+        moves[(counter, tuple(sorted(labels.items())))] += amount
+
+    for item in items:
+        base = {
+            "platform": item["platform"],
+            "app_version": item["app_version"],
+            "keyboard": item["keyboard"],
+        }
+        if item["kind"] == "typing":
+            add(quality.TYPED_CHARS, base, item["typed_chars"])
+            add(quality.DELETED_CHARS, base, item["deleted_chars"])
+            add(quality.ACTIVE_MS, base, item["active_ms"])
+            add(quality.LONG_PAUSES, base, item["long_pauses"])
+            for source in ("swipe", "paste", "voice"):
+                add(quality.INSERTED_CHARS, {**base, "source": source}, item[f"{source}_chars"])
+            for event in SWIPE_EVENTS:
+                add(quality.SWIPE_EVENTS_TOTAL, {**base, "event": event}, item[f"swipe_{event}"])
+        else:
+            for stage in item["stages"]:
+                add(quality.VOICE_STAGES, {**base, "stage": stage}, 1)
+            if "change_pct_bucket" in item:
+                add(quality.CHANGE_BUCKETS, {**base, "bucket": item["change_pct_bucket"]}, 1)
+    return moves
+
+
+def _read(moves: collections.Counter) -> dict:
+    return {key: key[0].value(**dict(key[1])) for key in moves}
+
+
+def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
+    expected = sorted(pair for item in items for pair in _expected_events(item))
+    actual = sorted(
+        (call["json"]["event_name"], call["json"]["anonymous_id"]) for call in rybbit
+    )
+    assert actual == expected
+
+    for call in rybbit:
+        payload = call["json"]
+        assert call["url"] == "https://rybbit.test/api/track"
+        assert call["auth"] == "Bearer rk-test-key"
+        assert set(payload) <= quality.ALLOWED_PAYLOAD_KEYS, set(payload)
+        assert not {"user_id", "ip_address"} & set(payload)
+        assert payload["type"] == "custom_event"
+        assert payload["site_id"] == "site-test"
+        assert payload["hostname"] == "keyboard.mirza"
+        assert payload["user_agent"] == "mirza-keyboard"
+        assert len(payload["properties"]) <= quality.RYBBIT_PROPERTY_LIMIT
+        props = json.loads(payload["properties"])
+        assert set(props) <= quality.ALLOWED_PROPERTY_KEYS, set(props)
+
+    # Each forwarded event carries the values of the summary it came from.
+    for item in items:
+        if item["kind"] == "typing":
+            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]]
+            assert [c["event_name"] for c in calls] == ["typing_summary"]
+            props = json.loads(calls[0]["properties"])
+            for field in quality.TYPING_FIELDS:
+                assert props[field] == item[field], field
+            assert props["schema"] == item["schema"]
+            assert props["window_ms"] == item["window_ms"]
+        else:
+            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["turn"]]
+            assert len(calls) == len(item["stages"])
+            for call in calls:
+                props = json.loads(call["properties"])
+                assert props["window_ms"] == item["window_ms"]
+                assert props.get("change_pct_bucket") == item.get("change_pct_bucket")
+
+
+def test_fixture_set_is_complete() -> None:
+    assert len(FIXTURES) == 18
+
+
+@pytest.mark.parametrize("path", FIXTURES, ids=lambda p: p.stem)
+async def test_device_fixture_is_accepted_counted_and_forwarded(
+    path: Path, client, rybbit
+) -> None:
+    doc = _load(path)
+    bodies = _delivered_bodies(doc)
+    items = _delivered_items(doc)
+    moves = _expected_moves(items)
+    before = _read(moves)
+    accepted_before = quality.BATCHES.value(outcome="accepted")
+    sent_before = quality.FORWARDS.value(outcome="sent")
+
+    for body in bodies:
+        response = await client.post("/dictation/quality", json=body)
+        assert response.status_code == 204, path.name
+    await quality.FORWARDER.flush()
+
+    events = [pair for item in items for pair in _expected_events(item)]
+    assert quality.BATCHES.value(outcome="accepted") == accepted_before + len(bodies)
+    assert quality.FORWARDS.value(outcome="sent") == sent_before + len(events)
+    after = _read(moves)
+    for key, amount in moves.items():
+        assert after[key] - before[key] == amount, key
+    _assert_forwarded(rybbit, items)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [p for p in FIXTURES if _delivered_bodies(_load(p))],
+    ids=lambda p: p.stem,
+)
+async def test_resent_device_batch_is_not_counted_or_forwarded_again(
+    path: Path, client, rybbit
+) -> None:
+    for body in _delivered_bodies(_load(path)):
+        assert (await client.post("/dictation/quality", json=body)).status_code == 204
+        await quality.FORWARDER.flush()
+        moves = _expected_moves(body["items"])
+        counted = _read(moves)
+        forwarded = len(rybbit)
+        assert (await client.post("/dictation/quality", json=body)).status_code == 204
+        await quality.FORWARDER.flush()
+        assert _read(moves) == counted
+        assert len(rybbit) == forwarded
+
+
+@pytest.mark.parametrize("key", ["text", "package", "user_id"])
+@pytest.mark.parametrize("where", ["item", "batch"])
+async def test_injected_identifying_key_is_422_and_never_echoed(
+    client, rybbit, caplog, key: str, where: str
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    doc = _load(FIXTURE_DIR / "01-typing-persian-deletes.json")
+    body = copy.deepcopy(_delivered_bodies(doc)[0])
+    sentinel = f"SENTINEL-7731-{key}"
+    if where == "item":
+        body["items"][0][key] = sentinel
+    else:
+        body[key] = sentinel
+    moves = _expected_moves(_delivered_items(doc))
+    before = _read(moves)
+
+    response = await client.post("/dictation/quality", json=body)
+    await quality.FORWARDER.flush()
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid keyboard quality batch"}
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
+    assert rybbit == []
+    assert _read(moves) == before
+
+
+async def test_duplicate_voice_stage_is_422(client, rybbit) -> None:
+    item = voice_item(
+        stages=["start", "result", "edit_enter", "back_to_typing", "edit_enter",
+                "back_to_typing", "insert_edited"],
+    )
+    response = await _post(client, [item])
+    await quality.FORWARDER.flush()
+    assert response.status_code == 422
+    assert rybbit == []
