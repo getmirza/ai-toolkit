@@ -500,3 +500,179 @@ class TestUnfundedState:
         assert day_after["unfunded"] == day_before.get("unfunded", 0) + 1
         assert after["failures_24h"] == before["failures_24h"] + 1
         assert after["unfunded_24h"] == before["unfunded_24h"] + 1
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestSummaryDaily:
+    """30-day Tehran-timezone daily series on GET /backoffice/summary."""
+
+    async def test_daily_series_tehran_boundary_coins_tasks_prompts_and_returning(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from apps.backoffice import routes
+
+        # Fixed historical clock: 2024-01-15 05:00 UTC == 2024-01-15 08:30 Tehran.
+        # Kept far in the past so datetime.now() rows left by other suites in
+        # the session-scoped mock DB never fall into the 30-day window.
+        fixed_now = datetime(2024, 1, 15, 5, 0, tzinfo=UTC)
+        monkeypatch.setattr(routes, "_now", lambda: fixed_now)
+
+        # Users:
+        # u_old had an earlier task outside the 30-day window (45 days ago) and returns on Jan 14 & Jan 15
+        # u_deleted had only a soft-deleted task 45 days ago, so Jan 14 is its first real active day
+        # u_new first appears on Jan 14 (twice on Jan 14) and returns on Jan 15
+        u_old = new_user()
+        u_deleted = new_user()
+        u_new = new_user()
+
+        await seed_task(
+            "UserOwnedEntity",
+            u_old,
+            prompt_name="translate",
+            created=datetime(2023, 12, 1, 12, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TranscribeTask",
+            u_deleted,
+            is_deleted=True,
+            created=datetime(2023, 12, 1, 12, 0, tzinfo=UTC),
+        )
+
+        # Before Jan 14 Tehran (2024-01-13 20:29 UTC == 2024-01-13 23:59 Tehran)
+        t_old_prev = await seed_task(
+            "TranscribeTask",
+            u_old,
+            created=datetime(2024, 1, 13, 20, 29, tzinfo=UTC),
+        )
+        # On Jan 14 Tehran boundary: 2024-01-13 20:30 UTC == 2024-01-14 00:00 Tehran
+        t_jan14_audio = await seed_task(
+            "TranscribeTask",
+            u_new,
+            created=datetime(2024, 1, 13, 20, 30, tzinfo=UTC),
+        )
+        t_jan14_ocr = await seed_task(
+            "OcrTask",
+            u_new,
+            created=datetime(2024, 1, 14, 10, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TenantUserEntity",
+            u_old,
+            prompt_name="cleanup",
+            created=datetime(2024, 1, 14, 12, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "WebpageTask",
+            u_deleted,
+            created=datetime(2024, 1, 14, 15, 0, tzinfo=UTC),
+        )
+        # On Jan 15 Tehran (2024-01-15 04:00 UTC == 2024-01-15 07:30 Tehran)
+        t_jan15_prompt = await seed_task(
+            "TenantUserEntity",
+            u_new,
+            prompt_name="summarize",
+            created=datetime(2024, 1, 15, 4, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TenantUserEntity",
+            u_old,
+            prompt_name="cleanup",
+            created=datetime(2024, 1, 15, 4, 10, tzinfo=UTC),
+        )
+        await seed_task(
+            "YoutubeTranscriptTask",
+            u_old,
+            created=datetime(2024, 1, 15, 4, 20, tzinfo=UTC),
+        )
+
+        # Charges: one refunded (ignored), net per service & day
+        await seed_charge(
+            t_old_prev,
+            1.5,
+            created=datetime(2024, 1, 13, 20, 29, tzinfo=UTC),
+            service="transcribe",
+        )
+        await seed_charge(
+            t_jan14_audio,
+            4.25,
+            created=datetime(2024, 1, 13, 20, 30, tzinfo=UTC),
+            service="transcribe",
+        )
+        await seed_charge(
+            t_jan14_ocr,
+            2.0,
+            created=datetime(2024, 1, 14, 10, 0, tzinfo=UTC),
+            service="ocr",
+        )
+        await seed_charge(
+            t_jan14_ocr,
+            99.0,
+            refunded=True,
+            created=datetime(2024, 1, 14, 10, 5, tzinfo=UTC),
+            service="ocr",
+        )
+        await seed_charge(
+            t_jan15_prompt,
+            0.75,
+            created=datetime(2024, 1, 15, 4, 0, tzinfo=UTC),
+            service="promptic",
+        )
+
+        with as_caller(human(READ_SCOPE)):
+            body = (await client.get("/backoffice/summary")).json()
+
+        daily = body["daily"]
+        assert daily["days"] == 30
+        assert daily["timezone"] == "Asia/Tehran"
+        assert daily["truncated"] is False
+        dates = daily["dates"]
+        assert len(dates) == 30
+        assert dates[0] == "2023-12-17"
+        assert dates[-1] == "2024-01-15"
+
+        idx13 = dates.index("2024-01-13")
+        idx14 = dates.index("2024-01-14")
+        idx15 = dates.index("2024-01-15")
+        idx_empty = dates.index("2023-12-20")
+
+        # Empty day zero-filled
+        assert daily["coins"][idx_empty] == pytest.approx(0.0)
+        assert daily["tasks"]["transcribe"][idx_empty] == 0
+        assert daily["users"]["active"][idx_empty] == 0
+
+        # Coins by Tehran day & service (refunds excluded)
+        assert daily["coins"][idx13] == pytest.approx(1.5)
+        assert daily["coins"][idx14] == pytest.approx(6.25)
+        assert daily["coins"][idx15] == pytest.approx(0.75)
+        assert daily["coins_by_service"]["transcribe"][idx14] == pytest.approx(4.25)
+        assert daily["coins_by_service"]["ocr"][idx14] == pytest.approx(2.0)
+        assert daily["coins_by_service"]["promptic"][idx15] == pytest.approx(0.75)
+
+        # Tasks & prompts daily
+        assert daily["tasks"]["transcribe"][idx13] == 1
+        assert daily["tasks"]["transcribe"][idx14] == 1
+        assert daily["tasks"]["ocr"][idx14] == 1
+        assert daily["tasks"]["promptic"][idx14] == 1
+        assert daily["tasks"]["webpage"][idx14] == 1
+        assert daily["tasks"]["promptic"][idx15] == 2
+        assert daily["tasks"]["youtube"][idx15] == 1
+        assert daily["prompts_daily"]["cleanup"][idx14] == 1
+        assert daily["prompts_daily"]["cleanup"][idx15] == 1
+        assert daily["prompts_daily"]["summarize"][idx15] == 1
+        assert daily["prompt_totals"][0] == {"name": "cleanup", "count": 2}
+        assert {"name": "summarize", "count": 1} in daily["prompt_totals"]
+
+        # New active vs returning users
+        # Jan 13: u_old already had a task on Dec 1 => returning=1, new_active=0
+        assert daily["users"]["new_active"][idx13] == 0
+        assert daily["users"]["returning"][idx13] == 1
+        # Jan 14: u_new and u_deleted first appear (deleted Dec 1 task ignored) + u_old returning => new_active=2, returning=1
+        assert daily["users"]["new_active"][idx14] == 2
+        assert daily["users"]["returning"][idx14] == 1
+        assert daily["users"]["active"][idx14] == 3
+        # Jan 15: both u_old and u_new are returning => new_active=0, returning=2
+        assert daily["users"]["new_active"][idx15] == 0
+        assert daily["users"]["returning"][idx15] == 2
+        assert daily["users"]["active"][idx15] == 2

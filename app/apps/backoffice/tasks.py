@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta, timezone
 from typing import Any
 
 from .cache import TTLCache
@@ -12,6 +14,7 @@ from .models import BackofficeTaskNote
 from .sources import (
     CHANNELS,
     SOURCES,
+    TASK_TYPES,
     TEXT_LIMIT,
     UNFUNDED,
     Source,
@@ -385,13 +388,246 @@ async def add_note(
 
 
 _summary_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=1, ttl=60.0)
+_summary_lock = asyncio.Lock()
+logger = logging.getLogger(__name__)
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
+DAILY_SERIES_DAYS = 30
+_DAILY_SCAN_LIMIT = 100_000
+
+
+def _tehran_day(dt: datetime) -> str:
+    """ISO calendar date (YYYY-MM-DD) in Asia/Tehran (naive treated as UTC)."""
+    normalized = utc(dt) or dt
+    return normalized.astimezone(TEHRAN).date().isoformat()
+
+
+def _daily_window(
+    now: datetime, days: int = DAILY_SERIES_DAYS
+) -> tuple[list[str], datetime]:
+    """Return ascending Tehran ISO dates and the UTC start instant of day 0."""
+    today = (utc(now) or now).astimezone(TEHRAN).date()
+    start_day = today - timedelta(days=days - 1)
+    dates = [(start_day + timedelta(days=offset)).isoformat() for offset in range(days)]
+    start_utc = datetime.combine(start_day, time.min, tzinfo=TEHRAN).astimezone(UTC)
+    return dates, start_utc
+
+
+async def _daily_coins(
+    start_utc: datetime, day_index: dict[str, int], days: int
+) -> tuple[list[float], dict[str, list[float]], bool]:
+    """Bucket non-refunded task charges into Tehran days, total and per service."""
+    coins = [0.0] * days
+    by_service: dict[str, list[float]] = {}
+    rows = (
+        await collection("task_charges")
+        .find(
+            {"created_at": {"$gte": start_utc}, "refunded_at": None},
+            {"_id": 0, "created_at": 1, "amount": 1, "service": 1},
+        )
+        .sort("created_at", -1)
+        .to_list(length=_DAILY_SCAN_LIMIT)
+    )
+    truncated = len(rows) >= _DAILY_SCAN_LIMIT
+    if truncated:
+        logger.warning("backoffice daily coins hit scan limit=%s", _DAILY_SCAN_LIMIT)
+    for row in rows:
+        created = utc(row.get("created_at"))
+        if created is None:
+            continue
+        idx = day_index.get(_tehran_day(created))
+        if idx is None:
+            continue
+        amount = float(row.get("amount") or 0.0)
+        service = str(row.get("service") or "").strip() or "other"
+        coins[idx] += amount
+        bucket = by_service.setdefault(service, [0.0] * days)
+        bucket[idx] += amount
+    coins = [round(value, 4) for value in coins]
+    rounded_services = {
+        service: [round(value, 4) for value in series]
+        for service, series in sorted(by_service.items())
+    }
+    return coins, rounded_services, truncated
+
+
+async def _first_seen_for_source(
+    source: Source, user_list: list[str]
+) -> list[dict[str, Any]]:
+    """Return earliest created_at per user within one task collection."""
+    return await aggregate(
+        collection(source.collection),
+        [
+            {
+                "$match": {
+                    "is_deleted": {"$ne": True},
+                    **source.extra,
+                    "user_id": {"$in": user_list},
+                }
+            },
+            {"$group": {"_id": "$user_id", "first": {"$min": "$created_at"}}},
+        ],
+        len(user_list) + 1,
+    )
+
+
+async def _first_seen_days(user_ids: set[str]) -> dict[str, str]:
+    """Earliest Tehran task day for each user across all task collections."""
+    if not user_ids:
+        return {}
+    user_list = list(user_ids)
+    results = await asyncio.gather(
+        *(_first_seen_for_source(source, user_list) for source in SOURCES)
+    )
+    first_seen: dict[str, str] = {}
+    for rows in results:
+        for row in rows:
+            uid = row.get("_id")
+            first_dt = utc(row.get("first"))
+            if not uid or first_dt is None:
+                continue
+            day = _tehran_day(first_dt)
+            key = str(uid)
+            if key not in first_seen or day < first_seen[key]:
+                first_seen[key] = day
+    return first_seen
+
+
+async def _fetch_source_daily(
+    source: Source, start_utc: datetime
+) -> tuple[Source, list[dict[str, Any]]]:
+    """Fetch recent task timestamps and user/prompt fields for one source."""
+    projection: dict[str, int] = {"_id": 0, "created_at": 1, "user_id": 1}
+    if source.type == "promptic":
+        projection["prompt_name"] = 1
+    docs = (
+        await collection(source.collection)
+        .find(
+            {
+                "is_deleted": {"$ne": True},
+                **source.extra,
+                "created_at": {"$gte": start_utc},
+            },
+            projection,
+        )
+        .sort("created_at", -1)
+        .to_list(length=_DAILY_SCAN_LIMIT)
+    )
+    return source, docs
+
+
+def _bucket_source_docs(
+    source: Source,
+    docs: list[dict[str, Any]],
+    day_index: dict[str, int],
+    task_counts: list[int],
+    prompts_daily: dict[str, list[int]],
+    prompt_counts: dict[str, int],
+    daily_users: list[set[str]],
+    window_users: set[str],
+    days: int,
+) -> bool:
+    """Fold one source's recent documents into daily task, prompt, and user buckets."""
+    truncated = len(docs) >= _DAILY_SCAN_LIMIT
+    if truncated:
+        logger.warning(
+            "backoffice daily tasks hit scan limit=%s collection=%s",
+            _DAILY_SCAN_LIMIT,
+            source.collection,
+        )
+    for doc in docs:
+        created = utc(doc.get("created_at"))
+        if created is None:
+            continue
+        idx = day_index.get(_tehran_day(created))
+        if idx is None:
+            continue
+        task_counts[idx] += 1
+        if source.type == "promptic":
+            pname = str(doc.get("prompt_name") or "").strip() or "unknown"
+            pseries = prompts_daily.setdefault(pname, [0] * days)
+            pseries[idx] += 1
+            prompt_counts[pname] = prompt_counts.get(pname, 0) + 1
+        if uid := doc.get("user_id"):
+            uid_str = str(uid)
+            daily_users[idx].add(uid_str)
+            window_users.add(uid_str)
+    return truncated
+
+
+async def _daily_series(now: datetime, days: int = DAILY_SERIES_DAYS) -> dict[str, Any]:
+    """Return 30-day Tehran-timezone daily coins, task types, prompts, and users."""
+    dates, start_utc = _daily_window(now, days)
+    day_index = {day: idx for idx, day in enumerate(dates)}
+
+    coins_res, source_results = await asyncio.gather(
+        _daily_coins(start_utc, day_index, days),
+        asyncio.gather(*(_fetch_source_daily(source, start_utc) for source in SOURCES)),
+    )
+    coins, coins_by_service, coins_truncated = coins_res
+
+    tasks_daily: dict[str, list[int]] = {
+        task_type: [0] * days for task_type in TASK_TYPES
+    }
+    prompts_daily: dict[str, list[int]] = {}
+    prompt_counts: dict[str, int] = {}
+    daily_users: list[set[str]] = [set() for _ in range(days)]
+    window_users: set[str] = set()
+    truncated = coins_truncated
+
+    for source, docs in source_results:
+        source_truncated = _bucket_source_docs(
+            source,
+            docs,
+            day_index,
+            tasks_daily[source.type],
+            prompts_daily,
+            prompt_counts,
+            daily_users,
+            window_users,
+            days,
+        )
+        truncated = truncated or source_truncated
+
+    first_seen = await _first_seen_days(window_users)
+    active = [len(users_set) for users_set in daily_users]
+    returning = [
+        sum(1 for uid in daily_users[idx] if first_seen.get(uid, day) < day)
+        for idx, day in enumerate(dates)
+    ]
+    new_active = [act - ret for act, ret in zip(active, returning, strict=True)]
+    prompt_totals = [
+        {"name": name, "count": count}
+        for name, count in sorted(
+            prompt_counts.items(), key=lambda item: (-item[1], item[0])
+        )
+    ]
+
+    return {
+        "days": days,
+        "timezone": "Asia/Tehran",
+        "dates": dates,
+        "coins": coins,
+        "coins_by_service": coins_by_service,
+        "tasks": tasks_daily,
+        "prompts_daily": prompts_daily,
+        "prompt_totals": prompt_totals,
+        "users": {
+            "new_active": new_active,
+            "returning": returning,
+            "active": active,
+        },
+        "truncated": truncated,
+    }
 
 
 async def summary(now: datetime) -> dict[str, Any]:
     """Return the dashboard counts, computed at most once a minute."""
     if (cached := _summary_cache.get("summary")) is not None:
         return cached
-    return _summary_cache.set("summary", await _summary(now))
+    async with _summary_lock:
+        if (cached := _summary_cache.get("summary")) is not None:
+            return cached
+        return _summary_cache.set("summary", await _summary(now))
 
 
 async def _summary(now: datetime) -> dict[str, Any]:
@@ -459,4 +695,5 @@ async def _summary(now: datetime) -> dict[str, Any]:
         ),
         "cost": cost,
         "channels": list(CHANNELS),
+        "daily": await _daily_series(now),
     }
