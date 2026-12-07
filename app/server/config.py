@@ -165,6 +165,15 @@ class Settings(config.Settings):
     replicate_api_key: str | None = os.getenv("REPLICATE_API_KEY")
     fal_api_key: str | None = os.getenv("FAL_API_KEY")
 
+    # Keyboard quality telemetry (POST /dictation/quality). Off by default: the
+    # endpoint answers 204 and drops the batch. Rybbit forwarding needs all three.
+    quality_telemetry_enabled: bool = (
+        os.getenv("QUALITY_TELEMETRY_ENABLED", "false").lower() == "true"
+    )
+    rybbit_url: str | None = os.getenv("RYBBIT_URL")
+    rybbit_api_key: str | None = os.getenv("RYBBIT_API_KEY")
+    rybbit_quality_site_id: str | None = os.getenv("RYBBIT_QUALITY_SITE_ID")
+
     # Persian-first routing (MIR-60): pipeline is broken for Persian output
     # (CER ~0.55 in the MIR-42 benchmark), so the in-code default is the AST
     # pipeline; deployments wanting another engine set OCR_ENGINE explicitly.

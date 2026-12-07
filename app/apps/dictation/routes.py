@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
@@ -16,10 +16,11 @@ from usso import UserData
 from apps.language.promptic.engine.output_language import normalize_language
 from apps.language.promptic.models import PrompticTask
 from apps.language.promptic.services import process_promptic
+from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import metrics, release, services
+from . import metrics, quality, release, services
 from .schemas import (
     CleanupRequest,
     CleanupResponse,
@@ -428,6 +429,37 @@ async def report_telemetry(data: dict[str, Any], user: UserData | None = Depends
         json.dumps(data, ensure_ascii=False),
     )
     metrics.observe_client_timing(data)
+
+
+async def submit_keyboard_quality(
+    data: quality.QualityBatch, user: UserData = Depends(auth)
+) -> None:
+    """Accept keyboard quality summaries (counters only). Off unless the flag is set."""
+    if not Settings.quality_telemetry_enabled:
+        quality.BATCHES.inc(outcome="disabled")
+        return None
+    if not quality.RATE_LIMITER.allow(str(user.uid)):
+        quality.BATCHES.inc(outcome="rate_limited")
+        raise HTTPException(status_code=429, detail="rate limited")
+    fresh = [item for item in data.items if quality.DEDUPE.first_time(item.id)]
+    quality.record_metrics(fresh)
+    quality.FORWARDER.submit(quality.rybbit_events(fresh))
+    quality.BATCHES.inc(outcome="accepted")
+    logger.info(
+        "Keyboard quality batch: accepted=%d duplicate=%d",
+        len(fresh),
+        len(data.items) - len(fresh),
+    )
+    return None
+
+
+router.add_api_route(
+    "/quality",
+    submit_keyboard_quality,
+    methods=["POST"],
+    status_code=204,
+    route_class_override=quality.NoEchoRoute,
+)
 
 
 @router.get("/vocabulary", response_model=VocabularyUpdate)

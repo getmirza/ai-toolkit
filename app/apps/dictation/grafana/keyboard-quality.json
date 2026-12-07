@@ -1,0 +1,400 @@
+{
+ "uid": "keyboard-quality",
+ "title": "Keyboard quality (typing, swipe, dictation) - test",
+ "schemaVersion": 39,
+ "version": 1,
+ "time": {
+  "from": "now-7d",
+  "to": "now"
+ },
+ "refresh": "5m",
+ "tags": [
+  "keyboard",
+  "telemetry"
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "keyboard",
+    "type": "custom",
+    "label": "Keyboard",
+    "multi": true,
+    "includeAll": true,
+    "query": "full,voice",
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    },
+    "allValue": "full|voice"
+   }
+  ]
+ },
+ "panels": [
+  {
+   "id": 1,
+   "title": "Typing speed (chars/min, active time) by version",
+   "type": "barchart",
+   "description": "typed_chars / active minutes. Swipe, paste, voice and long pauses are excluded. Needs enough data per version.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) / (sum by (app_version) (increase(mirza_toolkit_keyboard_active_ms_total{keyboard=~\"$keyboard\"}[$__range])) / 60000)",
+     "legendFormat": "cpm",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 2,
+   "title": "Delete ratio by version (deleted / typed)",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_deleted_chars_total{keyboard=~\"$keyboard\"}[$__range])) / sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range]))",
+     "legendFormat": "ratio",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 3,
+   "title": "Swipe acceptance rate by version",
+   "type": "barchart",
+   "description": "Only outcomes the keyboard could observe. Read with the coverage panel.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"accepted\"}[$__range]))) / (sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"accepted\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"corrected\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"deleted\"}[$__range])))",
+     "legendFormat": "accepted / (accepted+corrected+deleted)",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 4,
+   "title": "Swipe measurement coverage by version",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"accepted\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"corrected\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"deleted\"}[$__range]))) / sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"inserted\"}[$__range]))",
+     "legendFormat": "observed outcomes / inserted swipes",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 5,
+   "title": "Dictation: inserted / started by version",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert_edited\"}[$__range]))) / sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"start\"}[$__range]))",
+     "legendFormat": "insert rate",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 6,
+   "title": "Dictation: inserted after edit share by version",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert_edited\"}[$__range])) / (sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert\"}[$__range])) + sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert_edited\"}[$__range])))",
+     "legendFormat": "edited share",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 7,
+   "title": "Dictation: ended without insert or cancel (unknown) / started",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 24,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"end_unknown\"}[$__range])) / sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"start\"}[$__range]))",
+     "legendFormat": "unknown",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 8,
+   "title": "Dictation edit change (percent buckets)",
+   "type": "barchart",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 24,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "bucket"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (bucket) (increase(mirza_toolkit_keyboard_change_bucket_total{keyboard=~\"$keyboard\"}[$__range]))",
+     "legendFormat": "count",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 9,
+   "title": "Dictation funnel counts by stage",
+   "type": "table",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 32,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {},
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"start\"}[$__range]))",
+     "legendFormat": "start",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"result\"}[$__range]))",
+     "legendFormat": "result",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"edit_enter\"}[$__range]))",
+     "legendFormat": "edit_enter",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "D",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"back_to_typing\"}[$__range]))",
+     "legendFormat": "back_to_typing",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "E",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert\"}[$__range]))",
+     "legendFormat": "insert",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "F",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"insert_edited\"}[$__range]))",
+     "legendFormat": "insert_edited",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "G",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"cancel\"}[$__range]))",
+     "legendFormat": "cancel",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "H",
+     "expr": "sum by (app_version) (increase(mirza_toolkit_keyboard_voice_stage_total{keyboard=~\"$keyboard\",stage=\"end_unknown\"}[$__range]))",
+     "legendFormat": "end_unknown",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": [
+    {
+     "id": "merge"
+    }
+   ]
+  }
+ ]
+}
