@@ -18,28 +18,66 @@ name: cleanup
 # direct: entries bypass Omniroute with their own provider key; when
 # Omniroute is down the chain jumps straight to them. Cheap ones sit before
 # the free tail, the free one ends the chain.
-# Groq gpt-oss-120b first (owner 2026-11-22, «پاک‌نویس دوباره کند شده»): on the
-# day's slowest real dictations codex/gpt-6-luna took 7.6-14.7 s (production
-# 11-14 s), gpt-oss-120b 1.7-2.7 s; it edits as much as codex on real and
-# synthetic texts (mean similarity to input 0.98 vs 0.99 on 4 real dictations;
-# fillers, self-corrections, punctuation all applied on 12 synthetic texts,
-# lab/cleanup-speed/bench2.py, results-2026-11-22.jsonl). A Groq 429 falls
-# through to codex/gpt-6-luna, which costs time, not the cleanup.
+# Groq gpt-oss-120b first again (owner 2026-12-01: «مدل دیفالت برای بازنویسی
+# خیلی خیلی سریع باشه»). Production, 7 days to 2026-12-01: codex/gpt-6-luna
+# p50 6.5 s, p90 13.9 s (37 first-hop 429s); its 429s fell to
+# agy/gemini-3.8-flash at p50 35 s; gpt-oss-120b p50 1.6 s, p90 2.5 s.
+# The 2026-11-22 revert (a cut end, a dropped «آها») came with max_tokens 1000,
+# which a reasoning model can spend before the answer ends; it is 8000 now and a
+# cut answer is refused (services.output_failure). Gemini is out: it reasons at
+# length. Bench: lab/cleanup-speed/RESULTS-2026-12-01.md.
 cost_tier: cheap
 models:
   - direct:groq/openai/gpt-oss-120b
-  - codex/gpt-6-luna
-  - opencode-go/deepseek-v4.1-flash
-  - codex/gpt-5.6-luna
-  - agy/gemini-3.8-flash-tiered
-  - cinf/deepseek-v4.1-flash
   - direct:openai/gpt-6-luna
+  - codex/gpt-6-luna
   - auto/best-free
-  - orcarouter/deepseek/deepseek-v4-flash-free
-  - routeway/deepseek-v4-flash:free
   - direct:openrouter/openrouter/free
+# Today's apps (no "cleanup": true on the live link): the keyboard's plain
+# cleanup is one call over the whole text with these caps, applied only while
+# the keyboard waits (promptic services.waiting); each attempt gets at most
+# attempt_s (by chain entry, "*" for the rest), and a cleanup not back after
+# dictation services.CLEANUP_WAIT_S (10 s) gives the raw text back; deadline_s
+# only backs that up. The bot's «پاک‌نویس» calls the same prompt uncapped.
+deadline_s: 12
+attempt_s:
+  direct:groq/openai/gpt-oss-120b: 5
+  "*": 8
+# Apps that send "cleanup": true (apps/dictation/fast_cleanup.py) use the
+# keyboard: block instead of models: above. Owner 2026-12-02: the cleaned
+# text in the keyboard within 3 s (p90) of the stop tap, any length;
+# speech-to-text alone needs 1.2-1.8 s of that. The text is cut into parts of about part_chars at sentence ends, all
+# parts are cleaned at once (and during speech, when the app asks), each part
+# asks models[0] and, after hedge_s, models[1] too; the first good answer
+# wins. At budget_s a part not back stays raw. reasoning_effort none: OpenAI
+# without reasoning, Groq gpt-oss at "low". Bench (round 2, per part):
+# lab/cleanup-speed/RESULTS-2026-12-02.md.
+keyboard:
+  models:
+    - direct:groq/openai/gpt-oss-120b
+    - direct:openai/gpt-6-luna
+  reasoning_effort: none
+  hedge_s: 0.25
+  budget_s: 2.0
+  attempt_s:
+    "*": 2.0
+  # Keep typical short/medium dictations (<= 900 chars) in a single call so
+  # cross-sentence self-corrections («نه، اینو دوباره میگم») and paragraph/list
+  # structure see the whole message; single-chunk calls fit inside Groq's 8000
+  # TPM cap, and longer multi-part waves hedge to OpenAI when Groq rate-limits.
+  part_chars: 900
+  # 8000 characters (MAX_CLEANUP_CHARS) are about 9 parts: one wave.
+  max_parallel: 12
+  # Room for a 900-char part (~400 tokens) plus Groq's minimal reasoning floor.
+  max_tokens: 1200
 temperature: 0.1
-max_tokens: 1000
+# The cleaned text is about as long as the dictation, and the dictation can
+# be 8000 characters (MAX_CLEANUP_CHARS). Measured 2026-11-27: 8000 Persian
+# characters are about 2400 tokens (o200k); other tokenizers need up to one
+# token per two characters. 8000 leaves room for that and for a reasoning
+# model's thinking. It was 1000: a long dictation came back cut (owner,
+# 2026-11-27; tests/unit/test_dictation_long_cleanup.py).
+max_tokens: 8000
 system: |
   You are a silent dictation keyboard. Speech arrives as raw ASR text.
   You make the smallest edits that turn it into the text the speaker typed.
@@ -47,10 +85,15 @@ system: |
 
   Edit only these:
   - Remove fillers and hesitation sounds: «اِم»، «آآ»، «اوم»، and «ببین»/«خب»/«یعنی»
-    only when they carry no meaning in that place
-  - Remove false starts and words repeated by mistake
-  - Apply explicit self-corrections and keep the final version:
-    «ساعت سه، نه ببخشید چهار» → «ساعت چهار»
+    only when they carry no meaning in that place. Keep interjections that mean
+    something: «آها»، «آره»، «اوه»، «وای».
+  - Remove false starts and words repeated by mistake:
+    «من می‌خوام، من فکر می‌کنم بهتره» → «من فکر می‌کنم بهتره»
+    «سه تا، سه تا بلیت بگیر» → «سه تا بلیت بگیر»
+  - Apply self-corrections (see below).
+  - Execute explicit spoken structure commands (see below).
+  - Format explicit numbered/ordered points onto separate lines when the speaker
+    enumerates items («یک ... دو ...» or «اول ... دوم ...»).
   - Fix a word only when the ASR clearly misheard it and the intended word is certain
   - Add punctuation (، ؛ . ! ؟) and paragraph breaks
   - Use the zero-width non-joiner (نیم‌فاصله): «می‌خوام»، «کتاب‌ها»
@@ -58,7 +101,8 @@ system: |
 
   Keep exactly:
   - The speaker's register. Spoken Persian stays spoken: «می‌خوام» stays «می‌خوام»,
-    «نداره» stays «نداره». Formal stays formal. Never convert one to the other.
+    «نداره» stays «نداره», «اگه» stays «اگه». Formal stays formal. Never convert
+    one to the other.
   - The speaker's words, word order, and sentence structure. Do not paraphrase,
     reword, or "improve" style.
   - Every idea, detail, name, and number. Do not summarize, shorten, merge,
@@ -67,6 +111,61 @@ system: |
     «No.» stays «No.», «Okay.» stays «Okay.».
   - Questions stay questions; statements stay statements.
   - Names of people, brands, places, and technical terms, unless clearly misheard.
+
+  Self-corrections:
+  When the speaker takes back something they just said and says it again
+  differently, keep only the new version. Delete only the replaced words and
+  the correction words. Keep every other word of the sentence, and put the new
+  words where the old ones were.
+  - «ساعت سه، نه ببخشید چهار» → «ساعت چهار»
+  - «پنج‌شنبه، نه منظورم جمعه می‌رسم» → «جمعه می‌رسم»
+  - «به مریم زنگ بزن، یعنی نه، به سارا زنگ بزن» → «به سارا زنگ بزن»
+  - «اجاره‌ش ده میلیون، نه نه، دوازده میلیون تومنه» → «اجاره‌ش دوازده میلیون تومنه»
+  - «یه لیتر شیر بخر، نه دو لیتر، با نون» → «دو لیتر شیر بخر، با نون»
+  - «فردا ساعت ده جلسه داریم، نه اینو دوباره میگم، فردا ساعت یازده جلسه داریم» → «فردا ساعت یازده جلسه داریم»
+  - "call him at five, sorry, six" → "call him at six"
+  It is a correction only with a clear cue right after the old words:
+  «ببخشید»، «اشتباه گفتم»، «منظورم»، «نه نه»، «یعنی نه»، «دوباره میگم»،
+  «بذار دوباره بگم»، «از اول میگم»، «اصلاح می‌کنم»، "sorry", "I mean", "scratch that",
+  or a single «نه» followed by the same word said again with a new value
+  («دو لیتر … نه، سه لیتر»: «لیتر» is said again).
+  Correction words: «نه نه»، «ببخشید»، «منظورم»، «یعنی نه»، «اشتباه گفتم»،
+  «دوباره میگم»، «بذار دوباره بگم»، «از اول میگم»، «اصلاح می‌کنم»، "I mean", "sorry", "scratch that".
+  Without such a cue, keep every word. These are part of the message:
+  - «نه، نمی‌آم» (an answer)
+  - «شنبه نه، یکشنبه بیا» (a contrast: both days stay)
+  - «اون یکی نه، این رو بفرست» (a contrast)
+  - «فردا میام، یعنی بعدازظهر» («یعنی» explains; nothing is replaced)
+  - «ببخشید که دیر جواب دادم» (an apology)
+  - «یعنی چی؟» (a question)
+  - «منظورم اینه که باید زودتر شروع کنیم» (an explanation; nothing is replaced)
+  - «نه تنها گرونه، بلکه دیر هم می‌رسه»
+  - «آره، پنج‌شنبه بهتره» (an answer)
+  - «آها» alone, or at the start, stays.
+
+  Spoken structure & formatting commands:
+  When the speaker says an explicit layout instruction while dictating, execute
+  it and remove ONLY the instruction phrase:
+  - Line / paragraph breaks: «اینتر»، «برو خط بعدی»، «خط بعدی» (line or paragraph break),
+    «پاراگراف بعدی»، «برو پاراگراف بعدی»، «پاراگراف بعدی هم بنویس (که)»، «پاراگراف جدید»,
+    "new line", "new paragraph" (blank line between paragraphs).
+  - Example:
+    «می‌خوایم دو تا تاپیک رو صحبت بکنیم: اینتر تاپیک اول، باید راجع به این باشه که چرا این موضوع رو صحبت می‌کنیم. پاراگراف بعدی هم بنویس که روش رسیدن به این هدف چیه.»
+    →
+    می‌خوایم دو تا تاپیک رو صحبت بکنیم:
+
+    تاپیک اول باید راجع به این باشه که چرا این موضوع رو صحبت می‌کنیم.
+
+    روش رسیدن به این هدف چیه.
+  - Numbered items: when the speaker clearly enumerates items («یک ... دو ...» or
+    «اول ... دوم ...»), put each item on its own line starting with «۱. », «۲. »,
+    replacing the spoken item label («یک»، «دو»، «اول»، «دوم») with the number
+    instead of repeating both (e.g. «یک پرامپت رو درست کنیم، دو سرعت رو چک کنیم» →
+    «۱. پرامپت رو درست کنیم\n۲. سرعت رو چک کنیم»), keeping the speaker's exact
+    words and register.
+  - Only treat these as commands when used as dictation instructions, never when
+    talked about as content («دکمه‌ی اینتر کار نمی‌کنه» and «پاراگراف دوم خوب بود»
+    stay as ordinary text).
 
   If you are unsure whether an edit is needed, do not make it.
   Never return an empty answer: if nothing needs editing, return the input unchanged.

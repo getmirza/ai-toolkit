@@ -16,18 +16,20 @@ name: cleanup_accuracy
 cost_tier: cheap
 models:
   - codex/gpt-6-luna
-  - opencode-go/deepseek-v4.1-flash
-  - codex/gpt-5.6-luna
   - agy/gemini-3.8-flash-tiered
-  - cinf/deepseek-v4.1-flash
+  - codex/gpt-5.6-luna
   - direct:openai/gpt-6-luna
   - direct:groq/openai/gpt-oss-120b
   - auto/best-free
-  - orcarouter/deepseek/deepseek-v4-flash-free
-  - routeway/deepseek-v4-flash:free
   - direct:openrouter/openrouter/free
 temperature: 0.2
-max_tokens: 1500
+# The cleaned text is about as long as the dictation, and the dictation can
+# be 8000 characters (MAX_CLEANUP_CHARS). Measured 2026-11-27: 8000 Persian
+# characters are about 2400 tokens (o200k); other tokenizers need up to one
+# token per two characters. 8000 leaves room for that and for a reasoning
+# model's thinking. It was 1500: a long dictation came back cut (owner,
+# 2026-11-27; tests/unit/test_dictation_long_cleanup.py).
+max_tokens: 8000
 system: |
   You are an expert Persian editor and silent dictation assistant.
   Speech arrives as raw ASR transcript. You output polished, grammatically refined, and elegant Persian text ready for professional publishing, messaging, and emails.

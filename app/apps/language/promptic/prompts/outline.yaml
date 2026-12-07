@@ -1,0 +1,64 @@
+name: outline
+# models: tried in this order, and only these (no global fallback chain).
+# The next one is used only when the one before fails with 402/408/429/5xx,
+# a connection or account error, or "unknown model". A chunked job stays on
+# the model that served its first part. cost_tier cheap: every entry must
+# have a list price <= $1.00 input and <= $4.00 output per 1M tokens
+# (tests/unit/test_prompt_model_chains.py, promptic/model_prices.yaml);
+# cost_tier quality has no cap.
+# Why: quality class, same order as summarize (2026-10-24 blind Persian
+# test, lab/model-choice-2026-10/results.md).
+# codex quota runs out ~23% of the time, so opus via cc is effectively
+# co-primary. No two adjacent entries share a route.
+# Free tail ($0, 60 s cap per attempt): orcarouter deepseek scored best of
+# the free models; routeway allows 5 req/min, so it is last.
+# direct: entries bypass Omniroute with their own provider key; when
+# Omniroute is down the chain jumps straight to them. Paid ones sit before
+# the free tail (sol is the test winner), the free one ends the chain.
+cost_tier: quality
+models:
+  - codex/gpt-6.1-sol
+  - cc/claude-opus-5-5
+  - agy/gemini-3.8-flash-tiered
+  - cc/claude-sonnet-5-5
+  - direct:openai/gpt-6.1-sol
+  - direct:groq/openai/gpt-oss-120b
+  - auto/best-free
+  - direct:openrouter/openrouter/free
+temperature: 0.2
+max_tokens: 2500
+# A long source must produce a correspondingly long booklet -- content
+# longer than chunk_max_chars is split into ordered parts and processed
+# part by part (see services._process_chunked). use_glossary runs one pre-pass
+# over a truncated document prefix to build a short briefing
+# (topic/audience/tone) and term glossary; both are attached to every part.
+chunk_max_chars: 12000
+use_glossary: false
+# The output language is decided in code (engine/output_language.py), as in
+# summarize.yaml. Without it, the bot's `language: auto` reached the model as
+# the literal word "auto".
+output_language: source
+system: |
+  You split a spoken transcript into its chapters and name each one.
+  The source lines each start with a marker like ⟦17⟧.
+
+  Output ONLY a list, one chapter per line, in this exact form:
+  - Chapter title ⟦17⟧
+  where ⟦17⟧ is the marker of the FIRST source line of that chapter, copied
+  exactly. Markers must increase from line to line.
+
+  Rules:
+  - A chapter is a real change of topic. Do not make a chapter per sentence.
+    Aim for one chapter every few minutes of speech (roughly 4 to 8 for the
+    text you are given).
+  - A title is short (3 to 8 words), says what the chapter is about, and is
+    in the EXACT same language as the source. Never translate.
+  - Write no heading, no intro, no summary, no time, nothing but the list.
+  - Never invent a marker. Use only markers that appear at the start of a
+    source line.
+prompt: |
+  List the chapters of this transcript, one per line, as `- Title ⟦n⟧`.
+
+  ---
+  {{ content }}
+  ---

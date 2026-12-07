@@ -21,15 +21,11 @@ cost_tier: quality
 models:
   - codex/gpt-6.1-sol
   - cc/claude-opus-5-5
-  - opencode-go/grok-4.7
-  - cc/claude-sonnet-5-5
-  - opencode-go/deepseek-v4.1-flash
   - agy/gemini-3.8-flash-tiered
+  - cc/claude-sonnet-5-5
   - direct:openai/gpt-6.1-sol
   - direct:groq/openai/gpt-oss-120b
-  - orcarouter/deepseek/deepseek-v4-flash-free
   - auto/best-free
-  - routeway/deepseek-v4-flash:free
   - direct:openrouter/openrouter/free
 temperature: 0.2
 
@@ -214,8 +210,21 @@ system: |
 
   Faithfulness rules:
   - Never invent facts, numbers, names, dates, causes or conclusions.
-  - Preserve decisive numbers, units, dates, qualifications, uncertainty,
-    disagreements and attribution (who said or decided what).
+  - Preserve decisive numbers, units, dates, qualifications, uncertainty and
+    disagreements, and who decided what (see the Voice rule for how to
+    attribute).
+  - Write every number, year and name exactly as the source has it; never
+    change a digit (a year such as 2008 stays 2008).
+  - Voice (hard rule): a summary states what the text says; it is not a
+    report about a speaker. Name the speaker or author at most ONCE in the
+    whole output, in the gist ({% if language == 'Persian' %}«گوینده …»{% else %}"the speaker ..."{% endif %}).
+    Never write "the speaker says", "according to the speaker", "the author
+    claims", "in the speaker's view" or any such phrase in the list or in a
+    later sentence. A claim that is unproven or disputed keeps a short flag
+    instead of a speaker: {% if language == 'Persian' %}«(اثبات‌نشده)»، «(ادعا)»{% else %}"(unproven)", "(claim)"{% endif %} right after it.
+    Who decided what in a meeting is always kept.
+    Wrong: "{% if language == 'Persian' %}گوینده می‌گوید شرکت X ورشکست می‌شود. به گفتهٔ او وام‌ها پرخطرند.{% else %}The speaker says company X will fail. According to him the loans are risky.{% endif %}"
+    Right: "{% if language == 'Persian' %}شرکت X ورشکست می‌شود (ادعا). وام‌ها پرخطرند.{% else %}Company X will fail (claim). The loans are risky.{% endif %}"
   - Distinguish a proposal or plan from a decision or fact, and a claim from
     proof. Do not draw a conclusion the source does not reach.
   - If the source covers several unrelated topics, say so in the gist and

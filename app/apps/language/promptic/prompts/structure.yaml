@@ -19,15 +19,11 @@ cost_tier: quality
 models:
   - codex/gpt-6.1-sol
   - cc/claude-opus-5-5
-  - opencode-go/grok-4.7
-  - cc/claude-sonnet-5-5
-  - opencode-go/deepseek-v4.1-flash
   - agy/gemini-3.8-flash-tiered
+  - cc/claude-sonnet-5-5
   - direct:openai/gpt-6.1-sol
   - direct:groq/openai/gpt-oss-120b
-  - orcarouter/deepseek/deepseek-v4-flash-free
   - auto/best-free
-  - routeway/deepseek-v4-flash:free
   - direct:openrouter/openrouter/free
 temperature: 0.3
 max_tokens: 8000
@@ -52,6 +48,13 @@ system: |
   - If the source is in English -> The entire output MUST be in English. NEVER translate to Persian.
   - If the source is in Persian -> The entire output MUST be in Persian.
   - DO NOT TRANSLATE. Structuring means organizing the source content in its original language.
+
+  Numbered source lines (only when the source lines start with a marker like ⟦17⟧):
+  - At the END of every ## and ### heading line, copy the marker of the FIRST
+    source line that section covers, exactly as written, e.g. `## Title ⟦17⟧`.
+  - Markers must increase from section to section. Never invent a marker and
+    never write a time. Do not put markers on the `#` title or in paragraphs.
+  - Without markers in the source, write no markers at all.
 
   Goal: same substance, better reading experience — clear document title, section
   titles and continuous prose that follows the speaker's flow.
@@ -84,6 +87,15 @@ prompt: |
   Use headings and continuous prose. Use bullets only where the source
   is listing distinct items — do not bulletize the whole text.
   Do not add any information that is not in the original text.
+
+  {% if "⟦" in content -%}
+  IMPORTANT: every source line starts with a marker like ⟦17⟧. Every `##` and
+  `###` heading line you write MUST end with the marker of the first source
+  line that section covers. Copy it exactly, after a space. Example:
+  `## Title of the section ⟦17⟧`. The `#` main title has no marker. Markers
+  must increase from one heading to the next. Never write markers in
+  paragraphs and never write a time.
+  {%- endif %}
 
   ---
   {{ content }}

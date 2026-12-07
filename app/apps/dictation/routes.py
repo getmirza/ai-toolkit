@@ -399,7 +399,7 @@ async def get_app_config() -> dict[str, Any]:
     """Provide dynamic app configuration, latest version and monitoring endpoints."""
     return {
         **await release.latest_release(),
-        "cleanup_model": "deepseek/deepseek-chat",
+        "cleanup_model": "codex/gpt-6-luna",
         "offline_model_url": "https://getmirza.ir/api/ai/v1/dictation/models/allahyari-int4.bin",
         "offline_model_size_bytes": 167772160,
         "telemetry_enabled": True,
@@ -563,6 +563,8 @@ async def cleanup(
             workspace_id=_workspace_id(user),
             transcribe_task_uid=data.transcribe_task_uid,
             mode=data.mode or "speed",
+            style=data.style,
+            tone_profile=data.tone_profile,
         )
     except BaseException:
         metrics.CLEANUP_SECONDS.observe(
@@ -570,12 +572,29 @@ async def cleanup(
         )
         raise
     done = task.task_status == TaskStatusEnum.completed and bool(task.result)
+    late = data.style is None and task.error in services.RAW_TEXT_ERRORS
     metrics.CLEANUP_SECONDS.observe(
         time.monotonic() - started,
-        outcome="ok" if done else "error",
+        outcome="ok" if done else "raw" if late else "error",
         length_bucket=bucket,
     )
+    if late:
+        # Not back in time, or no part came back whole: the person gets their
+        # own words now, not an error.
+        raw = str(task.input_variables.get("content") or data.text)
+        return CleanupResponse(
+            uid=str(task.uid), text=raw, raw_text=data.text, cleaned=False
+        )
     if task.task_status != TaskStatusEnum.completed or not task.result:
+        if task.error == services.REWRITE_FAILED:
+            # An answer of the wrong kind: refunded, and the keyboard keeps
+            # the person's own text (no wrong proposal).
+            raise BaseHTTPException(
+                status_code=502,
+                error_code=services.REWRITE_FAILED,
+                detail=f"Rewrite answer is not {data.style}",
+                message={"en": "Rewrite failed", "fa": "بازنویسی انجام نشد"},
+            )
         insufficient = task.error == "insufficient_quota"
         raise BaseHTTPException(
             status_code=402 if insufficient else 502,
@@ -586,7 +605,9 @@ async def cleanup(
                 "fa": "اعتبار کافی نیست" if insufficient else "پاک‌نویس انجام نشد",
             },
         )
-    return CleanupResponse(uid=str(task.uid), text=task.result, raw_text=data.text)
+    return CleanupResponse(
+        uid=str(task.uid), text=task.result, raw_text=data.text, style=data.style
+    )
 
 
 @router.post("/cleanup/{uid}/feedback", status_code=204)
