@@ -500,3 +500,177 @@ class TestUnfundedState:
         assert day_after["unfunded"] == day_before.get("unfunded", 0) + 1
         assert after["failures_24h"] == before["failures_24h"] + 1
         assert after["unfunded_24h"] == before["unfunded_24h"] + 1
+
+
+@pytest.mark.usefixtures("cleanup")
+class TestSummaryDaily:
+    """30-day Tehran-timezone daily series on GET /backoffice/summary."""
+
+    async def test_daily_series_tehran_boundary_coins_tasks_prompts_and_returning(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from apps.backoffice import routes
+
+        # Fixed clock: 2026-12-07 05:00 UTC == 2026-12-07 08:30 Tehran
+        fixed_now = datetime(2026, 12, 7, 5, 0, tzinfo=UTC)
+        monkeypatch.setattr(routes, "_now", lambda: fixed_now)
+
+        # Users:
+        # u_old had an earlier task outside the 30-day window (45 days ago) and returns on Dec 6 & Dec 7
+        # u_deleted had only a soft-deleted task 45 days ago, so Dec 6 is its first real active day
+        # u_new first appears on Dec 6 (twice on Dec 6) and returns on Dec 7
+        u_old = new_user()
+        u_deleted = new_user()
+        u_new = new_user()
+
+        await seed_task(
+            "UserOwnedEntity",
+            u_old,
+            prompt_name="translate",
+            created=datetime(2026, 10, 23, 12, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TranscribeTask",
+            u_deleted,
+            is_deleted=True,
+            created=datetime(2026, 10, 23, 12, 0, tzinfo=UTC),
+        )
+
+        # Before Dec 6 Tehran (2026-12-05 20:29 UTC == 2026-12-05 23:59 Tehran)
+        t_old_prev = await seed_task(
+            "TranscribeTask",
+            u_old,
+            created=datetime(2026, 12, 5, 20, 29, tzinfo=UTC),
+        )
+        # On Dec 6 Tehran boundary: 2026-12-05 20:30 UTC == 2026-12-06 00:00 Tehran
+        t_dec6_audio = await seed_task(
+            "TranscribeTask",
+            u_new,
+            created=datetime(2026, 12, 5, 20, 30, tzinfo=UTC),
+        )
+        t_dec6_ocr = await seed_task(
+            "OcrTask",
+            u_new,
+            created=datetime(2026, 12, 6, 10, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TenantUserEntity",
+            u_old,
+            prompt_name="cleanup",
+            created=datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "WebpageTask",
+            u_deleted,
+            created=datetime(2026, 12, 6, 15, 0, tzinfo=UTC),
+        )
+        # On Dec 7 Tehran (2026-12-07 04:00 UTC == 2026-12-07 07:30 Tehran)
+        t_dec7_prompt = await seed_task(
+            "TenantUserEntity",
+            u_new,
+            prompt_name="summarize",
+            created=datetime(2026, 12, 7, 4, 0, tzinfo=UTC),
+        )
+        await seed_task(
+            "TenantUserEntity",
+            u_old,
+            prompt_name="cleanup",
+            created=datetime(2026, 12, 7, 4, 10, tzinfo=UTC),
+        )
+        await seed_task(
+            "YoutubeTranscriptTask",
+            u_old,
+            created=datetime(2026, 12, 7, 4, 20, tzinfo=UTC),
+        )
+
+        # Charges: one refunded (ignored), net per service & day
+        await seed_charge(
+            t_old_prev,
+            1.5,
+            created=datetime(2026, 12, 5, 20, 29, tzinfo=UTC),
+            service="transcribe",
+        )
+        await seed_charge(
+            t_dec6_audio,
+            4.25,
+            created=datetime(2026, 12, 5, 20, 30, tzinfo=UTC),
+            service="transcribe",
+        )
+        await seed_charge(
+            t_dec6_ocr,
+            2.0,
+            created=datetime(2026, 12, 6, 10, 0, tzinfo=UTC),
+            service="ocr",
+        )
+        await seed_charge(
+            t_dec6_ocr,
+            99.0,
+            refunded=True,
+            created=datetime(2026, 12, 6, 10, 5, tzinfo=UTC),
+            service="ocr",
+        )
+        await seed_charge(
+            t_dec7_prompt,
+            0.75,
+            created=datetime(2026, 12, 7, 4, 0, tzinfo=UTC),
+            service="promptic",
+        )
+
+        with as_caller(human(READ_SCOPE)):
+            body = (await client.get("/backoffice/summary")).json()
+
+        daily = body["daily"]
+        assert daily["days"] == 30
+        assert daily["timezone"] == "Asia/Tehran"
+        assert daily["truncated"] is False
+        dates = daily["dates"]
+        assert len(dates) == 30
+        assert dates[0] == "2026-11-08"
+        assert dates[-1] == "2026-12-07"
+
+        idx5 = dates.index("2026-12-05")
+        idx6 = dates.index("2026-12-06")
+        idx7 = dates.index("2026-12-07")
+        idx_empty = dates.index("2026-11-10")
+
+        # Empty day zero-filled
+        assert daily["coins"][idx_empty] == pytest.approx(0.0)
+        assert daily["tasks"]["transcribe"][idx_empty] == 0
+        assert daily["users"]["active"][idx_empty] == 0
+
+        # Coins by Tehran day & service (refunds excluded)
+        assert daily["coins"][idx5] == pytest.approx(1.5)
+        assert daily["coins"][idx6] == pytest.approx(6.25)
+        assert daily["coins"][idx7] == pytest.approx(0.75)
+        assert daily["coins_by_service"]["transcribe"][idx6] == pytest.approx(4.25)
+        assert daily["coins_by_service"]["ocr"][idx6] == pytest.approx(2.0)
+        assert daily["coins_by_service"]["promptic"][idx7] == pytest.approx(0.75)
+
+        # Tasks & prompts daily
+        assert daily["tasks"]["transcribe"][idx5] == 1
+        assert daily["tasks"]["transcribe"][idx6] == 1
+        assert daily["tasks"]["ocr"][idx6] == 1
+        assert daily["tasks"]["promptic"][idx6] == 1
+        assert daily["tasks"]["webpage"][idx6] == 1
+        assert daily["tasks"]["promptic"][idx7] == 2
+        assert daily["tasks"]["youtube"][idx7] == 1
+        assert daily["prompts_daily"]["cleanup"][idx6] == 1
+        assert daily["prompts_daily"]["cleanup"][idx7] == 1
+        assert daily["prompts_daily"]["summarize"][idx7] == 1
+        assert daily["prompt_totals"][0] == {"name": "cleanup", "count": 2}
+        assert {"name": "summarize", "count": 1} in daily["prompt_totals"]
+
+        # New active vs returning users
+        # Dec 5: u_old already had a task on Oct 23 => returning=1, new_active=0
+        assert daily["users"]["new_active"][idx5] == 0
+        assert daily["users"]["returning"][idx5] == 1
+        # Dec 6: u_new and u_deleted first appear (deleted Oct 23 task ignored) + u_old returning => new_active=2, returning=1
+        assert daily["users"]["new_active"][idx6] == 2
+        assert daily["users"]["returning"][idx6] == 1
+        assert daily["users"]["active"][idx6] == 3
+        # Dec 7: both u_old and u_new are returning => new_active=0, returning=2
+        assert daily["users"]["new_active"][idx7] == 0
+        assert daily["users"]["returning"][idx7] == 2
+        assert daily["users"]["active"][idx7] == 2

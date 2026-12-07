@@ -365,6 +365,7 @@ async def init_indexes() -> None:
     """Fast lookup by task, and of open rows for the sweep."""
     ledger = _ledger()
     await ledger.create_index([("task_uid", 1)])
+    await ledger.create_index([("refunded_at", 1), ("created_at", 1)])
     await ledger.create_index([("refunded_at", 1), ("kept", 1), ("created_at", 1)])
     await ledger.create_index([("refund_state", 1), ("next_retry_at", 1)])
 

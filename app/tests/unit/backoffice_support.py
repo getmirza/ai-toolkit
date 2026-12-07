@@ -124,14 +124,22 @@ async def seed_task(
     return uid
 
 
-async def seed_charge(task_uid: str, amount: float, *, refunded: bool = False) -> None:
+async def seed_charge(
+    task_uid: str,
+    amount: float,
+    *,
+    refunded: bool = False,
+    created: datetime | None = None,
+    service: str = "transcribe",
+) -> None:
     """Insert a refund-ledger row for one task, as production writes it."""
+    created_at = created or hours_ago(1)
     doc = {
         "_id": str(uuid4()),
         "task_uid": task_uid,
-        "service": "transcribe",
+        "service": service,
         "amount": amount,
-        "created_at": hours_ago(1),
+        "created_at": created_at,
         "kept": not refunded,
         "refunded_at": hours_ago(0.5) if refunded else None,
     }
