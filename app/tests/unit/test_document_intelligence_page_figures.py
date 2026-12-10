@@ -590,3 +590,33 @@ async def test_busy_layout_is_logged_with_its_reason(caplog) -> None:
         )
     finally:
         pipe.cleanup()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_rotated_digital_page_boxes_match_the_rendered_page(rotation: int) -> None:
+    buf = BytesIO()
+    Image.new("RGB", (50, 50), (255, 0, 0)).save(buf, format="PNG")
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=400)
+    page.insert_image(
+        pymupdf.Rect(30, 60, 150, 160), stream=buf.getvalue(), keep_proportion=False
+    )
+    page.set_rotation(rotation)
+    pixmap = page.get_pixmap(dpi=72)
+    rendered = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    red = [
+        (x, y)
+        for y in range(rendered.height)
+        for x in range(rendered.width)
+        if rendered.getpixel((x, y)) == (255, 0, 0)
+    ]
+    xs, ys = [x for x, _ in red], [y for _, y in red]
+    seen = (
+        min(xs) / rendered.width,
+        min(ys) / rendered.height,
+        (max(xs) + 1) / rendered.width,
+        (max(ys) + 1) / rendered.height,
+    )
+    [box] = pdf_pictures(page) or []
+    assert (box.left, box.top, box.right, box.bottom) == pytest.approx(seen, abs=0.01)
