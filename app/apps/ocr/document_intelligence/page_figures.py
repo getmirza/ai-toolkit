@@ -259,9 +259,11 @@ class PictureFinder:
     Find a page's pictures off the event loop, within a time limit.
 
     ``workers`` pages are read side by side, each worker with its own model.
-    After ``max_failures`` failures in a row (errors or timeouts) the finder
-    pauses for ``pause_s``: pages are read without pictures at once instead
-    of each waiting out the time limit on a broken or overloaded model.
+    After ``max_failures`` model errors in a row the finder pauses for
+    ``pause_s``: pages are read without pictures at once instead of calling
+    a broken model again. Timeouts do not count: a page that waited too long
+    behind others means load, not a broken model (counting them paused layout
+    on a cold start and 53 of 60 pages lost their pictures).
     """
 
     def __init__(
@@ -297,6 +299,8 @@ class PictureFinder:
         )
         try:
             pictures = await asyncio.wait_for(work, self.timeout_s)
+        except TimeoutError:
+            raise
         except Exception:
             self._failed()
             raise

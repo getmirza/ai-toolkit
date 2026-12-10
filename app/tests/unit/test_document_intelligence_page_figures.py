@@ -378,3 +378,19 @@ def test_pick_pictures_drops_a_box_mostly_inside_another() -> None:
         PictureBox(left=0.1, top=0.1, right=0.9, bottom=0.9),
         PictureBox(left=0.8, top=0.8, right=1.0, bottom=1.0),
     ]
+
+
+@pytest.mark.unit
+async def test_queue_timeouts_do_not_pause_layout() -> None:
+    # A burst of pages waiting for a busy model is load, not a broken model:
+    # measured 2026-12-10, counting timeouts paused layout on a cold start and
+    # 53 of 60 pages lost their pictures.
+    def slow(_: Image.Image) -> list[dict]:
+        time.sleep(0.1)
+        return []
+
+    finder = PictureFinder(predict=slow, timeout_s=0.02)
+    page = Image.new("RGB", (100, 100), "white")
+    for _ in range(4):
+        with pytest.raises(TimeoutError):
+            await finder.find(page)
