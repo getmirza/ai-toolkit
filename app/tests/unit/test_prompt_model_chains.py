@@ -69,6 +69,22 @@ OMNIROUTE_NOT_IN_CATALOG = (
     },
     {},
 )
+# Exact Omniroute answer for an Antigravity account that must be verified
+# (AI-TOOLKIT-34, 2026-12-09): a translation chain stopped here instead of
+# trying the next model, and the user got an error.
+VERIFY_ACCOUNT_403 = (
+    403,
+    {
+        "error": {
+            "message": "[antigravity/gemini-3.8-flash-tiered] [403]: Antigravity "
+            "upstream error (403): Verify your account to continue. "
+            "(reset after 1m 10s)",
+            "retry_after": 70,
+            "reset_at": "2026-12-09T04:14:55.223Z",
+        }
+    },
+    {},
+)
 AUTH_401 = (401, {"error": {"message": "expired", "type": "authentication_error"}}, {})
 
 
@@ -1544,6 +1560,22 @@ async def test_model_missing_from_the_omniroute_catalog_fails_over(routes) -> No
     assert router.models == ["codex/does-not-exist-xyz", "codex/gpt-6-luna"]
     line = _chain_lines(routes)[0][1]
     assert "codex/does-not-exist-xyz:400/model_unavailable" in line
+
+
+@pytest.mark.unit
+async def test_account_needing_verification_fails_over(routes) -> None:
+    router = Router({
+        "agy/gemini-3.8-flash-tiered": VERIFY_ACCOUNT_403,
+        "codex/gpt-6-luna": _ok("gpt-6-luna"),
+    })
+    with _serve(router):
+        data = await or_client.complete_chat_json(
+            _body(),
+            fallback_models=["agy/gemini-3.8-flash-tiered", "codex/gpt-6-luna"],
+        )
+
+    assert data["chain_model"] == "codex/gpt-6-luna"
+    assert router.models == ["agy/gemini-3.8-flash-tiered", "codex/gpt-6-luna"]
 
 
 @pytest.mark.unit
