@@ -61,6 +61,8 @@ _ACCOUNT_ERROR_MARKERS: Final = (
     "accounts cooling down",
     "banned by upstream",
     "subscription is required",
+    # Antigravity through Omniroute: 403 "Verify your account to continue."
+    "verify your account",
 )
 _ACCOUNT_ERROR_TYPES: Final = frozenset({"authentication_error", "permission_error"})
 _ACCOUNT_ERROR_CODES: Final = frozenset({

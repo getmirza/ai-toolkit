@@ -1,8 +1,10 @@
 """Voice morphing task schemas."""
 
+import base64
+
 from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
-from pydantic import Field
+from pydantic import Field, field_serializer
 
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
@@ -34,3 +36,8 @@ class VoiceMorphTaskSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySch
     usage_amount: float | None = None
     usage_id: str | None = None
     provider_meta: dict | None = None
+
+    @field_serializer("result_data", when_used="json")
+    def _result_data_base64(self, value: bytes | None) -> str | None:
+        """Send audio bytes as base64 in JSON; raw MP3 is not valid UTF-8."""
+        return base64.b64encode(value).decode() if value is not None else None
