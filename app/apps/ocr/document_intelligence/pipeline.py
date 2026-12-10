@@ -723,7 +723,7 @@ class DocumentIntelligencePipeline:
             reading = await self.page_reader.read(tagged_image, prompt="page_figures")
         else:
             reading = await self.page_reader.read(image)
-        text = restore_thousands_separator(reading.markdown)
+        text = reading.markdown
         if self.picture_finder is not None:
             tagged = tags_to_markers(text, pictures or [])
             text = tagged.markdown
@@ -743,7 +743,8 @@ class DocumentIntelligencePipeline:
                 reason or "-",
             )
         marked = split_markers(text)
-        nodes = parse_markdown(marked.markdown).pages[0].nodes
+        body = restore_thousands_separator(marked.markdown)
+        nodes = parse_markdown(body).pages[0].nodes
         nodes = self._place_pictures(nodes, marked, image, page.id)
         nodes = _region_nodes(marked, image) + nodes
         for node in nodes:

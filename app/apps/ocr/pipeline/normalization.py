@@ -38,7 +38,7 @@ _ARABIC_TO_PERSIAN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵�
 # well-formed grouping counts (1-3 digits, then groups of three), so a list
 # such as "1,2,3" stays as read.
 _COMMA_GROUPED_NUMBER = re.compile(
-    r"(?<![۰-۹,])[۰-۹]{1,3}(?:,[۰-۹]{3})+(?![۰-۹]|,[۰-۹])"  # ruff: ignore[ambiguous-unicode-character-string]
+    r"(?<![۰-۹٠-٩,])[۰-۹٠-٩]{1,3}(?:,[۰-۹٠-٩]{3})+(?![۰-۹٠-٩]|,[۰-۹٠-٩])"  # ruff: ignore[ambiguous-unicode-character-string]
 )
 
 

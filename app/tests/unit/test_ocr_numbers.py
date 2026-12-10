@@ -16,6 +16,8 @@ from tests.unit.test_document_intelligence_page_figures import FakeClient, _pdf
         ("۴,۲۷۵ سفارش", "۴٬۲۷۵ سفارش"),
         ("| ۶۲,۰۰۰,۰۰۰ |", "| ۶۲٬۰۰۰٬۰۰۰ |"),
         ("۳۸۵,۰۰۰.", "۳۸۵٬۰۰۰."),
+        # Readers mix in Arabic-Indic digits (U+0660-0669).
+        ("۳۸\u0665,۰۰۰", "۳۸\u0665٬۰۰۰"),
         # Not digit grouping: left as read.
         ("صفحه‌های ۱,۲,۳", "صفحه‌های ۱,۲,۳"),
         ("۱۴۰۵,۱۰۰", "۱۴۰۵,۱۰۰"),
