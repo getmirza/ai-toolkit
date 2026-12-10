@@ -294,6 +294,55 @@ outcome, audio, backlog max/p95, provider message gaps). Metrics:
 `mirza_toolkit_stt_realtime_sessions_total`,
 `mirza_toolkit_stt_session_failover_total`.
 
+## Meeting: the live text becomes the final text (compose)
+
+Owner decision 2026-11-15. A meeting that was streamed live is not sent to the
+file provider again after Stop: the words of its live links are kept, and only
+the stretches the links missed (the gaps) are transcribed from the uploaded
+file. Rules in `compose.py`, the work in `compose_run.py`, what each link
+covered in `live_timeline.py`.
+
+**What the app sends**
+
+1. On every live link, in the session config (first text frame), next to
+   `attempt_id` and `attempt_mode: "segments"`:
+   - `link_id`: a new id for every socket of the recording (letters, digits,
+     `_ . : -`, at most 100).
+   - `save_audio: false`. Such a link is never ended by the audio buffer
+     limit.
+   One link is one unbroken stretch of the file. When the app has to drop
+   audio, it closes the link and opens a new one.
+2. On the file task, in `meta_data`, next to the same `attempt_id`:
+   `"compose": {"duration_ms": <length of the file>, "links": [{"id":
+   "<link_id>", "start_ms": <file time of the link's first audio>}, ...]}`.
+
+**What the app gets back.** The normal task, polled as before. `meta_data.
+compose_report` says what happened: `mode` (`composed` or `full`), `reason`,
+`coverage_pct`, `gap_seconds`, `gaps`, `links`, `links_named`,
+`audio_seconds`.
+
+**Full transcription instead** (same task, same result fields), with
+`reason`: `bad_request`, `no_journal`, `duplicate_link`, `no_link`,
+`length_mismatch` (file and `duration_ms` differ by more than 2 s),
+`uncovered` (more than 25 %), `too_many_gaps` (more than 30 an hour and more
+than 5), `links_overlap`, `link_past_end`, `no_audio`, `empty_text`,
+`timeout` (20 minutes), `error`. Audio the backup provider served has no word
+times and counts as a gap. A compose cut off by a restart gets the full
+transcription from the reconciler after 30 minutes.
+
+**Billing.** The user pays the whole recording, once per attempt, exactly as
+for a full transcription; the gap job is not charged. **Cache.** A compose
+task takes no text from the content cache and gives none. **Speakers.** Our
+diarizer runs on the whole file, as for every long audio.
+
+**Switch.** `COMPOSE_MODE` (`off`), `COMPOSE_USER_IDS` (empty: user ids for
+whom it is on while the mode is off), `COMPOSE_MAX_UNCOVERED_RATIO` (0.25),
+`COMPOSE_MAX_GAPS_PER_HOUR` (30), `COMPOSE_LINK_WAIT_SECONDS` (120). While it
+is off, and for every app that sends no `compose`, nothing changes. One log
+line per compose task: `transcribe.compose task=... outcome=composed|full_pass
+reason=... coverage_pct=... gap_seconds=...`; one per stored link:
+`live_timeline.saved`. No transcript text is logged.
+
 ## Operations (2026-10)
 
 Failure and delay handling added after the 2026-10-16 audit. All values are

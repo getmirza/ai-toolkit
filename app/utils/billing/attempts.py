@@ -77,7 +77,10 @@ MAX_SEGMENT_PARTS = 200
 # The Qalam app makes a new file task from the same upload after a failed or
 # lost task and after an empty text. A covered task (charge 0) has nothing to
 # refund, so it stays counted; more room keeps such retries in the attempt.
-MAX_SEGMENT_BATCH_PARTS = 5
+# The same room goes to a file task that asks for compose (the same app), also
+# when the recording has no live link at all (offline, or a refused link); and
+# one more part for a later full transcription of the same recording.
+MAX_SEGMENT_BATCH_PARTS = 6
 
 Ledger = AsyncCollection[dict[str, Any]]
 
@@ -119,13 +122,18 @@ def clean_attempt_id(raw: object) -> str | None:
     return None
 
 
-def attempt_meta(task: object) -> dict[str, str]:
+def attempt_meta(task: object) -> dict[str, Any]:
     """Return the ``attempt_id`` of a task's ``meta_data`` for its charge."""
     meta = getattr(task, "meta_data", None)
     attempt_id = (
         clean_attempt_id(meta.get("attempt_id")) if isinstance(meta, dict) else None
     )
-    return {"attempt_id": attempt_id} if attempt_id else {}
+    if not attempt_id:
+        return {}
+    if isinstance(meta, dict) and isinstance(meta.get("compose"), dict):
+        # A meeting's file task (apps/transcribe/compose.py): see ``_closed``.
+        return {"attempt_id": attempt_id, "compose": True}
+    return {"attempt_id": attempt_id}
 
 
 def source_of(meta_data: dict[str, Any]) -> str:
@@ -167,7 +175,9 @@ def _segments(doc: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _closed(doc: dict[str, Any], source: str, mode: str | None) -> str | None:
+def _closed(
+    doc: dict[str, Any], source: str, mode: str | None, compose: bool = False
+) -> str | None:
     """Return why the attempt takes no more parts of ``source``, else None."""
     created = _aware(doc.get("created_at"))
     if created is not None and _now() - created > WINDOW:
@@ -182,7 +192,7 @@ def _closed(doc: dict[str, Any], source: str, mode: str | None) -> str | None:
         if _active(p) and p.get("source") == source and p.get("mode") != SEGMENTS
     ]
     limit = MAX_PARTS.get(source, 1)
-    if source == "batch" and _segments(doc):
+    if source == "batch" and (compose or _segments(doc)):
         limit = MAX_SEGMENT_BATCH_PARTS
     if len(active) >= limit:
         return "too_many_parts"
@@ -257,7 +267,7 @@ async def reserve(
                 return float(part.get("charged") or 0.0)
         source = source_of(meta_data)
         mode = mode_of(meta_data)
-        reason = _closed(doc, source, mode)
+        reason = _closed(doc, source, mode, meta_data.get("compose") is True)
         if reason:
             logger.warning(
                 "billing.attempt_closed attempt=%s source=%s reason=%s task=%s "

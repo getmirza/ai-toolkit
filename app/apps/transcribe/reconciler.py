@@ -23,7 +23,7 @@ from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
-from . import diarizer, download_retry, realtime, services
+from . import compose_run, diarizer, download_retry, realtime, services
 from .models import TranscribeTask
 
 logger = logging.getLogger(__name__)
@@ -152,6 +152,52 @@ async def start_never_started(*, now: datetime | None = None) -> int:
     return started
 
 
+# Longer than any compose can run (``compose_run.LIMIT_SECONDS``): a task
+# still in that phase after this was cut off by a restart.
+COMPOSE_STUCK_SECONDS = 30 * 60
+# A compose runs inside this process (there is one). A task last written before
+# the process started was cut off by that restart: take it at once.
+_PROCESS_STARTED = datetime.now(UTC)
+
+
+async def restart_stuck_compose(*, now: datetime | None = None) -> int:
+    """
+    Transcribe the whole file of compose tasks a restart cut off; return how many.
+
+    A compose task (``compose_run``) has no provider job the loop above could
+    ask about, so without this it would stay ``processing`` forever.
+    """
+    now = now or datetime.now(UTC)
+    stuck = {
+        "task_status": TaskStatusEnum.processing.value,
+        "processing_phase": compose_run.PHASE,
+    }
+    collection = TranscribeTask.get_pymongo_collection()
+    before = max(now - timedelta(seconds=COMPOSE_STUCK_SECONDS), _PROCESS_STARTED)
+    docs = await collection.find(
+        {**stuck, "updated_at": {"$lt": before}}, {"uid": 1}
+    ).to_list(length=_BATCH_LIMIT)
+    restarted = 0
+    for doc in docs:
+        claimed = await collection.find_one_and_update(
+            {**stuck, "uid": doc["uid"]},
+            {"$set": {"processing_phase": "soniox_transcription", "updated_at": now}},
+        )
+        if claimed is None:
+            continue  # another pass or replica took it, or it finished
+        task = await TranscribeTask.find_one({"uid": doc["uid"]})
+        if task is None:
+            continue
+        logger.warning("transcribe.compose_interrupted task=%s full_pass", task.uid)
+        try:
+            await services.run_on_soniox(task)
+        except Exception:
+            logger.exception("transcribe.compose_restart_failed task=%s", task.uid)
+            await services.save_error(task, "compose_interrupted")
+        restarted += 1
+    return restarted
+
+
 async def settle_parked_choices(*, now: datetime | None = None) -> dict[str, int]:
     """
     Settle free-tier questions that nobody can finish.
@@ -215,6 +261,13 @@ async def settle_parked_choices(*, now: datetime | None = None) -> dict[str, int
     return counts
 
 
+async def _stuck_compose_pass() -> None:
+    try:
+        await restart_stuck_compose()
+    except Exception:
+        logger.exception("Transcribe stuck-compose pass failed")
+
+
 async def run_transcribe_reconciler() -> None:
     """App lifespan worker: periodically settle stuck transcription tasks."""
     if not Settings.transcribe_reconcile_enabled:
@@ -229,6 +282,7 @@ async def run_transcribe_reconciler() -> None:
             await start_never_started()
         except Exception:
             logger.exception("Transcribe never-started pass failed")
+        await _stuck_compose_pass()
         try:
             settled_choices = await settle_parked_choices()
             if any(settled_choices.values()):
