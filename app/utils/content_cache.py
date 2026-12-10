@@ -246,6 +246,10 @@ def _usable(source: ExtractionTask, now: datetime) -> bool:
     # (apps/transcribe/hedge.py): later requests get a fresh Soniox run.
     if source.task_status == TaskStatusEnum.completed and _hedged(source):
         return False
+    # A meeting's file task run from its live text (apps/transcribe/compose.py)
+    # is not a transcription of the file: it is never handed to another task.
+    if (getattr(source, "meta_data", None) or {}).get("compose_report"):
+        return False
     age = now - _utc(source.created_at)
     if source.task_status == TaskStatusEnum.completed:
         return bool(source.result and source.result.strip()) and age < _lifetime(source)
@@ -258,6 +262,17 @@ def _usable(source: ExtractionTask, now: datetime) -> bool:
         }
         and age < WAIT_LIMIT
     )
+
+
+def _composed(task: ExtractionTask) -> bool:
+    """
+    Tell whether the task's text comes from its own live links.
+
+    Such a task (apps/transcribe/compose.py) never takes another task's text.
+    """
+    from apps.transcribe import compose
+
+    return type(task).__name__ == "TranscribeTask" and compose.enabled_for(task)
 
 
 def _registry(task: ExtractionTask) -> AsyncCollection[dict[str, Any]]:
@@ -316,7 +331,7 @@ async def reuse_or_register(
     if type(item).__name__ not in KINDS:
         return False
     task = cast("ExtractionTask", item)
-    key = await cache_key(task)
+    key = None if _composed(task) else await cache_key(task)
     if key is None:
         return False
     now = now or datetime.now(UTC)

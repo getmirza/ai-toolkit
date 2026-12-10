@@ -491,6 +491,26 @@ class Settings(config.Settings):
     transcribe_reconcile_max_age_seconds: int = int(
         os.getenv("TRANSCRIBE_RECONCILE_MAX_AGE_SECONDS", 6 * 3600)
     )
+    # A meeting's live text becomes its final text (apps/transcribe/compose.py):
+    # "on" for every file task that asks for it, "off" for none but the users
+    # listed in COMPOSE_USER_IDS. Old apps never ask, so they are not affected.
+    compose_mode: str = os.getenv("COMPOSE_MODE", "off")
+    compose_user_ids: ClassVar[list[str]] = [
+        uid.strip()
+        for uid in os.getenv("COMPOSE_USER_IDS", "").split(",")
+        if uid.strip()
+    ]
+    # Above either limit the whole file is transcribed, as before.
+    compose_max_uncovered_ratio: float = float(
+        os.getenv("COMPOSE_MAX_UNCOVERED_RATIO", "0.25")
+    )
+    compose_max_gaps_per_hour: float = float(
+        os.getenv("COMPOSE_MAX_GAPS_PER_HOUR", "30")
+    )
+    # How long a file task waits for the live links it names to be stored.
+    compose_link_wait_seconds: float = float(
+        os.getenv("COMPOSE_LINK_WAIT_SECONDS", "120")
+    )
     # Free-tier question: a claim not routed within this many seconds goes back to
     # the question; a question nobody answered within the TTL is declined.
     free_choice_claim_timeout_seconds: int = int(

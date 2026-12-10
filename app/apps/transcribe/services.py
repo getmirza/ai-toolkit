@@ -47,6 +47,7 @@ from utils.secret_scrub import redact_url
 from . import (
     audio_extract,
     batch_price,
+    compose,
     diarizer,
     download_retry,
     eta,
@@ -658,6 +659,20 @@ async def process_transcribe(
 
         return await process_economy(task, sync=sync)
 
+    return await _compose_or_run_on_soniox(task, sync=sync)
+
+
+async def _compose_or_run_on_soniox(
+    task: TranscribeTask, *, sync: bool
+) -> TranscribeTask:
+    """Finish a meeting from its live text when it asks for that, else as before."""
+    if compose.enabled_for(task):
+        from . import compose_run
+
+        # None: a doubt or an error; the whole file is transcribed.
+        composed = await compose_run.run(task)
+        if composed is not None:
+            return composed
     return await run_on_soniox(task, sync=sync)
 
 

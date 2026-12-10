@@ -17,6 +17,7 @@ import logging
 import time
 import uuid
 import wave
+from collections import deque
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -41,7 +42,7 @@ from utils.lifecycle import wait_for_shutdown
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
 
-from . import dictation_sub, live_speakers
+from . import dictation_sub, live_speakers, live_timeline
 from .circuit_breaker import PROVIDERS, BacklogMonitor, stt_circuit_breaker
 from .models import TranscribeTask
 from .speechmatics_rt import (
@@ -79,6 +80,8 @@ START_TIMEOUT_SECONDS = 10.0
 UPSTREAM_CLOSE_GRACE_SECONDS = 5.0
 # Failover replays at most this much not-yet-final audio.
 MAX_REPLAY_SECONDS = 60.0
+# An unsaved raw session keeps this much more than it may replay.
+REPLAY_MARGIN_SECONDS = 30.0
 # Soniox asks for near real-time pacing: replay at most this many times faster.
 REPLAY_SPEEDUP = 4.0
 REPLAY_CHUNK_MS = 100
@@ -318,17 +321,23 @@ def raw_audio_bytes_per_second(
 class AudioBuffer:
     """In-memory audio buffer with a hard size ceiling."""
 
-    def __init__(self, max_bytes: int, *, enabled: bool = True) -> None:
+    def __init__(
+        self, max_bytes: int, *, enabled: bool = True, ring: bool = False
+    ) -> None:
         """
         Initialize an empty buffer capped at ``max_bytes``.
 
         A disabled buffer drops every frame, so audio that is not saved is
-        neither held in memory nor counted against the size ceiling.
+        neither held in memory nor counted against the size ceiling. A ring
+        never refuses a frame: it drops its oldest frames instead, and
+        ``base`` says how many bytes of the stream are gone.
         """
-        self._chunks: list[bytes] = []
+        self._chunks: deque[bytes] = deque()
         self._size = 0
         self.max_bytes = max_bytes
         self.enabled = enabled
+        self.ring = ring
+        self.base = 0
 
     @property
     def size(self) -> int:
@@ -339,10 +348,14 @@ class AudioBuffer:
         """Append a frame or raise ``AudioBufferError`` if over limit."""
         if not self.enabled:
             return
-        if self._size + len(data) > self.max_bytes:
+        if not self.ring and self._size + len(data) > self.max_bytes:
             raise AudioBufferError
         self._chunks.append(data)
         self._size += len(data)
+        while self.ring and self._size - len(self._chunks[0]) >= self.max_bytes:
+            dropped = self._chunks.popleft()
+            self._size -= len(dropped)
+            self.base += len(dropped)
 
     def getvalue(self) -> bytes:
         """Return concatenated buffered audio bytes."""
@@ -911,6 +924,11 @@ class _Session:
     final_text_parts: list[str] = field(default_factory=list)
     # Final Soniox words with times from the session start (live_speakers).
     timed_words: list[Any] = field(default_factory=list)
+    # The Qalam app names each live link of a recording, so the recording's
+    # file task can use what the link covered (live_timeline, compose).
+    link_id: str | None = None
+    # Session time Soniox made final: (where its stream began, how far it got).
+    soniox_span: tuple[float, float] | None = None
     progress: dict[str, Any] = field(
         default_factory=lambda: {"final": None, "total": None}
     )
@@ -1018,6 +1036,16 @@ async def _open_session(
     if bytes_per_second:
         frame_bytes = _RAW_BYTES_PER_SAMPLE[audio_format.lower()] * int(num_channels)
     max_bytes = Settings.soniox_rt_max_buffer_bytes
+    replay_buffer = AudioBuffer(max_bytes, enabled=not save_audio)
+    if bytes_per_second and not save_audio:
+        # Raw audio is replayed from the last final word, at most
+        # MAX_REPLAY_SECONDS back: keeping only that much (and a margin) lets
+        # a long unsaved session fail over at any time.
+        ring_bytes = int(
+            bytes_per_second * (MAX_REPLAY_SECONDS + REPLAY_MARGIN_SECONDS)
+        )
+        replay_buffer = AudioBuffer(min(max_bytes, ring_bytes), ring=True)
+    attempt_id = clean_attempt_id(client_config.get("attempt_id"))
     session = _Session(
         websocket=websocket,
         user=user,
@@ -1031,12 +1059,17 @@ async def _open_session(
         language=_first_language(soniox_config.get("language_hints")),
         vocabulary=vocabulary,
         audio_buffer=AudioBuffer(max_bytes, enabled=save_audio),
-        replay_buffer=AudioBuffer(max_bytes, enabled=not save_audio),
+        replay_buffer=replay_buffer,
         bytes_per_second=bytes_per_second,
         frame_bytes=frame_bytes,
-        attempt_id=clean_attempt_id(client_config.get("attempt_id")),
+        attempt_id=attempt_id,
         attempt_mode=clean_attempt_mode(client_config.get("attempt_mode")),
         subscription=subscription,
+        link_id=(
+            live_timeline.clean_link_id(client_config.get("link_id"))
+            if attempt_id
+            else None
+        ),
     )
     if client_config.get("cleanup") is True:
         from apps.dictation.fast_cleanup import Precleaner
@@ -1044,7 +1077,7 @@ async def _open_session(
         session.precleaner = Precleaner(str(user.uid), vocabulary)
     logger.info(
         "Realtime session start session=%s user=%s audio_format=%s sample_rate=%s "
-        "channels=%s save_audio=%s vocab_terms=%d attempt=%s attempt_mode=%s",
+        "channels=%s save_audio=%s vocab_terms=%d attempt=%s attempt_mode=%s link=%s",
         session.session_id,
         user.uid,
         audio_format,
@@ -1054,6 +1087,7 @@ async def _open_session(
         len(vocabulary),
         session.attempt_id or "-",
         session.attempt_mode or "-",
+        session.link_id or "-",
     )
     return session
 
@@ -1295,6 +1329,7 @@ class _SonioxStream:
         if isinstance(final_ms, int | float):
             session.progress["final"] = final_ms
             session.finalized_ms = max(session.finalized_ms, self.offset_ms + final_ms)
+            session.soniox_span = (self.offset_ms, self.offset_ms + final_ms)
         if isinstance(total_ms, int | float):
             session.progress["total"] = total_ms
             session.provider_audio_ms = max(
@@ -1471,7 +1506,9 @@ async def _read_provider(
                 if message["type"] == "final":
                     session.final_text_parts.append(str(message.get("text") or ""))
                     _preclean(session)
-                    if stream.name == "soniox" and session.save_audio:
+                    if stream.name == "soniox" and (
+                        session.save_audio or session.link_id
+                    ):
                         session.timed_words.extend(
                             live_speakers.timed_words(
                                 message.get("tokens") or [], stream.offset_ms
@@ -1702,16 +1739,18 @@ def _failover_replay(
     """Return (audio to replay, its session offset in ms), or None to give up."""
     skip: str | None = None
     snapshot = session.audio_snapshot()
-    offset = 0
+    # Bytes of the stream before the snapshot (a ring dropped them).
+    base = 0 if session.save_audio else session.replay_buffer.base
+    offset = base
     if session.client_gone:
         skip = "client_gone"
     elif snapshot is None:
         skip = "replay_buffer_full"
     elif session.bytes_per_second:
         offset = int(session.finalized_ms * session.bytes_per_second / 1000)
-        offset = min(len(snapshot), offset - offset % session.frame_bytes)
-        replay_ms = (len(snapshot) - offset) * 1000 / session.bytes_per_second
-        if replay_ms > MAX_REPLAY_SECONDS * 1000:
+        offset = min(base + len(snapshot), offset - offset % session.frame_bytes)
+        replay_ms = (base + len(snapshot) - offset) * 1000 / session.bytes_per_second
+        if replay_ms > MAX_REPLAY_SECONDS * 1000 or offset < base:
             skip = "replay_too_long"
     elif session.final_text_parts:
         # Container audio cannot be cut at the finalized point.
@@ -1739,10 +1778,10 @@ def _failover_replay(
         target,
         failure.reason,
         failure.detail,
-        len(snapshot) - offset,
+        base + len(snapshot) - offset,
         offset_ms,
     )
-    return snapshot[offset:], offset_ms
+    return snapshot[offset - base :], offset_ms
 
 
 async def _stream_with_failover(session: _Session) -> RealtimeProviderError | None:
@@ -2069,6 +2108,7 @@ async def _finish_session(
             "failover": len(session.providers_used) > 1,
             "end_reason": session.end_reason,
             **({"attempt_id": session.attempt_id} if session.attempt_id else {}),
+            **({"link_id": session.link_id} if session.link_id else {}),
             **(
                 {"attempt_mode": session.attempt_mode}
                 if session.attempt_id and session.attempt_mode
@@ -2078,6 +2118,25 @@ async def _finish_session(
         },
         upload_later=upload_later,
     )
+    if session.attempt_id and session.link_id:
+        # Before "finished": the app may send the file task right after it.
+        await live_timeline.save(
+            user_id=str(session.user.uid),
+            attempt_id=session.attempt_id,
+            link_id=session.link_id,
+            session_id=session.session_id,
+            task_uid=str(task.uid) if task is not None else None,
+            span=session.soniox_span,
+            received_ms=session.received_ms(),
+            clean=(
+                not failed
+                and session.end_reason == "client_end"
+                and session.providers_used == ["soniox"]
+            ),
+            end_reason=session.end_reason,
+            providers=list(session.providers_used),
+            words=session.timed_words,
+        )
     if session.precleaner is not None and task is not None:
         # The cleanup request names this task: only it takes the parts path.
         session.precleaner.finished(str(task.uid))

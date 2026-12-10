@@ -31,6 +31,7 @@ from apps.ocr.services import resume_stuck_ocr_tasks
 from apps.openai_compat.routes import router as openai_router
 from apps.texttospeech.routes import router as texttospeech_router
 from apps.trace.routes import router as trace_router
+from apps.transcribe import live_timeline
 from apps.transcribe.audio_routes import router as audio_exports_router
 from apps.transcribe.highlight_routes import router as highlight_clips_router
 from apps.transcribe.estimate_routes import router as estimates_router
@@ -93,6 +94,7 @@ app = app_factory.create_app(
         webhook_outbox.init_indexes,
         refunds.init_indexes,
         attempts.init_indexes,
+        live_timeline.init_indexes,
         resume_stuck_ocr_tasks,
         fail_interrupted_tasks,
         preload_ocr_layout,
