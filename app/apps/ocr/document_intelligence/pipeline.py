@@ -36,7 +36,8 @@ from .loader import Document, Page, load_document, release_freed_memory
 from .markdown_parser import parse_markdown
 from .native.formulas import clean_latex
 from .native.page import is_native_page, read_native_page
-from .page_markers import PageMarkers, placeholder, split_markers
+from .page_figures import FindsPictures, draw_tags, shared_finder, tags_to_markers
+from .page_markers import PageMarkers, PictureBox, placeholder, split_markers
 from .page_reader import PageReader
 from .reading_order import ReadingOrderResolver
 from .renderers.docx import render_docx
@@ -296,6 +297,7 @@ class DocumentIntelligencePipeline:
         output_dir: str | Path | None = None,
         mode: str | None = None,
         page_models: list[str] | None = None,
+        picture_finder: FindsPictures | None = None,
     ) -> None:
         """Initialize the instance."""
         from server.config import Settings
@@ -312,6 +314,13 @@ class DocumentIntelligencePipeline:
             if self.mode in ("page", "native", "comic")
             else None
         )
+        # Page and native modes find pictures with a layout model; comic mode
+        # keeps its own prompt, which places pictures itself.
+        if self.mode not in ("page", "native"):
+            picture_finder = None
+        elif picture_finder is None and Settings.ocr_page_figures:
+            picture_finder = shared_finder()
+        self.picture_finder = picture_finder
         # Comic pieces are pictures at screen resolution (a webtoon strip is
         # 780 px wide); 300 DPI blew them up 4x into a 183 MB Word file.
         default_dpi = COMIC_DPI if self.mode == "comic" else Settings.ocr_pipeline_dpi
@@ -676,8 +685,34 @@ class DocumentIntelligencePipeline:
         """Page mode: one VLM call for the whole page, parsed into AST nodes."""
         assert self.page_reader is not None  # ruff: ignore[assert] -- page mode only
         image = page.ensure_image()
-        reading = await self.page_reader.read(image)
-        marked = split_markers(reading.markdown)
+        t0 = time.time()
+        pictures = await self._find_pictures(image, page)
+        layout_time = time.time() - t0
+        if pictures:
+            tagged_image = await asyncio.to_thread(
+                draw_tags, image, pictures, self.page_reader.max_side
+            )
+            reading = await self.page_reader.read(tagged_image, prompt="page_figures")
+        else:
+            reading = await self.page_reader.read(image)
+        text = reading.markdown
+        if self.picture_finder is not None:
+            tagged = tags_to_markers(text, pictures or [])
+            text = tagged.markdown
+            log = logger.warning if pictures is None or tagged.missing else logger.info
+            log(
+                "ocr.page_figures page_id=%s page=%d layout_ms=%d found=%d "
+                "placed=%d missing=%d unknown=%d fallback=%s",
+                page.id,
+                page.page_number,
+                round(layout_time * 1000),
+                len(pictures or []),
+                tagged.placed,
+                tagged.missing,
+                tagged.unknown,
+                pictures is None,
+            )
+        marked = split_markers(text)
         nodes = parse_markdown(marked.markdown).pages[0].nodes
         nodes = self._place_pictures(nodes, marked, image, page.id)
         nodes = _region_nodes(marked, image) + nodes
@@ -693,7 +728,7 @@ class DocumentIntelligencePipeline:
             ),
             PageStats(
                 page_number=page.page_number,
-                layout_time=0.0,
+                layout_time=layout_time,
                 vlm_time=reading.duration,
                 elements=[
                     {
@@ -707,6 +742,28 @@ class DocumentIntelligencePipeline:
                 ],
             ),
         )
+
+    async def _find_pictures(
+        self, image: Image.Image, page: Page
+    ) -> list[PictureBox] | None:
+        """
+        Return the page's pictures from the layout model; None on failure.
+
+        A page never fails because of layout: on any error or timeout it is
+        read with the plain prompt and has no pictures.
+        """
+        if self.picture_finder is None:
+            return []
+        try:
+            return await self.picture_finder.find(image)
+        except Exception as exc:
+            logger.warning(
+                "ocr.page_figures layout failed page_id=%s page=%d error=%s",
+                page.id,
+                page.page_number,
+                type(exc).__name__,
+            )
+            return None
 
     def _native_page(self, page: Page) -> pymupdf.Page | None:
         """Return the source PDF page when native mode can rebuild it, else None."""

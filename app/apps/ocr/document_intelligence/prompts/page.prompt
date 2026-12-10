@@ -1,13 +1,5 @@
 Transcribe ALL text visible in this page image exactly as written, in natural reading order (right-to-left for Persian and Arabic). Output Markdown:
-- Use # for the page title and ## for section headings, in every language: a line set larger or bolder than the body text that names the page or a section is a heading (for example "موضوع: ..." in a letter, or a report's title).
+- Use # for the page title and ## for section headings.
 - Start every bullet or numbered item on its own line with "- " or "1. ".
-- Write every grid of cells as a Markdown pipe table: data tables, forms with boxes, signature and approval boxes, schedules. One Markdown row per table row, the header row first, and the columns in reading order (for a right-to-left table, the rightmost column first). Put text that wraps inside one cell into that cell, joined with <br>. Leave empty cells empty.
-Keep the original language, script and spelling; do not translate, summarize, correct, or explain. Keep Persian half-spaces (ZWNJ) as written. Include text inside screenshots and forms. Write a table-of-contents dot leader as a single space, not as dots.
-
-Pictures: for every chart, graph, diagram, photo, illustration, logo, stamp, seal or handwritten signature, write one line on its own:
-@picture: ymin,xmin,ymax,xmax
-with the picture's box in 0-1000 page coordinates, at its place in the reading order. Do not transcribe the text or numbers that belong to the picture itself (axis labels, bar values, legend, the letters of a logo or a stamp). Transcribe a caption printed next to it as normal text. A screenshot of text or a form is not a picture: transcribe its text.
-
-Running header and footer: write the line printed in the top margin (a company name, a document title band repeated on pages) as one line "@header: <text>", and the line in the bottom margin as "@footer: <text>". In the footer, write the page number as {PAGE} (for example "@footer: صفحه {PAGE}" or "@footer: Page {PAGE}"). Do not repeat these lines in the body.
-
-Output only the transcription.
+- Write every grid of cells as a Markdown pipe table: data tables, forms with boxes, signature and approval boxes, schedules. One Markdown row per table row, the header row first. Put text that wraps inside one cell into that cell, joined with <br>. Leave empty cells empty.
+Keep the original language, script and spelling; do not translate, summarize, correct, or explain. Keep Persian half-spaces (ZWNJ) as written. Include text inside screenshots, forms, headers and footers. Write a table-of-contents dot leader as a single space, not as dots. For a picture with no text, output nothing for it. Output only the transcription.

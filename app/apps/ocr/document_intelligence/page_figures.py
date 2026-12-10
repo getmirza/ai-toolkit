@@ -1,0 +1,259 @@
+"""
+Page mode pictures: found by a layout model, labelled on the page image.
+
+The page model used to place pictures itself, writing "@picture: box" lines
+and the running header and footer. Those instructions cost transcription
+quality: on the 33-page OCR bench (2026-12) the plain transcription prompt
+(prompts/page.prompt) had a character error of 0.088 against 0.169 for the
+prompt with markers. So pictures now come from a layout model
+(PP-DocLayoutV4): each picture gets a red frame and a "[[FIG n]]" tag on the
+copy of the page sent to the model, and prompts/page_figures.prompt asks the
+model to write the label at the picture's place. The picture stays visible,
+so text inside a screenshot is still read (covering pictures with gray boxes
+lost that text). Measured: error 0.085 and 8 of 8 labels placed.
+
+Each label line then becomes the "@picture:" marker page_markers.py already
+understands, with the layout model's box, so cropping and Word output are
+unchanged. Layout is an aid, never a requirement: on any error or timeout the
+page is read with the plain prompt and simply has no pictures.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Protocol
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from .page_markers import PictureBox
+
+LAYOUT_MODEL = "PP-DocLayoutV4"
+# Layout labels that are pictures; score and size limits as measured.
+PICTURE_LABELS = frozenset({"image", "chart", "header_image", "footer_image", "seal"})
+MIN_SCORE = 0.5
+MIN_AREA = 0.01  # share of the page
+
+_RED = (255, 0, 0)
+# Tag size as measured: a 36 px label and a 4 px frame on a 2339 px tall page.
+_LABEL_SHARE = 36 / 2339
+_FRAME_SHARE = 4 / 2339
+
+_TAG_RE = re.compile(r"\[\[\s*FIG\s*(\d+)\s*\]\]", re.IGNORECASE)
+# A label at the start of a line, maybe in emphasis, maybe followed by text.
+_LEADING_TAG_RE = re.compile(
+    r"^[\s*_]*\[\[\s*FIG\s*(\d+)\s*\]\][\s*_]*(.*)$", re.IGNORECASE
+)
+
+# One layout result box: {"label", "score", "coordinate": [x0, y0, x1, y1]}.
+RawBox = dict
+Predict = Callable[[Image.Image], list[RawBox]]
+
+
+def tag(number: int) -> str:
+    """Return the label drawn on picture ``number`` (1-based)."""
+    return f"[[FIG {number}]]"
+
+
+def pick_pictures(raw: Sequence[RawBox], width: int, height: int) -> list[PictureBox]:
+    """
+    Keep confident, not tiny picture boxes, as page fractions.
+
+    Numbered top to bottom, then right to left (the order a Persian reader
+    meets them), so "[[FIG 1]]" is the first picture on the page.
+    """
+    picked: list[tuple[float, float, PictureBox]] = []
+    for box in raw:
+        if box.get("label") not in PICTURE_LABELS or float(box["score"]) < MIN_SCORE:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in box["coordinate"][:4])
+        if (x1 - x0) * (y1 - y0) <= MIN_AREA * width * height:
+            continue
+        picture = PictureBox(
+            left=max(0.0, x0 / width),
+            top=max(0.0, y0 / height),
+            right=min(1.0, x1 / width),
+            bottom=min(1.0, y1 / height),
+        )
+        picked.append((y0, -x1, picture))
+    picked.sort(key=lambda item: (item[0], item[1]))
+    return [picture for _, _, picture in picked]
+
+
+def draw_tags(
+    image: Image.Image, pictures: Sequence[PictureBox], max_side: int | None = None
+) -> Image.Image:
+    """Return a copy of the page with each picture framed and labelled."""
+    page = image.convert("RGB")  # always a new image; the original stays clean
+    if max_side and max(page.size) > max_side:
+        page.thumbnail((max_side, max_side))
+    width, height = page.size
+    side = max(width, height)
+    font = ImageFont.load_default(size=max(12, round(side * _LABEL_SHARE)))
+    frame = max(2, round(side * _FRAME_SHARE))
+    pad_x, pad_y = frame * 2, frame
+    draw = ImageDraw.Draw(page)
+    for number, box in enumerate(pictures, 1):
+        x0, y0 = box.left * width, box.top * height
+        x1, y1 = box.right * width, box.bottom * height
+        label = tag(number)
+        _, _, text_w, text_h = draw.textbbox((0, 0), label, font=font)
+        draw.rectangle([x0, y0, x1, y1], outline=_RED, width=frame)
+        draw.rectangle(
+            [x0, y0, x0 + text_w + 2 * pad_x, y0 + text_h + 3 * pad_y], fill=_RED
+        )
+        draw.text((x0 + pad_x, y0 + pad_y), label, fill=(255, 255, 255), font=font)
+    return page
+
+
+def _marker(box: PictureBox) -> str:
+    ymin, xmin, ymax, xmax = (
+        round(v * 1000) for v in (box.top, box.left, box.bottom, box.right)
+    )
+    return f"@picture: {ymin},{xmin},{ymax},{xmax}"
+
+
+@dataclass
+class TaggedPage:
+    """A transcription with its picture labels turned into picture markers."""
+
+    markdown: str
+    placed: int = 0  # labels the model wrote at a picture's place
+    missing: int = 0  # pictures whose label was left out (appended at the end)
+    unknown: int = 0  # labels with no such picture (dropped)
+
+
+def tags_to_markers(text: str, pictures: Sequence[PictureBox]) -> TaggedPage:
+    """
+    Replace "[[FIG n]]" labels with "@picture:" marker lines.
+
+    A label that starts a line becomes the marker of picture n (the first time
+    only). A label inside other text (a table cell, a sentence) cannot hold a
+    picture there and is removed. Labels with no such picture are removed.
+    Pictures whose label was not placed are appended at the end of the page,
+    so no detected picture is lost.
+    """
+    result = TaggedPage(markdown="")
+    placed: set[int] = set()
+
+    def _known(number: int) -> bool:
+        if 1 <= number <= len(pictures):
+            return True
+        result.unknown += 1
+        return False
+
+    def _drop(match: re.Match[str]) -> str:
+        _known(int(match.group(1)))
+        return ""
+
+    lines: list[str] = []
+    for line in text.split("\n"):
+        leading = _LEADING_TAG_RE.match(line)
+        if leading:
+            number = int(leading.group(1))
+            if _known(number) and number not in placed:
+                placed.add(number)
+                lines.append(_marker(pictures[number - 1]))
+            rest = _TAG_RE.sub(_drop, leading.group(2)).strip()
+            if rest:
+                lines.append(rest)
+            continue
+        lines.append(_TAG_RE.sub(_drop, line))
+    missing = [box for n, box in enumerate(pictures, 1) if n not in placed]
+    markdown = "\n".join(lines).rstrip()
+    if missing:
+        markdown += "\n\n" + "\n".join(_marker(box) for box in missing)
+    result.markdown = markdown
+    result.placed = len(placed)
+    result.missing = len(missing)
+    return result
+
+
+# ── the layout model ─────────────────────────────────────────────────────────
+
+# One worker: the PaddleX predictor is not safe for concurrent calls (see
+# pipeline._detect_layout), and one model per process is enough. Every
+# document's pages queue here; the time limit covers the wait.
+_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-page-layout")
+_model: object | None = None  # loaded on first use, only in the worker thread
+
+
+def _load_model() -> object:
+    """Load PP-DocLayoutV4 once (downloaded on first use: ~135 MB, ~25 s)."""
+    global _model
+    if _model is None:
+        from paddleocr import LayoutDetection
+
+        # 8 threads: ~3 s a page on uln under load, against ~5 s with 2.
+        _model = LayoutDetection(
+            model_name=LAYOUT_MODEL,
+            enable_mkldnn=False,
+            cpu_threads=min(8, os.cpu_count() or 1),
+        )
+    return _model
+
+
+def _predict_with_model(image: Image.Image) -> list[RawBox]:
+    """Run PP-DocLayoutV4 on one page image."""
+    model = _load_model()
+    bgr = np.ascontiguousarray(np.asarray(image.convert("RGB"))[:, :, ::-1])
+    result = next(iter(model.predict(bgr, batch_size=1)), None)  # type: ignore[attr-defined]
+    if result is None:
+        return []
+    payload = result.json
+    if callable(payload):
+        payload = payload()
+    return list(payload["res"]["boxes"])
+
+
+class FindsPictures(Protocol):
+    """What the pipeline needs from a picture finder."""
+
+    async def find(self, image: Image.Image) -> list[PictureBox]:
+        """Return the page's pictures; raise on failure or timeout."""
+        ...
+
+
+class PictureFinder:
+    """Find a page's pictures off the event loop, within a time limit."""
+
+    def __init__(self, predict: Predict | None = None, timeout_s: float = 20.0) -> None:
+        """Keep the predictor (PP-DocLayoutV4 by default) and the time limit."""
+        self._predict = predict or _predict_with_model
+        self.timeout_s = timeout_s
+
+    async def find(self, image: Image.Image) -> list[PictureBox]:
+        """Return the page's pictures; raise TimeoutError past the limit."""
+        deadline = time.monotonic() + self.timeout_s
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(_EXECUTOR, self._run, image, deadline)
+        raw = await asyncio.wait_for(work, self.timeout_s)
+        return pick_pictures(raw, image.width, image.height)
+
+    def _run(self, image: Image.Image, deadline: float) -> list[RawBox]:
+        # A page whose caller already gave up is not worth the CPU.
+        if time.monotonic() > deadline:
+            error = TimeoutError("page waited past the layout time limit")
+            raise error
+        return self._predict(image)
+
+
+_shared: PictureFinder | None = None
+
+
+def shared_finder() -> PictureFinder:
+    """Return the process-wide finder with the configured time limit."""
+    global _shared
+    if _shared is None:
+        from server.config import Settings
+
+        _shared = PictureFinder(timeout_s=Settings.ocr_page_layout_timeout_s)
+        # Start loading now, so the first page waits less of its time limit.
+        _EXECUTOR.submit(_load_model)
+    return _shared

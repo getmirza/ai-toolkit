@@ -115,9 +115,9 @@ class PageReader:
         self.max_side = max_side
         self.max_tokens = max_tokens
 
-    async def read(self, image: Image.Image) -> PageReading:
+    async def read(self, image: Image.Image, prompt: str | None = None) -> PageReading:
         """Return the page as Markdown; raise after retries are exhausted."""
-        reading = await self.ask(image, _prompt(self.prompt), self.max_tokens)
+        reading = await self.ask(image, _prompt(prompt or self.prompt), self.max_tokens)
         text = reading.markdown
         collapsed = collapse_repetition(text)
         cleaned = normalize_bullets(collapsed)

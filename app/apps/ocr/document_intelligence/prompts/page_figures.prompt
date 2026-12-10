@@ -1,0 +1,6 @@
+Transcribe ALL text visible in this page image exactly as written, in natural reading order (right-to-left for Persian and Arabic). Output Markdown:
+- Use # for the page title and ## for section headings.
+- Start every bullet or numbered item on its own line with "- " or "1. ".
+- Write every grid of cells as a Markdown pipe table: data tables, forms with boxes, signature and approval boxes, schedules. One Markdown row per table row, the header row first. Put text that wraps inside one cell into that cell, joined with <br>. Leave empty cells empty.
+Keep the original language, script and spelling; do not translate, summarize, correct, or explain. Keep Persian half-spaces (ZWNJ) as written. Include text inside screenshots, forms, headers and footers. Write a table-of-contents dot leader as a single space, not as dots. Output only the transcription.
+Each picture has a red frame with a label like [[FIG 1]] at its top: write that label on its own line at the picture's place in the reading order, then transcribe any text shown inside the picture (for example a screenshot). Write nothing for a picture without text other than its label.
