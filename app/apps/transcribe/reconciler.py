@@ -20,6 +20,7 @@ from typing import Literal
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from soniox.types import TranscriptionJobStatus, TranscriptionWebhook
 
+from apps.library import heal as library_heal
 from server.config import Settings
 from utils.lifecycle import wait_for_shutdown
 
@@ -261,11 +262,12 @@ async def settle_parked_choices(*, now: datetime | None = None) -> dict[str, int
     return counts
 
 
-async def _stuck_compose_pass() -> None:
+async def _compose_and_library_pass() -> None:
     try:
         await restart_stuck_compose()
     except Exception:
         logger.exception("Transcribe stuck-compose pass failed")
+    await library_heal.run_once()
 
 
 async def run_transcribe_reconciler() -> None:
@@ -282,7 +284,7 @@ async def run_transcribe_reconciler() -> None:
             await start_never_started()
         except Exception:
             logger.exception("Transcribe never-started pass failed")
-        await _stuck_compose_pass()
+        await _compose_and_library_pass()
         try:
             settled_choices = await settle_parked_choices()
             if any(settled_choices.values()):
