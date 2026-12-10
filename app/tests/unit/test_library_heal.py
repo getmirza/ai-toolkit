@@ -115,3 +115,13 @@ async def test_titled_old_and_imported_sources_are_never_charged(
     await make("completed", state="text_ready", backfill_run="run-1")
     assert await heal.title_new() == 0
     title.assert_not_awaited()
+
+
+async def test_a_source_of_the_app_is_left_to_the_app(
+    clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    title = AsyncMock(return_value="x")
+    monkeypatch.setattr(dictation_services, "file_title", title)
+    await make("completed", state="text_ready", origin="app")
+    assert await heal.title_new() == 0
+    title.assert_not_awaited()

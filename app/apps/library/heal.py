@@ -106,6 +106,8 @@ async def title_new(*, now: datetime | None = None) -> int:
         "state": "text_ready",
         "is_deleted": False,
         "title": "",
+        # The app names its own files; only what the bots bring has nobody to.
+        "origin": {"$in": ["telegram", "bale"]},
         "created_at": {"$gt": now - TITLE_NEW_WITHIN},
         # Imported history is never charged for; a source is tried once.
         "backfill_run": None,
