@@ -847,3 +847,27 @@ async def test_a_compose_cut_off_by_a_restart_gets_the_full_transcription(
     assert full.await_args.args[0].uid == uids["stuck"]
     stuck = await collection.find_one({"uid": uids["stuck"]})
     assert stuck["processing_phase"] == "soniox_transcription"
+
+
+async def test_a_compose_the_last_process_left_is_taken_without_the_long_wait(
+    db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    full = AsyncMock()
+    monkeypatch.setattr(reconciler.services, "run_on_soniox", full)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(reconciler, "_PROCESS_STARTED", now - timedelta(seconds=30))
+    collection = TranscribeTask.get_pymongo_collection()
+    await collection.delete_many({"processing_phase": compose_run.PHASE})
+    task = await TranscribeTask.create_item({
+        "tenant_id": "tenant",
+        "user_id": "user-1",
+        "file_url": URL,
+        "task_status": "processing",
+        "processing_phase": compose_run.PHASE,
+    })
+    await collection.update_one(
+        {"uid": task.uid}, {"$set": {"updated_at": now - timedelta(seconds=60)}}
+    )
+
+    assert await reconciler.restart_stuck_compose(now=now) == 1
+    full.assert_awaited_once()
