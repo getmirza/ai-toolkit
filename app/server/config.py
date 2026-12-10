@@ -277,6 +277,12 @@ class Settings(config.Settings):
     ocr_page_layout_max_side: int = int(
         os.getenv("OCR_PAGE_LAYOUT_MAX_SIDE", "1600")
     )
+    # A scanned page that would wait longer than this for the layout model is
+    # read without pictures at once (digital PDF pages take pictures from the
+    # PDF and never wait).
+    ocr_page_layout_max_wait_s: float = float(
+        os.getenv("OCR_PAGE_LAYOUT_MAX_WAIT_S", "8")
+    )
     # A PDF whose every page holds real text (made by Word or LibreOffice) is
     # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
     # and the real fonts (document_intelligence/native). Owner, 2026-10-30.

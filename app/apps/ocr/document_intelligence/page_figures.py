@@ -26,11 +26,12 @@ import re
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
+import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from .page_markers import PictureBox
@@ -44,6 +45,8 @@ MIN_SCORE = 0.5
 MIN_AREA = 0.01  # share of the page
 # A box this much inside a bigger picture is part of it (a chart in a photo).
 MAX_NESTED = 0.8
+# A PDF picture covering more of the page than this is a scan or a background.
+MAX_PAGE_COVER = 0.8
 
 _RED = (255, 0, 0)
 # Tag size as measured: a 36 px label and a 4 px frame on a 2339 px tall page.
@@ -114,6 +117,36 @@ def _nested(box: PictureBox, others: Sequence[PictureBox]) -> bool:
         if _area(inside) > MAX_NESTED * _area(box):
             return True
     return False
+
+
+def pdf_pictures(page: pymupdf.Page) -> list[PictureBox] | None:
+    """
+    Return a digital PDF page's pictures from the PDF itself; None for a scan.
+
+    The pictures a PDF embeds are exact and cost no model. A page with one
+    picture over MAX_PAGE_COVER of it is a scan (or a full-page background):
+    None, so the caller asks the layout model instead. Drawings made of
+    vector lines (most charts in Word files) are not pictures here.
+    """
+    area = page.rect
+    raw: list[RawBox] = []
+    for info in page.get_image_info():
+        box = (pymupdf.Rect(info["bbox"]) * page.rotation_matrix) & area
+        if box.is_empty:
+            continue
+        if box.width * box.height > MAX_PAGE_COVER * area.width * area.height:
+            return None
+        raw.append({
+            "label": "image",
+            "score": 1.0,
+            "coordinate": [
+                box.x0 - area.x0,
+                box.y0 - area.y0,
+                box.x1 - area.x0,
+                box.y1 - area.y0,
+            ],
+        })
+    return pick_pictures(raw, area.width, area.height)
 
 
 def draw_tags(
@@ -254,6 +287,10 @@ class LayoutPausedError(RuntimeError):
     """The layout model failed again and again and is paused for a while."""
 
 
+class LayoutBusyError(RuntimeError):
+    """The page would wait too long behind other pages for the layout model."""
+
+
 class PictureFinder:
     """
     Find a page's pictures off the event loop, within a time limit.
@@ -264,6 +301,11 @@ class PictureFinder:
     a broken model again. Timeouts do not count: a page that waited too long
     behind others means load, not a broken model (counting them paused layout
     on a cold start and 53 of 60 pages lost their pictures).
+
+    A page that would wait more than ``max_wait_s`` behind other pages skips
+    layout: at once when the measured time per page says so, else when a
+    worker picks it up too late. Measured 2026-12-10: three 20-page scans at
+    once left most pages waiting the full time limit for nothing.
     """
 
     def __init__(
@@ -274,6 +316,7 @@ class PictureFinder:
         max_side: int | None = None,
         max_failures: int = 3,
         pause_s: float = 600.0,
+        max_wait_s: float | None = None,
     ) -> None:
         """Keep the predictor (PP-DocLayoutV4 by default) and the limits."""
         self._predict = predict or _predict_with_model
@@ -281,10 +324,14 @@ class PictureFinder:
         self.max_side = max_side
         self.max_failures = max_failures
         self.pause_s = pause_s
+        self.max_wait_s = timeout_s if max_wait_s is None else max_wait_s
+        self.workers = max(1, workers)
         self._failures = 0
         self._paused_until = 0.0
+        self._in_flight = 0  # pages queued or being read
+        self._seconds_per_page: float | None = None  # measured, smoothed
         self._executor = ThreadPoolExecutor(
-            max_workers=max(1, workers), thread_name_prefix="ocr-page-layout"
+            max_workers=self.workers, thread_name_prefix="ocr-page-layout"
         )
 
     async def find(self, image: Image.Image) -> list[PictureBox]:
@@ -293,24 +340,40 @@ class PictureFinder:
         if now < self._paused_until:
             error = LayoutPausedError("layout paused after repeated failures")
             raise error
+        if self._expected_wait() > self.max_wait_s:
+            error = LayoutBusyError("layout queue would take too long")
+            raise error
         loop = asyncio.get_running_loop()
-        work = loop.run_in_executor(
-            self._executor, self._run, image, now + self.timeout_s
-        )
+        self._in_flight += 1
         try:
+            work = loop.run_in_executor(
+                self._executor,
+                self._run,
+                image,
+                now + min(self.max_wait_s, self.timeout_s),
+            )
             pictures = await asyncio.wait_for(work, self.timeout_s)
-        except TimeoutError:
+        except (TimeoutError, LayoutBusyError):
             raise
         except Exception:
             self._failed()
             raise
+        finally:
+            self._in_flight -= 1
         self._failures = 0
         return pictures
 
+    def _expected_wait(self) -> float:
+        """Seconds a new page would wait for a free worker, as measured so far."""
+        ahead = self._in_flight - self.workers + 1
+        if ahead <= 0 or self._seconds_per_page is None:
+            return 0.0
+        return ahead / self.workers * self._seconds_per_page
+
     def warm_up(self, count: int) -> None:
-        """Start loading the model in ``count`` workers."""
+        """Start loading the model in ``count`` workers; a failure only logs."""
         for _ in range(count):
-            self._executor.submit(_load_model)
+            self._executor.submit(_load_model).add_done_callback(_log_load_failure)
 
     def _failed(self) -> None:
         self._failures += 1
@@ -324,11 +387,20 @@ class PictureFinder:
                 self.max_failures,
             )
 
-    def _run(self, image: Image.Image, deadline: float) -> list[PictureBox]:
-        # A page whose caller already gave up is not worth the CPU.
-        if time.monotonic() > deadline:
-            error = TimeoutError("page waited past the layout time limit")
+    def _run(self, image: Image.Image, start_by: float) -> list[PictureBox]:
+        # A page that waited too long behind others is read without layout.
+        started = time.monotonic()
+        if started > start_by:
+            error = LayoutBusyError("page waited past the layout wait limit")
             raise error
+        try:
+            return self._read(image)
+        finally:
+            took = time.monotonic() - started
+            last = self._seconds_per_page
+            self._seconds_per_page = took if last is None else 0.7 * last + 0.3 * took
+
+    def _read(self, image: Image.Image) -> list[PictureBox]:
         page = image
         if self.max_side and max(image.size) > self.max_side:
             # Boxes are page fractions, so a smaller copy gives the same crops.
@@ -350,7 +422,35 @@ def shared_finder() -> PictureFinder:
             timeout_s=Settings.ocr_page_layout_timeout_s,
             workers=Settings.ocr_page_layout_workers,
             max_side=Settings.ocr_page_layout_max_side,
+            max_wait_s=Settings.ocr_page_layout_max_wait_s,
         )
         # Start loading now, so the first pages wait less of their time limit.
         _shared.warm_up(Settings.ocr_page_layout_workers)
     return _shared
+
+
+def _log_load_failure(future: Future[object]) -> None:
+    error = future.exception()
+    if error is not None:
+        logger.warning(
+            "ocr.page_figures layout model preload failed error=%s",
+            type(error).__name__,
+        )
+
+
+async def preload_layout() -> None:  # ruff: ignore[unused-async] -- startup hooks are async
+    """
+    Start loading the layout model at service start, without waiting for it.
+
+    The first pages after a deploy then find it ready. A failure only logs;
+    pages fall back to the plain prompt as on any layout failure.
+    """
+    from server.config import Settings
+
+    if Settings.ocr_di_mode in ("page", "native") and Settings.ocr_page_figures:
+        try:
+            shared_finder()
+        except Exception as exc:
+            logger.warning(
+                "ocr.page_figures layout preload failed error=%s", type(exc).__name__
+            )

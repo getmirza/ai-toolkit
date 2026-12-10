@@ -62,6 +62,15 @@ _settings = config.get_settings()
 init_sentry(_settings)
 
 
+async def preload_ocr_layout() -> None:
+    """Start loading the OCR layout model in the background (never blocks)."""
+    # Imported here: importing the OCR pipeline at module level creates its
+    # loggers before logging is configured, and the configuration disables them.
+    from apps.ocr.document_intelligence.page_figures import preload_layout
+
+    await preload_layout()
+
+
 async def run_background_workers() -> None:
     """Run the free-fallback, transcription queue and reconciler workers together."""
     await asyncio.gather(
@@ -86,6 +95,7 @@ app = app_factory.create_app(
         attempts.init_indexes,
         resume_stuck_ocr_tasks,
         fail_interrupted_tasks,
+        preload_ocr_layout,
     ],
 )
 install_tracing(app)
