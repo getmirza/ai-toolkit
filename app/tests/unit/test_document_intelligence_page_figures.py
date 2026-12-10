@@ -11,8 +11,10 @@ from PIL import Image
 
 from apps.ocr.document_intelligence.layout import LayoutType
 from apps.ocr.document_intelligence.page_figures import (
+    LayoutBusyError,
     PictureFinder,
     draw_tags,
+    pdf_pictures,
     pick_pictures,
     tags_to_markers,
 )
@@ -60,6 +62,36 @@ def _pdf() -> BytesIO:
     doc = pymupdf.open()
     page = doc.new_page(width=300, height=400)
     page.draw_rect(pymupdf.Rect(40, 130, 260, 230), color=(0, 0, 1), fill=(0, 0, 1))
+    buf = BytesIO(doc.tobytes())
+    doc.close()
+    return buf
+
+
+def _png(width: int, height: int, color: str = "gray") -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _scan_pdf() -> BytesIO:
+    """Return a scanned page: one picture covering the whole page."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=400)
+    page.insert_image(page.rect, stream=_png(300, 400, "white"))
+    buf = BytesIO(doc.tobytes())
+    doc.close()
+    return buf
+
+
+def _digital_pdf(*rects: tuple[float, float, float, float]) -> BytesIO:
+    """Return a digital page: text, plus one embedded picture per rectangle."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=400)
+    page.insert_text((20, 30), "Report text", fontsize=12)
+    for rect in rects:
+        page.insert_image(
+            pymupdf.Rect(*rect), stream=_png(50, 50), keep_proportion=False
+        )
     buf = BytesIO(doc.tobytes())
     doc.close()
     return buf
@@ -173,7 +205,7 @@ async def test_page_with_pictures_is_read_with_labels_and_gets_a_figure() -> Non
         mode="page", page_models=["m1"], openrouter_client=client, picture_finder=finder
     )
     try:
-        result = await pipe.process(_pdf(), "doc.pdf")
+        result = await pipe.process(_scan_pdf(), "doc.pdf")
         assert finder.calls == 1
         assert "[[FIG 1]]" in _prompt_of(client.bodies[0])
         nodes = result.document_ast.pages[0].nodes
@@ -217,7 +249,7 @@ async def test_layout_failure_falls_back_to_the_plain_prompt(caplog) -> None:
     )
     try:
         with caplog.at_level(logging.WARNING):
-            result = await pipe.process(_pdf(), "doc.pdf")
+            result = await pipe.process(_scan_pdf(), "doc.pdf")
         assert not result.stats.pages[0].failed
         assert "[[FIG" not in _prompt_of(client.bodies[0])
         assert "متن ساده." in result.markdown
@@ -335,7 +367,7 @@ async def test_a_tagging_error_falls_back_to_the_plain_prompt(monkeypatch) -> No
         picture_finder=FakeFinder([BOX_A]),
     )
     try:
-        result = await pipe.process(_pdf(), "doc.pdf")
+        result = await pipe.process(_scan_pdf(), "doc.pdf")
         assert not result.stats.pages[0].failed
         assert "[[FIG" not in _prompt_of(client.bodies[0])
         assert "متن ساده." in result.markdown
@@ -394,3 +426,154 @@ async def test_queue_timeouts_do_not_pause_layout() -> None:
     for _ in range(4):
         with pytest.raises(TimeoutError):
             await finder.find(page)
+
+
+# ── pictures from the PDF itself ─────────────────────────────────────────────
+
+
+def _rounded(box: PictureBox) -> tuple[float, ...]:
+    return tuple(round(v, 3) for v in (box.left, box.top, box.right, box.bottom))
+
+
+def _first_page(buf: BytesIO) -> pymupdf.Page:
+    return pymupdf.open(stream=buf.getvalue(), filetype="pdf")[0]
+
+
+@pytest.mark.unit
+def test_digital_page_pictures_come_from_the_pdf() -> None:
+    page = _first_page(_digital_pdf((30, 200, 270, 300), (30, 60, 150, 160)))
+    pictures = pdf_pictures(page)
+    assert pictures is not None
+    assert [round(p.top, 2) for p in pictures] == [0.15, 0.5]  # top to bottom
+    assert _rounded(pictures[1]) == (0.1, 0.5, 0.9, 0.75)
+
+
+@pytest.mark.unit
+def test_digital_page_drops_tiny_and_nested_pictures() -> None:
+    page = _first_page(
+        _digital_pdf((30, 100, 270, 300), (40, 110, 100, 170), (0, 0, 10, 10))
+    )
+    assert [_rounded(p) for p in pdf_pictures(page) or []] == [(0.1, 0.25, 0.9, 0.75)]
+
+
+@pytest.mark.unit
+def test_digital_page_without_pictures_has_none() -> None:
+    assert pdf_pictures(_first_page(_digital_pdf())) == []
+
+
+@pytest.mark.unit
+def test_a_page_that_is_one_big_image_is_a_scan() -> None:
+    assert pdf_pictures(_first_page(_scan_pdf())) is None
+
+
+@pytest.mark.unit
+async def test_digital_pdf_is_tagged_from_the_pdf_without_the_layout_model() -> None:
+    client = FakeClient("متن.\n\n[[FIG 1]]\n")
+    finder = FakeFinder([BOX_B])
+    pipe = DocumentIntelligencePipeline(
+        mode="page", page_models=["m1"], openrouter_client=client, picture_finder=finder
+    )
+    try:
+        result = await pipe.process(_digital_pdf((30, 200, 270, 300)), "doc.pdf")
+        assert finder.calls == 0
+        assert "[[FIG 1]]" in _prompt_of(client.bodies[0])
+        nodes = result.document_ast.pages[0].nodes
+        assert [n.type for n in nodes].count(LayoutType.figure) == 1
+        assert "[[FIG" not in result.markdown and "@picture" not in result.markdown
+    finally:
+        pipe.cleanup()
+
+
+@pytest.mark.unit
+async def test_scanned_pdf_page_uses_the_layout_model() -> None:
+    finder = FakeFinder([])
+    pipe = DocumentIntelligencePipeline(
+        mode="page",
+        page_models=["m1"],
+        openrouter_client=FakeClient("متن."),
+        picture_finder=finder,
+    )
+    try:
+        await pipe.process(_scan_pdf(), "doc.pdf")
+        assert finder.calls == 1
+    finally:
+        pipe.cleanup()
+
+
+# ── a busy layout queue ──────────────────────────────────────────────────────
+
+
+@pytest.mark.unit
+async def test_a_page_that_would_wait_too_long_skips_layout_at_once() -> None:
+    def slow(_: Image.Image) -> list[dict]:
+        time.sleep(0.3)
+        return []
+
+    finder = PictureFinder(predict=slow, timeout_s=5, max_wait_s=0.1)
+    page = Image.new("RGB", (100, 100), "white")
+    await finder.find(page)  # one page measured: ~0.3 s a page
+    first = asyncio.ensure_future(finder.find(page))
+    await asyncio.sleep(0.01)
+    t0 = time.monotonic()
+    with pytest.raises(LayoutBusyError):
+        await finder.find(page)  # would wait ~0.3 s > 0.1 s
+    assert time.monotonic() - t0 < 0.05
+    await first
+
+
+@pytest.mark.unit
+async def test_a_page_that_waited_past_the_limit_in_the_queue_is_skipped() -> None:
+    def slow(_: Image.Image) -> list[dict]:
+        time.sleep(0.3)
+        return []
+
+    calls = 0
+
+    def counted(image: Image.Image) -> list[dict]:
+        nonlocal calls
+        calls += 1
+        return slow(image)
+
+    finder = PictureFinder(predict=counted, timeout_s=5, max_wait_s=0.1)
+    page = Image.new("RGB", (100, 100), "white")
+    # No page measured yet, so the estimate lets both in; the second one
+    # finds the worker busy for 0.3 s and is skipped when it starts.
+    results = await asyncio.gather(
+        finder.find(page), finder.find(page), return_exceptions=True
+    )
+    assert isinstance(results[1], LayoutBusyError)
+    assert calls == 1
+
+
+@pytest.mark.unit
+async def test_busy_skips_do_not_pause_layout() -> None:
+    finder = PictureFinder(predict=lambda _: [], timeout_s=5, max_wait_s=0.5)
+    finder._seconds_per_page = 1.0
+    finder._in_flight = 5
+    page = Image.new("RGB", (100, 100), "white")
+    for _ in range(4):
+        with pytest.raises(LayoutBusyError):
+            await finder.find(page)
+    finder._in_flight = 0
+    assert await finder.find(page) == []
+
+
+@pytest.mark.unit
+async def test_busy_layout_is_logged_with_its_reason(caplog) -> None:
+    client = FakeClient("متن ساده.")
+    pipe = DocumentIntelligencePipeline(
+        mode="page",
+        page_models=["m1"],
+        openrouter_client=client,
+        picture_finder=FakeFinder([], error=LayoutBusyError("queue full")),
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            result = await pipe.process(_scan_pdf(), "doc.pdf")
+        assert not result.stats.pages[0].failed
+        assert any(
+            "fallback=True" in r.getMessage() and "reason=busy" in r.getMessage()
+            for r in caplog.records
+        )
+    finally:
+        pipe.cleanup()
