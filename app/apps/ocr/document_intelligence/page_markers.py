@@ -4,8 +4,10 @@ Marker lines in a page-mode transcription: pictures, running header, footer.
 Page mode reads a whole page with one VLM call (page_reader.py). Text,
 tables and lists come back as Markdown, but a Markdown transcription cannot
 carry a chart, a logo or a stamp, and it cannot say which line is the
-running header. So the page prompt asks the model for three kinds of
-marker line, and this module takes them out of the text:
+running header. So the comic prompt asks the model for these marker lines
+(page mode gets its picture lines from a layout model instead, see
+page_figures.py, and no longer asks for header or footer), and this module
+takes them out of the text:
 
     @picture: 120,80,430,920      a picture; box as ymin,xmin,ymax,xmax (0-1000)
     @header: شرکت آرکان — گزارش   the running header line
