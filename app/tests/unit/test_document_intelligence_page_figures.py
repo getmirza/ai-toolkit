@@ -21,6 +21,19 @@ from apps.ocr.document_intelligence.page_figures import (
 from apps.ocr.document_intelligence.page_markers import PictureBox
 from apps.ocr.document_intelligence.pipeline import DocumentIntelligencePipeline
 
+
+@pytest.fixture(autouse=True)
+def _ocr_loggers_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The session ``db`` fixture runs Settings.config_logger(); its dictConfig
+    # disables loggers created before it (these modules, imported at
+    # collection), so caplog saw nothing once a db test had run first.
+    for name in (
+        "apps.ocr.document_intelligence.pipeline",
+        "apps.ocr.document_intelligence.page_figures",
+    ):
+        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+
+
 BOX_A = PictureBox(left=0.1, top=0.2, right=0.5, bottom=0.4)
 BOX_B = PictureBox(left=0.2, top=0.6, right=0.9, bottom=0.8)
 
