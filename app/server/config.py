@@ -270,6 +270,13 @@ class Settings(config.Settings):
     ocr_page_layout_timeout_s: float = float(
         os.getenv("OCR_PAGE_LAYOUT_TIMEOUT_S", "20")
     )
+    # Pages laid out side by side (one model, ~350 MB, per worker), CPU threads
+    # per model, and the longest side of the copy the model reads.
+    ocr_page_layout_workers: int = int(os.getenv("OCR_PAGE_LAYOUT_WORKERS", "2"))
+    ocr_page_layout_threads: int = int(os.getenv("OCR_PAGE_LAYOUT_THREADS", "4"))
+    ocr_page_layout_max_side: int = int(
+        os.getenv("OCR_PAGE_LAYOUT_MAX_SIDE", "1600")
+    )
     # A PDF whose every page holds real text (made by Word or LibreOffice) is
     # rebuilt from its own text, fonts and lines, with no OCR: exact numbers
     # and the real fonts (document_intelligence/native). Owner, 2026-10-30.

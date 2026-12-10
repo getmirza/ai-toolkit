@@ -21,8 +21,9 @@ page is read with the plain prompt and simply has no pictures.
 from __future__ import annotations
 
 import asyncio
-import os
+import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -34,21 +35,29 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .page_markers import PictureBox
 
+logger = logging.getLogger(__name__)
+
 LAYOUT_MODEL = "PP-DocLayoutV4"
 # Layout labels that are pictures; score and size limits as measured.
 PICTURE_LABELS = frozenset({"image", "chart", "header_image", "footer_image", "seal"})
 MIN_SCORE = 0.5
 MIN_AREA = 0.01  # share of the page
+# A box this much inside a bigger picture is part of it (a chart in a photo).
+MAX_NESTED = 0.8
 
 _RED = (255, 0, 0)
 # Tag size as measured: a 36 px label and a 4 px frame on a 2339 px tall page.
 _LABEL_SHARE = 36 / 2339
 _FRAME_SHARE = 4 / 2339
 
-_TAG_RE = re.compile(r"\[\[\s*FIG\s*(\d+)\s*\]\]", re.IGNORECASE)
-# A label at the start of a line, maybe in emphasis, maybe followed by text.
+# "[[FIG 1]]", also written "[FIG 1]".
+_TAG = r"\[\[?\s*FIG\s*(\d+)\s*\]\]?"
+_TAG_RE = re.compile(_TAG, re.IGNORECASE)
+# A label at the start of a line, maybe after a heading, bullet or number
+# mark, maybe in emphasis, maybe followed by text.
 _LEADING_TAG_RE = re.compile(
-    r"^[\s*_]*\[\[\s*FIG\s*(\d+)\s*\]\][\s*_]*(.*)$", re.IGNORECASE
+    r"^\s*(#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)?[\s*_]*" + _TAG + r"[\s*_]*(.*)$",
+    re.IGNORECASE,
 )
 
 # One layout result box: {"label", "score", "coordinate": [x0, y0, x1, y1]}.
@@ -82,8 +91,29 @@ def pick_pictures(raw: Sequence[RawBox], width: int, height: int) -> list[Pictur
             bottom=min(1.0, y1 / height),
         )
         picked.append((y0, -x1, picture))
+    picked = [p for p in picked if not _nested(p[2], [q[2] for q in picked])]
     picked.sort(key=lambda item: (item[0], item[1]))
     return [picture for _, _, picture in picked]
+
+
+def _area(box: PictureBox) -> float:
+    return max(0.0, box.right - box.left) * max(0.0, box.bottom - box.top)
+
+
+def _nested(box: PictureBox, others: Sequence[PictureBox]) -> bool:
+    """Tell whether ``box`` lies mostly inside a bigger box of ``others``."""
+    for other in others:
+        if other is box or _area(other) <= _area(box):
+            continue
+        inside = PictureBox(
+            left=max(box.left, other.left),
+            top=max(box.top, other.top),
+            right=min(box.right, other.right),
+            bottom=min(box.bottom, other.bottom),
+        )
+        if _area(inside) > MAX_NESTED * _area(box):
+            return True
+    return False
 
 
 def draw_tags(
@@ -156,13 +186,13 @@ def tags_to_markers(text: str, pictures: Sequence[PictureBox]) -> TaggedPage:
     for line in text.split("\n"):
         leading = _LEADING_TAG_RE.match(line)
         if leading:
-            number = int(leading.group(1))
+            mark, number = leading.group(1) or "", int(leading.group(2))
             if _known(number) and number not in placed:
                 placed.add(number)
                 lines.append(_marker(pictures[number - 1]))
-            rest = _TAG_RE.sub(_drop, leading.group(2)).strip()
-            if rest:
-                lines.append(rest)
+            rest = _TAG_RE.sub(_drop, leading.group(3)).strip()
+            if rest:  # a heading or bullet with no text left is dropped
+                lines.append(mark + rest)
             continue
         lines.append(_TAG_RE.sub(_drop, line))
     missing = [box for n, box in enumerate(pictures, 1) if n not in placed]
@@ -177,26 +207,26 @@ def tags_to_markers(text: str, pictures: Sequence[PictureBox]) -> TaggedPage:
 
 # ── the layout model ─────────────────────────────────────────────────────────
 
-# One worker: the PaddleX predictor is not safe for concurrent calls (see
-# pipeline._detect_layout), and one model per process is enough. Every
-# document's pages queue here; the time limit covers the wait.
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-page-layout")
-_model: object | None = None  # loaded on first use, only in the worker thread
+# The PaddleX predictor is not safe for concurrent calls on one instance (see
+# pipeline._detect_layout), so each worker thread loads its own model.
+_local = threading.local()
 
 
 def _load_model() -> object:
-    """Load PP-DocLayoutV4 once (downloaded on first use: ~135 MB, ~25 s)."""
-    global _model
-    if _model is None:
+    """Load this thread's PP-DocLayoutV4 (baked into the image; see Dockerfile)."""
+    model = getattr(_local, "model", None)
+    if model is None:
         from paddleocr import LayoutDetection
 
-        # 8 threads: ~3 s a page on uln under load, against ~5 s with 2.
-        _model = LayoutDetection(
+        from server.config import Settings
+
+        model = LayoutDetection(
             model_name=LAYOUT_MODEL,
             enable_mkldnn=False,
-            cpu_threads=min(8, os.cpu_count() or 1),
+            cpu_threads=Settings.ocr_page_layout_threads,
         )
-    return _model
+        _local.model = model
+    return model
 
 
 def _predict_with_model(image: Image.Image) -> list[RawBox]:
@@ -220,40 +250,103 @@ class FindsPictures(Protocol):
         ...
 
 
-class PictureFinder:
-    """Find a page's pictures off the event loop, within a time limit."""
+class LayoutPausedError(RuntimeError):
+    """The layout model failed again and again and is paused for a while."""
 
-    def __init__(self, predict: Predict | None = None, timeout_s: float = 20.0) -> None:
-        """Keep the predictor (PP-DocLayoutV4 by default) and the time limit."""
+
+class PictureFinder:
+    """
+    Find a page's pictures off the event loop, within a time limit.
+
+    ``workers`` pages are read side by side, each worker with its own model.
+    After ``max_failures`` failures in a row (errors or timeouts) the finder
+    pauses for ``pause_s``: pages are read without pictures at once instead
+    of each waiting out the time limit on a broken or overloaded model.
+    """
+
+    def __init__(
+        self,
+        predict: Predict | None = None,
+        timeout_s: float = 20.0,
+        workers: int = 1,
+        max_side: int | None = None,
+        max_failures: int = 3,
+        pause_s: float = 600.0,
+    ) -> None:
+        """Keep the predictor (PP-DocLayoutV4 by default) and the limits."""
         self._predict = predict or _predict_with_model
         self.timeout_s = timeout_s
+        self.max_side = max_side
+        self.max_failures = max_failures
+        self.pause_s = pause_s
+        self._failures = 0
+        self._paused_until = 0.0
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, workers), thread_name_prefix="ocr-page-layout"
+        )
 
     async def find(self, image: Image.Image) -> list[PictureBox]:
-        """Return the page's pictures; raise TimeoutError past the limit."""
-        deadline = time.monotonic() + self.timeout_s
+        """Return the page's pictures; raise on error, timeout or pause."""
+        now = time.monotonic()
+        if now < self._paused_until:
+            error = LayoutPausedError("layout paused after repeated failures")
+            raise error
         loop = asyncio.get_running_loop()
-        work = loop.run_in_executor(_EXECUTOR, self._run, image, deadline)
-        raw = await asyncio.wait_for(work, self.timeout_s)
-        return pick_pictures(raw, image.width, image.height)
+        work = loop.run_in_executor(
+            self._executor, self._run, image, now + self.timeout_s
+        )
+        try:
+            pictures = await asyncio.wait_for(work, self.timeout_s)
+        except Exception:
+            self._failed()
+            raise
+        self._failures = 0
+        return pictures
 
-    def _run(self, image: Image.Image, deadline: float) -> list[RawBox]:
+    def warm_up(self, count: int) -> None:
+        """Start loading the model in ``count`` workers."""
+        for _ in range(count):
+            self._executor.submit(_load_model)
+
+    def _failed(self) -> None:
+        self._failures += 1
+        if self._failures >= self.max_failures:
+            self._failures = 0
+            self._paused_until = time.monotonic() + self.pause_s
+            logger.warning(
+                "ocr.page_figures breaker open: layout paused for %ds after %d "
+                "failures in a row",
+                round(self.pause_s),
+                self.max_failures,
+            )
+
+    def _run(self, image: Image.Image, deadline: float) -> list[PictureBox]:
         # A page whose caller already gave up is not worth the CPU.
         if time.monotonic() > deadline:
             error = TimeoutError("page waited past the layout time limit")
             raise error
-        return self._predict(image)
+        page = image
+        if self.max_side and max(image.size) > self.max_side:
+            # Boxes are page fractions, so a smaller copy gives the same crops.
+            page = image.convert("RGB")
+            page.thumbnail((self.max_side, self.max_side))
+        return pick_pictures(self._predict(page), page.width, page.height)
 
 
 _shared: PictureFinder | None = None
 
 
 def shared_finder() -> PictureFinder:
-    """Return the process-wide finder with the configured time limit."""
+    """Return the process-wide finder with the configured limits."""
     global _shared
     if _shared is None:
         from server.config import Settings
 
-        _shared = PictureFinder(timeout_s=Settings.ocr_page_layout_timeout_s)
-        # Start loading now, so the first page waits less of its time limit.
-        _EXECUTOR.submit(_load_model)
+        _shared = PictureFinder(
+            timeout_s=Settings.ocr_page_layout_timeout_s,
+            workers=Settings.ocr_page_layout_workers,
+            max_side=Settings.ocr_page_layout_max_side,
+        )
+        # Start loading now, so the first pages wait less of their time limit.
+        _shared.warm_up(Settings.ocr_page_layout_workers)
     return _shared

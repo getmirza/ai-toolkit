@@ -688,10 +688,21 @@ class DocumentIntelligencePipeline:
         t0 = time.time()
         pictures = await self._find_pictures(image, page)
         layout_time = time.time() - t0
+        tagged_image = None
         if pictures:
-            tagged_image = await asyncio.to_thread(
-                draw_tags, image, pictures, self.page_reader.max_side
-            )
+            try:
+                tagged_image = await asyncio.to_thread(
+                    draw_tags, image, pictures, self.page_reader.max_side
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ocr.page_figures tagging failed page_id=%s page=%d error=%s",
+                    page.id,
+                    page.page_number,
+                    type(exc).__name__,
+                )
+                pictures = None
+        if tagged_image is not None:
             reading = await self.page_reader.read(tagged_image, prompt="page_figures")
         else:
             reading = await self.page_reader.read(image)
