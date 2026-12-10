@@ -1,8 +1,10 @@
 """Text-to-speech task schemas."""
 
+import base64
+
 from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
-from pydantic import Field
+from pydantic import Field, field_serializer
 
 from server.config import Settings
 from utils.free_fallback.policy import FreeFallbackFieldsMixin
@@ -38,3 +40,8 @@ class TextToSpeechTaskSchema(
     usage_amount: float | None = None
     usage_id: str | None = None
     provider_meta: dict | None = None
+
+    @field_serializer("result_data", when_used="json")
+    def _audio_as_base64(self, value: bytes | None) -> str | None:
+        """Raw audio is not UTF-8; JSON responses carry it as base64."""
+        return base64.b64encode(value).decode() if value is not None else None
