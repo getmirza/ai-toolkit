@@ -32,6 +32,16 @@ RUN set -eu; \
     find "$sp" -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 
+# Page-mode layout model (PP-DocLayoutV4, ~135 MB), fetched at build time so
+# OCR never downloads it at runtime (apps/ocr/document_intelligence/page_figures.py).
+FROM fast-uv AS layout-model
+
+# Same files and folder paddlex fetches on first use, pinned to one revision.
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('PaddlePaddle/PP-DocLayoutV4', revision='d77d29861881a39d6ca2585a586c34d8e0caffb1', local_dir='/root/.paddlex/official_models/PP-DocLayoutV4', allow_patterns=['inference.*'])" \
+    && echo "7d05848c1c8639b11c550b3579c46050079489d1dceb236e84c373ba29cbcc8b  /root/.paddlex/official_models/PP-DocLayoutV4/inference.pdiparams" | sha256sum -c - \
+    && rm -rf /root/.paddlex/official_models/PP-DocLayoutV4/.cache
+
+
 # The project itself (no dependencies): only its dist-info, which
 # utils/version.py reads for the release version. A few KB per release.
 FROM fast-uv AS project
@@ -148,6 +158,11 @@ RUN addgroup --system --gid 1000 user \
     && adduser --system --uid 1000 --ingroup user --disabled-password --gecos '' --home /home/user user \
     && mkdir -p /app/logs \
     && chown -R user:user /app/logs
+
+COPY --from=layout-model --chown=user:user /root/.paddlex/official_models/PP-DocLayoutV4 \
+                    /home/user/.paddlex/official_models/PP-DocLayoutV4
+# Use the baked model as is; no start-up check of the model hosts.
+ENV PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 
 USER user
 RUN mkdir -p /tmp/mitex-pin \

@@ -621,6 +621,21 @@ async def _docx_url_via_converter(
         return None
 
 
+def public_media_links(text: str) -> str:
+    """
+    Point links on the internal Media host at the public one.
+
+    Figures are uploaded under the internal base so the DOCX converter can
+    fetch them inside the network; the text the user gets must use the
+    public base (2026-11-26: page-mode results linked http://media:8000/...).
+    """
+    internal = (Settings.media_base_url or "").rstrip("/")
+    public = (Settings.media_public_base_url or "").rstrip("/")
+    if not text or not internal or not public or internal == public:
+        return text
+    return text.replace(internal + "/", public + "/")
+
+
 async def _upload_pipeline_assets(
     pipeline: PipelineAssets,
     result: str,
@@ -1106,7 +1121,7 @@ async def _process_with_document_intelligence(
 
     return await save_result(
         task,
-        refined_with_urls,
+        public_media_links(refined_with_urls),
         usage_amount=float(usage.amount) if usage else None,
         usage_id=usage.uid if usage else None,
         provider_meta=provider_meta,

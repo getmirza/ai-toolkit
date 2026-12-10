@@ -24,6 +24,8 @@ pytest_plugins = ["tests.fixtures.file_fixtures", "tests.unit.backoffice_support
 Settings.finance_api_key = None
 # Provider clients need a key to build headers; HTTP is always mocked in unit tests.
 Settings.openai_api_key = "test-openai-key"
+# Page-mode tests inject their own picture finder; never load the layout model.
+Settings.ocr_page_figures = False
 
 
 @pytest.fixture(autouse=True)
