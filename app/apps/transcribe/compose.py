@@ -38,6 +38,11 @@ from server.config import Settings
 MIN_GAP_MS = 300
 PAD_MS = 1500
 END_TRIM_MS = 1000
+# A word this close to where a link's audio starts or stops, next to a gap, may
+# be half a word: the file decides it.
+EDGE_MS = 300
+# At a link's start a half word begins at once, so the window is tighter.
+START_EDGE_MS = 100
 # The app's file length and the links may differ from the real file by this
 # much; more means the app's times do not describe this file.
 MAX_DRIFT_MS = 2000
@@ -191,6 +196,7 @@ def plan(
 ) -> Plan:
     """Decide what the live links cover of a file ``duration_ms`` long."""
     stretches, reason = _stretches(links, duration_ms)
+    gaps = _gaps(stretches, duration_ms)
     words: list[Word] = []
     kept: list[tuple[int, int]] = []
     for start, end, link in stretches:
@@ -199,10 +205,10 @@ def plan(
             for word in whole_words(link.pieces, link.start_ms)
             if start <= word.middle < end
         ]
+        inside = _whole_at_the_edges(inside, start, end, link, gaps)
         if inside:
             words.extend(inside)
             kept.append((inside[0].start_ms, inside[-1].end_ms))
-    gaps = _gaps(stretches, duration_ms)
     uncovered_ms = sum(gap.end_ms - gap.start_ms for gap in gaps)
     if reason is None:
         reason = _doubt(duration_ms, reported_ms, bool(words), uncovered_ms, len(gaps))
@@ -215,6 +221,26 @@ def plan(
         uncovered_ms=uncovered_ms,
         reason=reason,
     )
+
+
+def _whole_at_the_edges(
+    words: list[Word], start: int, end: int, link: Link, gaps: Sequence[Cut]
+) -> list[Word]:
+    """
+    Leave out a word cut where the link's audio starts or stops mid-recording.
+
+    That also happens to a link that ended cleanly (a slow link the app gave up
+    on). Only next to a gap, whose padded file audio then supplies the word.
+    """
+    audio_start = link.start_ms + link.from_ms
+    audio_end = link.start_ms + link.to_ms
+    if words and any(gap.end_ms == start for gap in gaps):
+        if words[0].start_ms < audio_start + START_EDGE_MS:
+            words = words[1:]
+    if words and any(gap.start_ms == end for gap in gaps):
+        if words[-1].end_ms > audio_end - EDGE_MS:
+            words = words[:-1]
+    return words
 
 
 def _doubt(

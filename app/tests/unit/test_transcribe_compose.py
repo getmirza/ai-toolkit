@@ -35,6 +35,25 @@ def texts(words: list[Word]) -> list[str]:
     return [word.text.strip() for word in words]
 
 
+def test_a_word_cut_where_a_link_stops_mid_recording_is_left_to_the_file() -> None:
+    # The app gave up on a slow link mid-word ("kta" of "ketab") and opened another.
+    planned = compose.plan(
+        [
+            link("a", 0, 50_000, [(" one", 1000, 1500), (" kta", 49_700, 50_000)]),
+            link("b", 52_000, 48_000, [(" ab", 0, 200), (" two", 3000, 3500)]),
+        ],
+        100_000,
+        reported_ms=100_000,
+    )
+
+    assert planned.reason is None
+    assert texts(planned.words) == ["one", "two"]
+    merged = compose.merge(
+        planned, [Word(" ketab", 49_700, 50_300), Word(" and", 52_000, 52_200)]
+    )
+    assert texts(merged) == ["one", "ketab", "and", "two"]
+
+
 # --- words ---------------------------------------------------------------------
 
 
