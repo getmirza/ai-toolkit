@@ -26,7 +26,10 @@ import pymupdf
 from PIL import Image
 
 from apps.ocr import checkpoint_store
-from apps.ocr.pipeline.normalization import normalize_persian
+from apps.ocr.pipeline.normalization import (
+    normalize_persian,
+    restore_thousands_separator,
+)
 
 from .assets import Asset, AssetManager
 from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
@@ -720,7 +723,7 @@ class DocumentIntelligencePipeline:
             reading = await self.page_reader.read(tagged_image, prompt="page_figures")
         else:
             reading = await self.page_reader.read(image)
-        text = reading.markdown
+        text = restore_thousands_separator(reading.markdown)
         if self.picture_finder is not None:
             tagged = tags_to_markers(text, pictures or [])
             text = tagged.markdown
