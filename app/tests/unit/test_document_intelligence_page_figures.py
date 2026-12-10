@@ -264,3 +264,117 @@ async def test_finder_returns_picked_pictures() -> None:
     finder = PictureFinder(predict=predict, timeout_s=5)
     pictures = await finder.find(Image.new("RGB", (100, 100), "white"))
     assert pictures == [PictureBox(left=0.1, top=0.2, right=0.6, bottom=0.8)]
+
+
+@pytest.mark.unit
+async def test_finder_reads_a_shrunk_page_and_keeps_fractions() -> None:
+    seen: list[tuple[int, int]] = []
+
+    def predict(image: Image.Image) -> list[dict]:
+        seen.append(image.size)
+        w, h = image.size
+        box = [0.1 * w, 0.2 * h, 0.6 * w, 0.8 * h]
+        return [{"label": "image", "score": 0.9, "coordinate": box}]
+
+    finder = PictureFinder(predict=predict, timeout_s=5, max_side=1600)
+    pictures = await finder.find(Image.new("RGB", (2480, 3508), "white"))
+    assert max(seen[0]) == 1600
+    [box] = pictures
+    assert box.left == pytest.approx(0.1, abs=1e-3)
+    assert box.bottom == pytest.approx(0.8, abs=1e-3)
+
+
+@pytest.mark.unit
+async def test_finder_runs_pages_side_by_side_with_two_workers() -> None:
+    def slow(_: Image.Image) -> list[dict]:
+        time.sleep(0.3)
+        return []
+
+    finder = PictureFinder(predict=slow, timeout_s=5, workers=2)
+    page = Image.new("RGB", (100, 100), "white")
+    t0 = time.monotonic()
+    await asyncio.gather(finder.find(page), finder.find(page))
+    assert time.monotonic() - t0 < 0.55
+
+
+@pytest.mark.unit
+async def test_breaker_stops_calling_a_broken_model_after_three_failures(
+    caplog,
+) -> None:
+    calls = 0
+
+    def broken(_: Image.Image) -> list[dict]:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError
+
+    finder = PictureFinder(predict=broken, timeout_s=5)
+    page = Image.new("RGB", (100, 100), "white")
+    with caplog.at_level(logging.WARNING):
+        for _ in range(5):
+            with pytest.raises(Exception):  # ruff: ignore[assert-raises-exception] -- any error falls back
+                await finder.find(page)
+    assert calls == 3
+    opened = [r for r in caplog.records if "breaker" in r.getMessage()]
+    assert len(opened) == 1
+
+
+@pytest.mark.unit
+async def test_a_tagging_error_falls_back_to_the_plain_prompt(monkeypatch) -> None:
+    from apps.ocr.document_intelligence import pipeline as pipeline_module
+
+    def broken(*_: object, **__: object) -> Image.Image:
+        raise OSError
+
+    monkeypatch.setattr(pipeline_module, "draw_tags", broken)
+    client = FakeClient("متن ساده.")
+    pipe = DocumentIntelligencePipeline(
+        mode="page",
+        page_models=["m1"],
+        openrouter_client=client,
+        picture_finder=FakeFinder([BOX_A]),
+    )
+    try:
+        result = await pipe.process(_pdf(), "doc.pdf")
+        assert not result.stats.pages[0].failed
+        assert "[[FIG" not in _prompt_of(client.bodies[0])
+        assert "متن ساده." in result.markdown
+        assert LayoutType.figure not in [
+            n.type for n in result.document_ast.pages[0].nodes
+        ]
+    finally:
+        pipe.cleanup()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "line",
+    ["[FIG 1]", "**[[FIG 1]]**", "## [[FIG 1]]", "- [[FIG 1]]", "1. [[FIG 1]]"],
+)
+def test_label_variants_become_a_marker_with_no_empty_heading_or_bullet(
+    line: str,
+) -> None:
+    result = tags_to_markers(f"متن\n{line}\nپایان", [BOX_A])
+    assert result.markdown == "متن\n@picture: 200,100,400,500\nپایان"
+    assert result.placed == 1
+
+
+@pytest.mark.unit
+def test_a_heading_with_a_label_and_text_keeps_its_text() -> None:
+    result = tags_to_markers("## [[FIG 1]] نمودار فروش", [BOX_A])
+    assert result.markdown == "@picture: 200,100,400,500\n## نمودار فروش"
+
+
+@pytest.mark.unit
+def test_pick_pictures_drops_a_box_mostly_inside_another() -> None:
+    raw = [
+        {"label": "image", "score": 0.9, "coordinate": [100, 100, 900, 900]},
+        {"label": "chart", "score": 0.8, "coordinate": [150, 150, 500, 500]},
+        {"label": "image", "score": 0.8, "coordinate": [800, 800, 1000, 1000]},
+    ]
+    pictures = pick_pictures(raw, width=1000, height=1000)
+    # The chart sits inside the big image; the corner one is only 25% inside.
+    assert pictures == [
+        PictureBox(left=0.1, top=0.1, right=0.9, bottom=0.9),
+        PictureBox(left=0.8, top=0.8, right=1.0, bottom=1.0),
+    ]
