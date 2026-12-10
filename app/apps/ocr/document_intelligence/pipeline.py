@@ -26,7 +26,10 @@ import pymupdf
 from PIL import Image
 
 from apps.ocr import checkpoint_store
-from apps.ocr.pipeline.normalization import normalize_persian
+from apps.ocr.pipeline.normalization import (
+    normalize_persian,
+    restore_thousands_separator,
+)
 
 from .assets import Asset, AssetManager
 from .ast import ASTNode, DocumentAST, PageAST, build_ast, build_document_ast
@@ -740,7 +743,8 @@ class DocumentIntelligencePipeline:
                 reason or "-",
             )
         marked = split_markers(text)
-        nodes = parse_markdown(marked.markdown).pages[0].nodes
+        body = restore_thousands_separator(marked.markdown)
+        nodes = parse_markdown(body).pages[0].nodes
         nodes = self._place_pictures(nodes, marked, image, page.id)
         nodes = _region_nodes(marked, image) + nodes
         for node in nodes:

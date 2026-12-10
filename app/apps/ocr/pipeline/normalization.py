@@ -34,6 +34,19 @@ def normalize_persian_digits(text: str) -> str:
 _ARABIC_TO_PERSIAN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹")
 
 
+# Page readers write the Persian thousands separator as a Latin comma. Only a
+# well-formed grouping counts (1-3 digits, then groups of three), so a list
+# such as "1,2,3" stays as read.
+_COMMA_GROUPED_NUMBER = re.compile(
+    r"(?<![۰-۹٠-٩,])[۰-۹٠-٩]{1,3}(?:,[۰-۹٠-٩]{3})+(?![۰-۹٠-٩]|,[۰-۹٠-٩])"  # ruff: ignore[ambiguous-unicode-character-string]
+)
+
+
+def restore_thousands_separator(text: str) -> str:
+    """Write "٬" where a Persian number was grouped with a Latin comma."""
+    return _COMMA_GROUPED_NUMBER.sub(lambda m: m[0].replace(",", "\u066c"), text)
+
+
 def _normalize_characters(text: str) -> str:
     text = text.replace("ي", "ی")
     text = text.replace("ك", "ک")
@@ -67,7 +80,8 @@ def _normalize_line_breaks(text: str) -> str:
 
 def _normalize_punctuation(text: str) -> str:
     text = re.sub(r" ([.,!?;:،؛؟])", r"\1", text)
-    text = re.sub(r"([.,!?;:،؛؟])([^\s])", r"\1 \2", text)
+    # Not between two digits: "3.5", "4,275" and "12:30" are one number.
+    text = re.sub(r"([.,!?;:،؛؟])(?!(?<=\d[.,:])\d)([^\s])", r"\1 \2", text)
     return text
 
 
