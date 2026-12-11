@@ -144,9 +144,14 @@ class TestKeptWords:
         assert services.kept_enough_words("یک دو سه چهار پنج", "یک")
 
     def test_under_sixty_percent_of_a_long_text_fails(self) -> None:
-        text = " ".join(["کلمه"] * 20)
-        assert not services.kept_enough_words(text, " ".join(["کلمه"] * 11))
-        assert services.kept_enough_words(text, " ".join(["کلمه"] * 12))
+        words = [f"کلمه{i}" for i in range(20)]
+        text = " ".join(words)
+        # Twelve words from every part of the text, its end included.
+        kept = [words[i] for i in (0, 1, 2, 4, 5, 8, 9, 12, 13, 17, 18, 19)]
+        assert services.kept_enough_words(text, " ".join(kept))
+        assert not services.kept_enough_words(text, " ".join(kept[1:]))
+        # The same count with the end cut off is refused.
+        assert not services.kept_enough_words(text, " ".join(words[:12]))
 
     def test_a_half_space_separates_like_a_space(self) -> None:
         text = " ".join(["می خوام"] * 10)
