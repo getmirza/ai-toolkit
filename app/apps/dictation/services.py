@@ -143,9 +143,11 @@ def kept_enough_words(text: str, result: str) -> bool:  # ruff: ignore[complex-s
         return rem_kept >= math.ceil(0.5 * len(rem)) and len(output) >= 0.5 * len(rem)
     if len(output) < MIN_KEPT_WORDS * len(rem):
         return False
-    for part in range(5):
-        start = len(rem) * part // 5
-        stop = len(rem) * (part + 1) // 5
+    # Windows of about 12 words, so a lost sentence shows in a long part too.
+    windows = max(5, len(rem) // 12)
+    for part in range(windows):
+        start = len(rem) * part // windows
+        stop = len(rem) * (part + 1) // windows
         if sum(1 for k in rem[start:stop] if k in match_out) < 0.4 * (stop - start):
             return False
     tail_candidates: list[int] = []
@@ -352,6 +354,11 @@ _FORMAT_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("اینتر",),
     ("new", "paragraph"),
     ("new", "line"),
+    ("نقطه", "سر", "خط"),
+    ("برو", "سر", "خط"),
+    ("سر", "خط"),
+    # "Number one …" is written as a numbered item.
+    *(("شماره", n) for n in ("یک", "دو", "سه", "چهار", "پنج", "شش")),
 )
 
 
@@ -379,12 +386,41 @@ _DELETE_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("delete", "that"),
     ("scratch", "that"),
 )
-_DELETE_REACH_BACK = 50
+_DELETE_REACH_BACK = 25
+# «پاک کن» alone can be an order to the reader («فایل‌ها رو پاک کن»): it is a
+# command to the keyboard only when it points at what was just said.
+_DELETE_POINTERS = frozenset({
+    "این",
+    "اینو",
+    "اینم",
+    "اینا",
+    "اینارو",
+    "اون",
+    "اونو",
+    "جمله",
+    "قبلی",
+    "آخری",
+})
+# These are also ordinary talk ("forget it"): a command only when the
+# same thing is said again after them.
+_DROP_IT = frozenset({("ولش", "کن"), ("بیخیال",), ("بی", "خیال")})
+_POINTED = frozenset({("پاک", "کن"), ("پاک", "کنید"), ("حذف", "کن"), ("حذف", "کنید")})
 _DELETE_REACH_FORWARD = 4
 _ERASER_BEFORE = frozenset({"مداد", "یه", "یک", "تخته", "شیشه", "تا"})
 _DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _NON_WORD_ZWNJ_RE = re.compile(r"[^\w\s\u200c]")
 _SPAN_TOKEN_RE = re.compile(r"(?:[^\W\u200c]|[\u064b-\u065f\u0670])+")
+
+
+def _points_back(words: list[str], i: int, phrase: tuple[str, ...]) -> bool:
+    """Return True when the delete phrase at ``i`` is meant for the keyboard."""
+    if phrase in _POINTED:
+        return any(w in _DELETE_POINTERS for w in words[max(0, i - 4) : i])
+    if phrase in _DROP_IT:
+        after = i + len(phrase)
+        said_again = set(words[after : after + 4]) & set(words[max(0, i - 4) : i])
+        return bool(said_again - _FUNCTION)
+    return True
 
 
 def _delete_commands_in_run(
@@ -413,7 +449,7 @@ def _delete_commands_in_run(
                     continue  # an eraser, not a command
                 if matched is None or plen > len(matched):
                     matched = phrase
-        if matched is not None:
+        if matched is not None and _points_back(words, i, matched):
             found.append((i, i + len(matched)))
             i += len(matched)
         else:

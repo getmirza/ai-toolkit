@@ -147,7 +147,7 @@ system: |
   Spoken structure & formatting commands:
   When the speaker says an explicit layout instruction while dictating, execute
   it and remove ONLY the instruction phrase:
-  - Line / paragraph breaks: «اینتر»، «برو خط بعدی»، «خط بعدی» (line or paragraph break),
+  - Line / paragraph breaks: «اینتر»، «برو خط بعدی»، «خط بعدی»، «سر خط»، «نقطه سر خط» (line or paragraph break),
     «پاراگراف بعدی»، «برو پاراگراف بعدی»، «پاراگراف بعدی هم بنویس (که)»، «پاراگراف جدید»,
     "new line", "new paragraph" (blank line between paragraphs).
   - Example:

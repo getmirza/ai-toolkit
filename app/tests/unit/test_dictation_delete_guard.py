@@ -51,6 +51,15 @@ REJECTED_SHORT = [
     ("الف ب ج پاک کن د ه و ز ح ط ی ک ل م", "الف ب ج"),
     # pure replace hallucination with zero matched words cannot be excused (F5)
     ("امروز به دفتر رفتم و همه چیز را چک کردم بیخیال", "اوکی"),
+    # An order to the reader, and «بیخیال» as something said: content, no command.
+    (
+        "علی جان فایل‌های قدیمی رو از سرور پاک کن بعد به من خبر بده",
+        "بعد به من خبر بده.",
+    ),
+    (
+        "دیروز با رضا حرف زدم گفت امضا نمی‌کنه منم گفتم بیخیال فردا میرم دفترشون",
+        "فردا میرم دفترشون.",
+    ),
 ]
 
 
@@ -68,7 +77,7 @@ def test_long_text_and_part_parity_for_delete_commands() -> None:
     # F2: >= 20-word chunk / dictation where a delete command drops > 40% of the words
     dropped_clause = " ".join(f"اضافه{i}" for i in range(1, 22))
     said = (
-        f"سلام مهندس فردا ساعت ده جلسه داریم {dropped_clause} پاک کن لطفاً آماده باشید"
+        f"سلام مهندس فردا ساعت ده جلسه داریم {dropped_clause} این رو پاک کن لطفاً آماده باشید"
     )
     cleaned = "سلام مهندس، فردا ساعت ده جلسه داریم. لطفاً آماده باشید."
     assert kept_enough_words(said, cleaned)
@@ -124,3 +133,14 @@ def test_long_text_and_part_parity_for_delete_commands() -> None:
         + " فردا پاک‌کن بخر",
         "امروز جلسه داریم",
     )
+
+
+def test_a_delete_command_does_not_reach_far_back() -> None:
+    said = " ".join(f"مهم{i}" for i in range(60)) + " این جمله رو پاک کن"
+    assert not kept_enough_words(said, " ".join(f"مهم{i}" for i in range(10)))
+
+
+def test_a_lost_sentence_inside_a_long_part_is_refused() -> None:
+    words = [f"کلمه{i}" for i in range(180)]
+    cut = words[:72] + words[90:]
+    assert not kept_enough_words(" ".join(words), " ".join(cut))
