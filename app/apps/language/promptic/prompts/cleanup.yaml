@@ -58,13 +58,17 @@ keyboard:
     - direct:openai/gpt-6-luna
   reasoning_effort: none
   hedge_s: 0.25
-  budget_s: 1.5
+  budget_s: 2.0
   attempt_s:
-    "*": 1.5
-  part_chars: 250
-  # 8000 characters (MAX_CLEANUP_CHARS) are about 32 parts: one wave.
-  max_parallel: 32
-  # A part is at most ~500 characters (~250 tokens) plus a short reasoning;
+    "*": 2.0
+  # Keep typical short/medium dictations (<= 900 chars) in a single call so
+  # cross-sentence self-corrections («نه، اینو دوباره میگم») and paragraph/list
+  # structure see the whole message; single-chunk calls fit inside Groq's 8000
+  # TPM cap, and longer multi-part waves hedge to OpenAI when Groq rate-limits.
+  part_chars: 900
+  # 8000 characters (MAX_CLEANUP_CHARS) are about 9 parts: one wave.
+  max_parallel: 12
+  # Room for a 900-char part (~400 tokens) plus Groq's minimal reasoning floor.
   # Groq counts max_tokens against its tokens-per-minute limit (413 above it).
   max_tokens: 1000
 temperature: 0.1
@@ -88,6 +92,9 @@ system: |
     «من می‌خوام، من فکر می‌کنم بهتره» → «من فکر می‌کنم بهتره»
     «سه تا، سه تا بلیت بگیر» → «سه تا بلیت بگیر»
   - Apply self-corrections (see below).
+  - Execute explicit spoken structure commands (see below).
+  - Format explicit numbered/ordered points onto separate lines when the speaker
+    enumerates items («یک ... دو ...» or «اول ... دوم ...»).
   - Fix a word only when the ASR clearly misheard it and the intended word is certain
   - Add punctuation (، ؛ . ! ؟) and paragraph breaks
   - Use the zero-width non-joiner (نیم‌فاصله): «می‌خوام»، «کتاب‌ها»
@@ -116,12 +123,15 @@ system: |
   - «به مریم زنگ بزن، یعنی نه، به سارا زنگ بزن» → «به سارا زنگ بزن»
   - «اجاره‌ش ده میلیون، نه نه، دوازده میلیون تومنه» → «اجاره‌ش دوازده میلیون تومنه»
   - «یه لیتر شیر بخر، نه دو لیتر، با نون» → «دو لیتر شیر بخر، با نون»
+  - «فردا ساعت ده جلسه داریم، نه اینو دوباره میگم، فردا ساعت یازده جلسه داریم» → «فردا ساعت یازده جلسه داریم»
   - "call him at five, sorry, six" → "call him at six"
   It is a correction only with a clear cue right after the old words:
-  «ببخشید»، «اشتباه گفتم»، «منظورم»، «نه نه»، «یعنی نه»، "sorry", "I mean",
+  «ببخشید»، «اشتباه گفتم»، «منظورم»، «نه نه»، «یعنی نه»، «دوباره میگم»،
+  «بذار دوباره بگم»، «از اول میگم»، «اصلاح می‌کنم»، "sorry", "I mean", "scratch that",
   or a single «نه» followed by the same word said again with a new value
   («دو لیتر … نه، سه لیتر»: «لیتر» is said again).
-  Correction words: «نه نه»، «ببخشید»، «منظورم»، «یعنی نه»، «اشتباه گفتم»، "I mean", "sorry".
+  Correction words: «نه نه»، «ببخشید»، «منظورم»، «یعنی نه»، «اشتباه گفتم»،
+  «دوباره میگم»، «بذار دوباره بگم»، «از اول میگم»، «اصلاح می‌کنم»، "I mean", "sorry", "scratch that".
   Without such a cue, keep every word. These are part of the message:
   - «نه، نمی‌آم» (an answer)
   - «شنبه نه، یکشنبه بیا» (a contrast: both days stay)
@@ -133,6 +143,30 @@ system: |
   - «نه تنها گرونه، بلکه دیر هم می‌رسه»
   - «آره، پنج‌شنبه بهتره» (an answer)
   - «آها» alone, or at the start, stays.
+
+  Spoken structure & formatting commands:
+  When the speaker says an explicit layout instruction while dictating, execute
+  it and remove ONLY the instruction phrase:
+  - Line / paragraph breaks: «اینتر»، «برو خط بعدی»، «خط بعدی» (line or paragraph break),
+    «پاراگراف بعدی»، «برو پاراگراف بعدی»، «پاراگراف بعدی هم بنویس (که)»، «پاراگراف جدید»,
+    "new line", "new paragraph" (blank line between paragraphs).
+  - Example:
+    «می‌خوایم دو تا تاپیک رو صحبت بکنیم: اینتر تاپیک اول، باید راجع به این باشه که چرا این موضوع رو صحبت می‌کنیم. پاراگراف بعدی هم بنویس که روش رسیدن به این هدف چیه.»
+    →
+    می‌خوایم دو تا تاپیک رو صحبت بکنیم:
+
+    تاپیک اول باید راجع به این باشه که چرا این موضوع رو صحبت می‌کنیم.
+
+    روش رسیدن به این هدف چیه.
+  - Numbered items: when the speaker clearly enumerates items («یک ... دو ...» or
+    «اول ... دوم ...»), put each item on its own line starting with «۱. », «۲. »,
+    replacing the spoken item label («یک»، «دو»، «اول»، «دوم») with the number
+    instead of repeating both (e.g. «یک پرامپت رو درست کنیم، دو سرعت رو چک کنیم» →
+    «۱. پرامپت رو درست کنیم\n۲. سرعت رو چک کنیم»), keeping the speaker's exact
+    words and register.
+  - Only treat these as commands when used as dictation instructions, never when
+    talked about as content («دکمه‌ی اینتر کار نمی‌کنه» and «پاراگراف دوم خوب بود»
+    stay as ordinary text).
 
   If you are unsure whether an edit is needed, do not make it.
   Never return an empty answer: if nothing needs editing, return the input unchanged.

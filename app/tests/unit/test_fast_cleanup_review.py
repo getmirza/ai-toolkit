@@ -43,6 +43,8 @@ GROQ = "direct:groq/openai/gpt-oss-120b"
 LUNA = "direct:openai/gpt-6-luna"
 MARK = "fast-cleanup-review"
 SENTENCE = "این یک جمله‌ی آزمایشی درباره‌ی جلسه‌ی فردا و گزارش ماهانه است. "
+# Long enough to fill one part of the shipped keyboard block.
+ONE_PART = SENTENCE * (fast_cleanup.load_config().part_chars // len(SENTENCE) + 1)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -102,7 +104,10 @@ class TestKeyboardConfig:
         config = fast_cleanup.load_config()
         assert config.models[0] == GROQ
         assert LUNA in config.models
-        assert config.budget_s <= 1.6  # + 1.2-1.8 s speech-to-text <= 3 s
+        # The cap, not the usual time: a short dictation is back in about 1 s.
+        # 2 s since 2026-12: one call of up to 900 characters, so a numbered list
+        # is not cut between parts (owner 2026-12-11: structure after dictation).
+        assert config.budget_s <= 2.0
         assert config.hedge_s < config.budget_s
         assert config.max_tokens <= 1000  # Groq counts it against its limit
         # The quota estimate prices the first model of the block.
@@ -200,7 +205,7 @@ class TestTodaysAppsKeep0183:
             calls.append(body)
             return _answer(_content(body), body["model"])
 
-        text = f"{MARK} " + SENTENCE * 40
+        text = f"{MARK} " + ONE_PART * 6
         resp, error = await _route(monkeypatch, model, text, parts=True)
         assert error is None
         assert resp.cleaned is True
@@ -331,7 +336,7 @@ class TestBudget:
         started = time.monotonic()
         outcome = await fast_cleanup.clean_text("u1", text, [])
         assert time.monotonic() - started < quick.budget_s + 0.3
-        assert outcome.total > 20
+        assert outcome.total > 5
         assert outcome.cleaned == outcome.total
 
     async def test_parts_not_back_in_time_stay_raw(
@@ -344,8 +349,8 @@ class TestBudget:
             return _answer(content.replace("خب ", ""), body["model"])
 
         monkeypatch.setattr(or_client, "complete_chat_json", model)
-        late = "این بخش دیر می‌رسد و دیر هم می‌ماند تا آخر کار. " * 6
-        text = "خب " + SENTENCE * 6 + late + SENTENCE * 6
+        late = "این بخش دیر می‌رسد و دیر هم می‌ماند تا آخر کار. " * 20
+        text = "خب " + ONE_PART + late + ONE_PART
         started = time.monotonic()
         outcome = await fast_cleanup.clean_text("u1", text, [])
         assert time.monotonic() - started < quick.budget_s + 0.3
@@ -437,7 +442,7 @@ class TestCleaningDuringSpeech:
         monkeypatch.setattr(or_client, "complete_chat_json", model)
         cleaner = fast_cleanup.Precleaner("u1", [])
         text = ""
-        for i in range(20):
+        for i in range(75):
             text += f"جمله‌ی شماره {i} درباره‌ی جلسه‌ی فردا و گزارش ماهانه است. "
             cleaner.feed(text)
         await asyncio.sleep(0.2)
