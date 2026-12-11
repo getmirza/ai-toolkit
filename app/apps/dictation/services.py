@@ -106,12 +106,14 @@ def _word_count(text: str) -> int:
     return len(text.replace("\u200c", " ").split())
 
 
-def kept_enough_words(text: str, result: str) -> bool:
+def kept_enough_words(text: str, result: str) -> bool:  # ruff: ignore[complex-structure] -- mirrors KeptWords.enough
     """
     Check that a plain cleanup kept the person's text, matching client KeptWords.enough.
 
-    Strips spoken layout/structure commands, exempts bounded stretches removed by spoken delete commands, and checks
-    remaining share (< 20 words: >= ceil(0.5*n) matched & written; >= 20 words: >= 60% written, >= 40% in each fifth,
+    Strips spoken layout/structure commands, exempts bounded stretches removed by spoken
+    delete commands, and checks
+    remaining share (< 20 words: >= ceil(0.5*n) matched & written; >= 20 words: >= 60%
+    written, >= 40% in each fifth,
     and >= 3 of the last 6 non-filler words near the end).
     """
     if not result.strip():
@@ -141,9 +143,11 @@ def kept_enough_words(text: str, result: str) -> bool:
         return rem_kept >= math.ceil(0.5 * len(rem)) and len(output) >= 0.5 * len(rem)
     if len(output) < MIN_KEPT_WORDS * len(rem):
         return False
-    for part in range(5):
-        start = len(rem) * part // 5
-        stop = len(rem) * (part + 1) // 5
+    # Windows of about 12 words, so a lost sentence shows in a long part too.
+    windows = max(5, len(rem) // 12)
+    for part in range(windows):
+        start = len(rem) * part // windows
+        stop = len(rem) * (part + 1) // windows
         if sum(1 for k in rem[start:stop] if k in match_out) < 0.4 * (stop - start):
             return False
     tail_candidates: list[int] = []
@@ -157,14 +161,14 @@ def kept_enough_words(text: str, result: str) -> bool:
         if len(tail_candidates) == 6:
             break
     end_cut = len(output) - max(12, int(0.15 * len(output)))
-    return sum(1 for idx in tail_candidates if match_out.get(idx, -1) >= end_cut) >= min(
-        3, len(tail_candidates)
-    )
+    return sum(
+        1 for idx in tail_candidates if match_out.get(idx, -1) >= end_cut
+    ) >= min(3, len(tail_candidates))
 
 
 # Words a cleanup may drop anywhere (normalised: no diacritics, no ZWNJ).
 _FILLERS = frozenset({"ام", "آآ", "اوم", "اه", "خب", "ببین", "یعنی", "um", "uh"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
-_TAIL_FILLERS = _FILLERS | frozenset({"ا", "چیز"})
+_TAIL_FILLERS = _FILLERS | frozenset({"ا", "چیز"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
 # Words that say nothing about the slot «X نه، Y» replaces (review 2).
 _FUNCTION = frozenset({
     "من",
@@ -350,12 +354,20 @@ _FORMAT_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("اینتر",),
     ("new", "paragraph"),
     ("new", "line"),
+    ("نقطه", "سر", "خط"),
+    ("برو", "سر", "خط"),
+    ("سر", "خط"),
+    # "Number one …" is written as a numbered item.
+    *(("شماره", n) for n in ("یک", "دو", "سه", "چهار", "پنج", "شش")),
 )
 
 
-# Spoken delete commands: «این جمله رو پاک کن»، «حذفش کن»، «ولش کن». When cleanup executes one it drops the command AND
-# the words it points at, so the dropped stretch that holds the command is allowed as a whole (owner, 7 Dec 2026:
-# when the user asks us to delete, we must delete; the guard must not hand back the raw text). «پاک کن» as a noun
+# Spoken delete commands: «این جمله رو پاک کن»، «حذفش کن»، «ولش کن». When cleanup
+# executes one it drops the command AND
+# the words it points at, so the dropped stretch that holds the command is allowed as a
+# whole (owner, 7 Dec 2026:
+# when the user asks us to delete, we must delete; the guard must not hand back the raw
+# text). «پاک کن» as a noun
 # (an eraser) is no command: «مداد پاک کن»، «یه پاک کن».
 _DELETE_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("پاک", "کن"),
@@ -374,12 +386,41 @@ _DELETE_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("delete", "that"),
     ("scratch", "that"),
 )
-_DELETE_REACH_BACK = 50
+_DELETE_REACH_BACK = 25
+# "Delete" alone can be an order to the reader ("delete the files"): it is a
+# command to the keyboard only when it points at what was just said.
+_DELETE_POINTERS = frozenset({
+    "این",
+    "اینو",
+    "اینم",
+    "اینا",
+    "اینارو",
+    "اون",
+    "اونو",
+    "جمله",
+    "قبلی",
+    "آخری",
+})
+# These are also ordinary talk ("forget it"): a command only when the
+# same thing is said again after them.
+_DROP_IT = frozenset({("ولش", "کن"), ("بیخیال",), ("بی", "خیال")})
+_POINTED = frozenset({("پاک", "کن"), ("پاک", "کنید"), ("حذف", "کن"), ("حذف", "کنید")})
 _DELETE_REACH_FORWARD = 4
 _ERASER_BEFORE = frozenset({"مداد", "یه", "یک", "تخته", "شیشه", "تا"})
 _DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _NON_WORD_ZWNJ_RE = re.compile(r"[^\w\s\u200c]")
 _SPAN_TOKEN_RE = re.compile(r"(?:[^\W\u200c]|[\u064b-\u065f\u0670])+")
+
+
+def _points_back(words: list[str], i: int, phrase: tuple[str, ...]) -> bool:
+    """Return True when the delete phrase at ``i`` is meant for the keyboard."""
+    if phrase in _POINTED:
+        return any(w in _DELETE_POINTERS for w in words[max(0, i - 4) : i])
+    if phrase in _DROP_IT:
+        after = i + len(phrase)
+        said_again = set(words[after : after + 4]) & set(words[max(0, i - 4) : i])
+        return bool(said_again - _FUNCTION)
+    return True
 
 
 def _delete_commands_in_run(
@@ -399,12 +440,16 @@ def _delete_commands_in_run(
                 and all((i + k) in inside for k in range(plen))
             ):
                 before = words[i - 1] if i > 0 else ""
-                is_compound_eraser = bool(joined_before and plen > 1 and joined_before[i + 1])
-                if phrase[0] == "پاک" and (before in _ERASER_BEFORE or is_compound_eraser):
+                is_compound_eraser = bool(
+                    joined_before and plen > 1 and joined_before[i + 1]
+                )
+                if phrase[0] == "پاک" and (
+                    before in _ERASER_BEFORE or is_compound_eraser
+                ):
                     continue  # an eraser, not a command
                 if matched is None or plen > len(matched):
                     matched = phrase
-        if matched is not None:
+        if matched is not None and _points_back(words, i, matched):
             found.append((i, i + len(matched)))
             i += len(matched)
         else:
@@ -415,7 +460,7 @@ def _delete_commands_in_run(
 def _delete_command_indices(
     words: list[str], dropped: set[int], joined_before: list[bool] | None = None
 ) -> set[int]:
-    """Return indices of bounded dropped stretches covered by a spoken delete command."""
+    """Return indices a spoken delete command lets a cleanup drop."""
     allowed: set[int] = set()
     ordered = sorted(dropped)
     run: list[int] = []
@@ -424,7 +469,9 @@ def _delete_command_indices(
             run.append(idx)
             continue
         if run:
-            for cmd_start, cmd_end in _delete_commands_in_run(words, run, joined_before):
+            for cmd_start, cmd_end in _delete_commands_in_run(
+                words, run, joined_before
+            ):
                 lo = max(run[0], cmd_start - _DELETE_REACH_BACK)
                 hi = min(run[-1] + 1, cmd_end + _DELETE_REACH_FORWARD)
                 allowed.update(range(lo, hi))
@@ -445,7 +492,18 @@ _CLIENT_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("منظورم",),
 )
 _LIST_HEADS = frozenset({"تاپیک", "موضوع", "پاراگراف"})
-_ORDINALS = frozenset({"اول", "دوم", "سوم", "چهارم", "پنجم", "ششم", "هفتم", "هشتم", "نهم", "دهم"})
+_ORDINALS = frozenset({
+    "اول",
+    "دوم",
+    "سوم",
+    "چهارم",
+    "پنجم",
+    "ششم",
+    "هفتم",
+    "هشتم",
+    "نهم",
+    "دهم",
+})
 _ORDINAL_TAILS = frozenset({"بنویس", "که", "بذار", "هم"})
 _BARE_ORDINALS = _ORDINALS | frozenset({"یک", "دو", "سه", "چهار", "پنج"})
 
@@ -453,7 +511,11 @@ _BARE_ORDINALS = _ORDINALS | frozenset({"یک", "دو", "سه", "چهار", "پ�
 def _without_structure_commands(
     words: list[str], joined_before: list[bool]
 ) -> tuple[list[str], list[bool]]:
-    """Strip spoken structure/command phrases before distribution checks (parity with KeptWords.withoutCommands)."""
+    """
+    Strip spoken structure and command phrases before the share checks.
+
+    Same rule as the keyboard's KeptWords.withoutCommands.
+    """
     out: list[str] = []
     joined_out: list[bool] = []
     i = 0
@@ -545,10 +607,6 @@ def _norm_words_with_zwnj(
     return words, joined_before
 
 
-def _norm_words(text: str) -> list[str]:
-    return _norm_words_with_zwnj(text)[0]
-
-
 def _has_phrase(run: list[str], phrases: tuple[tuple[str, ...], ...]) -> bool:
     n = len(run)
     for phrase in phrases:
@@ -584,7 +642,9 @@ def _correction_cue(words: list[str], first: int, last: int) -> bool:
     return False
 
 
-def _gap_has_newline(result: str, out_spans: list[tuple[str, int, int]], j1: int, j2: int) -> bool:
+def _gap_has_newline(
+    result: str, out_spans: list[tuple[str, int, int]], j1: int, j2: int
+) -> bool:
     """Return True when ``result`` contains a newline at the gap [j1..j2)."""
     if not out_spans:
         return "\n" in result
@@ -600,7 +660,9 @@ def _analyze_cleanup_diff(
     out_spans: list[tuple[str, int, int]],
     joined_before: list[bool],
 ) -> tuple[list[int], set[int], set[int], list[tuple[str, int, int, int, int]]]:
-    opcodes = difflib.SequenceMatcher(None, source, output, autojunk=False).get_opcodes()
+    opcodes = difflib.SequenceMatcher(
+        None, source, output, autojunk=False
+    ).get_opcodes()
     has_equal = any(tag == "equal" for tag, *_ in opcodes)
     dropped: list[int] = []
     format_cmd_indices: set[int] = set()
@@ -657,7 +719,11 @@ def short_cleanup_ok(text: str, result: str) -> bool:
     if not real:
         return True
     first, last = min(real), max(real)
-    between = [i for i in range(first, last + 1) if source[i] not in _FILLERS and i not in cmd_indices]
+    between = [
+        i
+        for i in range(first, last + 1)
+        if source[i] not in _FILLERS and i not in cmd_indices
+    ]
     if set(between) != set(real):
         return False  # real words dropped in two places
     return _correction_cue(source, first, last)
