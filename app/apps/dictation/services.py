@@ -607,10 +607,6 @@ def _norm_words_with_zwnj(
     return words, joined_before
 
 
-def _norm_words(text: str) -> list[str]:
-    return _norm_words_with_zwnj(text)[0]
-
-
 def _has_phrase(run: list[str], phrases: tuple[tuple[str, ...], ...]) -> bool:
     n = len(run)
     for phrase in phrases:
