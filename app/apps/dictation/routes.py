@@ -20,7 +20,8 @@ from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import metrics, quality, release, services
+from . import actions, metrics, quality, release, services
+from .actions import PROCESS_PROMPTS
 from .schemas import (
     CleanupRequest,
     CleanupResponse,
@@ -36,17 +37,6 @@ from .schemas import (
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
 logger = logging.getLogger(__name__)
 auth = get_usso(raise_exception=True)
-
-# Template -> prompt. The first three are the app's old names, the last two
-# the core skill ids (mirza-core contract/skills.yaml).
-PROCESS_PROMPTS = {
-    "minutes": "minutes",
-    "meeting_minutes": "minutes",
-    "pamphlet": "format_notes",
-    "framework": "format_notes",
-    "summary": "summarize",
-    "translate": "translate",
-}
 
 
 NOTES_HEADER = (
@@ -404,6 +394,7 @@ async def get_app_config() -> dict[str, Any]:
         "offline_model_url": "https://getmirza.ir/api/ai/v1/dictation/models/allahyari-int4.bin",
         "offline_model_size_bytes": 167772160,
         "telemetry_enabled": True,
+        "process_actions": actions.action_list(),
     }
 
 

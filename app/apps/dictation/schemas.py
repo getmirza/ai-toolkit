@@ -5,6 +5,8 @@ from typing import Literal
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .actions import PROCESS_PROMPTS
+
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
 MAX_CLEANUP_CHARS = 8000
@@ -154,14 +156,7 @@ class MeetingProcessRequest(BaseModel):
     """Process raw text into meeting minutes, study notes, or summary."""
 
     text: str = Field(..., min_length=1)
-    template: Literal[
-        "minutes",
-        "pamphlet",
-        "summary",
-        "meeting_minutes",
-        "framework",
-        "translate",
-    ] = Field(
+    template: str = Field(
         default="minutes",
         description=(
             "Target structure: 'minutes' or 'meeting_minutes' (صورت‌جلسه), "
@@ -198,6 +193,15 @@ class MeetingProcessRequest(BaseModel):
             "Asking again with the same value reuses that new one."
         ),
     )
+
+    @field_validator("template")
+    @classmethod
+    def _template_is_offered(cls, value: str) -> str:
+        """Accept only a template there is a prompt for."""
+        if value not in PROCESS_PROMPTS:
+            msg = "unknown template"
+            raise ValueError(msg)
+        return value
 
     @model_validator(mode="after")
     def _translate_names_a_language(self) -> "MeetingProcessRequest":
