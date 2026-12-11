@@ -387,7 +387,7 @@ _DELETE_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     ("scratch", "that"),
 )
 _DELETE_REACH_BACK = 25
-# «پاک کن» alone can be an order to the reader («فایل‌ها رو پاک کن»): it is a
+# "Delete" alone can be an order to the reader ("delete the files"): it is a
 # command to the keyboard only when it points at what was just said.
 _DELETE_POINTERS = frozenset({
     "این",
