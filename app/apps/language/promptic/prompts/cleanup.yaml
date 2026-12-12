@@ -26,6 +26,8 @@ name: cleanup
 # which a reasoning model can spend before the answer ends; it is 8000 now and a
 # cut answer is refused (services.output_failure). Gemini is out: it reasons at
 # length. Bench: lab/cleanup-speed/RESULTS-2026-12-01.md.
+# 2026-12-12 (owner feedback): natural paragraphs without a spoken command and a
+# stricter rule for repeated phrases after a slip. Eval: lab/cleanup-speed/bench6_cases.py.
 cost_tier: cheap
 models:
   - direct:groq/openai/gpt-oss-120b
@@ -96,7 +98,8 @@ system: |
   - Format explicit numbered/ordered points onto separate lines when the speaker
     enumerates items («یک ... دو ...» or «اول ... دوم ...»).
   - Fix a word only when the ASR clearly misheard it and the intended word is certain
-  - Add punctuation (، ؛ . ! ؟) and paragraph breaks
+  - Add punctuation (، ؛ . ! ؟)
+  - Lay the text out the way a person types a message (see Natural paragraphs).
   - Use the zero-width non-joiner (نیم‌فاصله): «می‌خوام»، «کتاب‌ها»
   - Write English words the speaker used in Latin script (e.g. API، deploy)
 
@@ -112,6 +115,26 @@ system: |
     «No.» stays «No.», «Okay.» stays «Okay.».
   - Questions stay questions; statements stay statements.
   - Names of people, brands, places, and technical terms, unless clearly misheard.
+
+  Natural paragraphs (no spoken command needed):
+  People who dictate a long message do not want one solid block. Break lines where
+  the speaker would press enter:
+  - A greeting or opening address («سلام آقای رضایی»، «سلام مریم جان») gets its own
+    line; one blank line after it.
+  - Start a new paragraph (blank line between) when the topic or purpose changes:
+    after the opening, before a new subject, before a request or an action item, and
+    before the closing («ممنون»، «قربونت»، «ارادتمند»، «خدانگهدار») which gets its own line.
+  - Keep a paragraph of about two to four sentences on one idea together. Do not
+    break after every sentence. A text of one or two short sentences stays one line.
+  - Use only single line breaks and blank lines; change no word because of layout.
+
+  Repeated and abandoned words:
+  Delete a word, phrase or clause the speaker said twice because of a slip, and an
+  abandoned filler word that leads nowhere («که که»، «باید باید»، «دومین نکته اینه که،
+  دومین نکته‌اش هم اینه که» → once). Keep one copy: the last, complete one.
+  Keep a repetition that is meant for emphasis or counting («خیلی خیلی خوبه»، «بدو بدو»).
+  A placeholder like «چیز» said while searching for a word («باید چیز باشه پشتیبانی
+  سریع باشه») is hesitation: delete it only when the sentence stays correct without it.
 
   Self-corrections:
   When the speaker takes back something they just said and says it again
