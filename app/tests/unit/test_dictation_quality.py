@@ -534,7 +534,16 @@ def _expected_events(item: dict) -> list[tuple[str, str]]:
     """(event_name, anonymous_id) for each Rybbit event one summary must produce."""
     if item["kind"] == "typing":
         return [("typing_summary", item["id"])]
+    if item["kind"] == "trace":
+        return [("typing_trace", item["id"])]
     return [(f"voice_{stage}", item["turn"]) for stage in item["stages"]]
+
+
+def _add_trace_moves(add, base: dict[str, str], events: list[str]) -> None:
+    for event in events:
+        add(quality.TRACE_EVENTS_TOTAL, {**base, "event_class": event[0]}, 1)
+    for outcome in quality.voice_after_outcomes(events):
+        add(quality.VOICE_AFTER, {**base, "outcome": outcome}, 1)
 
 
 def _expected_moves(items: list[dict]) -> collections.Counter:
@@ -567,6 +576,8 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
                     {**base, "event": event},
                     item[f"swipe_{event}"],
                 )
+        elif item["kind"] == "trace":
+            _add_trace_moves(add, base, item["events"])
         else:
             for stage in item["stages"]:
                 add(quality.VOICE_STAGES, {**base, "stage": stage}, 1)
@@ -615,6 +626,14 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
             for field in quality.TYPING_FIELDS:
                 assert props[field] == item[field], field
             assert props["schema"] == item["schema"]
+            assert props["window_ms"] == item["window_ms"]
+        elif item["kind"] == "trace":
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]
+            ]
+            assert [c["event_name"] for c in calls] == ["typing_trace"]
+            props = json.loads(calls[0]["properties"])
+            assert props["events"] == ",".join(item["events"])
             assert props["window_ms"] == item["window_ms"]
         else:
             calls = [
