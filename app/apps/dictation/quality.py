@@ -130,7 +130,7 @@ VOICE_AFTER_OUTCOMES = ("deleted", "continued", "idle")
 
 
 class TraceSummary(_Summary):
-    """One behaviour timeline: key classes and coarse gaps, no key identity (contract "kind = trace")."""
+    """One behaviour timeline: key classes and coarse gaps (contract "kind = trace")."""
 
     kind: Literal["trace"]
     events: list[TraceEvent] = Field(min_length=1, max_length=TRACE_MAX_EVENTS)

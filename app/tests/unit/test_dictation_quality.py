@@ -542,7 +542,7 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
     moves: collections.Counter = collections.Counter()
 
     def add(counter, labels: dict[str, str], amount: float) -> None:
-        moves[(counter, tuple(sorted(labels.items())))] += amount
+        moves[counter, tuple(sorted(labels.items()))] += amount
 
     for item in items:
         base = {
@@ -556,14 +556,26 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
             add(quality.ACTIVE_MS, base, item["active_ms"])
             add(quality.LONG_PAUSES, base, item["long_pauses"])
             for source in ("swipe", "paste", "voice"):
-                add(quality.INSERTED_CHARS, {**base, "source": source}, item[f"{source}_chars"])
+                add(
+                    quality.INSERTED_CHARS,
+                    {**base, "source": source},
+                    item[f"{source}_chars"],
+                )
             for event in SWIPE_EVENTS:
-                add(quality.SWIPE_EVENTS_TOTAL, {**base, "event": event}, item[f"swipe_{event}"])
+                add(
+                    quality.SWIPE_EVENTS_TOTAL,
+                    {**base, "event": event},
+                    item[f"swipe_{event}"],
+                )
         else:
             for stage in item["stages"]:
                 add(quality.VOICE_STAGES, {**base, "stage": stage}, 1)
             if "change_pct_bucket" in item:
-                add(quality.CHANGE_BUCKETS, {**base, "bucket": item["change_pct_bucket"]}, 1)
+                add(
+                    quality.CHANGE_BUCKETS,
+                    {**base, "bucket": item["change_pct_bucket"]},
+                    1,
+                )
     return moves
 
 
@@ -595,7 +607,9 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
     # Each forwarded event carries the values of the summary it came from.
     for item in items:
         if item["kind"] == "typing":
-            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]]
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]
+            ]
             assert [c["event_name"] for c in calls] == ["typing_summary"]
             props = json.loads(calls[0]["properties"])
             for field in quality.TYPING_FIELDS:
@@ -603,7 +617,9 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
             assert props["schema"] == item["schema"]
             assert props["window_ms"] == item["window_ms"]
         else:
-            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["turn"]]
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["turn"]
+            ]
             assert len(calls) == len(item["stages"])
             for call in calls:
                 props = json.loads(call["properties"])
@@ -690,8 +706,15 @@ async def test_injected_identifying_key_is_422_and_never_echoed(
 
 async def test_duplicate_voice_stage_is_422(client, rybbit) -> None:
     item = voice_item(
-        stages=["start", "result", "edit_enter", "back_to_typing", "edit_enter",
-                "back_to_typing", "insert_edited"],
+        stages=[
+            "start",
+            "result",
+            "edit_enter",
+            "back_to_typing",
+            "edit_enter",
+            "back_to_typing",
+            "insert_edited",
+        ],
     )
     response = await _post(client, [item])
     await quality.FORWARDER.flush()
