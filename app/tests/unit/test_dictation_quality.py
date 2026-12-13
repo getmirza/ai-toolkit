@@ -425,6 +425,88 @@ def test_metrics_are_exposed_in_the_registry() -> None:
     assert "mirza_toolkit_keyboard_change_bucket_total" in rendered
 
 
+# --- Behaviour trace (contract "kind = trace") -------------------------------
+
+
+def trace_item(events: list[str] | None = None, **over: object) -> dict:
+    item = {
+        "schema": 1,
+        "id": str(uuid.uuid4()),
+        "kind": "trace",
+        "platform": "android",
+        "keyboard": "voice",
+        "app_version": "1.4.2",
+        "window_ms": 8000,
+        "events": events if events is not None else ["L0", "S1", "V24", "B1", "B0"],
+    }
+    item.update(over)
+    return item
+
+
+def test_voice_after_outcomes_decide_by_the_next_event() -> None:
+    assert quality.voice_after_outcomes(["V24", "B1"]) == ["deleted"]
+    assert quality.voice_after_outcomes(["V24", "D03"]) == ["deleted"]
+    assert quality.voice_after_outcomes(["V24", "L2"]) == ["continued"]
+    assert quality.voice_after_outcomes(["V24", "B5"]) == ["idle"]  # 5 s or more
+    assert quality.voice_after_outcomes(["L0", "V24"]) == ["idle"]  # nothing follows
+    assert quality.voice_after_outcomes(["L0", "S1"]) == []
+    assert quality.voice_after_outcomes(["V11", "B0", "V12", "S3"]) == [
+        "deleted",
+        "continued",
+    ]
+
+
+async def test_trace_is_accepted_counted_and_forwarded(client, rybbit) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "voice"}
+    deleted_before = quality.VOICE_AFTER.value(outcome="deleted", **labels)
+    back_before = quality.TRACE_EVENTS_TOTAL.value(event_class="B", **labels)
+    item = trace_item()
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+
+    assert quality.VOICE_AFTER.value(outcome="deleted", **labels) == deleted_before + 1
+    assert (
+        quality.TRACE_EVENTS_TOTAL.value(event_class="B", **labels) == back_before + 2
+    )
+    assert [r["json"]["event_name"] for r in rybbit] == ["typing_trace"]
+    sent = rybbit[0]["json"]
+    assert sent["anonymous_id"] == item["id"]
+    assert set(sent) <= quality.ALLOWED_PAYLOAD_KEYS | {"site_id"}
+    props = json.loads(sent["properties"])
+    assert props["events"] == "L0,S1,V24,B1,B0"
+    assert set(props) <= quality.ALLOWED_PROPERTY_KEYS
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [],
+        ["a0"],  # a letter is never a class
+        ["L6"],  # gap digit out of range
+        ["L"],  # no gap digit
+        ["L01"],  # size digit on an unsized class
+        ["V2"],  # sized class without size digit
+        ["V25"],  # size digit out of range
+        ["L0"] * (quality.TRACE_MAX_EVENTS + 1),
+    ],
+)
+async def test_invalid_trace_events_are_rejected(client, events: list[str]) -> None:
+    assert (await _post(client, [trace_item(events)])).status_code == 422
+
+
+@pytest.mark.parametrize("key", ["text", "word", "key_codes", "positions"])
+async def test_trace_with_extra_key_is_rejected(client, key: str) -> None:
+    assert (await _post(client, [trace_item(**{key: "x"})])).status_code == 422
+
+
+def test_trace_model_accepts_exactly_the_contract_keys() -> None:
+    assert quality.TraceSummary.model_config["extra"] == "forbid"
+    assert _schema_keys(quality.TraceSummary) == {
+        "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
+        "events",
+    }  # fmt: skip
+
+
 # --- Device contract fixtures ------------------------------------------------
 # The bodies come from the keyboard side (QualityContractFixtureTest in the flow repo,
 # dictation/src/test/resources/quality-fixtures/). The copies in fixtures/quality/ are

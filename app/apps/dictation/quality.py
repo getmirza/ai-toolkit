@@ -120,7 +120,25 @@ class VoiceSummary(_Summary):
         return value
 
 
-QualityItem = Annotated[TypingSummary | VoiceSummary, Field(discriminator="kind")]
+TRACE_MAX_EVENTS = 200
+# Class letter, gap digit (0-5), and for the sized classes a size digit (1-4).
+TRACE_EVENT_PATTERN = r"^(?:[LSBCK][0-5]|[TWXVD][0-5][1-4])$"
+TraceEvent = Annotated[str, StringConstraints(pattern=TRACE_EVENT_PATTERN)]
+TRACE_CLASSES = ("L", "S", "B", "C", "K", "T", "W", "X", "V", "D")
+VOICE_AFTER_WINDOW_GAP = 4  # gap digit up to 4 means under 5 s
+VOICE_AFTER_OUTCOMES = ("deleted", "continued", "idle")
+
+
+class TraceSummary(_Summary):
+    """One behaviour timeline: key classes and coarse gaps, no key identity (contract "kind = trace")."""
+
+    kind: Literal["trace"]
+    events: list[TraceEvent] = Field(min_length=1, max_length=TRACE_MAX_EVENTS)
+
+
+QualityItem = Annotated[
+    TypingSummary | VoiceSummary | TraceSummary, Field(discriminator="kind")
+]
 
 
 class QualityBatch(BaseModel):
@@ -237,6 +255,16 @@ CHANGE_BUCKETS = _counter(
     "Edit distance of inserted dictation text, as a percent bucket.",
     bucket=BUCKETS,
 )
+TRACE_EVENTS_TOTAL = _counter(
+    "mirza_toolkit_keyboard_trace_events_total",
+    "Behaviour events by key class (no key identity).",
+    event_class=TRACE_CLASSES,
+)
+VOICE_AFTER = _counter(
+    "mirza_toolkit_keyboard_voice_after_total",
+    "What followed a dictation insert: deleted, continued or idle (within 5 s).",
+    outcome=VOICE_AFTER_OUTCOMES,
+)
 BATCHES = REGISTRY.register(
     Counter(
         "mirza_toolkit_keyboard_quality_batches_total",
@@ -253,7 +281,23 @@ FORWARDS = REGISTRY.register(
 )
 
 
-def record_metrics(items: list[TypingSummary | VoiceSummary]) -> None:
+def voice_after_outcomes(events: list[str]) -> list[str]:
+    """For each V event, decide what came next (contract "kind = trace")."""
+    outcomes: list[str] = []
+    for index, event in enumerate(events):
+        if event[0] != "V":
+            continue
+        nxt = events[index + 1] if index + 1 < len(events) else None
+        if nxt is None or int(nxt[1]) > VOICE_AFTER_WINDOW_GAP:
+            outcomes.append("idle")
+        elif nxt[0] in ("B", "D"):
+            outcomes.append("deleted")
+        else:
+            outcomes.append("continued")
+    return outcomes
+
+
+def record_metrics(items: list[TypingSummary | VoiceSummary | TraceSummary]) -> None:
     """Count accepted summaries. Only counters; no identity, no text."""
     for item in items:
         labels = {
@@ -261,6 +305,12 @@ def record_metrics(items: list[TypingSummary | VoiceSummary]) -> None:
             "app_version": item.app_version,
             "keyboard": item.keyboard,
         }
+        if isinstance(item, TraceSummary):
+            for event in item.events:
+                TRACE_EVENTS_TOTAL.inc(event_class=event[0], **labels)
+            for outcome in voice_after_outcomes(item.events):
+                VOICE_AFTER.inc(outcome=outcome, **labels)
+            continue
         if isinstance(item, TypingSummary):
             TYPED_CHARS.inc(item.typed_chars, **labels)
             DELETED_CHARS.inc(item.deleted_chars, **labels)
@@ -371,7 +421,15 @@ TYPING_FIELDS = tuple(
     name for name in TypingSummary.model_fields if name not in _BASE_FIELDS | {"kind"}
 )
 ALLOWED_PROPERTY_KEYS = frozenset(
-    {"platform", "app_version", "keyboard", "schema", "window_ms", "change_pct_bucket"}
+    {
+        "platform",
+        "app_version",
+        "keyboard",
+        "schema",
+        "window_ms",
+        "change_pct_bucket",
+        "events",
+    }
     | set(TYPING_FIELDS)
 )
 ALLOWED_PAYLOAD_KEYS = frozenset({
@@ -416,7 +474,9 @@ def _event(
     }
 
 
-def rybbit_events(items: list[TypingSummary | VoiceSummary]) -> list[dict[str, Any]]:
+def rybbit_events(
+    items: list[TypingSummary | VoiceSummary | TraceSummary],
+) -> list[dict[str, Any]]:
     """Map accepted summaries to Rybbit custom events (contract: "Backend")."""
     events: list[dict[str, Any] | None] = []
     for item in items:  # one Rybbit event per voice stage, one per typing summary
@@ -427,6 +487,10 @@ def rybbit_events(items: list[TypingSummary | VoiceSummary]) -> list[dict[str, A
             "schema": item.schema_version,
             "window_ms": item.window_ms,
         }
+        if isinstance(item, TraceSummary):
+            props = {**base, "events": ",".join(item.events)}
+            events.append(_event("typing_trace", item.id, item.keyboard, props))
+            continue
         if isinstance(item, TypingSummary):
             props = {**base, **{f: getattr(item, f) for f in TYPING_FIELDS}}
             events.append(_event("typing_summary", item.id, item.keyboard, props))
