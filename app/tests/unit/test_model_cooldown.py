@@ -154,3 +154,18 @@ async def test_cooldown_length_comes_from_settings(clock) -> None:
     await _call(router, ["a", "b"])
 
     assert router.models == ["a", "b", "a", "b"]
+
+
+async def test_cooling_model_is_tried_last_when_the_ready_ones_fail(clock) -> None:
+    # AI-TOOLKIT-39: a keyboard cleanup failed 44 ms into its 8 s budget when
+    # Groq, the only entry not cooling, refused it; the cooling entries were
+    # never asked, though one of them served a cleanup seconds later.
+    router = Router({"a": COOLING, "b": _ok("b")})
+    await _call(router, ["a", "b"])  # "a" starts cooling
+
+    router.replies = {"a": _ok("a"), "b": BAD_GATEWAY}
+    data = await _call(router, ["a", "b"])
+
+    # "b" (ready) is asked first; once it fails, the cooling "a" is the last try.
+    assert router.models == ["a", "b", "b", "a"]
+    assert data[or_client.CHAIN_MODEL_KEY] == "a"

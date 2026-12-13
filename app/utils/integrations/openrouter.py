@@ -1125,18 +1125,20 @@ def _note_rate_limit(
 
 def _without_cooling(candidates: list[str], report: "_ChainReport") -> list[str]:
     """
-    Return ``candidates`` without the models that answered 429 lately.
+    Return ``candidates`` with the models that answered 429 lately moved last.
 
-    Only while a model is left that is not cooling: a list of cooling models
-    is still walked in full, as the one left standing may have recovered.
+    The ready models are asked first. The cooling ones stay at the end, still
+    within the chain's budget: when every ready model fails (Groq's 413/429 in
+    a few ms), one of them may have recovered, and the chain would otherwise
+    give up with most of its time left (AI-TOOLKIT-39).
     """
     ready = [model for model in candidates if not MODEL_COOLDOWNS.is_cooling(model)]
     if not ready or len(ready) == len(candidates):
         return candidates
-    for model in candidates:
-        if model not in ready:
-            report.skip(model, "cooling")
-    return ready
+    cooling = [model for model in candidates if model not in ready]
+    for model in cooling:
+        report.skip(model, "cooling")
+    return ready + cooling
 
 
 @dataclass(slots=True)
