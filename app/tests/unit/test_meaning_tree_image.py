@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 from PIL import Image
@@ -107,31 +108,48 @@ def test_a_big_tree_stays_a_sane_picture_and_has_curves() -> None:
     assert png is not None
     image = Image.open(io.BytesIO(png))
     # Telegram shrinks a photo to about 1280 px: keep it near that, not a strip.
-    assert image.width < 1600
-    assert image.height < image.width * 4
+    assert image.width < 2200
+    assert image.height < image.width * 1.6
 
 
-def test_boxes_never_overlap() -> None:
-    roots = mti._limit(mti.parse_tree(_big_tree(big=8, leaves=5)))
-    boxes = []
-    for root in roots:
-        top = mti._make(root, 0, "#000", "#fff")
-        for i in range(len(top.kids)):
-            top.kids[i] = mti._make(top.node.children[i], 1, "#111", "#eee")
-        mti._span(top, group_gap=True)
-        for big in top.kids:
-            mti._span(big)
-        top.span = sum(k.span for k in top.kids) + mti._GAP_GROUP * (len(top.kids) - 1)
-        cols = [36.0]
-        for lv in range(1, 4):
-            cols.append(cols[-1] + mti._WIDTH[lv - 1] + mti._GAP_X)
-        mti._place(top, 0.0, cols, group_gap=True)
-        boxes.extend(mti._walk(top))
+_BOX_RE = re.compile(
+    r'class="n"[^>]*style="left:([\d.]+)px;top:([\d.]+)px;width:(\d+)px;height:(\d+)px;'
+)
+
+
+@pytest.mark.parametrize("text", [FA, EN, _big_tree(), _big_tree(big=6, leaves=3)])
+def test_boxes_never_overlap_and_stay_on_the_canvas(text: str) -> None:
+    roots = mti._limit(mti.parse_tree(text))
+    html = mti.build_html(roots, title="t")
+    boxes = [tuple(float(v) for v in m) for m in _BOX_RE.findall(html)]
+    assert len(boxes) == mti.count_nodes(roots)
+    size = re.search(r"size: (\d+)px (\d+)px", html)
+    assert size is not None
+    canvas_w, canvas_h = int(size.group(1)), int(size.group(2))
+    for x, y, w, h in boxes:
+        assert x >= 0 and y >= 0 and x + w <= canvas_w and y + h <= canvas_h
     for i, a in enumerate(boxes):
         for b in boxes[i + 1 :]:
-            if a.level != b.level:
-                continue
-            assert a.y + a.h <= b.y or b.y + b.h <= a.y, (a.node.text, b.node.text)
+            apart = (
+                a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
+            )
+            assert apart, (a, b)
+
+
+def test_a_big_tree_spreads_to_both_sides_of_the_root() -> None:
+    html = mti.build_html(mti.parse_tree(_big_tree()))
+    xs = [float(m[0]) for m in _BOX_RE.findall(html)]
+    root_x = xs[0]
+    assert min(xs) < root_x < max(xs)
+
+
+def test_a_small_tree_stays_on_one_side() -> None:
+    en = mti.build_html(mti.parse_tree(EN))
+    fa = mti.build_html(mti.parse_tree(FA))
+    en_x = [float(m[0]) for m in _BOX_RE.findall(en)]
+    fa_x = [float(m[0]) for m in _BOX_RE.findall(fa)]
+    assert en_x[0] == min(en_x)  # Latin: root at the left edge, tree grows right
+    assert fa_x[0] == max(fa_x)  # Persian: root at the right edge, tree grows left
 
 
 def test_the_cut_is_fair_to_every_big_idea() -> None:

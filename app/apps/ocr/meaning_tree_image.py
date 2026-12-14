@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 120
+TWO_SIDED_FROM = 22  # nodes; a bigger tree spreads to both sides of the root
 # A tree that is still bigger than this is cut, so one picture stays readable
 # and inside the messengers' picture size limits.
 MAX_NODES = 90
@@ -130,8 +131,8 @@ def is_rtl(roots: list[TreeNode]) -> bool:
 
 
 # Per level (root, big idea, point, detail): font size, box width, fill style.
-_FONT = (40, 31, 27, 25)
-_WIDTH = (270, 260, 340, 340)
+_FONT = (40, 31, 26, 25)
+_WIDTH = (270, 250, 380, 380)
 _PAD_X, _PAD_Y = 18, 9
 _LINE = 1.5
 _GAP_X = 70  # horizontal room for the curve between two levels
@@ -185,31 +186,29 @@ def _make(node: TreeNode, level: int, accent: str, tint: str) -> _Box:
     return box
 
 
-def _span(box: _Box, *, group_gap: bool = False) -> float:
-    gap = _GAP_GROUP if group_gap else _GAP_Y
+def _span(box: _Box) -> float:
     if box.kids:
-        inner = [_span(kid, group_gap=False) for kid in box.kids]
-        kids_h = sum(inner) + gap * (len(inner) - 1)
+        inner = [_span(kid) for kid in box.kids]
+        kids_h = sum(inner) + _GAP_Y * (len(inner) - 1)
     else:
         kids_h = 0.0
     box.span = max(box.h, kids_h)
     return box.span
 
 
-def _place(box: _Box, top: float, columns: list[float], *, group_gap: bool = False) -> None:
+def _place(box: _Box, top: float, columns: list[float]) -> None:
     """Give every box its x (by level) and y (centred on its children)."""
     box.x = columns[box.level]
     if not box.kids:
         box.y = top + (box.span - box.h) / 2
         return
-    gap = _GAP_GROUP if group_gap else _GAP_Y
-    kids_h = sum(k.span for k in box.kids) + gap * (len(box.kids) - 1)
+    kids_h = sum(k.span for k in box.kids) + _GAP_Y * (len(box.kids) - 1)
     cursor = top + (box.span - kids_h) / 2
     centres = []
     for kid in box.kids:
         _place(kid, cursor, columns)
         centres.append(kid.y + kid.h / 2)
-        cursor += kid.span + gap
+        cursor += kid.span + _GAP_Y
     box.y = (centres[0] + centres[-1]) / 2 - box.h / 2
 
 
@@ -219,16 +218,30 @@ def _walk(box: _Box):
         yield from _walk(kid)
 
 
+def _split(kids: list[_Box]) -> tuple[list[_Box], list[_Box]]:
+    """Two stacks of big ideas with about the same height (order is kept)."""
+    total = sum(k.span for k in kids)
+    best, best_gap, run = 1, float("inf"), 0.0
+    for i, kid in enumerate(kids[:-1], start=1):
+        run += kid.span
+        gap = abs(total - 2 * run)
+        if gap < best_gap:
+            best, best_gap = i, gap
+    return kids[:best], kids[best:]
+
+
 def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     """
     The tree as one self-contained HTML page: boxes and curves, absolutely placed.
 
-    Several roots are stacked; normally there is exactly one.
+    A small tree grows to one side of its root (right for Latin text, left for
+    Persian). A big one spreads to both sides so the picture is not a tall
+    strip. Several roots are stacked; normally there is exactly one.
     """
     rtl = is_rtl(roots)
     direction = "rtl" if rtl else "ltr"
-    palette_index = 0
     trees: list[_Box] = []
+    palette_index = 0
     for root in roots:
         top = _make(root, 0, _ROOT_FILL, "#ffffff")
         for index in range(len(top.kids)):
@@ -237,69 +250,93 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
         palette_index += len(top.kids)
         trees.append(top)
 
-    # x of each level, growing away from the root.
-    columns = [float(_MARGIN)]
-    for level in range(1, 4):
+    # Distance of each level's near edge from the root edge, going outward.
+    columns = [0.0, float(_GAP_X)]
+    for level in range(2, 4):
         columns.append(columns[-1] + _WIDTH[level - 1] + _GAP_X)
     deepest = max(box.level for tree in trees for box in _walk(tree))
-    inner_w = columns[deepest] + _WIDTH[deepest]
+    reach = columns[deepest] + _WIDTH[deepest]  # one side, root edge to far edge
 
-    head_h = 64 if title else 0
-    top = float(_MARGIN + head_h)
+    # Which side each stack of big ideas goes to: +1 right, -1 left.
+    stacks: list[tuple[_Box, list[_Box], int]] = []
     for tree in trees:
-        _span(tree, group_gap=True)
-        # The root's own children are the "big ideas": they get the wide gap.
         for big in tree.kids:
             _span(big)
-        kids_h = sum(k.span for k in tree.kids) + _GAP_GROUP * max(len(tree.kids) - 1, 0)
-        tree.span = max(tree.h, kids_h)
-        _place(tree, top, columns, group_gap=True)
-        top += tree.span + _GAP_GROUP
-    canvas_w = round(inner_w + _MARGIN)
-    canvas_h = round(top - _GAP_GROUP + _MARGIN)
+        both = count_nodes([tree.node]) >= TWO_SIDED_FROM and len(tree.kids) >= 2
+        if both:
+            first, second = _split(tree.kids)
+            stacks.append((tree, first, 1))
+            stacks.append((tree, second, -1))
+        else:
+            stacks.append((tree, tree.kids, -1 if rtl else 1))
+    right_used = any(side > 0 for _, _, side in stacks)
+    left_used = any(side < 0 for _, _, side in stacks)
+    root_w = _WIDTH[0]
+    root_x = _MARGIN + (reach if left_used else 0.0)
+    canvas_w = round(root_x + root_w + (reach if right_used else 0.0) + _MARGIN)
 
-    def px(box: _Box) -> float:
-        return canvas_w - box.x - box.w if rtl else box.x
+    head_h = 64 if title else 0
+    cursor = float(_MARGIN + head_h)
+    side_of: dict[int, int] = {}
+    for tree in trees:
+        mine = [(kids, side) for t, kids, side in stacks if t is tree]
+        heights = [sum(k.span for k in kids) + _GAP_GROUP * (len(kids) - 1) for kids, _ in mine]
+        block = max([tree.h, *heights])
+        centre = cursor + block / 2
+        for (kids, side), height in zip(mine, heights, strict=True):
+            at = centre - height / 2
+            for kid in kids:
+                _place(kid, at, columns)
+                for box in _walk(kid):
+                    side_of[id(box)] = side
+                at += kid.span + _GAP_GROUP
+        tree.x, tree.y = root_x, centre - tree.h / 2
+        cursor += block + _GAP_GROUP
+    canvas_h = round(cursor - _GAP_GROUP + _MARGIN)
+
+    def left_of(box: _Box) -> float:
+        if box.level == 0:
+            return box.x
+        if side_of[id(box)] > 0:
+            return root_x + root_w + box.x
+        return root_x - box.x - box.w
 
     paths: list[str] = []
     cells: list[str] = []
     for tree in trees:
         for box in _walk(tree):
-            left = px(box)
             if box.level == 0:
                 style = f"background:{_ROOT_FILL};color:#fff;font-weight:700;border-radius:20px;"
             elif box.level == 1:
-                style = (
-                    f"background:{box.accent};color:#fff;font-weight:700;border-radius:16px;"
-                )
+                style = f"background:{box.accent};color:#fff;font-weight:700;border-radius:16px;"
             else:
                 style = (
                     f"background:{box.tint};color:#1b1f24;border-radius:12px;"
                     f"border:2px solid {box.accent};"
                 )
+            inset = 0 if box.level < 2 else 4  # the border takes 2 px a side
             cells.append(
                 '<div class="n" dir="%s" style="left:%.1fpx;top:%.1fpx;width:%dpx;height:%dpx;'
-                'font-size:%dpx;%s">%s</div>'
+                'font-size:%dpx;%s"><span style="width:%dpx;height:%dpx">%s</span></div>'
                 % (
                     direction,
-                    left,
+                    left_of(box),
                     box.y,
                     box.w,
                     box.h,
                     _FONT[box.level],
                     style,
-                    (
-                        '<span style="width:%dpx;height:%dpx">%s</span>'
-                        % (box.w - (0 if box.level < 2 else 4), box.h - (0 if box.level < 2 else 4),
-                           html.escape(box.node.text))
-                    ),
+                    box.w - inset,
+                    box.h - inset,
+                    html.escape(box.node.text),
                 )
             )
             for kid in box.kids:
-                if rtl:
-                    x1, x2 = left, px(kid) + kid.w
+                side = side_of[id(kid)]
+                if side > 0:
+                    x1, x2 = left_of(box) + box.w, left_of(kid)
                 else:
-                    x1, x2 = left + box.w, px(kid)
+                    x1, x2 = left_of(box), left_of(kid) + kid.w
                 y1, y2 = box.y + box.h / 2, kid.y + kid.h / 2
                 mid = (x1 + x2) / 2
                 width = (6, 4, 3)[min(kid.level - 1, 2)]
