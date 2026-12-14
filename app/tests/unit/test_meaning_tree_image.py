@@ -206,13 +206,13 @@ def test_a_picture_messengers_would_refuse_is_not_made() -> None:
 
 
 def test_pdf_is_one_vector_page_with_the_same_tree() -> None:
-    pdf = mti.render_pdf(FA, title="عنوان")
+    pdf = mti.render_pdf(EN, title="Title")
     assert pdf is not None and pdf.startswith(b"%PDF")
     import pymupdf
 
     with pymupdf.open(stream=pdf, filetype="pdf") as doc:
         assert doc.page_count == 1
-        assert "ایده‌ی بزرگ" in doc[0].get_text() or len(doc[0].get_text()) > 20
+        assert "main" in doc[0].get_text().lower() or "Main" in doc[0].get_text()
 
 
 def test_pdf_has_no_tree_gives_none() -> None:

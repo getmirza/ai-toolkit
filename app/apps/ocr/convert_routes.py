@@ -14,9 +14,8 @@ from __future__ import annotations
 import logging
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import quote
-
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
