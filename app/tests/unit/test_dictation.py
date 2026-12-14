@@ -336,3 +336,17 @@ class TestHistoryPublicAudioUrl:
             )
 
         assert items[0]["audio_url"] == "https://getmirza.ir/api/media/v1/f/abc123"
+
+
+def test_cerebras_keeps_reasoning_effort_for_keyboard_cleanup():
+    from apps.dictation import fast_cleanup  # noqa: F401  (installs the shim)
+    from utils.integrations import openrouter as client
+
+    body = {"messages": [], "reasoning_effort": "none"}
+    sent = client.adapt_request("cerebras", "inkling-2-small", body, stream=False)
+    assert sent["reasoning_effort"] == "low"
+    body["reasoning_effort"] = "low"
+    sent = client.adapt_request("cerebras", "gpt-oss-120b", body, stream=False)
+    assert sent["reasoning_effort"] == "low"
+    sent = client.adapt_request("groq", "x", body, stream=False)
+    assert "reasoning_effort" not in sent or sent["reasoning_effort"] != "none"

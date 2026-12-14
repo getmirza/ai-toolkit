@@ -48,8 +48,35 @@ from utils.integrations.openrouter import ModelChain
 logger = logging.getLogger(__name__)
 
 PROMPT = "cleanup"
+
+def _keep_cerebras_effort() -> None:
+    """
+    Let ``reasoning_effort`` reach Cerebras (keyboard cleanup, 2026-12-14).
+
+    ``adapt_request`` drops the field for every provider but OpenAI. Cerebras
+    inkling-2-small thinks until max_tokens by default (empty answers); with
+    "low" it answers in 0.5 s. This file is mounted; move the rule into
+    ``utils.integrations.direct_providers.adapt_request`` at the next image build.
+    """
+    original = openrouter_client.adapt_request
+    if getattr(original, "keeps_cerebras_effort", False):
+        return
+
+    def adapt(provider: str, model: str, body: dict, *, stream: bool) -> dict:
+        request = original(provider, model, body, stream=stream)
+        effort = body.get("reasoning_effort")
+        if provider == "cerebras" and effort:
+            request["reasoning_effort"] = "low" if effort == "none" else effort
+        return request
+
+    adapt.keeps_cerebras_effort = True  # type: ignore[attr-defined]
+    openrouter_client.adapt_request = adapt
+
+
+_keep_cerebras_effort()
+
 # Prices the quota estimate of a parts cleanup (the keyboard block's first model).
-KEYBOARD_PRICE_MODEL = "direct:openrouter/minimax/minimax-m3.1-flash"
+KEYBOARD_PRICE_MODEL = "direct:cerebras/gpt-oss-120b"
 # A word that ends a sentence: the only place a part may close (a closed part
 # does not change when more speech follows; see split_parts).
 _SENTENCE_END = re.compile(r"[.!?؟…]$")
