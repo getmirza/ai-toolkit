@@ -229,9 +229,9 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     trees: list[_Box] = []
     for root in roots:
         top = _make(root, 0, _ROOT_FILL, "#ffffff")
-        for index, branch in enumerate(top.kids):
+        for index in range(len(top.kids)):
             accent, tint = _PALETTE[(palette_index + index) % len(_PALETTE)]
-            top.kids[index] = _make(branch, 1, accent, tint)
+            top.kids[index] = _make(top.node.children[index], 1, accent, tint)
         palette_index += len(top.kids)
         trees.append(top)
 

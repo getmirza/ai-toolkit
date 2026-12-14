@@ -116,8 +116,8 @@ def test_boxes_never_overlap() -> None:
     boxes = []
     for root in roots:
         top = mti._make(root, 0, "#000", "#fff")
-        for i, branch in enumerate(top.kids):
-            top.kids[i] = mti._make(branch, 1, "#111", "#eee")
+        for i in range(len(top.kids)):
+            top.kids[i] = mti._make(top.node.children[i], 1, "#111", "#eee")
         mti._span(top, group_gap=True)
         for big in top.kids:
             mti._span(big)
