@@ -123,6 +123,29 @@ class TestRealtimeHelpers:
         assert messages[1]["type"] == "partial"
         assert messages[1]["text"] == " there"
 
+    def test_persian_question_gets_persian_mark(self) -> None:
+        """A Persian question ends with ؟, not the Latin ? (card 82)."""
+        messages = normalize_soniox_message({
+            "tokens": [
+                {"text": "خوبی", "is_final": True, "language": "fa"},
+                {"text": "?", "is_final": True, "language": "fa"},
+                {"text": " چطوری ?", "is_final": False},
+            ],
+        })
+        assert messages[0]["text"] == "خوبی؟"
+        assert messages[0]["tokens"][1]["text"] == "؟"
+        assert messages[1]["text"] == " چطوری ؟"
+
+    def test_english_question_keeps_latin_mark(self) -> None:
+        """An English question keeps ?, even inside a Persian dictation."""
+        messages = normalize_soniox_message({
+            "tokens": [
+                {"text": "گفت how are you", "is_final": True, "language": "en"},
+                {"text": "?", "is_final": True, "language": "en"},
+            ],
+        })
+        assert messages[0]["text"] == "گفت how are you?"
+
     def test_normalize_finished_and_error(self) -> None:
         """Finished and error payloads should map to client types."""
         finished = normalize_soniox_message({

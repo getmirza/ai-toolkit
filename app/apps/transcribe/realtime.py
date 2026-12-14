@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 import uuid
 import wave
@@ -229,6 +230,34 @@ def _clean_soniox_text(text: str) -> str:
     return cleaned
 
 
+# Text that ends in a Persian/Arabic letter (spaces and ZWNJ allowed after it).
+_PERSIAN_END = re.compile(r"[؀-ۿ][\s‌]*$")
+
+
+def _persian_question_marks(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Turn the Latin ? into ؟ after Persian speech (card 82).
+
+    Soniox writes ? for Persian questions too. A ? becomes ؟ when its token is
+    marked Persian, or when the text before it ends in a Persian letter.
+    """
+    out: list[dict[str, Any]] = []
+    before = ""
+    for token in tokens:
+        text = str(token["text"])
+        if "?" in text and (
+            token.get("language") == "fa"
+            or (
+                token.get("language") is None
+                and _PERSIAN_END.search(before + text.split("?", 1)[0])
+            )
+        ):
+            token = {**token, "text": text.replace("?", "؟")}
+        before = (before + text)[-20:]
+        out.append(token)
+    return out
+
+
 def normalize_soniox_message(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Map one Soniox JSON message to zero or more client-facing messages."""
     if payload.get("error_code") is not None:
@@ -246,8 +275,9 @@ def normalize_soniox_message(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
     messages: list[dict[str, Any]] = []
     tokens = payload.get("tokens") or []
-    finals = [t for t in tokens if t.get("is_final") and t.get("text")]
-    partials = [t for t in tokens if not t.get("is_final") and t.get("text")]
+    tokens = _persian_question_marks([t for t in tokens if t.get("text")])
+    finals = [t for t in tokens if t.get("is_final")]
+    partials = [t for t in tokens if not t.get("is_final")]
 
     if finals:
         final_text = _clean_soniox_text("".join(str(t["text"]) for t in finals))
