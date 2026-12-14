@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 PROMPT = "cleanup"
 # Prices the quota estimate of a parts cleanup (the keyboard block's first model).
-KEYBOARD_PRICE_MODEL = "direct:groq/openai/gpt-oss-120b"
+KEYBOARD_PRICE_MODEL = "direct:openrouter/minimax/minimax-m3.1-flash"
 # A word that ends a sentence: the only place a part may close (a closed part
 # does not change when more speech follows; see split_parts).
 _SENTENCE_END = re.compile(r"[.!?؟…]$")
@@ -221,9 +221,17 @@ async def _ask(model: str, body: dict, config: KeyboardConfig) -> PartResult:
         deadline_s=config.budget_s,
         attempt_s={model: _cap(config, model)},
     )
+    request = {**body, "model": model}
+    if model.startswith("direct:openrouter/") and config.reasoning_effort:
+        # OpenRouter takes thinking effort in its own field; the direct adapter
+        # drops "reasoning_effort" for every provider but OpenAI. Without it
+        # glm/minimax flash think at length (bench 2026-12-14).
+        request["reasoning"] = {
+            "effort": "low" if config.reasoning_effort == "none" else config.reasoning_effort
+        }
     try:
         data = await openrouter_client.complete_chat_json(
-            {**body, "model": model}, fallback_models=chain
+            request, fallback_models=chain
         )
     except openrouter_client.OpenRouterRequestError as error:
         status = getattr(error, "status_code", None) or "-"
