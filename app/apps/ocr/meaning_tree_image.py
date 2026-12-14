@@ -374,6 +374,25 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     )
 
 
+def _pdf_document(markdown: str, title: str) -> bytes | None:
+    roots = parse_tree(markdown)
+    if not any(root.children for root in roots):
+        return None  # no list, or a lone line: no tree
+    from weasyprint import HTML
+
+    return HTML(string=build_html(_limit(roots), title=title)).write_pdf()
+
+
+def render_pdf(markdown: str, *, title: str = "") -> bytes | None:
+    """
+    Render the same mind map as a one-page PDF (vector: sharp at any zoom).
+
+    None when there is no tree. No size guard: a PDF page has no messenger
+    photo limits.
+    """
+    return _pdf_document(markdown, title)
+
+
 def render_png(markdown: str, *, title: str = "") -> bytes | None:
     """
     Render a nested list as a PNG mind map, or None when there is no tree.
@@ -381,16 +400,13 @@ def render_png(markdown: str, *, title: str = "") -> bytes | None:
     A text with no list item (the model broke the format) gives None so the
     caller sends the plain text instead of an empty picture.
     """
-    roots = parse_tree(markdown)
-    if not any(root.children for root in roots):
-        return None  # no list, or a lone line: no tree
-    roots = _limit(roots)
+    document = _pdf_document(markdown, title)
+    if document is None:
+        return None
 
     import pymupdf
     from PIL import Image
-    from weasyprint import HTML
 
-    document = HTML(string=build_html(roots, title=title)).write_pdf()
     with pymupdf.open(stream=document, filetype="pdf") as pdf:
         zoom = 96 / 72
         pixmap = pdf[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)

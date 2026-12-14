@@ -203,3 +203,18 @@ def test_a_picture_messengers_would_refuse_is_not_made() -> None:
         image = Image.open(io.BytesIO(png))
         assert sum(image.size) <= 10000
         assert max(image.size) <= 20 * min(image.size)
+
+
+def test_pdf_is_one_vector_page_with_the_same_tree() -> None:
+    pdf = mti.render_pdf(EN, title="Title")
+    assert pdf is not None and pdf.startswith(b"%PDF")
+    import pymupdf
+
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        assert doc.page_count == 1
+        assert "main" in doc[0].get_text().lower() or "Main" in doc[0].get_text()
+
+
+def test_pdf_has_no_tree_gives_none() -> None:
+    assert mti.render_pdf("just a sentence") is None
+    assert mti.render_pdf("- only a root") is None
