@@ -242,7 +242,7 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     for level in range(1, 4):
         columns.append(columns[-1] + _WIDTH[level - 1] + _GAP_X)
     deepest = max(box.level for tree in trees for box in _walk(tree))
-    inner_w = columns[deepest] + _WIDTH[deepest] - _MARGIN
+    inner_w = columns[deepest] + _WIDTH[deepest]
 
     head_h = 64 if title else 0
     top = float(_MARGIN + head_h)
