@@ -388,3 +388,9 @@ def test_removing_a_stutter_is_not_a_lost_word(said, written, ok):
     from apps.dictation.services import short_cleanup_ok
 
     assert short_cleanup_ok(said, written) is ok
+
+
+def test_emoji_command_misheard_as_moji_still_passes_the_guard():
+    from apps.dictation.services import short_cleanup_ok
+
+    assert short_cleanup_ok("سلام موجی لبخند امروز هوا خوبه", "سلام 😊 امروز هوا خوبه")

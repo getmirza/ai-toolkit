@@ -654,7 +654,8 @@ def _gap_has_newline(
 
 
 _EMOJI_RE = re.compile("[\U0001f000-\U0001faff\u2600-\u27bf\u2b00-\u2bff\u2190-\u21ff\u2300-\u23ff]")
-_EMOJI_WORDS = frozenset({"اموجی", "ایموجی", "emoji"})
+# The recogniser also writes «موجی» and «ایمجی» for «اموجی» (owner dictation, 14 Dec 2026).
+_EMOJI_WORDS = frozenset({"اموجی", "ایموجی", "موجی", "امجی", "ایمجی", "emoji"})
 _TITLE_WORDS = frozenset({"عنوان", "تیتر"})
 _EMOJI_NAME_REACH = 3
 _LIST_NUMBER_WORDS = frozenset({"یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده"})

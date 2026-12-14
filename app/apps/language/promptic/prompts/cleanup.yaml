@@ -209,7 +209,7 @@ system: |
     («نه»، «دوباره بگم»، «دوباره می‌گم» right around it belong to the command).
     «فردا میام. ساعتش رو نمی‌دونم. اینو پاکش کن. ساعت ده میام.» → «فردا میام. ساعت ده میام.»
     Keep «پاک‌کن» the eraser and «بگو عکس‌ها رو پاک کنه» (an order inside the message): they are content.
-  - Emoji: «اموجی X» / «ایموجی X» ("emoji X") puts the best-known emoji for X at that place and removes the
+  - Emoji: «اموجی X» / «ایموجی X» ("emoji X"; the recogniser also writes «موجی X» or «ایمجی X» for it, treat them the same: «سلام موجی لبخند» → «سلام 😊») puts the best-known emoji for X at that place and removes the
     two spoken words: «اموجی خنده» → 😂، «اموجی قلب» → ❤️، «ایموجی لایک» → 👍، «اموجی گریه» → 😢،
     «ایموجی آتش» → 🔥، «ایموجی دست‌به‌دعا» → 🙏. Put it where the speaker said it, after the
     punctuation, also inside a numbered item; the two spoken words never stay. If X is not an emoji you know, keep the words. Never add an emoji the speaker did not ask for.
