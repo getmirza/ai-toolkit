@@ -140,7 +140,7 @@ def test_trim_trailing_burst_removes_loud_end_click() -> None:
     clean = _pcm(*_speech_then_decay())
     dirty = _pcm(*_speech_then_decay(), *_burst())
     out, trimmed = trim_trailing_burst(dirty, _SR)
-    assert 0.15 <= trimmed <= 0.2
+    assert abs(trimmed - 0.16) < 0.011
     assert len(out) == len(clean)  # cut exactly where the burst starts
 
 
@@ -177,10 +177,38 @@ def test_trim_trailing_burst_keeps_short_last_word_that_fades_out() -> None:
 
 
 def test_trim_trailing_burst_removes_burst_after_loud_speech_tail() -> None:
-    # Real case (2-mixed): speech tail is still audible 100 ms before the click.
+    # Real case (2-mixed): the speech tail is quiet but not silent before the click.
     parts = [_tone(1.5, 0.12), _tone(0.1, 0.004), *_burst()]
     out, trimmed = trim_trailing_burst(_pcm(*parts), _SR)
-    assert 0.15 <= trimmed <= 0.2
+    assert abs(trimmed - 0.16) < 0.011
+
+
+def test_trim_trailing_burst_keeps_word_that_precedes_the_click() -> None:
+    # Reviewer case: a real 100 ms word ends 200 ms before the end, then the click.
+    parts = [_tone(1.5, 0.05), _tone(0.05, 0.003), _tone(0.1, 0.3), _tone(0.2, 0.003), *_burst()]
+    out, trimmed = trim_trailing_burst(_pcm(*parts), _SR)
+    assert abs(trimmed - 0.16) < 0.011
+    assert len(out) == len(_pcm(*parts[:-3]))
+
+
+def test_trim_trailing_burst_odd_length_and_other_rates() -> None:
+    dirty = _pcm(*_speech_then_decay(), *_burst()) + b"\x01"
+    out, trimmed = trim_trailing_burst(dirty, _SR)
+    assert trimmed > 0.1
+    assert trim_trailing_burst(dirty, 0) == (dirty, 0.0)
+
+
+def test_encode_skips_trim_for_stereo_and_survives_guard_errors() -> None:
+    dirty = _pcm(*_speech_then_decay(), *_burst())
+    audio, _ = encode_tts_audio(
+        dirty, model="google/gemini-3.8-flash-lite-tts", requested_format="pcm", channels=2
+    )
+    assert audio == dirty
+    with patch("apps.texttospeech.audio_format.trim_trailing_burst", side_effect=RuntimeError("x")):
+        audio, fmt = encode_tts_audio(
+            dirty, model="google/gemini-3.8-flash-lite-tts", requested_format="pcm"
+        )
+    assert (audio, fmt) == (dirty, "pcm")
 
 
 def test_trim_trailing_burst_handles_empty_and_tiny_input() -> None:

@@ -23,11 +23,11 @@ _GEMINI_FORMAT_CODECS = {
 
 # Trailing-click guard. Gemini 3.8 samples ended with a loud ~170 ms burst
 # (about -6 dBFS, two pieces) after a quiet decay. Real speech fades out, so a
-# loud frame that follows a quiet gap, sits inside the last 300 ms and runs to
+# loud frame that follows a quiet gap, sits inside the last 220 ms and runs to
 # the very end of the clip (no fade-out) is noise.
 _FRAME_MS = 10
 _LOOKBACK_MS = 600
-_BURST_WINDOW_MS = 300
+_BURST_WINDOW_MS = 220
 _GAP_MS = 100
 _BURST_DB = -20.0
 _GAP_MEDIAN_DB = -35.0
@@ -48,7 +48,7 @@ def trim_trailing_burst(pcm: bytes, sample_rate: int = 24000) -> tuple[bytes, fl
     """
     Cut a loud noise burst from the very end of s16le mono PCM.
 
-    A burst is a frame at or above -20 dBFS that starts within the last 300 ms
+    A burst is a frame at or above -20 dBFS that starts within the last 220 ms
     and follows a quiet gap (median of the 100 ms before it at or below
     -35 dBFS), and the clip's last frame is still that loud (no fade-out). The
     audio is cut where the burst starts. Clean audio, speech that
@@ -59,6 +59,8 @@ def trim_trailing_burst(pcm: bytes, sample_rate: int = 24000) -> tuple[bytes, fl
     """
     usable = len(pcm) - len(pcm) % 2
     frame = sample_rate * _FRAME_MS // 1000
+    if frame <= 0:
+        return pcm, 0.0
     look = _LOOKBACK_MS // _FRAME_MS
     if usable < frame * (look + 1):
         return pcm, 0.0
@@ -169,7 +171,11 @@ def encode_tts_audio(
     fmt = (requested_format or "mp3").lower()
     if not is_gemini_tts_model(model):
         return audio_bytes, fmt
-    audio_bytes, _ = trim_trailing_burst(audio_bytes, sample_rate)
+    if channels == 1:
+        try:
+            audio_bytes, _ = trim_trailing_burst(audio_bytes, sample_rate)
+        except Exception:  # never break speech because the noise guard failed
+            logger.exception("tts trailing burst guard failed; audio passed through")
     if fmt == GEMINI_TTS_UPSTREAM_FORMAT:
         return audio_bytes, fmt
     if fmt in _GEMINI_TTS_FORMATS:
