@@ -84,8 +84,52 @@ def test_render_png_is_a_real_picture_of_the_right_width(text: str) -> None:
     png = mti.render_png(text, title="عنوان")
     assert png is not None and png.startswith(b"\x89PNG")
     image = Image.open(io.BytesIO(png))
-    assert image.width == mti.WIDTH_PX
+    assert image.width == mti.WIDTH_PX  # a small tree is one column
     assert 200 < image.height < 4000
     # Not blank: the root banner is dark, the cards are coloured.
     colours = image.convert("RGB").getcolors(maxcolors=100000) or []
     assert len(colours) > 5
+
+
+def _big_tree(big: int = 8, leaves: int = 5) -> str:
+    lines = ["- Main idea of a long talk"]
+    for i in range(big):
+        lines.append(f"  - Big idea number {i} with some words")
+        lines.extend(f"    - Supporting point {i}.{j} said in a few words" for j in range(leaves))
+    return "\n".join(lines)
+
+
+def test_a_big_tree_is_wide_not_a_tall_strip() -> None:
+    png = mti.render_png(_big_tree(), title="t")
+    assert png is not None
+    image = Image.open(io.BytesIO(png))
+    assert image.width == mti.WIDE_PX
+    # 49 nodes: two columns keep the picture near square, not 6000 px tall.
+    assert image.height < 3200
+    assert image.height < image.width * 2
+
+
+def test_the_cut_is_fair_to_every_big_idea() -> None:
+    limited = mti._limit(mti.parse_tree(_big_tree(big=12, leaves=20)))
+    assert mti.count_nodes(limited) <= mti.MAX_NODES
+    sizes = [len(branch.children) for branch in limited[0].children]
+    assert len(sizes) == 12 and min(sizes) >= 1
+    assert max(sizes) - min(sizes) <= 1
+
+
+def test_every_line_follows_the_tree_direction_not_its_first_letter() -> None:
+    # A Persian line that starts with a Latin name must stay right-to-left.
+    html = mti.build_html(mti.parse_tree("- ایده‌ی اصلی\n  - GPT-4 مدل تازه\n    - جزئیات\n"))
+    assert 'dir="auto"' not in html
+    assert html.count('dir="rtl"') >= 4
+
+
+def test_lone_star_and_underscore_are_text_and_pairs_are_emphasis() -> None:
+    roots = mti.parse_tree("- snake_case and 2*3\n  - **bold** and `code`\n")
+    assert roots[0].text == "snake_case and 2*3"
+    assert roots[0].children[0].text == "bold and code"
+
+
+def test_a_huge_line_is_cut() -> None:
+    roots = mti.parse_tree("- root\n  - " + "x" * 5000 + "\n")
+    assert len(roots[0].children[0].text) <= mti.MAX_TEXT_CHARS

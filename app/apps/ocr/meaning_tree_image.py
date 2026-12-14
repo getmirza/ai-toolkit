@@ -19,7 +19,10 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-WIDTH_PX = 1080
+WIDTH_PX = 1080  # a small tree: one column
+WIDE_PX = 1600  # a big tree: two columns, so the picture is not a tall strip
+WIDE_FROM_NODES = 16
+MAX_TEXT_CHARS = 200
 _PAGE_HEIGHT_PX = 12000
 # A tree that is still bigger than this is cut, so one picture stays readable
 # and inside the messengers' picture size limits.
@@ -37,7 +40,7 @@ _PALETTE = (
 _ARABIC_RE = re.compile(r"[؀-ۿݐ-ݿࢠ-ࣿ]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+•]|\d+[.)])\s+(?P<text>\S.*)$")
-_EMPHASIS_RE = re.compile(r"(\*\*|__|\*|_|`)")
+_EMPHASIS_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__|`(.+?)`")
 
 
 @dataclass
@@ -49,7 +52,12 @@ class TreeNode:
 
 
 def _clean(text: str) -> str:
-    return _EMPHASIS_RE.sub("", text).strip()
+    """Drop paired bold/code markers; a lone * or _ is part of the text."""
+    text = _EMPHASIS_RE.sub(lambda m: m.group(1) or m.group(2) or m.group(3), text)
+    text = text.strip()
+    if len(text) > MAX_TEXT_CHARS:
+        text = text[: MAX_TEXT_CHARS - 1].rstrip() + "…"
+    return text
 
 
 def parse_tree(markdown: str) -> list[TreeNode]:
@@ -86,25 +94,29 @@ def count_nodes(roots: list[TreeNode]) -> int:
 
 
 def _limit(roots: list[TreeNode]) -> list[TreeNode]:
-    """Cut depth and size (breadth-first, so no big idea is dropped first)."""
-    budget = MAX_NODES
+    """
+    Cut depth and size, level by level and fairly.
 
+    Each level adds the first child of every parent, then the second child of
+    every parent, and so on, so a cut never leaves the last big ideas bare.
+    """
+    budget = MAX_NODES
     limited = [TreeNode(root.text) for root in roots]
     budget -= len(limited)
-    frontier = [(src, dst, 1) for src, dst in zip(roots, limited, strict=True)]
-    while frontier and budget > 0:
-        nxt = []
-        for src, dst, depth in frontier:
-            if depth >= MAX_DEPTH:
-                continue
-            for child in src.children:
-                if budget <= 0:
-                    break
-                copy = TreeNode(child.text)
-                dst.children.append(copy)
-                budget -= 1
-                nxt.append((child, copy, depth + 1))
+    frontier = list(zip(roots, limited, strict=True))
+    for _depth in range(1, MAX_DEPTH):
+        nxt: list[tuple[TreeNode, TreeNode]] = []
+        widest = max((len(src.children) for src, _ in frontier), default=0)
+        for k in range(widest):
+            for src, dst in frontier:
+                if k < len(src.children) and budget > 0:
+                    copy = TreeNode(src.children[k].text)
+                    dst.children.append(copy)
+                    budget -= 1
+                    nxt.append((src.children[k], copy))
         frontier = nxt
+        if not frontier or budget <= 0:
+            break
     return limited
 
 
@@ -120,24 +132,36 @@ def is_rtl(roots: list[TreeNode]) -> bool:
     return arabic >= latin and arabic > 0
 
 
-def _items(nodes: list[TreeNode], accent: str) -> str:
+def _items(nodes: list[TreeNode], accent: str, direction: str) -> str:
     if not nodes:
         return ""
     parts = ['<ul style="border-color:%s">' % accent]
     for node in nodes:
         parts.append(
             '<li><span class="dot" style="background:%s"></span>'
-            '<span class="t" dir="auto">%s</span>%s</li>'
-            % (accent, html.escape(node.text), _items(node.children, accent))
+            '<span class="t" dir="%s">%s</span>%s</li>'
+            % (
+                accent,
+                direction,
+                html.escape(node.text),
+                _items(node.children, accent, direction),
+            )
         )
     parts.append("</ul>")
     return "".join(parts)
+
+
+def wide_or_narrow(roots: list[TreeNode]) -> int:
+    """Picture width: one column for a small tree, two for a big one."""
+    return WIDE_PX if count_nodes(roots) >= WIDE_FROM_NODES else WIDTH_PX
 
 
 def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     """The tree as one self-contained HTML page (no network, no scripts)."""
     rtl = is_rtl(roots)
     direction = "rtl" if rtl else "ltr"
+    width = wide_or_narrow(roots)
+    columns = 2 if width == WIDE_PX else 1
     side = "right" if rtl else "left"
     other = "left" if rtl else "right"
     blocks: list[str] = []
@@ -147,35 +171,39 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
             accent, tint = _PALETTE[index % len(_PALETTE)]
             cards.append(
                 '<div class="card" style="border-%s-color:%s">'
-                '<div class="head" style="background:%s;color:%s" dir="auto">%s</div>'
+                '<div class="head" style="background:%s;color:%s" dir="%s">%s</div>'
                 "%s</div>"
                 % (
                     side,
                     accent,
                     tint,
                     accent,
+                    direction,
                     html.escape(branch.text),
-                    _items(branch.children, accent),
+                    _items(branch.children, accent, direction),
                 )
             )
         blocks.append(
-            '<div class="root" dir="auto">%s</div>%s'
-            % (html.escape(root.text), "".join(cards))
+            '<div class="root" dir="%s">%s</div><div class="cards">%s</div>'
+            % (direction, html.escape(root.text), "".join(cards))
         )
     heading = (
-        '<div class="title" dir="auto">%s</div>' % html.escape(title) if title else ""
+        '<div class="title" dir="%s">%s</div>' % (direction, html.escape(title))
+        if title
+        else ""
     )
     css = f"""
-    @page {{ size: {WIDTH_PX}px {_PAGE_HEIGHT_PX}px; margin: 0; }}
+    @page {{ size: {width}px {_PAGE_HEIGHT_PX}px; margin: 0; }}
     html {{ background: #ffffff; }}
     body {{ margin: 0; font-family: 'Vazirmatn', 'Noto Sans', sans-serif;
             color: #1b1f24; direction: {direction}; }}
-    .sheet {{ width: {WIDTH_PX - 2 * 28}px; padding: 28px; background: #f6f7f9; }}
+    .sheet {{ width: {width - 2 * 28}px; padding: 28px; background: #f6f7f9; }}
     .title {{ font-size: 26px; color: #5b6470; margin: 0 4px 14px; }}
     .root {{ background: #1b1f24; color: #ffffff; font-size: 40px; font-weight: 700;
              line-height: 1.6; padding: 22px 28px; border-radius: 18px;
              margin-bottom: 22px; text-align: center; }}
-    .card {{ background: #ffffff; border-radius: 16px; margin-bottom: 18px;
+    .cards {{ column-count: {columns}; column-gap: 18px; }}
+    .card {{ break-inside: avoid; background: #ffffff; border-radius: 16px; margin-bottom: 18px;
              border-{side}: 10px solid #1F6FEB; padding: 0 0 14px; }}
     .head {{ font-size: 33px; font-weight: 700; line-height: 1.6;
              padding: 12px 24px; border-radius: 6px 6px 0 0; }}
@@ -219,7 +247,7 @@ def render_png(markdown: str, *, title: str = "") -> bytes | None:
     box = ImageChops.difference(image, background).getbbox()
     if box is None:
         return None
-    image = image.crop((0, 0, WIDTH_PX, box[3]))
+    image = image.crop((0, 0, image.width, box[3]))
     out = io.BytesIO()
     image.save(out, format="PNG", optimize=True)
     return out.getvalue()
