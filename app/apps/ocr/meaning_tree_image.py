@@ -1,12 +1,13 @@
 """
-Draw a meaning tree (a nested Markdown list) as one PNG picture.
+Draw a meaning tree (a nested Markdown list) as one PNG mind map.
 
-The owner's rule (14 Dec 2026): a meaning tree is something you *look at*, not
-a flat list of 90 lines. The picture has the main idea on top, one coloured
-card per big idea, and the supporting points hanging under each card with a
-connector line. Text is shaped by Pango (WeasyPrint), so Persian joins and
-mixes with Latin words correctly; the PDF page is rasterised with PyMuPDF and
-cropped to its content.
+The owner's rule (14 Dec 2026): a meaning tree is something you *look at*, and
+it must be a real tree, like an XMind / markmap mind map: the main idea at one
+edge, branches that curve out to the big ideas, and from them to the points.
+Each branch has its own colour. The tree grows left-to-right for Latin text and
+right-to-left for Persian. Text is shaped by Pango (WeasyPrint), so Persian
+joins and mixes with Latin words correctly; the PDF page is rasterised with
+PyMuPDF.
 """
 
 from __future__ import annotations
@@ -19,15 +20,11 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-WIDTH_PX = 1080  # a small tree: one column
-WIDE_PX = 1600  # a big tree: two columns, so the picture is not a tall strip
-WIDE_FROM_NODES = 16
-MAX_TEXT_CHARS = 200
-_PAGE_HEIGHT_PX = 12000
+MAX_TEXT_CHARS = 120
 # A tree that is still bigger than this is cut, so one picture stays readable
 # and inside the messengers' picture size limits.
 MAX_NODES = 90
-MAX_DEPTH = 4
+MAX_DEPTH = 4  # root + three levels
 _PALETTE = (
     ("#1F6FEB", "#E8F1FE"),
     ("#0F9D58", "#E6F6EC"),
@@ -132,99 +129,205 @@ def is_rtl(roots: list[TreeNode]) -> bool:
     return arabic >= latin and arabic > 0
 
 
-def _items(nodes: list[TreeNode], accent: str, direction: str) -> str:
-    if not nodes:
-        return ""
-    parts = ['<ul style="border-color:%s">' % accent]
-    for node in nodes:
-        parts.append(
-            '<li><span class="dot" style="background:%s"></span>'
-            '<span class="t" dir="%s">%s</span>%s</li>'
-            % (
-                accent,
-                direction,
-                html.escape(node.text),
-                _items(node.children, accent, direction),
-            )
-        )
-    parts.append("</ul>")
-    return "".join(parts)
+# Per level (root, big idea, point, detail): font size, box width, fill style.
+_FONT = (40, 31, 27, 25)
+_WIDTH = (270, 260, 340, 340)
+_PAD_X, _PAD_Y = 18, 9
+_LINE = 1.5
+_GAP_X = 70  # horizontal room for the curve between two levels
+_GAP_Y = 12  # between sibling boxes
+_GAP_GROUP = 30  # between two big ideas
+_MARGIN = 36
+_EM = 0.6  # average glyph width / font size; a bit high so boxes never clip
+_ROOT_FILL = "#1b1f24"
 
 
-def wide_or_narrow(roots: list[TreeNode]) -> int:
-    """Picture width: one column for a small tree, two for a big one."""
-    return WIDE_PX if count_nodes(roots) >= WIDE_FROM_NODES else WIDTH_PX
+@dataclass
+class _Box:
+    node: TreeNode
+    level: int
+    accent: str
+    tint: str
+    lines: int
+    w: int
+    h: int
+    x: float = 0.0
+    y: float = 0.0
+    kids: list[_Box] = field(default_factory=list)
+    span: float = 0.0  # height of this box and everything under it
+
+
+def _line_count(text: str, level: int) -> int:
+    """How many lines the text takes in a box of this level."""
+    size = _FONT[level]
+    room = _WIDTH[level] - 2 * _PAD_X
+    lines, used = 1, 0.0
+    for word in text.split():
+        length = len(word) * size * _EM
+        space = size * _EM * 0.5
+        if used and used + space + length > room:
+            lines += 1
+            used = 0.0
+        used += (space if used else 0.0) + length
+        while used > room:  # a single very long word wraps by letters
+            lines += 1
+            used -= room
+    return lines
+
+
+def _make(node: TreeNode, level: int, accent: str, tint: str) -> _Box:
+    lines = _line_count(node.text, level)
+    height = round(lines * _FONT[level] * _LINE + 2 * _PAD_Y)
+    box = _Box(node, level, accent, tint, lines, _WIDTH[level], height)
+    box.kids = [_make(kid, min(level + 1, 3), accent, tint) for kid in node.children]
+    return box
+
+
+def _span(box: _Box, *, group_gap: bool = False) -> float:
+    gap = _GAP_GROUP if group_gap else _GAP_Y
+    if box.kids:
+        inner = [_span(kid, group_gap=False) for kid in box.kids]
+        kids_h = sum(inner) + gap * (len(inner) - 1)
+    else:
+        kids_h = 0.0
+    box.span = max(box.h, kids_h)
+    return box.span
+
+
+def _place(box: _Box, top: float, columns: list[float], *, group_gap: bool = False) -> None:
+    """Give every box its x (by level) and y (centred on its children)."""
+    box.x = columns[box.level]
+    if not box.kids:
+        box.y = top + (box.span - box.h) / 2
+        return
+    gap = _GAP_GROUP if group_gap else _GAP_Y
+    kids_h = sum(k.span for k in box.kids) + gap * (len(box.kids) - 1)
+    cursor = top + (box.span - kids_h) / 2
+    centres = []
+    for kid in box.kids:
+        _place(kid, cursor, columns)
+        centres.append(kid.y + kid.h / 2)
+        cursor += kid.span + gap
+    box.y = (centres[0] + centres[-1]) / 2 - box.h / 2
+
+
+def _walk(box: _Box):
+    yield box
+    for kid in box.kids:
+        yield from _walk(kid)
 
 
 def build_html(roots: list[TreeNode], *, title: str = "") -> str:
-    """The tree as one self-contained HTML page (no network, no scripts)."""
+    """
+    The tree as one self-contained HTML page: boxes and curves, absolutely placed.
+
+    Several roots are stacked; normally there is exactly one.
+    """
     rtl = is_rtl(roots)
     direction = "rtl" if rtl else "ltr"
-    width = wide_or_narrow(roots)
-    columns = 2 if width == WIDE_PX else 1
-    side = "right" if rtl else "left"
-    other = "left" if rtl else "right"
-    blocks: list[str] = []
+    palette_index = 0
+    trees: list[_Box] = []
     for root in roots:
-        cards = []
-        for index, branch in enumerate(root.children):
-            accent, tint = _PALETTE[index % len(_PALETTE)]
-            cards.append(
-                '<div class="card" style="border-%s-color:%s">'
-                '<div class="head" style="background:%s;color:%s" dir="%s">%s</div>'
-                "%s</div>"
+        top = _make(root, 0, _ROOT_FILL, "#ffffff")
+        for index, branch in enumerate(top.kids):
+            accent, tint = _PALETTE[(palette_index + index) % len(_PALETTE)]
+            top.kids[index] = _make(branch, 1, accent, tint)
+        palette_index += len(top.kids)
+        trees.append(top)
+
+    # x of each level, growing away from the root.
+    columns = [float(_MARGIN)]
+    for level in range(1, 4):
+        columns.append(columns[-1] + _WIDTH[level - 1] + _GAP_X)
+    inner_w = columns[3] + _WIDTH[3] - _MARGIN
+
+    head_h = 64 if title else 0
+    top = float(_MARGIN + head_h)
+    for tree in trees:
+        _span(tree, group_gap=True)
+        # The root's own children are the "big ideas": they get the wide gap.
+        for big in tree.kids:
+            _span(big)
+        kids_h = sum(k.span for k in tree.kids) + _GAP_GROUP * max(len(tree.kids) - 1, 0)
+        tree.span = max(tree.h, kids_h)
+        _place(tree, top, columns, group_gap=True)
+        top += tree.span + _GAP_GROUP
+    canvas_w = round(inner_w + _MARGIN)
+    canvas_h = round(top - _GAP_GROUP + _MARGIN)
+
+    def px(box: _Box) -> float:
+        return canvas_w - box.x - box.w if rtl else box.x
+
+    paths: list[str] = []
+    cells: list[str] = []
+    for tree in trees:
+        for box in _walk(tree):
+            left = px(box)
+            if box.level == 0:
+                style = f"background:{_ROOT_FILL};color:#fff;font-weight:700;border-radius:20px;"
+            elif box.level == 1:
+                style = (
+                    f"background:{box.accent};color:#fff;font-weight:700;border-radius:16px;"
+                )
+            else:
+                style = (
+                    f"background:{box.tint};color:#1b1f24;border-radius:12px;"
+                    f"border:2px solid {box.accent};"
+                )
+            cells.append(
+                '<div class="n" dir="%s" style="left:%.1fpx;top:%.1fpx;width:%dpx;height:%dpx;'
+                'font-size:%dpx;%s">%s</div>'
                 % (
-                    side,
-                    accent,
-                    tint,
-                    accent,
                     direction,
-                    html.escape(branch.text),
-                    _items(branch.children, accent, direction),
+                    left,
+                    box.y,
+                    box.w,
+                    box.h,
+                    _FONT[box.level],
+                    style,
+                    html.escape(box.node.text),
                 )
             )
-        blocks.append(
-            '<div class="root" dir="%s">%s</div><div class="cards">%s</div>'
-            % (direction, html.escape(root.text), "".join(cards))
-        )
+            for kid in box.kids:
+                if rtl:
+                    x1, x2 = left, px(kid) + kid.w
+                else:
+                    x1, x2 = left + box.w, px(kid)
+                y1, y2 = box.y + box.h / 2, kid.y + kid.h / 2
+                mid = (x1 + x2) / 2
+                width = (6, 4, 3)[min(kid.level - 1, 2)]
+                paths.append(
+                    '<path d="M%.1f %.1f C%.1f %.1f %.1f %.1f %.1f %.1f" fill="none" '
+                    'stroke="%s" stroke-width="%d" stroke-linecap="round"/>'
+                    % (x1, y1, mid, y1, mid, y2, x2, y2, kid.accent, width)
+                )
     heading = (
-        '<div class="title" dir="%s">%s</div>' % (direction, html.escape(title))
+        '<div class="title" dir="%s" style="%s:%dpx">%s</div>'
+        % (direction, "right" if rtl else "left", _MARGIN, html.escape(title))
         if title
         else ""
     )
     css = f"""
-    @page {{ size: {width}px {_PAGE_HEIGHT_PX}px; margin: 0; }}
-    html {{ background: #ffffff; }}
-    body {{ margin: 0; font-family: 'Vazirmatn', 'Noto Sans', sans-serif;
-            color: #1b1f24; direction: {direction}; }}
-    .sheet {{ width: {width - 2 * 28}px; padding: 28px; background: #f6f7f9; }}
-    .title {{ font-size: 26px; color: #5b6470; margin: 0 4px 14px; }}
-    .root {{ background: #1b1f24; color: #ffffff; font-size: 40px; font-weight: 700;
-             line-height: 1.6; padding: 22px 28px; border-radius: 18px;
-             margin-bottom: 22px; text-align: center; }}
-    .cards {{ column-count: {columns}; column-gap: 18px; }}
-    .card {{ break-inside: avoid; background: #ffffff; border-radius: 16px; margin-bottom: 18px;
-             border-{side}: 10px solid #1F6FEB; padding: 0 0 14px; }}
-    .head {{ font-size: 33px; font-weight: 700; line-height: 1.6;
-             padding: 12px 24px; border-radius: 6px 6px 0 0; }}
-    ul {{ list-style: none; margin: 8px 30px 0 30px; padding: 0 22px 0 22px;
-          border-{side}: 3px solid #1F6FEB; }}
-    ul ul {{ margin: 4px 14px 4px 14px; }}
-    li {{ position: relative; font-size: 29px; line-height: 1.65; padding: 3px 0; }}
-    .dot {{ display: inline-block; width: 11px; height: 11px; border-radius: 6px;
-            margin-{other}: 12px; }}
+    @page {{ size: {canvas_w}px {canvas_h}px; margin: 0; }}
+    html, body {{ margin: 0; padding: 0; background: #f6f7f9; }}
+    body {{ font-family: 'Vazirmatn', 'Noto Sans', sans-serif; width: {canvas_w}px;
+            height: {canvas_h}px; position: relative; }}
+    svg {{ position: absolute; left: 0; top: 0; }}
+    .n {{ position: absolute; box-sizing: border-box; padding: {_PAD_Y}px {_PAD_X}px;
+          line-height: {_LINE}; display: flex; align-items: center; }}
+    .title {{ position: absolute; top: {_MARGIN - 8}px; font-size: 26px; color: #5b6470; }}
     """
     return (
         f'<!doctype html><html lang="{"fa" if rtl else "en"}"><head>'
-        f'<meta charset="utf-8"><style>{css}</style></head>'
-        f'<body dir="{direction}"><div class="sheet">{heading}{"".join(blocks)}'
-        "</div></body></html>"
+        f'<meta charset="utf-8"><style>{css}</style></head><body dir="{direction}">'
+        f'<svg width="{canvas_w}" height="{canvas_h}" xmlns="http://www.w3.org/2000/svg">'
+        f'{"".join(paths)}</svg>{heading}{"".join(cells)}</body></html>'
     )
 
 
 def render_png(markdown: str, *, title: str = "") -> bytes | None:
     """
-    Render a nested list as a PNG, or None when there is no tree to draw.
+    Render a nested list as a PNG mind map, or None when there is no tree.
 
     A text with no list item (the model broke the format) gives None so the
     caller sends the plain text instead of an empty picture.
@@ -235,7 +338,7 @@ def render_png(markdown: str, *, title: str = "") -> bytes | None:
     roots = _limit(roots)
 
     import pymupdf
-    from PIL import Image, ImageChops
+    from PIL import Image
     from weasyprint import HTML
 
     document = HTML(string=build_html(roots, title=title)).write_pdf()
@@ -243,11 +346,6 @@ def render_png(markdown: str, *, title: str = "") -> bytes | None:
         zoom = 96 / 72
         pixmap = pdf[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         image = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
-    background = Image.new("RGB", image.size, (255, 255, 255))
-    box = ImageChops.difference(image, background).getbbox()
-    if box is None:
-        return None
-    image = image.crop((0, 0, image.width, box[3]))
     out = io.BytesIO()
     image.save(out, format="PNG", optimize=True)
     return out.getvalue()

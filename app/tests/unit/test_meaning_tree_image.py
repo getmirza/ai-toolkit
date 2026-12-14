@@ -80,13 +80,13 @@ def test_no_tree_gives_none() -> None:
 
 
 @pytest.mark.parametrize("text", [FA, EN])
-def test_render_png_is_a_real_picture_of_the_right_width(text: str) -> None:
+def test_render_png_is_a_real_mind_map_picture(text: str) -> None:
     png = mti.render_png(text, title="عنوان")
     assert png is not None and png.startswith(b"\x89PNG")
     image = Image.open(io.BytesIO(png))
-    assert image.width == mti.WIDTH_PX  # a small tree is one column
+    assert 600 < image.width < 1600
     assert 200 < image.height < 4000
-    # Not blank: the root banner is dark, the cards are coloured.
+    # Not blank: a dark root, coloured branches and curves.
     colours = image.convert("RGB").getcolors(maxcolors=100000) or []
     assert len(colours) > 5
 
@@ -99,14 +99,39 @@ def _big_tree(big: int = 8, leaves: int = 5) -> str:
     return "\n".join(lines)
 
 
-def test_a_big_tree_is_wide_not_a_tall_strip() -> None:
+def test_a_big_tree_stays_a_sane_picture_and_has_curves() -> None:
+    roots = mti._limit(mti.parse_tree(_big_tree()))
+    html = mti.build_html(roots, title="t")
+    assert html.count("<path ") == mti.count_nodes(roots) - 1  # one curve per link
     png = mti.render_png(_big_tree(), title="t")
     assert png is not None
     image = Image.open(io.BytesIO(png))
-    assert image.width == mti.WIDE_PX
-    # 49 nodes: two columns keep the picture near square, not 6000 px tall.
-    assert image.height < 3200
-    assert image.height < image.width * 2
+    # Telegram shrinks a photo to about 1280 px: keep it near that, not a strip.
+    assert image.width < 1600
+    assert image.height < image.width * 4
+
+
+def test_boxes_never_overlap() -> None:
+    roots = mti._limit(mti.parse_tree(_big_tree(big=8, leaves=5)))
+    boxes = []
+    for root in roots:
+        top = mti._make(root, 0, "#000", "#fff")
+        for i, branch in enumerate(top.kids):
+            top.kids[i] = mti._make(branch, 1, "#111", "#eee")
+        mti._span(top, group_gap=True)
+        for big in top.kids:
+            mti._span(big)
+        top.span = sum(k.span for k in top.kids) + mti._GAP_GROUP * (len(top.kids) - 1)
+        cols = [36.0]
+        for lv in range(1, 4):
+            cols.append(cols[-1] + mti._WIDTH[lv - 1] + mti._GAP_X)
+        mti._place(top, 0.0, cols, group_gap=True)
+        boxes.extend(mti._walk(top))
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1 :]:
+            if a.level != b.level:
+                continue
+            assert a.y + a.h <= b.y or b.y + b.h <= a.y, (a.node.text, b.node.text)
 
 
 def test_the_cut_is_fair_to_every_big_idea() -> None:
