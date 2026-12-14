@@ -28,6 +28,10 @@ models:
     input: 2.00
     output: 10.00
     source: openrouter anthropic/claude-sonnet-5.5
+  cc/claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    source: openrouter anthropic/claude-haiku-5.5 (same model through the gateway)
   cursor/claude-haiku-5-5:
     input: 0.10
     output: 0.50

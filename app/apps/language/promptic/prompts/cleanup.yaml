@@ -26,7 +26,7 @@ name: cleanup
 # which a reasoning model can spend before the answer ends; it is 8000 now and a
 # cut answer is refused (services.output_failure). Gemini is out: it reasons at
 # length. Bench: lab/cleanup-speed/RESULTS-2026-12-01.md.
-# 2026-12-14: keyboard models are Cerebras inkling-2-small and gpt-oss-120b, then OpenRouter minimax-m3.1-flash and glm-5.3-flash, then codex (bench:
+# 2026-12-14: keyboard models are Cerebras inkling-2-small and gpt-oss-120b, then OpenRouter minimax-m3.1-flash, then Claude Haiku 5.5 via the gateway (bench:
 # 65/67 new cases each, 0 errors, first token 0.7 s p50). Groq (free daily cap, owner will not pay) and OpenAI
 # (no credit) left the keyboard block; Cerebras inkling-2-small is evaluation-only until 2027-01-13.
 # 2026-12-14: prompt v3 (spoken delete, spoken forms and numbers kept; «اموجی X» and «عنوان X» are NOT in it: the
@@ -69,8 +69,7 @@ keyboard:
     - direct:cerebras/inkling-2-small
     - direct:cerebras/gpt-oss-120b
     - direct:openrouter/minimax/minimax-m3.1-flash
-    - direct:openrouter/z-ai/glm-5.3-flash
-    - codex/gpt-6-luna
+    - cc/claude-haiku-5-5  # Anthropic via the local gateway (owner's choice, 2026-12-14)
   reasoning_effort: low
   hedge_s: 0.6
   budget_s: 2.0
