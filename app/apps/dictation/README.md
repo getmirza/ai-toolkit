@@ -16,7 +16,9 @@ socket, then the raw transcript is turned into typed text.
   (`{"items": [<=20]}`, counters only, auth required). `204` always; dropped
   unless `QUALITY_TELEMETRY_ENABLED=true`. Forwarded to Rybbit when
   `RYBBIT_URL`, `RYBBIT_API_KEY` and `RYBBIT_QUALITY_SITE_ID` are set.
-  Contract: `keyboard/QUALITY_TELEMETRY.md` (Mirza workspace).
+  Contract: `keyboard/QUALITY_TELEMETRY.md` (Mirza workspace). Schema 2 `kind = keytrace`
+  (opt-in detailed trace, key identity and scrubbed correction text) is described in
+  `docs/KEYBOARD_TRACE_V2_2026-12.md` of the flow repo; its Rybbit events are `kb_*`.
 - `POST /api/ai/v1/dictation/cleanup/{uid}/feedback` — `{"rating": "good"|"bad",
   "note"?}`; stored in the PrompticTask `meta_data.feedback`.
 

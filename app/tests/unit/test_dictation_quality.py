@@ -530,12 +530,27 @@ def _delivered_items(doc: dict) -> list[dict]:
     return [item for body in _delivered_bodies(doc) for item in body["items"]]
 
 
+def _keytrace_event_names(item: dict) -> list[str]:
+    names = ["kb_trace_summary"] + ["kb_key_stats"] * len(item["keys"])
+    names += ["kb_correction"] * len(item["episodes"])
+    for name, field in (
+        ("kb_problem_backspace_burst", "bs_bursts"),
+        ("kb_problem_missed_key", "missed_suspects"),
+        ("kb_problem_slow_key", "slow_keys"),
+    ):
+        if item[field] > 0:
+            names.append(name)
+    return names
+
+
 def _expected_events(item: dict) -> list[tuple[str, str]]:
     """(event_name, anonymous_id) for each Rybbit event one summary must produce."""
     if item["kind"] == "typing":
         return [("typing_summary", item["id"])]
     if item["kind"] == "trace":
         return [("typing_trace", item["id"])]
+    if item["kind"] == "keytrace":
+        return [(name, item["anon"]) for name in _keytrace_event_names(item)]
     return [(f"voice_{stage}", item["turn"]) for stage in item["stages"]]
 
 
@@ -544,6 +559,19 @@ def _add_trace_moves(add, base: dict[str, str], events: list[str]) -> None:
         add(quality.TRACE_EVENTS_TOTAL, {**base, "event_class": event[0]}, 1)
     for outcome in quality.voice_after_outcomes(events):
         add(quality.VOICE_AFTER, {**base, "outcome": outcome}, 1)
+
+
+def _add_keytrace_moves(add, base: dict[str, str], item: dict) -> None:
+    add(quality.KEYTRACE_TOTAL, base, 1)
+    for problem, field in (
+        ("bs_burst", "bs_bursts"),
+        ("missed_key", "missed_suspects"),
+        ("slow_key", "slow_keys"),
+        ("extra_key", "extra_keys"),
+    ):
+        add(quality.KEYTRACE_PROBLEMS, {**base, "problem": problem}, item[field])
+    for episode in item["episodes"]:
+        add(quality.KEYTRACE_EPISODES, {**base, "edit_type": episode["et"]}, 1)
 
 
 def _expected_moves(items: list[dict]) -> collections.Counter:
@@ -578,6 +606,8 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
                 )
         elif item["kind"] == "trace":
             _add_trace_moves(add, base, item["events"])
+        elif item["kind"] == "keytrace":
+            _add_keytrace_moves(add, base, item)
         else:
             for stage in item["stages"]:
                 add(quality.VOICE_STAGES, {**base, "stage": stage}, 1)
@@ -627,6 +657,21 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
                 assert props[field] == item[field], field
             assert props["schema"] == item["schema"]
             assert props["window_ms"] == item["window_ms"]
+        elif item["kind"] == "keytrace":
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["anon"]
+            ]
+            assert sorted(c["event_name"] for c in calls) == sorted(
+                _keytrace_event_names(item)
+            )
+            corrections = [
+                json.loads(c["properties"])
+                for c in calls
+                if c["event_name"] == "kb_correction"
+            ]
+            assert [c.get("wrong") for c in corrections] == [
+                e.get("w") for e in item["episodes"]
+            ]
         elif item["kind"] == "trace":
             calls = [
                 c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]
@@ -647,7 +692,7 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
 
 
 def test_fixture_set_is_complete() -> None:
-    assert len(FIXTURES) == 18
+    assert len(FIXTURES) == 20
 
 
 @pytest.mark.parametrize("path", FIXTURES, ids=lambda p: p.stem)
@@ -738,4 +783,190 @@ async def test_duplicate_voice_stage_is_422(client, rybbit) -> None:
     response = await _post(client, [item])
     await quality.FORWARDER.flush()
     assert response.status_code == 422
+    assert rybbit == []
+
+
+# --- Detailed trace (contract "kind = keytrace", schema 2, opt-in) -----------
+
+
+def keytrace_item(**over: object) -> dict:
+    item = {
+        "schema": 2,
+        "id": str(uuid.uuid4()),
+        "kind": "keytrace",
+        "platform": "android",
+        "keyboard": "full",
+        "app_version": "1.4.2",
+        "window_ms": 9000,
+        "anon": str(uuid.uuid4()),
+        "lang": "fa",
+        "field": "text",
+        **dict.fromkeys(quality.KEYTRACE_COUNTS, 0),
+        "taps": 12,
+        "backspaces": 3,
+        "bs_bursts": 1,
+        "missed_suspects": 1,
+        "extra_keys": 4,
+        "keys": [
+            {"k": "ر", "n": 4, "dx": 70, "dy": 3, "edge": 0, "out": 2, "bs": 1,
+             "miss": 1, "gap": 300},
+            {"k": "space", "n": 2, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0,
+             "miss": 0, "gap": 250},
+        ],
+        "episodes": [
+            {"w": "eh", "f": "he", "del": 2, "cost": 4, "ov": 0, "ms": 700,
+             "et": "transposition"},
+            {"del": 5, "cost": 10, "ov": 0, "ms": 900, "et": "removed", "td": True},
+        ],
+    }  # fmt: skip
+    item.update(over)
+    return item
+
+
+async def test_keytrace_is_accepted_counted_and_forwarded_as_readable_events(
+    client, rybbit
+) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
+    before = quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
+    item = keytrace_item()
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+    assert (
+        quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
+        == before + 1
+    )
+    names = sorted(r["json"]["event_name"] for r in rybbit)
+    assert names == sorted(_keytrace_event_names(item))
+    assert {r["json"]["anonymous_id"] for r in rybbit} == {item["anon"]}
+    for call in rybbit:
+        payload = call["json"]
+        assert not {"user_id", "ip_address"} & set(payload)
+        assert set(json.loads(payload["properties"])) <= quality.ALLOWED_PROPERTY_KEYS
+    correction = next(
+        json.loads(r["json"]["properties"])
+        for r in rybbit
+        if r["json"]["event_name"] == "kb_correction"
+        and "wrong" in json.loads(r["json"]["properties"])
+    )
+    assert (correction["wrong"], correction["fixed"], correction["cost"]) == (
+        "eh",
+        "he",
+        4,
+    )
+
+
+@pytest.mark.parametrize(
+    "episode",
+    [
+        {
+            "w": "mail me@example.com",
+            "del": 2,
+            "cost": 4,
+            "ov": 0,
+            "ms": 1,
+            "et": "other",
+        },
+        {"w": "call 09123456789", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "pin 1234", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {
+            "f": "see https://x.org",
+            "del": 2,
+            "cost": 4,
+            "ov": 0,
+            "ms": 1,
+            "et": "other",
+        },
+        {"w": "mirza.ir", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "x" * 30, "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "a" * 200, "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "ab", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other", "td": True},
+        {"w": "", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"del": 0, "cost": 0, "ov": 0, "ms": 1, "et": "other"},
+        {"del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "guess"},
+    ],
+)
+async def test_keytrace_refuses_text_the_device_should_have_scrubbed(
+    client, rybbit, episode: dict
+) -> None:
+    response = await _post(client, [keytrace_item(episodes=[episode])])
+    assert response.status_code == 422
+    assert "example" not in response.text and "0912" not in response.text
+    await quality.FORWARDER.flush()
+    assert rybbit == []
+
+
+async def test_keytrace_accepts_masked_digits() -> None:
+    quality.Episode.model_validate({
+        "w": "ساعت ##",
+        "f": "ساعت ##",
+        "del": 2,
+        "cost": 4,
+        "ov": 0,
+        "ms": 1,
+        "et": "other",
+    })
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": 1},  # a detailed item is schema 2
+        {"anon": "not-a-uuid"},
+        {"anon": None},
+        {"lang": "de"},
+        {"field": "password"},
+        {"user_id": "u1"},
+        {"account": "a"},
+        {"device_id": "d"},
+        {"text": "hello"},
+        {"keys": [{"k": "5", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "hello", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "a", "n": 1, "dx": 999, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "a", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0, "order": 1}]},
+        {"taps": -1},
+        {"episodes": [None]},
+    ],
+)  # fmt: skip
+async def test_invalid_keytrace_is_rejected(client, change: dict) -> None:
+    assert (await _post(client, [keytrace_item(**change)])).status_code == 422
+
+
+async def test_keytrace_lists_are_capped(client) -> None:
+    key = {
+        "k": "a",
+        "n": 1,
+        "dx": 0,
+        "dy": 0,
+        "edge": 0,
+        "out": 0,
+        "bs": 0,
+        "miss": 0,
+        "gap": 0,
+    }
+    too_many_keys = [dict(key)] * (quality.KEYTRACE_MAX_KEYS + 1)
+    episode = {"del": 1, "cost": 1, "ov": 0, "ms": 1, "et": "unknown"}
+    too_many_episodes = [dict(episode)] * (quality.KEYTRACE_MAX_EPISODES + 1)
+    assert (await _post(client, [keytrace_item(keys=too_many_keys)])).status_code == 422
+    assert (
+        await _post(client, [keytrace_item(episodes=too_many_episodes)])
+    ).status_code == 422
+
+
+def test_keytrace_model_accepts_exactly_the_contract_keys() -> None:
+    assert quality.KeyTraceSummary.model_config["extra"] == "forbid"
+    assert _schema_keys(quality.KeyTraceSummary) == {
+        "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
+        "anon", "lang", "field", "keys", "episodes", *quality.KEYTRACE_COUNTS,
+    }  # fmt: skip
+    assert not {"user_id", "account", "device_id", "ip"} & _schema_keys(
+        quality.KeyTraceSummary
+    )
+
+
+async def test_keytrace_flag_off_answers_204_and_forwards_nothing(
+    client, rybbit, monkeypatch
+) -> None:
+    monkeypatch.setattr(Settings, "quality_telemetry_enabled", False)
+    assert (await _post(client, [keytrace_item()])).status_code == 204
+    await quality.FORWARDER.flush()
     assert rybbit == []

@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from typing import Annotated, Any, Literal, get_args
 
@@ -29,6 +30,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StringConstraints,
+    ValidationInfo,
     field_validator,
 )
 
@@ -116,7 +118,7 @@ class VoiceSummary(_Summary):
     @classmethod
     def _stages_unique(cls, value: list[str]) -> list[str]:
         if len(set(value)) != len(value):
-            raise ValueError("stages must be unique")
+            raise ValueError(_BAD_STAGES)
         return value
 
 
@@ -136,8 +138,174 @@ class TraceSummary(_Summary):
     events: list[TraceEvent] = Field(min_length=1, max_length=TRACE_MAX_EVENTS)
 
 
+# --- Detailed trace (contract "kind = keytrace", schema 2) -------------------
+# Sent only by a person who ticked the detail box. Key identity, where the finger
+# landed, and correction episodes with scrubbed text. Never an order of taps. See
+# docs/KEYBOARD_TRACE_V2_2026-12.md in the Mirza flow repo.
+
+_BAD_KEY = "a key is one character or a known name"
+_BAD_TEXT = "text must be scrubbed"
+_BAD_TD = "td means no text"
+_BAD_STAGES = "stages must be unique"
+KEYTRACE_MAX_KEYS = 40
+KEYTRACE_MAX_EPISODES = 10
+KEYTRACE_TEXT_MAX = 120  # code points; the device sends at most 40 grapheme clusters
+KEY_NAMES = ("space", "backspace", "enter", "tab", "shift", "mic", "other")
+EPISODE_TYPES = (
+    "substitution",
+    "transposition",
+    "omission",
+    "extra",
+    "same",
+    "removed",
+    "other",
+    "unknown",
+)
+TRACE_LANGS = ("fa", "en", "ar", "other")
+TRACE_FIELDS = ("text", "message", "web")
+KEYTRACE_COUNTS = (
+    "taps",
+    "backspaces",
+    "bs_bursts",
+    "bs_burst_max",
+    "missed_suspects",
+    "slow_keys",
+    "slow_max_ms",
+    "suggest_accepted",
+    "suggest_rejected",
+    "voice_inserts",
+    "episodes_total",
+    "episodes_dropped",
+    "extra_keys",
+)
+_URL_RE = re.compile(
+    r"(?i)(https?|ftp|www)[:.]|://|"
+    r"[a-z0-9\u0600-\u06ff-]+\.(com|ir|org|net|io|me|app|info|co|edu|gov|xyz|ly)\b"
+)
+_DIGIT_RE = re.compile(r"\d")
+
+
+def text_is_scrubbed(value: str) -> bool:
+    """Refuse text the device should have scrubbed (defence in depth)."""
+    if not value or len(value) > KEYTRACE_TEXT_MAX:
+        return False
+    if _DIGIT_RE.search(value) or "@" in value or _URL_RE.search(value):
+        return False
+    return all(len(token) < 24 for token in value.split())
+
+
+def _is_one_cluster(value: str) -> bool:
+    """Return True for one user-perceived character (base, marks, joiners, ZWJ)."""
+    if not value or len(value) > 12:
+        return False
+    if len(value) == 2 and all("\U0001f1e6" <= c <= "\U0001f1ff" for c in value):
+        return True  # a flag
+    after_joiner = False
+    for index, char in enumerate(value):
+        if index == 0:
+            after_joiner = False
+            continue
+        joiner = char in ("\u200d", "\u200c", "\ufe0f")
+        modifier = unicodedata.category(char).startswith("M") or (
+            "\U0001f3fb" <= char <= "\U0001f3ff"
+        )
+        if not (joiner or modifier or after_joiner):
+            return False
+        after_joiner = char == "\u200d"
+    return True
+
+
+class KeyStat(BaseModel):
+    """One key's totals in a period; offsets are percent of key size from centre."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    k: Annotated[str, StringConstraints(min_length=1, max_length=16)]
+    n: Count
+    dx: Annotated[StrictInt, Field(ge=-150, le=150)]
+    dy: Annotated[StrictInt, Field(ge=-150, le=150)]
+    edge: Count
+    out: Count
+    bs: Count
+    miss: Count
+    gap: Millis
+
+    @field_validator("k")
+    @classmethod
+    def _key_is_one_character_or_a_name(cls, value: str) -> str:
+        if value in KEY_NAMES:
+            return value
+        if value.isspace() or _DIGIT_RE.search(value) or not _is_one_cluster(value):
+            raise ValueError(_BAD_KEY)
+        return value
+
+
+class Episode(BaseModel):
+    """A correction: w typed then deleted, f typed in its place (scrubbed)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    w: str | None = None
+    f: str | None = None
+    deleted: Annotated[StrictInt, Field(ge=1, le=MAX_COUNT)] = Field(alias="del")
+    cost: Count
+    ov: Count
+    ms: Annotated[StrictInt, Field(ge=0, le=60_000)]
+    et: Literal[
+        "substitution",
+        "transposition",
+        "omission",
+        "extra",
+        "same",
+        "removed",
+        "other",
+        "unknown",
+    ]
+    td: StrictBool = False
+
+    @field_validator("w", "f")
+    @classmethod
+    def _text_is_scrubbed(cls, value: str | None) -> str | None:
+        if value is not None and not text_is_scrubbed(value):
+            raise ValueError(_BAD_TEXT)
+        return value
+
+    @field_validator("td")
+    @classmethod
+    def _dropped_text_is_absent(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and (info.data.get("w") is not None or info.data.get("f") is not None):
+            raise ValueError(_BAD_TD)
+        return value
+
+
+class KeyTraceSummary(_Summary):
+    """One detailed period (contract "kind = keytrace"); schema 2, opt-in only."""
+
+    schema_version: Literal[2] = Field(alias="schema")
+    kind: Literal["keytrace"]
+    anon: Uuid
+    lang: Literal["fa", "en", "ar", "other"]
+    field: Literal["text", "message", "web"]
+    taps: Count
+    backspaces: Count
+    bs_bursts: Count
+    bs_burst_max: Count
+    missed_suspects: Count
+    slow_keys: Count
+    slow_max_ms: Millis
+    suggest_accepted: Count
+    suggest_rejected: Count
+    voice_inserts: Count
+    episodes_total: Count
+    episodes_dropped: Count
+    extra_keys: Count
+    keys: list[KeyStat] = Field(max_length=KEYTRACE_MAX_KEYS)
+    episodes: list[Episode] = Field(max_length=KEYTRACE_MAX_EPISODES)
+
+
 QualityItem = Annotated[
-    TypingSummary | VoiceSummary | TraceSummary, Field(discriminator="kind")
+    TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary,
+    Field(discriminator="kind"),
 ]
 
 
@@ -265,6 +433,20 @@ VOICE_AFTER = _counter(
     "What followed a dictation insert: deleted, continued or idle (within 5 s).",
     outcome=VOICE_AFTER_OUTCOMES,
 )
+KEYTRACE_TOTAL = _counter(
+    "mirza_toolkit_keyboard_keytrace_total",
+    "Detailed trace items accepted (opt-in only).",
+)
+KEYTRACE_PROBLEMS = _counter(
+    "mirza_toolkit_keyboard_keytrace_problem_total",
+    "Typing problems in detailed traces: bursts, missed keys, slow keys, extra keys.",
+    problem=("bs_burst", "missed_key", "slow_key", "extra_key"),
+)
+KEYTRACE_EPISODES = _counter(
+    "mirza_toolkit_keyboard_keytrace_episode_total",
+    "Correction episodes by kind of slip.",
+    edit_type=EPISODE_TYPES,
+)
 BATCHES = REGISTRY.register(
     Counter(
         "mirza_toolkit_keyboard_quality_batches_total",
@@ -297,7 +479,20 @@ def voice_after_outcomes(events: list[str]) -> list[str]:
     return outcomes
 
 
-def record_metrics(items: list[TypingSummary | VoiceSummary | TraceSummary]) -> None:
+AnySummary = TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary
+
+
+def _record_keytrace(item: KeyTraceSummary, labels: dict[str, str]) -> None:
+    KEYTRACE_TOTAL.inc(**labels)
+    KEYTRACE_PROBLEMS.inc(item.bs_bursts, problem="bs_burst", **labels)
+    KEYTRACE_PROBLEMS.inc(item.missed_suspects, problem="missed_key", **labels)
+    KEYTRACE_PROBLEMS.inc(item.slow_keys, problem="slow_key", **labels)
+    KEYTRACE_PROBLEMS.inc(item.extra_keys, problem="extra_key", **labels)
+    for episode in item.episodes:
+        KEYTRACE_EPISODES.inc(edit_type=episode.et, **labels)
+
+
+def record_metrics(items: list[AnySummary]) -> None:
     """Count accepted summaries. Only counters; no identity, no text."""
     for item in items:
         labels = {
@@ -305,6 +500,9 @@ def record_metrics(items: list[TypingSummary | VoiceSummary | TraceSummary]) -> 
             "app_version": item.app_version,
             "keyboard": item.keyboard,
         }
+        if isinstance(item, KeyTraceSummary):
+            _record_keytrace(item, labels)
+            continue
         if isinstance(item, TraceSummary):
             for event in item.events:
                 TRACE_EVENTS_TOTAL.inc(event_class=event[0], **labels)
@@ -429,8 +627,32 @@ ALLOWED_PROPERTY_KEYS = frozenset(
         "window_ms",
         "change_pct_bucket",
         "events",
+        # Detailed trace events (stable names, see the design doc, section d).
+        "lang",
+        "field",
+        "key",
+        "n",
+        "dx",
+        "dy",
+        "edge",
+        "out",
+        "bs",
+        "miss",
+        "gap",
+        "wrong",
+        "fixed",
+        "deleted",
+        "cost",
+        "overdelete",
+        "ms",
+        "edit_type",
+        "text_dropped",
+        "count",
+        "max",
+        "max_ms",
     }
     | set(TYPING_FIELDS)
+    | set(KEYTRACE_COUNTS)
 )
 ALLOWED_PAYLOAD_KEYS = frozenset({
     "site_id",
@@ -474,8 +696,71 @@ def _event(
     }
 
 
+def _keytrace_events(
+    item: KeyTraceSummary, base: dict[str, Any]
+) -> list[dict[str, Any] | None]:
+    """Map one detailed trace to readable Rybbit events (anonymous id = random id)."""
+    kb = item.keyboard
+    anon = item.anon
+    scope = {**base, "lang": item.lang, "field": item.field}
+    events: list[dict[str, Any] | None] = [
+        _event(
+            "kb_trace_summary",
+            anon,
+            kb,
+            {**scope, **{name: getattr(item, name) for name in KEYTRACE_COUNTS}},
+        )
+    ]
+    events.extend(
+        _event(
+            "kb_key_stats",
+            anon,
+            kb,
+            {
+                **scope,
+                "key": key.k,
+                "n": key.n,
+                "dx": key.dx,
+                "dy": key.dy,
+                "edge": key.edge,
+                "out": key.out,
+                "bs": key.bs,
+                "miss": key.miss,
+                "gap": key.gap,
+            },
+        )
+        for key in item.keys
+    )
+    for episode in item.episodes:
+        props: dict[str, Any] = {
+            **scope,
+            "deleted": episode.deleted,
+            "cost": episode.cost,
+            "overdelete": episode.ov,
+            "ms": episode.ms,
+            "edit_type": episode.et,
+            "text_dropped": episode.td,
+        }
+        if episode.w is not None:
+            props["wrong"] = episode.w
+        if episode.f is not None:
+            props["fixed"] = episode.f
+        events.append(_event("kb_correction", anon, kb, props))
+    problems = (
+        ("kb_problem_backspace_burst", item.bs_bursts, {"max": item.bs_burst_max}),
+        ("kb_problem_missed_key", item.missed_suspects, {}),
+        ("kb_problem_slow_key", item.slow_keys, {"max_ms": item.slow_max_ms}),
+    )
+    events.extend(
+        _event(name, anon, kb, {**scope, "count": count, **extra})
+        for name, count, extra in problems
+        if count > 0
+    )
+    return events
+
+
 def rybbit_events(
-    items: list[TypingSummary | VoiceSummary | TraceSummary],
+    items: list[AnySummary],
 ) -> list[dict[str, Any]]:
     """Map accepted summaries to Rybbit custom events (contract: "Backend")."""
     events: list[dict[str, Any] | None] = []
@@ -487,6 +772,9 @@ def rybbit_events(
             "schema": item.schema_version,
             "window_ms": item.window_ms,
         }
+        if isinstance(item, KeyTraceSummary):
+            events.extend(_keytrace_events(item, base))
+            continue
         if isinstance(item, TraceSummary):
             props = {**base, "events": ",".join(item.events)}
             events.append(_event("typing_trace", item.id, item.keyboard, props))
