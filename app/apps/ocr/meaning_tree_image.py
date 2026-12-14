@@ -138,7 +138,8 @@ _GAP_X = 70  # horizontal room for the curve between two levels
 _GAP_Y = 12  # between sibling boxes
 _GAP_GROUP = 30  # between two big ideas
 _MARGIN = 36
-_EM = 0.6  # average glyph width / font size; a bit high so boxes never clip
+_EM_ARABIC = 0.5  # average glyph width / font size for Persian letters
+_EM_OTHER = 0.58  # Latin letters and digits; a bit high so boxes never clip
 _ROOT_FILL = "#1b1f24"
 
 
@@ -163,8 +164,9 @@ def _line_count(text: str, level: int) -> int:
     room = _WIDTH[level] - 2 * _PAD_X
     lines, used = 1, 0.0
     for word in text.split():
-        length = len(word) * size * _EM
-        space = size * _EM * 0.5
+        arabic = len(_ARABIC_RE.findall(word))
+        length = (arabic * _EM_ARABIC + (len(word) - arabic) * _EM_OTHER) * size
+        space = size * _EM_OTHER * 0.5
         if used and used + space + length > room:
             lines += 1
             used = 0.0
@@ -239,7 +241,8 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     columns = [float(_MARGIN)]
     for level in range(1, 4):
         columns.append(columns[-1] + _WIDTH[level - 1] + _GAP_X)
-    inner_w = columns[3] + _WIDTH[3] - _MARGIN
+    deepest = max(box.level for tree in trees for box in _walk(tree))
+    inner_w = columns[deepest] + _WIDTH[deepest] - _MARGIN
 
     head_h = 64 if title else 0
     top = float(_MARGIN + head_h)
@@ -285,7 +288,11 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
                     box.h,
                     _FONT[box.level],
                     style,
-                    "<span>" + html.escape(box.node.text) + "</span>",
+                    (
+                        '<span style="width:%dpx;height:%dpx">%s</span>'
+                        % (box.w - (0 if box.level < 2 else 4), box.h - (0 if box.level < 2 else 4),
+                           html.escape(box.node.text))
+                    ),
                 )
             )
             for kid in box.kids:
@@ -313,9 +320,10 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     body {{ font-family: 'Vazirmatn', 'Noto Sans', sans-serif; width: {canvas_w}px;
             height: {canvas_h}px; position: relative; }}
     svg {{ position: absolute; left: 0; top: 0; }}
-    .n {{ position: absolute; box-sizing: border-box; padding: {_PAD_Y}px {_PAD_X}px;
-          line-height: {_LINE}; display: table; }}
-    .n span {{ display: table-cell; vertical-align: middle; }}
+    .n {{ position: absolute; box-sizing: border-box; line-height: {_LINE};
+          display: table; }}
+    .n span {{ display: table-cell; vertical-align: middle; box-sizing: border-box;
+               padding: 0 {_PAD_X}px; }}
     .title {{ position: absolute; top: {_MARGIN - 8}px; font-size: 26px; color: #5b6470; }}
     """
     return (
