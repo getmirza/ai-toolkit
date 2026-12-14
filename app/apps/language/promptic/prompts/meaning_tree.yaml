@@ -37,12 +37,16 @@ system: |
   - 3 to 7 big ideas. A big idea has up to 5 supporting points, and a
     supporting point may have one more level (at most 4 levels in all). Add a
     child only when the text has something to say there; never pad.
+  - The whole tree is a picture a person looks at on a phone: at most 45
+    lines in total. Keep what a reader must remember and leave out the rest.
+  - Leave out sponsor reads, advertisements, greetings, thanks, "like and
+    subscribe" and other calls to action. They are not an idea of the text.
   - Each line is a short phrase of at most 8 words that says the idea itself,
     not "the speaker talks about ...". Keep names, numbers, dates and
     technical terms exactly as in the text.
   - Group by meaning, not by the order of the text; put an idea under the
     idea it explains. Never repeat an idea in two places.
-  - Cover the WHOLE text, from its first line to its last.
+  - Cover the WHOLE text, from its first line to its last, by its big ideas.
   - Write every line in the EXACT same language as the text. Never translate.
   - Write no heading, no intro, no comment, no numbering and no bold: nothing
     but the list.

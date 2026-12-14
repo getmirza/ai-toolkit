@@ -29,3 +29,9 @@ def test_the_prompt_asks_for_a_nested_list_and_nothing_else() -> None:
     assert "Never translate" in data["system"]
     assert "<text>" in data["prompt"] and "{{ content }}" in data["prompt"]
     assert "never pad" in data["system"].lower()
+
+
+def test_the_prompt_keeps_the_tree_small_and_leaves_out_advertising() -> None:
+    system = yaml.safe_load(PROMPT.read_text())["system"].lower()
+    assert "at most 45" in system
+    assert "sponsor" in system and "advertisement" in system
