@@ -16,6 +16,8 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
@@ -24,7 +26,7 @@ from usso import UserData
 
 from apps.artifacts.enums import ArtifactFormat
 from apps.converter.services import render_markdown_to_format
-from apps.ocr.meaning_tree_image import render_png
+from apps.ocr.meaning_tree_image import render_pdf, render_png
 from utils.usso import get_usso
 
 logger = logging.getLogger(__name__)
@@ -138,14 +140,17 @@ async def markdown_to_pdf_upload(
 async def meaning_tree_image(
     data: MarkdownToDocxRequest,
     user: UserData = Depends(auth),
+    format: Literal["png", "pdf"] = "png",  # noqa: A002 - public query name
 ) -> Response:
-    """Draw a meaning tree (nested Markdown list) as a PNG picture."""
+    """Draw a meaning tree (nested Markdown list) as a PNG picture or a PDF."""
     del user
+    render = render_pdf if format == "pdf" else render_png
     try:
-        png = await run_in_threadpool(render_png, data.markdown, title=data.title)
+        body = await run_in_threadpool(render, data.markdown, title=data.title)
     except Exception as exc:
         logger.exception("meaning_tree_image failed")
         raise HTTPException(status_code=500, detail="render_failed") from exc
-    if png is None:
+    if body is None:
         raise HTTPException(status_code=422, detail="no_tree")
-    return Response(content=png, media_type="image/png")
+    media = "application/pdf" if format == "pdf" else "image/png"
+    return Response(content=body, media_type=media)
