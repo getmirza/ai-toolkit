@@ -1,0 +1,56 @@
+# Keyboard trace struggle alerts. DESIGN ONLY: this file is not in any loaded rules directory.
+# To turn on: copy to monitoring/host-alerts/rules/, add a promtool test, run `promtool test rules`, reload Prometheus.
+# Alerts reach the owner through Alertmanager and relay.py (the Mirza bot), as monitoring/host-alerts does.
+# Rule: the 6 h rate of a struggle signal per detailed-trace item is more than 2x its 7 d rate, with at least 20 items in 6 h.
+# Thresholds are first guesses (see docs/KEYBOARD_TRACE_V2_2026-12.md, section j4) and need one week of real data.
+groups:
+  - name: keyboard-trace-struggle
+    rules:
+      - alert: KeyboardStruggleUpByVersion
+        expr: |
+          (
+            sum by (app_version, signal) (increase(mirza_toolkit_keyboard_struggle_total[6h]))
+            / on (app_version) group_left sum by (app_version) (increase(mirza_toolkit_keyboard_keytrace_total[6h]))
+          ) > 2 * (
+            sum by (app_version, signal) (increase(mirza_toolkit_keyboard_struggle_total[7d]))
+            / on (app_version) group_left sum by (app_version) (increase(mirza_toolkit_keyboard_keytrace_total[7d]))
+          )
+          and on (app_version) sum by (app_version) (increase(mirza_toolkit_keyboard_keytrace_total[6h])) >= 20
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Struggle signal {{ $labels.signal }} is 2x its weekly rate in keyboard {{ $labels.app_version }}"
+          title: "کاربرها در نسخه‌ی تازه‌ی کیبرد بیشتر گیر می‌کنند"
+          fa: "نشانه‌ی «{{ $labels.signal }}» در نسخه‌ی {{ $labels.app_version }} کیبرد بیش از دو برابر معمول شده. یعنی کاربرها این‌جا بیشتر گیر می‌کنند."
+      - alert: KeyboardStruggleUpByHostApp
+        expr: |
+          (
+            sum by (host, signal) (increase(mirza_toolkit_keyboard_struggle_host_total[6h]))
+            / on (host) group_left sum by (host) (increase(mirza_toolkit_keyboard_keytrace_host_total[6h]))
+          ) > 2 * (
+            sum by (host, signal) (increase(mirza_toolkit_keyboard_struggle_host_total[7d]))
+            / on (host) group_left sum by (host) (increase(mirza_toolkit_keyboard_keytrace_host_total[7d]))
+          )
+          and on (host) sum by (host) (increase(mirza_toolkit_keyboard_keytrace_host_total[6h])) >= 20
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Struggle signal {{ $labels.signal }} is 2x its weekly rate in host app {{ $labels.host }}"
+          title: "کاربرها در یک برنامه بیشتر گیر می‌کنند"
+          fa: "نشانه‌ی «{{ $labels.signal }}» وقتی کاربرها در برنامه‌ی «{{ $labels.host }}» می‌نویسند بیش از دو برابر معمول شده."
+      - alert: KeyboardStruggleUpByPhoneModel
+        expr: |
+          (
+            sum by (device, signal) (increase(mirza_toolkit_keyboard_struggle_device_total[6h]))
+            / on (device) group_left sum by (device) (increase(mirza_toolkit_keyboard_keytrace_device_total[6h]))
+          ) > 2 * (
+            sum by (device, signal) (increase(mirza_toolkit_keyboard_struggle_device_total[7d]))
+            / on (device) group_left sum by (device) (increase(mirza_toolkit_keyboard_keytrace_device_total[7d]))
+          )
+          and on (device) sum by (device) (increase(mirza_toolkit_keyboard_keytrace_device_total[6h])) >= 20
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Struggle signal {{ $labels.signal }} is 2x its weekly rate on phone model {{ $labels.device }}"
+          title: "کاربرهای یک مدل گوشی بیشتر گیر می‌کنند"
+          fa: "نشانه‌ی «{{ $labels.signal }}» روی گوشی «{{ $labels.device }}» بیش از دو برابر معمول شده."

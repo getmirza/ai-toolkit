@@ -540,6 +540,17 @@ def _keytrace_event_names(item: dict) -> list[str]:
     ):
         if item[field] > 0:
             names.append(name)
+    if "env" in item:
+        names.append("kb_env")
+    ui = item.get("ui")
+    if ui:
+        names.append("kb_session_story")
+        names += ["kb_struggle"] * len(ui["sig"])
+        actions = {entry.split("@")[0] for entry in ui["tl"]}
+        for opens, done in quality.FEATURE_STEPS.values():
+            names += ["kb_feature_open"] * (opens in actions)
+            names += ["kb_feature_done"] * (done in actions)
+        names += ["kb_feature_time"] * len(ui["ttf"])
     return names
 
 
@@ -572,6 +583,25 @@ def _add_keytrace_moves(add, base: dict[str, str], item: dict) -> None:
         add(quality.KEYTRACE_PROBLEMS, {**base, "problem": problem}, item[field])
     for episode in item["episodes"]:
         add(quality.KEYTRACE_EPISODES, {**base, "edit_type": episode["et"]}, 1)
+    host = item.get("host", {}).get("cat", "other")
+    device = item.get("env", {}).get("model", "other")
+    add(quality.KEYTRACE_HOST_TOTAL, {**base, "host": host}, 1)
+    add(quality.KEYTRACE_DEVICE_TOTAL, {**base, "device": device}, 1)
+    ui = item.get("ui")
+    if ui:
+        add(quality.KEYTRACE_FRICTION, base, ui["fr"])
+        for signal, count in ui["sig"].items():
+            add(quality.KEYTRACE_STRUGGLE, {**base, "signal": signal}, count)
+            add(
+                quality.KEYTRACE_STRUGGLE_HOST,
+                {**base, "signal": signal, "host": host},
+                count,
+            )
+            add(
+                quality.KEYTRACE_STRUGGLE_DEVICE,
+                {**base, "signal": signal, "device": device},
+                count,
+            )
 
 
 def _expected_moves(items: list[dict]) -> collections.Counter:
@@ -692,7 +722,7 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
 
 
 def test_fixture_set_is_complete() -> None:
-    assert len(FIXTURES) == 20
+    assert len(FIXTURES) == 21
 
 
 @pytest.mark.parametrize("path", FIXTURES, ids=lambda p: p.stem)
@@ -956,7 +986,8 @@ def test_keytrace_model_accepts_exactly_the_contract_keys() -> None:
     assert quality.KeyTraceSummary.model_config["extra"] == "forbid"
     assert _schema_keys(quality.KeyTraceSummary) == {
         "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
-        "anon", "lang", "field", "keys", "episodes", *quality.KEYTRACE_COUNTS,
+        "anon", "lang", "field", "keys", "episodes", "host", "env", "ui",
+        *quality.KEYTRACE_COUNTS,
     }  # fmt: skip
     assert not {"user_id", "account", "device_id", "ip"} & _schema_keys(
         quality.KeyTraceSummary
@@ -970,3 +1001,127 @@ async def test_keytrace_flag_off_answers_204_and_forwards_nothing(
     assert (await _post(client, [keytrace_item()])).status_code == 204
     await quality.FORWARDER.flush()
     assert rybbit == []
+
+
+# --- Host app, env block and struggle signals (design doc, sections h to j) --
+
+
+def env_block(**over: object) -> dict:
+    env = {
+        "maker": "samsung", "model": "SM-A546E", "sdk": 34, "os": "14", "w": 411,
+        "h": 914, "dpi": 420, "locale": "fa-IR", "build": 131,
+        "set": {"layout": "persian_full", "theme": "dark", "dark": True,
+                "key_font": 100, "langs": "en-fa", "offline_model": False},
+        "imes": ["com.google.android.inputmethod.latin"],
+    }  # fmt: skip
+    env.update(over)
+    return env
+
+
+def ui_block(**over: object) -> dict:
+    ui = {
+        "tl": ["emoji_open@0", "emoji_tab@1", "emoji_tab@2", "emoji_tab@3",
+               "emoji_close@4"],
+        "sig": {"emoji_not_found": 1},
+        "ttf": {},
+        "fr": 3,
+    }  # fmt: skip
+    ui.update(over)
+    return ui
+
+
+async def test_context_is_accepted_counted_and_forwarded_per_host_and_device(
+    client, rybbit
+) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
+    host = {"cat": "bale", "pkg": "ir.nasim"}
+    before = (
+        quality.KEYTRACE_STRUGGLE_HOST.value(
+            signal="emoji_not_found", host="bale", **labels
+        ),
+        quality.KEYTRACE_STRUGGLE_DEVICE.value(
+            signal="emoji_not_found", device="SM-A546E", **labels
+        ),
+        quality.KEYTRACE_HOST_TOTAL.value(host="bale", **labels),
+    )
+    item = keytrace_item(host=host, env=env_block(), ui=ui_block())
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+    after = (
+        quality.KEYTRACE_STRUGGLE_HOST.value(
+            signal="emoji_not_found", host="bale", **labels
+        ),
+        quality.KEYTRACE_STRUGGLE_DEVICE.value(
+            signal="emoji_not_found", device="SM-A546E", **labels
+        ),
+        quality.KEYTRACE_HOST_TOTAL.value(host="bale", **labels),
+    )
+    assert [a - b for a, b in zip(after, before, strict=True)] == [1, 1, 1]
+    events = {
+        c["json"]["event_name"]: json.loads(c["json"]["properties"]) for c in rybbit
+    }
+    assert {"kb_env", "kb_session_story", "kb_struggle", "kb_feature_open"} <= set(
+        events
+    )
+    for name in ("kb_trace_summary", "kb_key_stats", "kb_env", "kb_struggle"):
+        assert events[name]["host"] == "bale"
+        assert events[name]["host_pkg"] == "ir.nasim"
+        assert events[name]["device_model"] == "SM-A546E"
+    assert events["kb_env"]["set_layout"] == "persian_full"
+    assert events["kb_env"]["imes"] == "com.google.android.inputmethod.latin"
+    assert events["kb_session_story"]["story"].startswith("emoji_open@0,emoji_tab@1")
+    assert "kb_feature_done" not in events  # nobody picked an emoji
+
+
+async def test_old_device_without_context_is_still_accepted(client, rybbit) -> None:
+    assert (await _post(client, [keytrace_item()])).status_code == 204
+    await quality.FORWARDER.flush()
+    names = {c["json"]["event_name"] for c in rybbit}
+    assert not names & {"kb_env", "kb_session_story", "kb_struggle"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"host": {"cat": "bale", "pkg": "org.telegram.messenger"}},
+        {"host": {"cat": "other", "pkg": "com.bank.secret.app"}},
+        {"host": {"cat": "banking"}},
+        {"host": {"cat": "bale", "extra": 1}},
+        {"env": env_block(set={"note": "my text"})},
+        {"env": env_block(set={"layout": "my own layout"})},
+        {"env": env_block(set={"key_font": 9999})},
+        {"env": env_block(set={"sound": "yes"})},
+        {"env": env_block(imes=["hello world"])},
+        {"env": env_block(imes=["com.a.b"] * 9)},
+        {"env": env_block(model="SM-A546E; serial=1234")},
+        {"env": env_block(device_id="abc")},
+        {"env": env_block(maker="Samsung")},
+        {"ui": ui_block(tl=["my secret text@3"])},
+        {"ui": ui_block(tl=["emoji_open@1"] * 41)},
+        {"ui": ui_block(sig={"made_up": 1})},
+        {"ui": ui_block(ttf={"keyboard": 5})},
+        {"ui": ui_block(fr=101)},
+        {"ui": ui_block(extra=1)},
+    ],
+)
+async def test_context_outside_the_allow_lists_is_rejected(client, change) -> None:
+    assert (await _post(client, [keytrace_item(**change)])).status_code == 422
+
+
+def test_device_label_is_capped_and_well_formed() -> None:
+    assert quality.device_label("SM-A546E") == "SM-A546E"
+    assert quality.device_label("bad model;drop") == quality.OTHER
+    quality._seen_devices.clear()
+    for index in range(quality.MAX_DEVICE_LABELS):
+        quality.device_label(f"Model{index}")
+    assert quality.device_label("OneTooMany") == quality.OTHER
+    assert quality.device_label("Model0") == "Model0"
+    quality._seen_devices.clear()
+
+
+def test_every_host_package_is_in_exactly_one_category() -> None:
+    seen: dict[str, str] = {}
+    for cat, packages in quality.HOST_PACKAGES.items():
+        for package in packages:
+            assert package not in seen, (package, cat, seen[package])
+            seen[package] = cat

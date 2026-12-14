@@ -278,6 +278,205 @@ class Episode(BaseModel):
         return value
 
 
+# Host app categories and allow-listed packages (mirror of HostApps.kt on the device).
+HOST_PACKAGES: dict[str, frozenset[str]] = {
+    "telegram": frozenset({
+        "org.telegram.messenger", "org.telegram.messenger.web",
+        "org.thunderdog.challegram", "org.telegram.plus",
+    }),
+    "bale": frozenset({"ir.nasim"}),
+    "eitaa": frozenset({"ir.eitaa.messenger"}),
+    "whatsapp": frozenset({"com.whatsapp", "com.whatsapp.w4b"}),
+    "sms": frozenset({
+        "com.google.android.apps.messaging", "com.samsung.android.messaging",
+        "com.android.mms", "com.android.messaging",
+    }),
+    "browser": frozenset({
+        "com.android.chrome", "org.mozilla.firefox", "org.mozilla.fenix",
+        "com.sec.android.app.sbrowser", "com.opera.browser", "com.microsoft.emmx",
+        "com.brave.browser", "com.kiwibrowser.browser",
+        "com.google.android.googlequicksearchbox",
+    }),
+    "notes": frozenset({
+        "com.google.android.keep", "com.samsung.android.app.notes",
+        "com.microsoft.office.onenote", "md.obsidian", "notion.id",
+        "com.google.android.apps.docs.editors.docs",
+    }),
+    "email": frozenset({
+        "com.google.android.gm", "com.microsoft.office.outlook",
+        "com.samsung.android.email.provider",
+    }),
+    "social": frozenset({
+        "com.instagram.android", "com.twitter.android", "com.facebook.katana",
+        "com.facebook.orca", "com.linkedin.android", "ir.resaneh1.iptv", "net.iGap",
+    }),
+    "mirza": frozenset({"app.getmirza.keyboard", "app.getmirza.qalam"}),
+    "other": frozenset(),
+}  # fmt: skip
+HOST_CATEGORIES = tuple(sorted(HOST_PACKAGES))
+_PKG_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[A-Za-z0-9_]+){1,6}$")
+_MAKER_RE = re.compile(r"^[a-z0-9][a-z0-9 _.-]{0,23}$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.+-]{0,39}$")
+_OS_RE = re.compile(r"^[A-Za-z0-9.]{1,12}$")
+_LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$")
+_LANGS_RE = re.compile(r"^(ar|en|fa)(-(ar|en|fa)){0,2}$")
+MAX_IMES = 8
+# Settings allow-list (mirror of TraceEnvRules.SETTINGS): a set of words, a range,
+# a bool or a pattern. Anything else is refused: no setting can carry text.
+SETTING_WORDS: dict[str, frozenset[str]] = {
+    "layout": frozenset({"persian_full", "persian_split"}),
+    "theme": frozenset({"phone", "light", "dark"}),
+    "digits": frozenset({"persian", "latin", "auto"}),
+}
+SETTING_RANGES: dict[str, tuple[int, int]] = {
+    "key_font": (50, 200),
+    "height": (50, 200),
+    "vibrate_ms": (0, 500),
+}
+SETTING_FLAGS = (
+    "dark", "number_row", "borders", "sound", "offline_model", "suggestions", "swipe",
+)  # fmt: skip
+SETTING_KEYS = (
+    *SETTING_WORDS, *SETTING_RANGES, *SETTING_FLAGS, "langs",
+)  # fmt: skip
+
+_BAD_HOST = "package does not belong to the category"
+_BAD_SETTING = "setting outside the allow-list"
+_BAD_IME = "not a package id"
+_BAD_UI = "not a UI action"
+
+UI_ACTIONS = (
+    "emoji_open", "emoji_tab", "emoji_scroll", "emoji_pick", "emoji_close",
+    "lang_switch", "lang_sheet_open",
+    "settings_open", "settings_change", "settings_leave",
+    "voice_start", "voice_cancel", "voice_result", "voice_insert",
+    "rewrite_apply", "rewrite_undo",
+    "clip_open", "clip_paste", "clip_close",
+    "hide_tap",
+)  # fmt: skip
+UI_SIGNALS = (
+    "emoji_not_found", "emoji_closed_no_pick", "emoji_tab_hopping", "emoji_long_scroll",
+    "lang_toggle_repeat", "settings_bounce", "settings_reopen",
+    "voice_cancel", "voice_redo", "voice_edit_immediate", "rewrite_undo",
+    "clip_open_no_paste", "hide_repeat",
+    "abandon_emoji", "abandon_clip", "abandon_voice",
+)  # fmt: skip
+UI_TTF = ("emoji", "clip", "voice")
+UI_MAX_TIMELINE = 40
+_TIMELINE_RE = re.compile(r"^([a-z_]{3,20})@([0-9]{1,5})$")
+
+
+class HostModel(BaseModel):
+    """The host app: a category, and a package only for a known app."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cat: str
+    pkg: str | None = None
+
+    @field_validator("cat")
+    @classmethod
+    def _category_is_known(cls, value: str) -> str:
+        if value not in HOST_PACKAGES:
+            raise ValueError(_BAD_HOST)
+        return value
+
+    @field_validator("pkg")
+    @classmethod
+    def _package_is_in_its_category(
+        cls, value: str | None, info: ValidationInfo
+    ) -> str | None:
+        if value is not None and value not in HOST_PACKAGES.get(
+            info.data.get("cat", "other"), frozenset()
+        ):
+            raise ValueError(_BAD_HOST)
+        return value
+
+
+class EnvModel(BaseModel):
+    """Phone and keyboard context; no identifier of the phone or the person."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    maker: Annotated[str, StringConstraints(pattern=_MAKER_RE.pattern)]
+    model: Annotated[str, StringConstraints(pattern=_MODEL_RE.pattern)]
+    sdk: Annotated[StrictInt, Field(ge=1, le=99)]
+    os: Annotated[str, StringConstraints(pattern=_OS_RE.pattern)]
+    w: Annotated[StrictInt, Field(ge=0, le=5000)]
+    h: Annotated[StrictInt, Field(ge=0, le=5000)]
+    dpi: Annotated[StrictInt, Field(ge=0, le=1000)]
+    locale: Annotated[str, StringConstraints(pattern=_LOCALE_RE.pattern)]
+    build: Annotated[StrictInt, Field(ge=0, le=9_999_999)]
+    set: dict[str, StrictBool | StrictInt | str] = Field(max_length=len(SETTING_KEYS))
+    imes: list[Annotated[str, StringConstraints(max_length=100)]] = Field(
+        max_length=MAX_IMES
+    )
+
+    @field_validator("set")
+    @classmethod
+    def _settings_are_on_the_allow_list(
+        cls, value: dict[str, bool | int | str]
+    ) -> dict[str, bool | int | str]:
+        for key, item in value.items():
+            if not _setting_ok(key, item):
+                raise ValueError(_BAD_SETTING)
+        return value
+
+    @field_validator("imes")
+    @classmethod
+    def _imes_are_package_ids(cls, value: list[str]) -> list[str]:
+        if not all(_PKG_RE.match(item) for item in value):
+            raise ValueError(_BAD_IME)
+        return value
+
+
+def _setting_ok(key: str, value: object) -> bool:
+    if key in SETTING_WORDS:
+        return isinstance(value, str) and value in SETTING_WORDS[key]
+    if key in SETTING_RANGES:
+        low, high = SETTING_RANGES[key]
+        return type(value) is int and low <= value <= high
+    if key in SETTING_FLAGS:
+        return type(value) is bool
+    if key == "langs":
+        return isinstance(value, str) and bool(_LANGS_RE.match(value))
+    return False
+
+
+class UiModel(BaseModel):
+    """UI action names with seconds, struggle signals, time to result, friction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tl: list[str] = Field(min_length=1, max_length=UI_MAX_TIMELINE)
+    sig: dict[str, Annotated[StrictInt, Field(ge=1, le=1000)]]
+    ttf: dict[str, Annotated[StrictInt, Field(ge=0, le=600_000)]]
+    fr: Annotated[StrictInt, Field(ge=0, le=100)]
+
+    @field_validator("tl")
+    @classmethod
+    def _timeline_is_actions_and_seconds(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            match = _TIMELINE_RE.match(entry)
+            if not match or match[1] not in UI_ACTIONS or int(match[2]) > 86_400:
+                raise ValueError(_BAD_UI)
+        return value
+
+    @field_validator("sig")
+    @classmethod
+    def _signals_are_known(cls, value: dict[str, int]) -> dict[str, int]:
+        if not set(value) <= set(UI_SIGNALS):
+            raise ValueError(_BAD_UI)
+        return value
+
+    @field_validator("ttf")
+    @classmethod
+    def _ttf_features_are_known(cls, value: dict[str, int]) -> dict[str, int]:
+        if not set(value) <= set(UI_TTF):
+            raise ValueError(_BAD_UI)
+        return value
+
+
 class KeyTraceSummary(_Summary):
     """One detailed period (contract "kind = keytrace"); schema 2, opt-in only."""
 
@@ -301,6 +500,10 @@ class KeyTraceSummary(_Summary):
     extra_keys: Count
     keys: list[KeyStat] = Field(max_length=KEYTRACE_MAX_KEYS)
     episodes: list[Episode] = Field(max_length=KEYTRACE_MAX_EPISODES)
+    # Context (optional: a device that predates it sends none).
+    host: HostModel | None = None
+    env: EnvModel | None = None
+    ui: UiModel | None = None
 
 
 QualityItem = Annotated[
@@ -358,6 +561,21 @@ def version_label(value: str) -> str:
     return value
 
 
+MAX_DEVICE_LABELS = 64
+_seen_devices: set[str] = set()
+
+
+def device_label(value: str) -> str:
+    """Return the phone model if well formed and under the label cap, else other."""
+    if not _MODEL_RE.fullmatch(value):
+        return OTHER
+    if value not in _seen_devices:
+        if len(_seen_devices) >= MAX_DEVICE_LABELS:
+            return OTHER
+        _seen_devices.add(value)
+    return value
+
+
 class UnknownLabelError(ValueError):
     """A metric was called with labels it does not declare."""
 
@@ -373,6 +591,8 @@ class _KeyboardCounter(Counter):
             value = str(values[name])
             if name == "app_version":
                 value = version_label(value)
+            elif name == "device":
+                value = device_label(value)
             elif value not in self._allowed[name]:
                 value = OTHER
             out.append(value)
@@ -447,6 +667,37 @@ KEYTRACE_EPISODES = _counter(
     "Correction episodes by kind of slip.",
     edit_type=EPISODE_TYPES,
 )
+KEYTRACE_STRUGGLE = _counter(
+    "mirza_toolkit_keyboard_struggle_total",
+    "Struggle signals in detailed traces (opt-in only).",
+    signal=UI_SIGNALS,
+)
+KEYTRACE_STRUGGLE_HOST = _counter(
+    "mirza_toolkit_keyboard_struggle_host_total",
+    "Struggle signals by host app category.",
+    signal=UI_SIGNALS,
+    host=HOST_CATEGORIES,
+)
+KEYTRACE_STRUGGLE_DEVICE = _counter(
+    "mirza_toolkit_keyboard_struggle_device_total",
+    "Struggle signals by phone model (capped label).",
+    signal=UI_SIGNALS,
+    device=(),
+)
+KEYTRACE_HOST_TOTAL = _counter(
+    "mirza_toolkit_keyboard_keytrace_host_total",
+    "Detailed trace items by host app category (the rate's denominator).",
+    host=HOST_CATEGORIES,
+)
+KEYTRACE_DEVICE_TOTAL = _counter(
+    "mirza_toolkit_keyboard_keytrace_device_total",
+    "Detailed trace items by phone model (the rate's denominator).",
+    device=(),
+)
+KEYTRACE_FRICTION = _counter(
+    "mirza_toolkit_keyboard_friction_total",
+    "Sum of the per-session friction scores (0 to 100 each).",
+)
 BATCHES = REGISTRY.register(
     Counter(
         "mirza_toolkit_keyboard_quality_batches_total",
@@ -490,6 +741,16 @@ def _record_keytrace(item: KeyTraceSummary, labels: dict[str, str]) -> None:
     KEYTRACE_PROBLEMS.inc(item.extra_keys, problem="extra_key", **labels)
     for episode in item.episodes:
         KEYTRACE_EPISODES.inc(edit_type=episode.et, **labels)
+    host = item.host.cat if item.host else OTHER
+    device = item.env.model if item.env else OTHER
+    KEYTRACE_HOST_TOTAL.inc(host=host, **labels)
+    KEYTRACE_DEVICE_TOTAL.inc(device=device, **labels)
+    if item.ui:
+        KEYTRACE_FRICTION.inc(item.ui.fr, **labels)
+        for signal, count in item.ui.sig.items():
+            KEYTRACE_STRUGGLE.inc(count, signal=signal, **labels)
+            KEYTRACE_STRUGGLE_HOST.inc(count, signal=signal, host=host, **labels)
+            KEYTRACE_STRUGGLE_DEVICE.inc(count, signal=signal, device=device, **labels)
 
 
 def record_metrics(items: list[AnySummary]) -> None:
@@ -650,7 +911,27 @@ ALLOWED_PROPERTY_KEYS = frozenset(
         "count",
         "max",
         "max_ms",
+        # Context and struggle (design doc, sections h to j).
+        "host",
+        "host_pkg",
+        "device_maker",
+        "device_model",
+        "sdk",
+        "os",
+        "screen_w",
+        "screen_h",
+        "dpi",
+        "locale",
+        "build",
+        "imes",
+        "friction",
+        "signal",
+        "feature",
+        "story",
+        "actions",
+        "ms_to_result",
     }
+    | {f"set_{key}" for key in SETTING_KEYS}
     | set(TYPING_FIELDS)
     | set(KEYTRACE_COUNTS)
 )
@@ -696,6 +977,82 @@ def _event(
     }
 
 
+def _env_properties(env: EnvModel) -> dict[str, Any]:
+    props: dict[str, Any] = {
+        "device_maker": env.maker,
+        "os": env.os,
+        "screen_w": env.w,
+        "screen_h": env.h,
+        "dpi": env.dpi,
+        "locale": env.locale,
+        "build": env.build,
+        "imes": ",".join(env.imes),
+    }
+    props.update({f"set_{key}": value for key, value in env.set.items()})
+    return props
+
+
+# A feature's funnel: the action that opens it and the action that means it worked.
+FEATURE_STEPS: dict[str, tuple[str, str]] = {
+    "emoji": ("emoji_open", "emoji_pick"),
+    "clip": ("clip_open", "clip_paste"),
+    "voice": ("voice_start", "voice_insert"),
+    "settings": ("settings_open", "settings_change"),
+}
+
+
+def _ui_events(
+    item: KeyTraceSummary, scope: dict[str, Any]
+) -> list[dict[str, Any] | None]:
+    """Session story, struggle signals, funnel steps and time to result of one item."""
+    ui = item.ui
+    assert ui is not None  # ruff: ignore[assert]
+    kb = item.keyboard
+    anon = item.anon
+    names = [entry.split("@")[0] for entry in ui.tl]
+    events: list[dict[str, Any] | None] = [
+        _event(
+            "kb_session_story",
+            anon,
+            kb,
+            {
+                **scope,
+                "story": ",".join(ui.tl),
+                "actions": len(ui.tl),
+                "friction": ui.fr,
+            },
+        )
+    ]
+    events.extend(
+        _event(
+            "kb_struggle",
+            anon,
+            kb,
+            {**scope, "signal": signal, "count": count, "friction": ui.fr},
+        )
+        for signal, count in ui.sig.items()
+    )
+    for feature, (opens, done) in FEATURE_STEPS.items():
+        if opens in names:
+            events.append(
+                _event("kb_feature_open", anon, kb, {**scope, "feature": feature})
+            )
+        if done in names:
+            events.append(
+                _event("kb_feature_done", anon, kb, {**scope, "feature": feature})
+            )
+    events.extend(
+        _event(
+            "kb_feature_time",
+            anon,
+            kb,
+            {**scope, "feature": feature, "ms_to_result": ms},
+        )
+        for feature, ms in ui.ttf.items()
+    )
+    return events
+
+
 def _keytrace_events(
     item: KeyTraceSummary, base: dict[str, Any]
 ) -> list[dict[str, Any] | None]:
@@ -703,6 +1060,13 @@ def _keytrace_events(
     kb = item.keyboard
     anon = item.anon
     scope = {**base, "lang": item.lang, "field": item.field}
+    if item.host:
+        scope["host"] = item.host.cat
+        if item.host.pkg:
+            scope["host_pkg"] = item.host.pkg
+    if item.env:
+        scope["device_model"] = item.env.model
+        scope["sdk"] = item.env.sdk
     events: list[dict[str, Any] | None] = [
         _event(
             "kb_trace_summary",
@@ -711,6 +1075,12 @@ def _keytrace_events(
             {**scope, **{name: getattr(item, name) for name in KEYTRACE_COUNTS}},
         )
     ]
+    if item.env:
+        events.append(
+            _event("kb_env", anon, kb, {**scope, **_env_properties(item.env)})
+        )
+    if item.ui:
+        events.extend(_ui_events(item, scope))
     events.extend(
         _event(
             "kb_key_stats",
