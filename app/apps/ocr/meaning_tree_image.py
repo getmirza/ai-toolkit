@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import html
 import io
-import logging
 import re
 from dataclasses import dataclass, field
 
-logger = logging.getLogger(__name__)
-
 MAX_TEXT_CHARS = 120
+MAX_TITLE_CHARS = 80
+MAX_ROOTS = 3
+# Telegram refuses a photo with width + height > 10000 or a side ratio > 20.
+_MAX_SUM_PX = 9000
+_MAX_RATIO = 15
 TWO_SIDED_FROM = 22  # nodes; a bigger tree spreads to both sides of the root
 # A tree that is still bigger than this is cut, so one picture stays readable
 # and inside the messengers' picture size limits.
@@ -98,6 +100,7 @@ def _limit(roots: list[TreeNode]) -> list[TreeNode]:
     Each level adds the first child of every parent, then the second child of
     every parent, and so on, so a cut never leaves the last big ideas bare.
     """
+    roots = roots[:MAX_ROOTS]
     budget = MAX_NODES
     limited = [TreeNode(root.text) for root in roots]
     budget -= len(limited)
@@ -140,7 +143,7 @@ _GAP_Y = 12  # between sibling boxes
 _GAP_GROUP = 30  # between two big ideas
 _MARGIN = 36
 _EM_ARABIC = 0.5  # average glyph width / font size for Persian letters
-_EM_OTHER = 0.58  # Latin letters and digits; a bit high so boxes never clip
+_EM_OTHER = 0.64  # Latin letters and digits; a bit high so boxes never clip
 _ROOT_FILL = "#1b1f24"
 
 
@@ -150,7 +153,6 @@ class _Box:
     level: int
     accent: str
     tint: str
-    lines: int
     w: int
     h: int
     x: float = 0.0
@@ -162,7 +164,7 @@ class _Box:
 def _line_count(text: str, level: int) -> int:
     """How many lines the text takes in a box of this level."""
     size = _FONT[level]
-    room = _WIDTH[level] - 2 * _PAD_X
+    room = _WIDTH[level] - 2 * _PAD_X - (4 if level >= 2 else 0)
     lines, used = 1, 0.0
     for word in text.split():
         arabic = len(_ARABIC_RE.findall(word))
@@ -181,8 +183,8 @@ def _line_count(text: str, level: int) -> int:
 def _make(node: TreeNode, level: int, accent: str, tint: str) -> _Box:
     lines = _line_count(node.text, level)
     height = round(lines * _FONT[level] * _LINE + 2 * _PAD_Y)
-    box = _Box(node, level, accent, tint, lines, _WIDTH[level], height)
-    box.kids = [_make(kid, min(level + 1, 3), accent, tint) for kid in node.children]
+    box = _Box(node, level, accent, tint, _WIDTH[level], height)
+    box.kids = [_make(kid, level + 1, accent, tint) for kid in node.children]
     return box
 
 
@@ -240,6 +242,7 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     """
     rtl = is_rtl(roots)
     direction = "rtl" if rtl else "ltr"
+    title = title.strip()[:MAX_TITLE_CHARS]
     trees: list[_Box] = []
     palette_index = 0
     for root in roots:
@@ -360,7 +363,7 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
     .n {{ position: absolute; box-sizing: border-box; line-height: {_LINE};
           display: table; }}
     .n span {{ display: table-cell; vertical-align: middle; box-sizing: border-box;
-               padding: 0 {_PAD_X}px; }}
+               padding: 0 {_PAD_X}px; overflow-wrap: anywhere; }}
     .title {{ position: absolute; top: {_MARGIN - 8}px; font-size: 26px; color: #5b6470; }}
     """
     return (
@@ -392,6 +395,14 @@ def render_png(markdown: str, *, title: str = "") -> bytes | None:
         zoom = 96 / 72
         pixmap = pdf[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         image = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
+    if max(image.size) > _MAX_RATIO * min(image.size):
+        return None  # a strip no messenger shows well: send the text instead
+    if sum(image.size) > _MAX_SUM_PX:
+        scale = _MAX_SUM_PX / sum(image.size)
+        image = image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.LANCZOS,
+        )
     out = io.BytesIO()
     image.save(out, format="PNG", optimize=True)
     return out.getvalue()

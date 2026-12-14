@@ -176,3 +176,30 @@ def test_lone_star_and_underscore_are_text_and_pairs_are_emphasis() -> None:
 def test_a_huge_line_is_cut() -> None:
     roots = mti.parse_tree("- root\n  - " + "x" * 5000 + "\n")
     assert len(roots[0].children[0].text) <= mti.MAX_TEXT_CHARS
+
+
+def test_a_long_unbreakable_word_wraps_inside_its_box() -> None:
+    html = mti.build_html(mti.parse_tree("- root\n  - Internationalization\n"))
+    assert "overflow-wrap: anywhere" in html
+    assert mti._line_count("Internationalization", 1) >= 2
+
+
+def test_capitals_are_not_undercounted() -> None:
+    assert mti._line_count("NASA GPT-4 API ROADMAP 2026", 2) >= 2
+
+
+def test_roots_and_title_are_capped() -> None:
+    many = "\n".join(f"- root {i}\n  - child" for i in range(10))
+    assert len(mti._limit(mti.parse_tree(many))) == mti.MAX_ROOTS
+    html = mti.build_html(mti.parse_tree("- r\n  - c\n"), title="x" * 500)
+    assert "x" * (mti.MAX_TITLE_CHARS + 1) not in html
+
+
+def test_a_picture_messengers_would_refuse_is_not_made() -> None:
+    # One big idea with 89 long points is a very tall strip: no picture, text fallback.
+    lines = ["- r", "  - big"] + [f"    - {'word ' * 24}{i}" for i in range(89)]
+    png = mti.render_png("\n".join(lines))
+    if png is not None:
+        image = Image.open(io.BytesIO(png))
+        assert sum(image.size) <= 10000
+        assert max(image.size) <= 20 * min(image.size)
