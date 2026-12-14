@@ -653,6 +653,42 @@ def _gap_has_newline(
     return "\n" in result[start:end]
 
 
+_EMOJI_RE = re.compile("[\U0001f000-\U0001faff\u2600-\u27bf\u2b00-\u2bff\u2190-\u21ff\u2300-\u23ff]")
+_EMOJI_WORDS = frozenset({"اموجی", "ایموجی", "emoji"})
+_TITLE_WORDS = frozenset({"عنوان", "تیتر"})
+_EMOJI_NAME_REACH = 3
+_LIST_NUMBER_WORDS = frozenset({"یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده"})
+
+
+def _emoji_title_command_indices(
+    source: list[str], dropped: set[int], result: str
+) -> set[int]:
+    """
+    Spoken «اموجی X» and a leading «عنوان»/«تیتر» that the answer executed.
+
+    «اموجی» plus the up to three dropped words that name it count as executed only
+    when the answer holds an emoji. A first word «عنوان»/«تیتر» counts as executed
+    when it was dropped and the answer has a line break (title line, then text).
+    The client KeptWords does not judge such short texts, and longer ones have room
+    for the two or three dropped words, so no client change is needed.
+    """
+    found: set[int] = set()
+    has_emoji = _EMOJI_RE.search(result) is not None
+    for i in sorted(dropped):
+        if has_emoji and source[i] in _EMOJI_WORDS:
+            found.add(i)
+            # «سه اموجی خنده» in a list: the number turned into «۳.» in the same stretch.
+            if i - 1 in dropped and source[i - 1] in _LIST_NUMBER_WORDS:
+                found.add(i - 1)
+            k = i + 1
+            while k in dropped and k <= i + _EMOJI_NAME_REACH:
+                found.add(k)
+                k += 1
+        elif i == 0 and source[i] in _TITLE_WORDS and "\n" in result.strip():
+            found.add(i)
+    return found
+
+
 def _analyze_cleanup_diff(
     source: list[str],
     output: list[str],
@@ -690,7 +726,38 @@ def _analyze_cleanup_diff(
             if _gap_has_newline(result, out_spans, j1, j2):
                 format_cmd_indices.update(_format_command_indices(source, set(span)))
     del_cmd_indices = _delete_command_indices(source, del_dropped, joined_before)
-    return dropped, format_cmd_indices | del_cmd_indices, del_cmd_indices, opcodes
+    et_indices = _emoji_title_command_indices(source, set(dropped), result)
+    return (
+        dropped,
+        format_cmd_indices | del_cmd_indices | et_indices,
+        del_cmd_indices | et_indices,
+        opcodes,
+    )
+
+
+def _repeated_indices(source: list[str], dropped: list[int]) -> set[int]:
+    """
+    Dropped words that only repeat a neighbour: «من من» or «تا فردا تا فردا».
+
+    Removing a stutter is the plain cleanup the person asked for, not a lost word.
+    A one- or two-word stretch counts when the same words stand right before or
+    right after it.
+    """
+    gone = set(dropped)
+    found: set[int] = set()
+    n = len(source)
+    for i in dropped:
+        for size in (1, 2):
+            for start in range(i - size + 1, i + 1):
+                end = start + size
+                if start < 0 or end > n or not set(range(start, end)) <= gone:
+                    continue
+                chunk = source[start:end]
+                if source[end : end + size] == chunk or (
+                    start - size >= 0 and source[start - size : start] == chunk
+                ):
+                    found.update(range(start, end))
+    return found
 
 
 def short_cleanup_ok(text: str, result: str) -> bool:
@@ -715,14 +782,19 @@ def short_cleanup_ok(text: str, result: str) -> bool:
     )
     if dropped and output and not any(tag == "equal" for tag, *_ in opcodes):
         return False
-    real = [i for i in dropped if source[i] not in _FILLERS and i not in cmd_indices]
+    repeats = _repeated_indices(source, dropped)
+    real = [
+        i
+        for i in dropped
+        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
+    ]
     if not real:
         return True
     first, last = min(real), max(real)
     between = [
         i
         for i in range(first, last + 1)
-        if source[i] not in _FILLERS and i not in cmd_indices
+        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
     ]
     if set(between) != set(real):
         return False  # real words dropped in two places

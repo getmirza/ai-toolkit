@@ -350,3 +350,41 @@ def test_cerebras_keeps_reasoning_effort_for_keyboard_cleanup():
     assert sent["reasoning_effort"] == "low"
     sent = client.adapt_request("groq", "x", body, stream=False)
     assert "reasoning_effort" not in sent or sent["reasoning_effort"] != "none"
+
+
+@pytest.mark.parametrize(
+    ("said", "written", "ok"),
+    [
+        ("ممنون از لطفت اموجی قلب", "ممنون از لطفت ❤️", True),
+        ("ممنون از لطفت اموجی قلب", "ممنون از لطفت", False),
+        (
+            "عنوان گزارش هفتگی فروش این هفته ده درصد بیشتر شد",
+            "گزارش هفتگی\n\nفروش این هفته ده درصد بیشتر شد",
+            True,
+        ),
+        ("این عنوان رو بنویس برام لطفا", "این رو بنویس برام لطفا", False),
+        (
+            "عنوان کارهای امروز یک پرامپت رو تست کنیم دو نتیجه رو بنویسیم سه اموجی خنده برای رضا بفرستیم",
+            "کارهای امروز\n\n۱. پرامپت رو تست کنیم\n۲. نتیجه رو بنویسیم\n۳. 😂 برای رضا بفرستیم",
+            True,
+        ),
+    ],
+)
+def test_emoji_and_title_commands_pass_the_cleanup_guard_only_when_executed(said, written, ok):
+    from apps.dictation.services import kept_enough_words, short_cleanup_ok
+
+    assert (short_cleanup_ok(said, written) and kept_enough_words(said, written)) is ok
+
+
+@pytest.mark.parametrize(
+    ("said", "written", "ok"),
+    [
+        ("من من فکر می‌کنم که که باید قیمت رو رو عوض کنیم", "من فکر می‌کنم که باید قیمت رو عوض کنیم", True),
+        ("ما باید باید گزارش رو تا فردا تا فردا تحویل بدیم", "ما باید گزارش رو تا فردا تحویل بدیم", True),
+        ("ما باید گزارش رو تا فردا تحویل بدیم و بعد برگردیم", "ما باید گزارش رو و بعد برگردیم", False),
+    ],
+)
+def test_removing_a_stutter_is_not_a_lost_word(said, written, ok):
+    from apps.dictation.services import short_cleanup_ok
+
+    assert short_cleanup_ok(said, written) is ok

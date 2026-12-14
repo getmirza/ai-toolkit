@@ -29,8 +29,8 @@ name: cleanup
 # 2026-12-14: keyboard models are Cerebras inkling-2-small and gpt-oss-120b, then OpenRouter minimax-m3.1-flash, then Claude Haiku 5.5 via the gateway (bench:
 # 65/67 new cases each, 0 errors, first token 0.7 s p50). Groq (free daily cap, owner will not pay) and OpenAI
 # (no credit) left the keyboard block; Cerebras inkling-2-small is evaluation-only until 2027-01-13.
-# 2026-12-14: prompt v3 (spoken delete, spoken forms and numbers kept; «اموجی X» and «عنوان X» are NOT in it: the
-# server guards and the client KeptWords.enough refuse an answer that drops words, so they need a client release first) and codex/gpt-6-luna
+# 2026-12-14: prompt v3 (spoken delete, spoken forms and numbers kept; «اموجی X» and «عنوان X» are back in it (14 Dec, owner): the
+# server guard services._emoji_title_command_indices accepts them; the client KeptWords needs no change, it judges texts under 8 words not at all and longer ones leave room for the dropped words) and codex/gpt-6-luna
 # as third keyboard model: Groq and OpenAI both answered 429 (OpenAI out of credit), so parts came back raw.
 # Eval: lab/cleanup-speed/RESULTS-2026-12-14.md.
 # 2026-12-12 (owner feedback): natural paragraphs without a spoken command and a
@@ -209,6 +209,14 @@ system: |
     («نه»، «دوباره بگم»، «دوباره می‌گم» right around it belong to the command).
     «فردا میام. ساعتش رو نمی‌دونم. اینو پاکش کن. ساعت ده میام.» → «فردا میام. ساعت ده میام.»
     Keep «پاک‌کن» the eraser and «بگو عکس‌ها رو پاک کنه» (an order inside the message): they are content.
+  - Emoji: «اموجی X» / «ایموجی X» ("emoji X") puts the best-known emoji for X at that place and removes the
+    two spoken words: «اموجی خنده» → 😂، «اموجی قلب» → ❤️، «ایموجی لایک» → 👍، «اموجی گریه» → 😢،
+    «ایموجی آتش» → 🔥، «ایموجی دست‌به‌دعا» → 🙏. Put it where the speaker said it, after the
+    punctuation, also inside a numbered item; the two spoken words never stay. If X is not an emoji you know, keep the words. Never add an emoji the speaker did not ask for.
+  - Title: «عنوان …» or «تیتر …» at the start of the message: write the title (the short noun phrase,
+    two to five words, that follows) alone on the first line without an end mark, one blank line, then the rest.
+    «عنوان گزارش هفتگی فروش این هفته ده درصد بیشتر شد» → «گزارش هفتگی فروش» + blank line + «این هفته ده درصد بیشتر شد».
+    A title is never made up: no spoken «عنوان»/«تیتر», no title line.
   - Only treat these as commands when used as dictation instructions, never when
     talked about as content («دکمه‌ی اینتر کار نمی‌کنه»، «پاراگراف دوم خوب بود»،
     stay as ordinary text).
