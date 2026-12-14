@@ -11,19 +11,23 @@ Prefer ``POST /convert`` with an ``artifact_id`` for new integrations.
 
 from __future__ import annotations
 
+import logging
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from usso import UserData
 
 from apps.artifacts.enums import ArtifactFormat
 from apps.converter.services import render_markdown_to_format
+from apps.ocr.meaning_tree_image import render_png
 from utils.usso import get_usso
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/document-convert", tags=["Document Convert"])
 auth = get_usso(raise_exception=True)
 
@@ -128,3 +132,20 @@ async def markdown_to_pdf_upload(
     return _pdf_response(
         markdown, resolved_title, f"{resolved_title or 'document'}.pdf"
     )
+
+
+@router.post("/meaning-tree-image")
+async def meaning_tree_image(
+    data: MarkdownToDocxRequest,
+    user: UserData = Depends(auth),
+) -> Response:
+    """Draw a meaning tree (nested Markdown list) as a PNG picture."""
+    del user
+    try:
+        png = await run_in_threadpool(render_png, data.markdown, title=data.title)
+    except Exception as exc:
+        logger.exception("meaning_tree_image failed")
+        raise HTTPException(status_code=500, detail="render_failed") from exc
+    if png is None:
+        raise HTTPException(status_code=422, detail="no_tree")
+    return Response(content=png, media_type="image/png")
