@@ -167,6 +167,22 @@ def test_trim_trailing_burst_keeps_real_last_word_after_long_pause() -> None:
     assert trimmed == 0.0
 
 
+def test_trim_trailing_burst_keeps_short_last_word_that_fades_out() -> None:
+    # A short loud word after a pause, inside the last 300 ms, but fading to silence.
+    word = _pcm(_tone(0.1, 0.3), _tone(0.05, 0.05), _tone(0.05, 0.002))
+    pcm = _pcm(_tone(1.5, 0.05), _tone(0.15, 0.003), word)
+    out, trimmed = trim_trailing_burst(pcm, _SR)
+    assert out == pcm
+    assert trimmed == 0.0
+
+
+def test_trim_trailing_burst_removes_burst_after_loud_speech_tail() -> None:
+    # Real case (2-mixed): speech tail is still audible 100 ms before the click.
+    parts = [_tone(1.5, 0.12), _tone(0.1, 0.004), *_burst()]
+    out, trimmed = trim_trailing_burst(_pcm(*parts), _SR)
+    assert 0.15 <= trimmed <= 0.2
+
+
 def test_trim_trailing_burst_handles_empty_and_tiny_input() -> None:
     assert trim_trailing_burst(b"", _SR) == (b"", 0.0)
     tiny = _pcm(_tone(0.1, 0.5))

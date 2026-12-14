@@ -23,11 +23,12 @@ _GEMINI_FORMAT_CODECS = {
 
 # Trailing-click guard. Gemini 3.8 samples ended with a loud ~170 ms burst
 # (about -6 dBFS, two pieces) after a quiet decay. Real speech fades out, so a
-# loud frame that follows a quiet gap and sits inside the last 300 ms is noise.
+# loud frame that follows a quiet gap, sits inside the last 300 ms and runs to
+# the very end of the clip (no fade-out) is noise.
 _FRAME_MS = 10
 _LOOKBACK_MS = 600
 _BURST_WINDOW_MS = 300
-_GAP_MS = 200
+_GAP_MS = 100
 _BURST_DB = -20.0
 _GAP_MEDIAN_DB = -35.0
 _MIN_KEEP_S = 0.5
@@ -48,8 +49,9 @@ def trim_trailing_burst(pcm: bytes, sample_rate: int = 24000) -> tuple[bytes, fl
     Cut a loud noise burst from the very end of s16le mono PCM.
 
     A burst is a frame at or above -20 dBFS that starts within the last 300 ms
-    and follows a quiet gap (median of the 200 ms before it at or below
-    -35 dBFS). The audio is cut where the burst starts. Clean audio, speech that
+    and follows a quiet gap (median of the 100 ms before it at or below
+    -35 dBFS), and the clip's last frame is still that loud (no fade-out). The
+    audio is cut where the burst starts. Clean audio, speech that
     ends loud without a gap and clips shorter than half a second are returned
     unchanged.
 
@@ -65,6 +67,8 @@ def trim_trailing_burst(pcm: bytes, sample_rate: int = 24000) -> tuple[bytes, fl
     total_frames = len(samples) // frame
     first = total_frames - look
     levels = [_frame_db(samples, (first + i) * frame, frame) for i in range(look)]
+    if levels[-1] < _BURST_DB:
+        return pcm, 0.0
     window_start = look - _BURST_WINDOW_MS // _FRAME_MS
     gap_len = _GAP_MS // _FRAME_MS
     for i in range(window_start, look):
