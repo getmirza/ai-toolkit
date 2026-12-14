@@ -285,7 +285,7 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
                     box.h,
                     _FONT[box.level],
                     style,
-                    html.escape(box.node.text),
+                    "<span>" + html.escape(box.node.text) + "</span>",
                 )
             )
             for kid in box.kids:
@@ -314,7 +314,8 @@ def build_html(roots: list[TreeNode], *, title: str = "") -> str:
             height: {canvas_h}px; position: relative; }}
     svg {{ position: absolute; left: 0; top: 0; }}
     .n {{ position: absolute; box-sizing: border-box; padding: {_PAD_Y}px {_PAD_X}px;
-          line-height: {_LINE}; display: flex; align-items: center; }}
+          line-height: {_LINE}; display: table; }}
+    .n span {{ display: table-cell; vertical-align: middle; }}
     .title {{ position: absolute; top: {_MARGIN - 8}px; font-size: 26px; color: #5b6470; }}
     """
     return (
