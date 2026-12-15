@@ -1456,7 +1456,7 @@ async def _read_provider(
                                 message.get("tokens") or [], stream.offset_ms
                             )
                         )
-                await _send_client(session, message)
+                await _send_client(session, _session_times(message, stream.offset_ms))
             if finished:
                 return
     except ConnectionClosed as exc:
@@ -1468,6 +1468,27 @@ async def _read_provider(
         "upstream_closed",
         f"code={getattr(ws, 'close_code', None)} before end of transcript",
     )
+
+
+def _session_times(message: dict[str, Any], offset_ms: float) -> dict[str, Any]:
+    """
+    Give the client token times from the session start, not this stream's.
+
+    After a failover the new stream starts at ``offset_ms``; the client matches
+    word times against its own audio, which counts from the session start.
+    """
+    tokens = message.get("tokens")
+    if not offset_ms or not tokens:
+        return message
+    shifted = []
+    for token in tokens:
+        token = dict(token)
+        for key in ("start_ms", "end_ms"):
+            value = token.get(key)
+            if isinstance(value, int | float):
+                token[key] = round(offset_ms + value)
+        shifted.append(token)
+    return {**message, "tokens": shifted}
 
 
 async def _replay_audio(
