@@ -20,7 +20,7 @@ from apps.language.promptic.models import PrompticTask
 from utils.billing import finance
 
 from . import fast_cleanup
-from .models import DictationVocabulary
+from .models import DictationKeyboardSync, DictationVocabulary
 from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
 
 logger = logging.getLogger(__name__)
@@ -803,6 +803,46 @@ async def set_vocabulary_terms(
             "terms": terms,
         })
     return await DictationVocabulary.update_item(doc, {"terms": terms})
+
+
+async def _keyboard_sync_doc(
+    *, tenant_id: str, user_id: str
+) -> DictationKeyboardSync | None:
+    return await DictationKeyboardSync.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": False,
+    })
+
+
+async def get_keyboard_sync(
+    *, tenant_id: str, user_id: str
+) -> DictationKeyboardSync | None:
+    """Return the user's synced keyboard settings, if any were saved."""
+    return await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
+
+
+async def set_keyboard_sync(
+    *, tenant_id: str, user_id: str, changes: dict[str, object]
+) -> DictationKeyboardSync:
+    """Store the fields in ``changes``; the others keep their saved value."""
+    doc = await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
+    if "voice_print" in changes and changes["voice_print"] is None:
+        changes = {**changes, "voice_model": None}
+    if doc is None:
+        return await DictationKeyboardSync.create_item({
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            **changes,
+        })
+    return await DictationKeyboardSync.update_item(doc, changes)
+
+
+async def delete_keyboard_sync(*, tenant_id: str, user_id: str) -> None:
+    """Remove everything the keyboard kept on the account."""
+    doc = await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
+    if doc is not None:
+        await doc.delete()
 
 
 def merge_context_terms(context: object, terms: list[str]) -> object:

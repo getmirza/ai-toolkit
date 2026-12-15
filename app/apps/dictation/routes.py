@@ -26,6 +26,8 @@ from .schemas import (
     CleanupRequest,
     CleanupResponse,
     FeedbackRequest,
+    KeyboardSyncState,
+    KeyboardSyncUpdate,
     MeetingProcessRequest,
     MeetingProcessResponse,
     ProfilePhotoRequest,
@@ -473,6 +475,53 @@ async def put_vocabulary(
         terms=data.terms,
     )
     return VocabularyUpdate(terms=doc.terms)
+
+
+def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
+    if doc is None:
+        return KeyboardSyncState()
+    return KeyboardSyncState(
+        clip_pins=doc.clip_pins,
+        emoji_pins=doc.emoji_pins,
+        voice_print=doc.voice_print,
+        voice_model=doc.voice_model,
+        updated_at=doc.updated_at,
+    )
+
+
+@router.get("/keyboard-sync", response_model=KeyboardSyncState)
+async def get_keyboard_sync(user: UserData = Depends(auth)) -> KeyboardSyncState:
+    """Return the caller's keyboard pins and voice print."""
+    doc = await services.get_keyboard_sync(
+        tenant_id=require_tenant_id(user), user_id=require_user_id(user)
+    )
+    return _keyboard_sync_state(doc)
+
+
+@router.put("/keyboard-sync", response_model=KeyboardSyncState)
+async def put_keyboard_sync(
+    data: KeyboardSyncUpdate, user: UserData = Depends(auth)
+) -> KeyboardSyncState:
+    """Store the fields sent; fields left out keep their saved value."""
+    doc = await services.set_keyboard_sync(
+        tenant_id=require_tenant_id(user),
+        user_id=require_user_id(user),
+        changes=data.model_dump(exclude_unset=True),
+    )
+    logger.info(
+        "Keyboard sync saved fields=%s",
+        ",".join(sorted(data.model_fields_set)),
+    )
+    return _keyboard_sync_state(doc)
+
+
+@router.delete("/keyboard-sync", status_code=204)
+async def delete_keyboard_sync(user: UserData = Depends(auth)) -> Response:
+    """Remove the caller's keyboard pins and voice print from the account."""
+    await services.delete_keyboard_sync(
+        tenant_id=require_tenant_id(user), user_id=require_user_id(user)
+    )
+    return Response(status_code=204)
 
 
 @router.post("/meeting/process", response_model=MeetingProcessResponse)

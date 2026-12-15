@@ -1,5 +1,8 @@
 """Schemas for Mirza Qalam dictation: vocabulary, cleanup, and feedback."""
 
+import base64
+import binascii
+from datetime import datetime
 from typing import Literal
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
@@ -247,3 +250,84 @@ class ProfilePhotoRequest(BaseModel):
     """A photo already uploaded to Mirza's file service, to become the account's profile photo."""
 
     url: str = Field(..., max_length=2048)
+
+
+MAX_CLIP_PINS = 30
+MAX_CLIP_PIN_CHARS = 5000
+MAX_EMOJI_PINS = 24
+MAX_EMOJI_CHARS = 32
+MAX_VOICE_PRINT_BYTES = 8192
+
+
+def _unique_pins(values: list[str], max_chars: int) -> list[str]:
+    """Drop blank and too-long pins and repeats, keeping the order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if not value.strip() or len(value) > max_chars or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+class KeyboardSyncFields(BaseModel):
+    """
+    What the keyboard keeps on the account: pins and the voice print.
+
+    The voice print is the speaker model's output (little-endian float32,
+    base64), never a recording; ``voice_model`` names the model that made it.
+    """
+
+    clip_pins: list[str] = Field(default_factory=list, max_length=MAX_CLIP_PINS)
+    emoji_pins: list[str] = Field(default_factory=list, max_length=MAX_EMOJI_PINS)
+    voice_print: str | None = Field(default=None, max_length=MAX_VOICE_PRINT_BYTES * 2)
+    voice_model: str | None = Field(default=None, max_length=64)
+
+    @field_validator("clip_pins")
+    @classmethod
+    def _clip_pins(cls, value: list[str]) -> list[str]:
+        return _unique_pins(value, MAX_CLIP_PIN_CHARS)
+
+    @field_validator("emoji_pins")
+    @classmethod
+    def _emoji_pins(cls, value: list[str]) -> list[str]:
+        return _unique_pins(value, MAX_EMOJI_CHARS)
+
+    @field_validator("voice_print")
+    @classmethod
+    def _voice_print(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("voice_print must be base64") from exc
+        if not raw or len(raw) % 4 or len(raw) > MAX_VOICE_PRINT_BYTES:
+            raise ValueError("voice_print must be float32 values")
+        return value
+
+    @model_validator(mode="after")
+    def _print_has_model(self) -> "KeyboardSyncFields":
+        if self.voice_print is not None and not self.voice_model:
+            raise ValueError("voice_print needs voice_model")
+        return self
+
+
+class KeyboardSyncUpdate(KeyboardSyncFields):
+    """A change: only the fields sent are stored; null clears the voice print."""
+
+
+class KeyboardSyncState(KeyboardSyncFields):
+    """What the account holds; ``updated_at`` is null when nothing was saved."""
+
+    updated_at: datetime | None = None
+
+
+class KeyboardSyncSchema(TenantUserEntitySchema):
+    """One keyboard sync document per tenant/user."""
+
+    clip_pins: list[str] = Field(default_factory=list)
+    emoji_pins: list[str] = Field(default_factory=list)
+    voice_print: str | None = None
+    voice_model: str | None = None
