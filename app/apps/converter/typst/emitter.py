@@ -42,9 +42,47 @@ _MARKUP_SPECIAL_RE = re.compile(r'([\\"#@<>$`~\[\]])')
 _IN_WORD_UNDERSCORE_RE = re.compile(r"(?<=\w)_(?=\w)")
 
 
+# A * or _ that Typst reads as emphasis must be closed in the same block, or
+# the whole PDF fails ("unclosed delimiter"). On 2026-12-15 a translated book
+# had footnote lines such as "*«مجاور» یعنی ..." and its PDF was never made.
+# Like Markdown, a mark with space on both sides is text, and when the marks
+# left over are odd, the last one is text. _ inside a word is already text.
+_LONE_MARK_RE = re.compile(r"(?<!\S)[*_](?!\S)")
+_ESCAPE_NEXT = "\x01"  # marks a * or _ to escape after the other escaping
+_FORMULA_SLOT = "\x00"  # stands for a formula between text parts
+
+
+def _escape_unpaired_marks(text: str) -> str:
+    escape = {match.start() for match in _LONE_MARK_RE.finditer(text)}
+    for mark in "*_":
+        open_marks = [
+            index
+            for index, char in enumerate(text)
+            if char == mark
+            and index not in escape
+            and not (mark == "_" and _IN_WORD_UNDERSCORE_RE.match(text, index))
+        ]
+        if len(open_marks) % 2:
+            escape.add(open_marks[-1])
+    return "".join(
+        _ESCAPE_NEXT + char if index in escape else char
+        for index, char in enumerate(text)
+    )
+
+
+def _markup_parts(parts: list[str]) -> list[str]:
+    """Escape text parts of one Typst block, pairing emphasis across them."""
+    joined = _escape_unpaired_marks(_FORMULA_SLOT.join(parts))
+    escaped = []
+    for part in joined.split(_FORMULA_SLOT):
+        part = _MARKUP_SPECIAL_RE.sub(r"\\\1", part)
+        part = _IN_WORD_UNDERSCORE_RE.sub(r"\\_", part)
+        escaped.append(part.replace(_ESCAPE_NEXT, "\\"))
+    return escaped
+
+
 def _markup_text(value: str) -> str:
-    escaped = _MARKUP_SPECIAL_RE.sub(r"\\\1", value)
-    return _IN_WORD_UNDERSCORE_RE.sub(r"\\_", escaped)
+    return _markup_parts([value])[0]
 
 
 def _formula(value: str, *, raw: bool) -> str:
@@ -55,11 +93,10 @@ def _formula(value: str, *, raw: bool) -> str:
 
 def _inline(value: str, *, raw_formulas: bool) -> str:
     parts = _INLINE_FORMULA_RE.split(value)
+    texts = iter(_markup_parts(parts[::2]))
     output: list[str] = []
     for index, part in enumerate(parts):
-        output.append(
-            _formula(part, raw=raw_formulas) if index % 2 else _markup_text(part)
-        )
+        output.append(_formula(part, raw=raw_formulas) if index % 2 else next(texts))
     return "".join(output)
 
 
