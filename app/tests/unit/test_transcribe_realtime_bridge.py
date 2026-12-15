@@ -676,7 +676,7 @@ class TestProviderFailover:
         assert kwargs["failure_reason"] == "finish_timeout"
         assert kwargs["audio"] == frame(1)
         bridge.meter.assert_not_awaited()
-        assert client.sent == []
+        assert [m for m in client.sent if m["type"] != "progress"] == []
 
     @pytest.mark.asyncio
     async def test_persist_problem_is_reported_before_finished(self, bridge) -> None:
@@ -822,7 +822,7 @@ class TestRoutingAndClientEdges:
         assert kwargs["failure_reason"] is None
         assert kwargs["session_meta"]["end_reason"] == "client_disconnected"
         bridge.meter.assert_awaited_once()
-        assert client.sent == []
+        assert [m for m in client.sent if m["type"] != "progress"] == []
         assert errors_logged(caplog) == []
 
     @pytest.mark.asyncio
@@ -1657,3 +1657,31 @@ class TestSessionTimes:
         assert realtime._session_times(untimed, 900.0)["tokens"] == [{"text": "a"}]
         finished = {"type": "finished"}
         assert realtime._session_times(finished, 900.0) is finished
+
+
+class TestProgress:
+    @pytest.mark.asyncio
+    async def test_client_hears_how_much_audio_arrived(
+        self, bridge, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(realtime, "PROGRESS_INTERVAL_S", 0.0)
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = FakeClient().config(**PCM_CONFIG).audio(frame(1), frame(2)).end()
+
+        await run(client)
+
+        assert [m["received_ms"] for m in client.of_type("progress")] == [100, 200]
+
+    @pytest.mark.asyncio
+    async def test_progress_is_sent_at_most_every_half_second(self, bridge) -> None:
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(soniox_script()))
+        client = (
+            FakeClient()
+            .config(**PCM_CONFIG)
+            .audio(frame(1), frame(2), frame(3), frame(4))
+            .end()
+        )
+
+        await run(client)
+
+        assert [m["received_ms"] for m in client.of_type("progress")] == [100]

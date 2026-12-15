@@ -915,6 +915,7 @@ class _Session:
         default_factory=lambda: {"final": None, "total": None}
     )
     received_bytes: int = 0
+    progress_sent_at: float = 0.0
     replay_overflow: bool = False
     accept_audio: bool = True
     end_requested: bool = False
@@ -1097,6 +1098,26 @@ def _request_end(session: _Session, queue: asyncio.Queue[_ClientItem]) -> None:
     queue.put_nowait(("end", b""))
 
 
+PROGRESS_INTERVAL_S = 0.5
+
+
+async def _send_progress(session: _Session) -> None:
+    """
+    Tell the client how much of its audio arrived, at most every half second.
+
+    A phone whose uplink stalls still sees its audio leave (the kernel buffers
+    it), so only this answer shows it what the server really heard.
+    """
+    received = session.received_ms()
+    if received is None:
+        return
+    now = time.monotonic()
+    if now - session.progress_sent_at < PROGRESS_INTERVAL_S:
+        return
+    session.progress_sent_at = now
+    await _send_client(session, {"type": "progress", "received_ms": round(received)})
+
+
 async def _on_client_audio(
     session: _Session, queue: asyncio.Queue[_ClientItem], data: bytes
 ) -> None:
@@ -1123,6 +1144,7 @@ async def _on_client_audio(
         _request_end(session, queue)
         return
     queue.put_nowait(("audio", data))
+    await _send_progress(session)
     if session.subscription is None:
         return
     if session.first_audio_at is None:
