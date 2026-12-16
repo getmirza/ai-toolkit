@@ -547,7 +547,7 @@ async def put_keyboard_sync(
 
 @router.delete("/keyboard-sync", status_code=204)
 async def delete_keyboard_sync(user: UserData = Depends(auth)) -> Response:
-    """Remove the caller's keyboard pins and voice print from the account."""
+    """Remove the caller's keyboard pins from the account (not the voice print)."""
     await services.delete_keyboard_sync(
         tenant_id=require_tenant_id(user), user_id=require_user_id(user)
     )

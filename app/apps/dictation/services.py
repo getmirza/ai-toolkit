@@ -12,6 +12,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from beanie import UpdateResponse
 from fastapi_mongo_base.errors import NotFoundError
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from pymongo.errors import DuplicateKeyError
@@ -842,34 +843,60 @@ async def set_keyboard_sync(
     """
     Store the fields in ``changes``; the others keep their saved value.
 
-    Every stored write adds one to ``version``. With ``base_version`` the
-    write happens only if the account is still at that version.
+    Every stored write adds one to ``version``, in one conditional update:
+    with ``base_version`` the write happens only if the account is still at
+    that version, so two writers cannot both pass the check. The write does
+    not go through ``update_item``/``create_item``, so no audit row ever
+    holds pin text.
     """
-    doc = await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
-    current = doc.version if doc is not None else 0
-    if base_version is not None and base_version != current:
-        raise KeyboardSyncConflictError(current)
     if "voice_print" in changes and changes["voice_print"] is None:
         changes = {**changes, "voice_model": None}
-    changes = {**changes, "version": current + 1}
+    owner = {"tenant_id": tenant_id, "user_id": user_id, "is_deleted": False}
+    doc = await DictationKeyboardSync.find_one(owner)
     if doc is None:
+        if base_version not in (None, 0):
+            raise KeyboardSyncConflictError(0)
         try:
-            return await DictationKeyboardSync.create_item({
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-                **changes,
-            })
+            return await DictationKeyboardSync(
+                tenant_id=tenant_id, user_id=user_id, **changes, version=1
+            ).insert()
         except DuplicateKeyError as exc:
             # Another first write for this user landed in between.
             raise KeyboardSyncConflictError(1) from exc
-    return await DictationKeyboardSync.update_item(doc, changes)
+    match = owner if base_version is None else {**owner, "version": base_version}
+    updated = await DictationKeyboardSync.find_one(match).update(
+        {
+            "$set": {**changes, "updated_at": datetime.now(UTC)},
+            "$inc": {"version": 1},
+        },
+        response_type=UpdateResponse.NEW_DOCUMENT,
+    )
+    if updated is None:
+        current = await DictationKeyboardSync.find_one(owner)
+        raise KeyboardSyncConflictError(current.version if current else 0)
+    return updated
 
 
 async def delete_keyboard_sync(*, tenant_id: str, user_id: str) -> None:
-    """Remove everything the keyboard kept on the account."""
-    doc = await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
-    if doc is not None:
-        await doc.delete()
+    """
+    Remove the pins from the account; the voice print is left as it is.
+
+    The version goes back to 0, so a phone that synced before sees a lower
+    version, forgets what it synced and offers its own pins again only if
+    its switches are still on.
+    """
+    await DictationKeyboardSync.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": False,
+    }).update({
+        "$set": {
+            "clip_pins": [],
+            "emoji_pins": [],
+            "version": 0,
+            "updated_at": datetime.now(UTC),
+        }
+    })
 
 
 def merge_context_terms(context: object, terms: list[str]) -> object:

@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from pymongo.errors import DuplicateKeyError
 
 from apps.dictation import routes, services
 from apps.dictation.schemas import (
@@ -51,78 +52,125 @@ class TestKeyboardSyncUpdate:
         assert data.model_dump(exclude_unset=True) == {"emoji_pins": ["😀"]}
 
 
+class _Query:
+    """``find_one(filter)``: awaited it gives ``found``; ``.update`` records the update."""
+
+    def __init__(self, found: object, updated: object) -> None:
+        self.found = found
+        self.update = AsyncMock(return_value=updated)
+
+    def __await__(self):
+        async def _found() -> object:
+            return self.found
+
+        return _found().__await__()
+
+
+def _model(
+    found: object = None, updated: object = None, insert_error: Exception | None = None
+) -> tuple[MagicMock, list[tuple[dict, _Query]]]:
+    """Stand in for DictationKeyboardSync: no database, every query recorded."""
+    calls: list[tuple[dict, _Query]] = []
+    model = MagicMock()
+
+    def find_one(match: dict) -> _Query:
+        query = _Query(found, updated)
+        calls.append((match, query))
+        return query
+
+    model.find_one.side_effect = find_one
+    model.return_value.insert = AsyncMock(side_effect=insert_error)
+    return model, calls
+
+
 @pytest.mark.unit
 class TestKeyboardSyncServices:
-    async def test_first_save_creates_the_document(self) -> None:
-        created = MagicMock()
-        with (
-            patch.object(
-                services.DictationKeyboardSync, "find_one", AsyncMock(return_value=None)
-            ),
-            patch.object(
-                services.DictationKeyboardSync,
-                "create_item",
-                AsyncMock(return_value=created),
-            ) as create_item,
-        ):
-            result = await services.set_keyboard_sync(
+    async def test_first_save_inserts_version_1_without_update_item(self) -> None:
+        model, _ = _model(found=None)
+        with patch.object(services, "DictationKeyboardSync", model):
+            await services.set_keyboard_sync(
                 tenant_id="t", user_id="u", changes={"clip_pins": ["a"]}
             )
-        assert result is created
-        assert create_item.await_args.args[0] == {
+        assert model.call_args.kwargs == {
             "tenant_id": "t",
             "user_id": "u",
             "clip_pins": ["a"],
             "version": 1,
         }
+        model.update_item.assert_not_called()
+        model.create_item.assert_not_called()
 
-    async def test_later_save_changes_only_the_fields_sent(self) -> None:
-        existing = MagicMock(version=3)
+    async def test_racing_first_saves_give_409(self) -> None:
+        model, _ = _model(found=None, insert_error=DuplicateKeyError("dup"))
         with (
-            patch.object(
-                services.DictationKeyboardSync,
-                "find_one",
-                AsyncMock(return_value=existing),
-            ),
-            patch.object(
-                services.DictationKeyboardSync, "update_item", AsyncMock()
-            ) as update_item,
+            patch.object(services, "DictationKeyboardSync", model),
+            pytest.raises(services.KeyboardSyncConflictError),
         ):
             await services.set_keyboard_sync(
-                tenant_id="t", user_id="u", changes={"emoji_pins": ["😀"]}
+                tenant_id="t", user_id="u", changes={"clip_pins": ["a"]}
             )
-        assert update_item.await_args.args == (
-            existing,
-            {"emoji_pins": ["😀"], "version": 4},
-        )
+
+    async def test_write_is_one_conditional_update_on_the_version(self) -> None:
+        saved = MagicMock(version=6)
+        model, calls = _model(found=MagicMock(version=5), updated=saved)
+        with patch.object(services, "DictationKeyboardSync", model):
+            result = await services.set_keyboard_sync(
+                tenant_id="t",
+                user_id="u",
+                changes={"emoji_pins": ["😀"]},
+                base_version=5,
+            )
+        assert result is saved
+        match, query = calls[-1]
+        assert match["version"] == 5
+        assert (match["tenant_id"], match["user_id"]) == ("t", "u")
+        update = query.update.await_args.args[0]
+        assert update["$inc"] == {"version": 1}
+        assert update["$set"]["emoji_pins"] == ["😀"]
+        model.update_item.assert_not_called()
+
+    async def test_a_lost_race_on_the_version_gives_409_with_the_current_one(
+        self,
+    ) -> None:
+        # Both writers read version 5; the other one's update landed first.
+        model, _ = _model(found=MagicMock(version=6), updated=None)
+        with (
+            patch.object(services, "DictationKeyboardSync", model),
+            pytest.raises(services.KeyboardSyncConflictError) as caught,
+        ):
+            await services.set_keyboard_sync(
+                tenant_id="t", user_id="u", changes={"clip_pins": []}, base_version=5
+            )
+        assert caught.value.version == 6
+
+    async def test_without_base_version_the_last_writer_wins(self) -> None:
+        model, calls = _model(found=MagicMock(version=5), updated=MagicMock())
+        with patch.object(services, "DictationKeyboardSync", model):
+            await services.set_keyboard_sync(
+                tenant_id="t", user_id="u", changes={"clip_pins": []}
+            )
+        assert "version" not in calls[-1][0]
 
     async def test_clearing_the_voice_print_clears_its_model(self) -> None:
-        with (
-            patch.object(
-                services.DictationKeyboardSync,
-                "find_one",
-                AsyncMock(return_value=MagicMock(version=1)),
-            ),
-            patch.object(
-                services.DictationKeyboardSync, "update_item", AsyncMock()
-            ) as update_item,
-        ):
+        model, calls = _model(found=MagicMock(version=1), updated=MagicMock())
+        with patch.object(services, "DictationKeyboardSync", model):
             await services.set_keyboard_sync(
                 tenant_id="t", user_id="u", changes={"voice_print": None}
             )
-        assert update_item.await_args.args[1] == {
-            "voice_print": None,
-            "voice_model": None,
-            "version": 2,
-        }
+        update = calls[-1][1].update.await_args.args[0]["$set"]
+        assert update["voice_print"] is None
+        assert update["voice_model"] is None
 
-    async def test_delete_removes_the_document(self) -> None:
-        doc = MagicMock(delete=AsyncMock())
-        with patch.object(
-            services.DictationKeyboardSync, "find_one", AsyncMock(return_value=doc)
-        ):
+    async def test_delete_clears_only_the_pins_and_resets_the_version(self) -> None:
+        model, calls = _model(found=MagicMock())
+        with patch.object(services, "DictationKeyboardSync", model):
             await services.delete_keyboard_sync(tenant_id="t", user_id="u")
-        doc.delete.assert_awaited_once()
+        update = calls[-1][1].update.await_args.args[0]["$set"]
+        assert update["clip_pins"] == []
+        assert update["emoji_pins"] == []
+        assert update["version"] == 0
+        assert "voice_print" not in update
+        assert "voice_model" not in update
 
 
 @pytest.mark.unit
@@ -229,41 +277,3 @@ class TestKeyboardSyncHttp:
             )
         assert answer.status_code == 409
         assert answer.json()["detail"] == {"version": 5}
-
-
-@pytest.mark.unit
-class TestKeyboardSyncVersion:
-    async def test_stale_base_version_is_refused_without_writing(self) -> None:
-        with (
-            patch.object(
-                services.DictationKeyboardSync,
-                "find_one",
-                AsyncMock(return_value=MagicMock(version=5)),
-            ),
-            patch.object(
-                services.DictationKeyboardSync, "update_item", AsyncMock()
-            ) as update_item,
-            pytest.raises(services.KeyboardSyncConflictError) as caught,
-        ):
-            await services.set_keyboard_sync(
-                tenant_id="t", user_id="u", changes={"clip_pins": []}, base_version=4
-            )
-        assert caught.value.version == 5
-        update_item.assert_not_awaited()
-
-    async def test_matching_base_version_writes_the_next_version(self) -> None:
-        existing = MagicMock(version=5)
-        with (
-            patch.object(
-                services.DictationKeyboardSync,
-                "find_one",
-                AsyncMock(return_value=existing),
-            ),
-            patch.object(
-                services.DictationKeyboardSync, "update_item", AsyncMock()
-            ) as update_item,
-        ):
-            await services.set_keyboard_sync(
-                tenant_id="t", user_id="u", changes={"clip_pins": []}, base_version=5
-            )
-        assert update_item.await_args.args[1]["version"] == 6
