@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from apps.dictation import routes, services
@@ -71,10 +73,11 @@ class TestKeyboardSyncServices:
             "tenant_id": "t",
             "user_id": "u",
             "clip_pins": ["a"],
+            "version": 1,
         }
 
     async def test_later_save_changes_only_the_fields_sent(self) -> None:
-        existing = MagicMock()
+        existing = MagicMock(version=3)
         with (
             patch.object(
                 services.DictationKeyboardSync,
@@ -88,14 +91,17 @@ class TestKeyboardSyncServices:
             await services.set_keyboard_sync(
                 tenant_id="t", user_id="u", changes={"emoji_pins": ["😀"]}
             )
-        assert update_item.await_args.args == (existing, {"emoji_pins": ["😀"]})
+        assert update_item.await_args.args == (
+            existing,
+            {"emoji_pins": ["😀"], "version": 4},
+        )
 
     async def test_clearing_the_voice_print_clears_its_model(self) -> None:
         with (
             patch.object(
                 services.DictationKeyboardSync,
                 "find_one",
-                AsyncMock(return_value=MagicMock()),
+                AsyncMock(return_value=MagicMock(version=1)),
             ),
             patch.object(
                 services.DictationKeyboardSync, "update_item", AsyncMock()
@@ -107,6 +113,7 @@ class TestKeyboardSyncServices:
         assert update_item.await_args.args[1] == {
             "voice_print": None,
             "voice_model": None,
+            "version": 2,
         }
 
     async def test_delete_removes_the_document(self) -> None:
@@ -130,23 +137,133 @@ class TestKeyboardSyncRoutes:
         assert state.updated_at is None
 
     async def test_put_sends_only_the_fields_given(self) -> None:
-        doc = SimpleNamespace(
-            clip_pins=["a"],
-            emoji_pins=["😀"],
-            voice_print=PRINT,
-            voice_model="campp",
-            updated_at=None,
-        )
         with patch.object(
-            routes.services, "set_keyboard_sync", AsyncMock(return_value=doc)
+            routes.services, "set_keyboard_sync", AsyncMock(return_value=_doc())
         ) as save:
-            state = await routes.put_keyboard_sync(
-                KeyboardSyncUpdate(voice_print=PRINT, voice_model="campp"),
-                user=_user(),
+            answer = _client().put(
+                "/dictation/keyboard-sync",
+                json={"voice_print": PRINT, "voice_model": "campp"},
             )
+        assert answer.status_code == 200
         assert save.await_args.kwargs == {
             "tenant_id": "t1",
             "user_id": "u1",
             "changes": {"voice_print": PRINT, "voice_model": "campp"},
+            "base_version": None,
         }
-        assert state.clip_pins == ["a"]
+        assert answer.json()["clip_pins"] == ["a"]
+        assert answer.json()["version"] == 1
+
+
+def _doc() -> SimpleNamespace:
+    return SimpleNamespace(
+        clip_pins=["a"],
+        emoji_pins=["😀"],
+        voice_print=None,
+        voice_model=None,
+        version=1,
+        updated_at=None,
+    )
+
+
+def _client() -> TestClient:
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.auth] = _user
+    return TestClient(app)
+
+
+@pytest.mark.unit
+class TestKeyboardSyncHttp:
+    def test_the_account_comes_from_the_token_not_the_body(self) -> None:
+        with patch.object(
+            routes.services, "set_keyboard_sync", AsyncMock(return_value=_doc())
+        ) as save:
+            answer = _client().put(
+                "/dictation/keyboard-sync",
+                json={"clip_pins": ["a"], "user_id": "victim", "tenant_id": "x"},
+            )
+        assert answer.status_code == 200
+        kwargs = save.await_args.kwargs
+        assert (kwargs["tenant_id"], kwargs["user_id"]) == ("t1", "u1")
+        assert kwargs["changes"] == {"clip_pins": ["a"]}
+
+    def test_every_route_needs_a_signed_in_user(self) -> None:
+        for route in routes.router.routes:
+            if route.path.endswith("/keyboard-sync"):
+                calls = [dep.call for dep in route.dependant.dependencies]
+                assert routes.auth in calls, route.methods
+
+    def test_bad_json_is_refused_and_nothing_is_saved(self) -> None:
+        with patch.object(routes.services, "set_keyboard_sync", AsyncMock()) as save:
+            client = _client()
+            bad = [
+                client.put(
+                    "/dictation/keyboard-sync",
+                    content=b"{not json",
+                    headers={"content-type": "application/json"},
+                ),
+                client.put("/dictation/keyboard-sync", json={"clip_pins": "a"}),
+                client.put("/dictation/keyboard-sync", json={"clip_pins": [1, {}]}),
+                client.put("/dictation/keyboard-sync", json={"base_version": -1}),
+            ]
+        assert [r.status_code for r in bad] == [422, 422, 422, 422]
+        save.assert_not_awaited()
+
+    def test_too_large_body_is_refused(self) -> None:
+        pins = ["x" * MAX_CLIP_PIN_CHARS] * 14
+        with patch.object(routes.services, "set_keyboard_sync", AsyncMock()) as save:
+            answer = _client().put("/dictation/keyboard-sync", json={"clip_pins": pins})
+        assert answer.status_code == 413
+        save.assert_not_awaited()
+
+    def test_stale_base_version_gives_409_with_the_current_version(self) -> None:
+        with patch.object(
+            routes.services,
+            "set_keyboard_sync",
+            AsyncMock(side_effect=services.KeyboardSyncConflictError(5)),
+        ):
+            answer = _client().put(
+                "/dictation/keyboard-sync",
+                json={"clip_pins": ["a"], "base_version": 4},
+            )
+        assert answer.status_code == 409
+        assert answer.json()["detail"] == {"version": 5}
+
+
+@pytest.mark.unit
+class TestKeyboardSyncVersion:
+    async def test_stale_base_version_is_refused_without_writing(self) -> None:
+        with (
+            patch.object(
+                services.DictationKeyboardSync,
+                "find_one",
+                AsyncMock(return_value=MagicMock(version=5)),
+            ),
+            patch.object(
+                services.DictationKeyboardSync, "update_item", AsyncMock()
+            ) as update_item,
+            pytest.raises(services.KeyboardSyncConflictError) as caught,
+        ):
+            await services.set_keyboard_sync(
+                tenant_id="t", user_id="u", changes={"clip_pins": []}, base_version=4
+            )
+        assert caught.value.version == 5
+        update_item.assert_not_awaited()
+
+    async def test_matching_base_version_writes_the_next_version(self) -> None:
+        existing = MagicMock(version=5)
+        with (
+            patch.object(
+                services.DictationKeyboardSync,
+                "find_one",
+                AsyncMock(return_value=existing),
+            ),
+            patch.object(
+                services.DictationKeyboardSync, "update_item", AsyncMock()
+            ) as update_item,
+        ):
+            await services.set_keyboard_sync(
+                tenant_id="t", user_id="u", changes={"clip_pins": []}, base_version=5
+            )
+        assert update_item.await_args.args[1]["version"] == 6

@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi_mongo_base.errors import NotFoundError
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from pymongo.errors import DuplicateKeyError
 
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
@@ -822,19 +823,45 @@ async def get_keyboard_sync(
     return await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
 
 
+class KeyboardSyncConflictError(Exception):
+    """The account copy changed since the client read it (``base_version``)."""
+
+    def __init__(self, version: int) -> None:
+        """Keep the account's current version for the 409 answer."""
+        super().__init__(version)
+        self.version = version
+
+
 async def set_keyboard_sync(
-    *, tenant_id: str, user_id: str, changes: dict[str, object]
+    *,
+    tenant_id: str,
+    user_id: str,
+    changes: dict[str, object],
+    base_version: int | None = None,
 ) -> DictationKeyboardSync:
-    """Store the fields in ``changes``; the others keep their saved value."""
+    """
+    Store the fields in ``changes``; the others keep their saved value.
+
+    Every stored write adds one to ``version``. With ``base_version`` the
+    write happens only if the account is still at that version.
+    """
     doc = await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
+    current = doc.version if doc is not None else 0
+    if base_version is not None and base_version != current:
+        raise KeyboardSyncConflictError(current)
     if "voice_print" in changes and changes["voice_print"] is None:
         changes = {**changes, "voice_model": None}
+    changes = {**changes, "version": current + 1}
     if doc is None:
-        return await DictationKeyboardSync.create_item({
-            "tenant_id": tenant_id,
-            "user_id": user_id,
-            **changes,
-        })
+        try:
+            return await DictationKeyboardSync.create_item({
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                **changes,
+            })
+        except DuplicateKeyError as exc:
+            # Another first write for this user landed in between.
+            raise KeyboardSyncConflictError(1) from exc
     return await DictationKeyboardSync.update_item(doc, changes)
 
 
