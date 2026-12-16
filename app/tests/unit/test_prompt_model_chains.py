@@ -1317,6 +1317,17 @@ def test_background_paths_get_the_background_budget(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_waiting_applies_the_prompt_deadline_only_inside() -> None:
+    # dictation's plain keyboard cleanup runs inside waiting() (AI-TOOLKIT-3C:
+    # the helper was missing and every such cleanup failed with a 500).
+    cfg = {"models": ["a", "b"], "deadline_s": 12}
+    with promptic_services.waiting():
+        assert promptic_services.prompt_model_chain(cfg, "p").budget_s == 12
+    outside = promptic_services.prompt_model_chain(cfg, "p")
+    assert outside.budget_s == pytest.approx(Settings.llm_chain_deadline_s)
+
+
+@pytest.mark.unit
 async def test_chain_stops_when_its_overall_deadline_is_spent(routes) -> None:
     tried: list[str] = []
     chain = or_client.ModelChain(("a", "b", "c"), name="summarize", deadline_s=0.1)
