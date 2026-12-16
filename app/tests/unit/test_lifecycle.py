@@ -161,7 +161,7 @@ class TestStopBackgroundWork:
         assert worker.cancelled()
         assert cleanup == ["acked"]
         assert "still running after 0s; cancelling them" in caplog.text
-        assert "acked and NOT re-queued" in caplog.text
+        assert "other started jobs are acked and NOT re-queued" in caplog.text
 
     async def test_finished_worker(self) -> None:
         worker = asyncio.create_task(asyncio.sleep(0))

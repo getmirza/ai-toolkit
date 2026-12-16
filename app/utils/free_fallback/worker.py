@@ -134,13 +134,20 @@ class FreeFallbackWorker:
 
     async def _run_reserved(self, redis: Redis, raw: str) -> None:
         job = queue.parse_job(raw)
+        cut = False
         try:
             if job is not None:
                 with trace_scope(job.trace_id):
                     await self._dispatch(job)
+        except asyncio.CancelledError:
+            # A job cut by shutdown is not done. Unacked, it stays in flight
+            # and recover_inflight gives it to the next process.
+            cut = True
+            raise
         finally:
             self._slots.release()
-            await self._ack(redis, raw, job.scope if job else None)
+            if not cut:
+                await self._ack(redis, raw, job.scope if job else None)
 
     async def _ack(self, redis: Redis, raw: str, scope: str | None) -> None:
         """Ack a job; a failure leaves it in-flight for recover_inflight."""
