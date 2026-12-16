@@ -198,6 +198,9 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
 
 async def _packages(user_id: str, workspace_id: str | None) -> list[dict[str, Any]]:
     """Return the user's packages of the asset still in their period, used up or not."""
+    # The personal workspace has the user's id; its packages carry no workspace.
+    if workspace_id == user_id:
+        workspace_id = None
     rows = await finance.list_all_rows(
         "/enrollments", {"user_id": user_id, "asset": ASSET}
     )

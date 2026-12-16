@@ -236,3 +236,17 @@ def test_a_personal_package_is_not_used_up_in_a_workspace(
     body = _client(workspace_id="ws-1").get("/dictation/subscription").json()
 
     assert "card" not in body
+
+
+def test_a_used_up_package_asks_to_buy_one_in_the_personal_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Owner, 16 Dec 2026: the phone's sign-in names the personal workspace,
+    # whose id is the user's id; the card did not come and the app said
+    # «no subscription».
+    _saas(monkeypatch, _summary("0"), [_package("3600", "2027-01-03T11:19:56")])
+
+    body = _client(workspace_id="user-1").get("/dictation/subscription").json()
+
+    assert body["card"]["kind"] == "ended"
+    assert body["total_seconds"] == 3600
