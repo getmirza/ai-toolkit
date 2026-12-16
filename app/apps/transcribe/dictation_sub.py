@@ -182,17 +182,17 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
     # Owner, 16 Dec 2026: a used-up plan looked like «never bought» and did not
     # ask to buy. The packages still in their period tell the size of the
     # package and that it is used up. Extra fields: an older app ignores them.
-    # Only a user with nothing left is asked; a slow answer does not hold the card.
-    if seconds <= 0:
-        try:
-            packages = await asyncio.wait_for(
-                _packages(user_id, workspace_id), PACKAGES_TIMEOUT_SECONDS
-            )
-            body.update(_period(packages, seconds, body["active_sessions"]))
-        except Exception:
-            logger.warning(
-                "dictation_sub.packages_unreadable user=%s", user_id, exc_info=True
-            )
+    # Owner, 16 Dec 2026: a plan with time left shows a bar of the package too,
+    # so the size is sent always. A slow answer does not hold the card.
+    try:
+        packages = await asyncio.wait_for(
+            _packages(user_id, workspace_id), PACKAGES_TIMEOUT_SECONDS
+        )
+        body.update(_period(packages, seconds, body["active_sessions"]))
+    except Exception:
+        logger.warning(
+            "dictation_sub.packages_unreadable user=%s", user_id, exc_info=True
+        )
     return body
 
 
@@ -222,16 +222,14 @@ def _period(
     period. When none has seconds left, ``card`` is what the app shows instead
     of its own: the package is used up, buy one to go on. The server words the
     card, so it can be changed without an app update.
+
+    With seconds left, only the packages that still hold them count: the
+    soonest to expire is drawn first, so they are the latest to expire whose
+    sizes cover what is left. A used-up older package does not halve the bar.
     """
-    total = sum(
-        (
-            _units(bundle.get("quota"))
-            for row in packages
-            for bundle in row.get("bundles") or []
-            if bundle.get("asset") == ASSET
-        ),
-        0.0,
-    )
+    if seconds_left > 0:
+        packages = _holding(packages, seconds_left)
+    total = sum((_size(row) for row in packages), 0.0)
     if not packages or total <= 0 or not math.isfinite(total):
         return {}
     ends = [row.get("expire_at") for row in packages]
@@ -247,6 +245,32 @@ def _period(
         )
         out["card"] = _used_up_card(gift)
     return out
+
+
+def _size(row: dict[str, Any]) -> float:
+    """Return the dictation seconds one package gave."""
+    return sum(
+        (
+            _units(bundle.get("quota"))
+            for bundle in row.get("bundles") or []
+            if bundle.get("asset") == ASSET
+        ),
+        0.0,
+    )
+
+
+def _holding(packages: list[dict[str, Any]], seconds_left: int) -> list[dict[str, Any]]:
+    """Return the latest-expiring packages whose sizes cover ``seconds_left``."""
+    held: list[dict[str, Any]] = []
+    covered = 0.0
+    for row in sorted(
+        packages, key=lambda r: str(r.get("expire_at") or "9999"), reverse=True
+    ):
+        if covered >= seconds_left:
+            break
+        held.append(row)
+        covered += _size(row)
+    return held
 
 
 def _used_up_card(gift: bool) -> dict[str, Any]:

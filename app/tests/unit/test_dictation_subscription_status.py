@@ -140,10 +140,11 @@ def _summary(units: str, expire_at: str | None = None) -> httpx.Response:
     )
 
 
-def test_with_seconds_left_the_packages_are_not_asked(
+def test_with_seconds_left_the_package_size_comes_without_a_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen = _saas(
+    # Owner, 16 Dec 2026: «one hour bought, 59 minutes left» needs the size.
+    _saas(
         monkeypatch,
         _summary("300", "2027-01-03T11:19:56"),
         [_package("3600", "2027-01-03T11:19:56")],
@@ -152,8 +153,8 @@ def test_with_seconds_left_the_packages_are_not_asked(
     body = _client().get("/dictation/subscription").json()
 
     assert body["seconds_left"] == 300
+    assert body["total_seconds"] == 3600
     assert "card" not in body
-    assert len(seen) == 1
 
 
 def test_a_used_up_package_asks_to_buy_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,3 +251,38 @@ def test_a_used_up_package_asks_to_buy_one_in_the_personal_workspace(
 
     assert body["card"]["kind"] == "ended"
     assert body["total_seconds"] == 3600
+
+
+def test_a_used_up_older_package_does_not_count_in_the_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Owner, 16 Dec 2026: one hour used up, one hour bought, 59 minutes left:
+    # the bar is of the new hour, not of two.
+    _saas(
+        monkeypatch,
+        _summary("3540", "2027-01-15T12:55:58"),
+        [
+            _package("3600", "2027-01-03T11:19:56"),
+            _package("3600", "2027-01-15T12:55:58", key="shop:2"),
+        ],
+    )
+
+    body = _client().get("/dictation/subscription").json()
+
+    assert body["total_seconds"] == 3600
+    assert body["period_ends_at"] == "2027-01-15T12:55:58"
+
+
+def test_two_unused_packages_make_one_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    _saas(
+        monkeypatch,
+        _summary("7200", "2027-01-15T12:55:58"),
+        [
+            _package("3600", "2027-01-03T11:19:56"),
+            _package("3600", "2027-01-15T12:55:58", key="shop:2"),
+        ],
+    )
+
+    body = _client().get("/dictation/subscription").json()
+
+    assert body["total_seconds"] == 7200
