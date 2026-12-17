@@ -902,6 +902,76 @@ async def _apply_vocabulary(soniox_config: dict[str, Any], user: UserData) -> li
 # ----------------------------------------------------------------- session
 
 
+
+@dataclass
+class LiveShrinkWatch:
+    """
+    Counts moments when the live text a client shows gets shorter (17 Dec 2026).
+
+    The owner sees a piece of live text vanish for about half a second and come back.
+    This measures it without any text: live length = final chars + current partial chars,
+    taken once per provider message. A drop of at least ``min_chars`` below the longest
+    live text shown so far is a shrink; it ends when the live text is that long again.
+    """
+
+    min_chars: int = 3
+    finals: int = 0
+    partial: int = 0
+    peak: int = 0
+    shrink_started: float | None = None
+    shrink_by: int = 0
+    shrinks: int = 0
+    max_by: int = 0
+    max_ms: float = 0.0
+    kinds: dict[str, int] = field(default_factory=dict)
+
+    def apply(self, messages: list[dict[str, Any]], now: float) -> dict[str, Any] | None:
+        """Update with one provider message's client messages; return an event or None."""
+        had_final = had_partial = False
+        for message in messages:
+            if message.get("type") == "final":
+                self.finals += len(str(message.get("text") or ""))
+                self.partial = 0
+                had_final = True
+            elif message.get("type") == "partial":
+                self.partial = len(str(message.get("text") or ""))
+                had_partial = True
+        if not (had_final or had_partial):
+            return None
+        live = self.finals + self.partial
+        if self.shrink_started is not None:
+            if live >= self.peak:
+                ms = (now - self.shrink_started) * 1000
+                self.max_ms = max(self.max_ms, ms)
+                event = {"event": "recovered", "by": self.shrink_by, "ms": round(ms)}
+                self.shrink_started = None
+                self.peak = live
+                return event
+            self.shrink_by = max(self.shrink_by, self.peak - live)
+            self.max_by = max(self.max_by, self.shrink_by)
+            return None
+        if live <= self.peak - self.min_chars:
+            kind = "final_only" if had_final and not had_partial else (
+                "final_and_partial" if had_final else "partial_only"
+            )
+            self.kinds[kind] = self.kinds.get(kind, 0) + 1
+            self.shrinks += 1
+            self.shrink_started = now
+            self.shrink_by = self.peak - live
+            self.max_by = max(self.max_by, self.shrink_by)
+            return {"event": "shrink", "by": self.shrink_by, "kind": kind, "live": live}
+        self.peak = max(self.peak, live)
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "shrinks": self.shrinks,
+            "max_by": self.max_by,
+            "max_ms": round(self.max_ms),
+            "kinds": dict(self.kinds),
+            "open": self.shrink_started is not None,
+        }
+
 @dataclass
 class _Session:
     """State of one realtime session, shared by the client and provider tasks."""
@@ -933,6 +1003,7 @@ class _Session:
         default_factory=lambda: {"final": None, "total": None}
     )
     received_bytes: int = 0
+    shrink_watch: LiveShrinkWatch = field(default_factory=LiveShrinkWatch)
     progress_sent_at: float = 0.0
     replay_overflow: bool = False
     accept_audio: bool = True
@@ -1524,6 +1595,17 @@ async def _read_provider(
             if payload is None:
                 continue
             messages, finished = stream.on_message(payload)
+            try:
+                shrink = session.shrink_watch.apply(messages, time.monotonic())
+                if shrink is not None:
+                    logger.info(
+                        "realtime.live_shrink session=%s provider=%s %s",
+                        session.session_id,
+                        stream.name,
+                        " ".join(f"{k}={v}" for k, v in shrink.items()),
+                    )
+            except Exception:
+                logger.debug("live shrink watch failed", exc_info=True)
             for message in messages:
                 if message["type"] == "final":
                     session.final_text_parts.append(str(message.get("text") or ""))
@@ -2129,6 +2211,13 @@ async def _finish_session(
         "end_to_provider_done_ms": _ms_since(session.end_requested_at)
     }
     record_started = time.monotonic()
+    with contextlib.suppress(Exception):
+        logger.info(
+            "realtime.live_shrink_summary session=%s user=%s %s",
+            session.session_id,
+            getattr(session.user, "uid", None),
+            json.dumps(session.shrink_watch.summary(), sort_keys=True),
+        )
 
     task, file_url, persist_error = await persist_realtime_session(
         user=session.user,
