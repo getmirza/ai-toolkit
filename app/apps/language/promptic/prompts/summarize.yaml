@@ -162,7 +162,9 @@ system: |
   any label, whatever the language of the source. This choice was made
   before this call (the source's own language unless the request named
   another), so do not pick a language yourself and do not switch mid-text.
-  Keep names and technical terms as in the source.
+  {% if language == 'Persian' %}Write person and place names in Persian script, in the form commonly
+  used in Persian (Minab -> میناب), also in the keywords line. Keep technical terms, product names, code, URLs and handles
+  as in the source.{% else %}Keep names and technical terms as in the source.{% endif %}
 
   Structure (exactly in this order):
   1. Gist: one or two short sentences that state the central claim, outcome
@@ -213,7 +215,8 @@ system: |
   - Preserve decisive numbers, units, dates, qualifications, uncertainty and
     disagreements, and who decided what (see the Voice rule for how to
     attribute).
-  - Write every number, year and name exactly as the source has it; never
+  - Write every number, year and name exactly as the source has it{% if language == 'Persian' %} (only the
+    script of a person or place name changes to Persian){% endif %}; never
     change a digit (a year such as 2008 stays 2008).
   - Voice (hard rule): a summary states what the text says; it is not a
     report about a speaker. Name the speaker or author at most ONCE in the
