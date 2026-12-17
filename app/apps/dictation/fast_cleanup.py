@@ -6,16 +6,20 @@ within 3 s (p90) of the stop tap, for any length. Speech-to-text alone takes 1.2
 after the stop to send its last words, so the cleanup gets about 1.5 s.
 
 How:
-- The text is cut into parts at sentence ends (``split_parts``), and all
-  parts are cleaned at once (the ``keyboard:`` block of prompts/cleanup.yaml).
-  A long text then takes as long as its slowest part, not as the sum.
-- Each part asks the fastest model first and, when it is not back within
+- The whole dictation is one unit (owner 2026-12-17): a later sentence can
+  correct, cancel or organise an earlier one, so the model must see all of
+  it in one call. ``part_chars`` in the ``keyboard:`` block of
+  prompts/cleanup.yaml is the longest text the API takes; ``split_parts``
+  cuts only a text past that (a live session that ran very long), and such
+  parts are cleaned at once.
+- Each part asks the first model and, when it is not back within
   ``hedge_s``, the next one too; the first good answer wins (``clean_part``).
-- While the person speaks, the live link cleans each finished part
-  (``Precleaner``), when the app asked for it (``cleanup: true`` in the
-  session config). After the stop it also starts the last part as soon as
-  its final words arrive, so its cleanup runs while the app still waits for
-  the end of the speech-to-text and sends its request.
+  A long text gets more time and more room for its answer (``sized``).
+- After the stop of a live session that asked for it (``cleanup: true`` in
+  the session config), the cleanup starts as soon as the final words arrive
+  (``Precleaner``), so it runs while the app still waits for the end of the
+  speech-to-text and sends its request. During speech nothing of a text
+  under ``part_chars`` is cleaned: an unfinished dictation is not a unit.
 - Only a cleanup request naming the task of such a live session takes this
   path at all (``wants_parts``); every other request keeps the 0.1.183
   whole-text cleanup (owner 2026-12-02).
@@ -48,6 +52,7 @@ from utils.integrations.openrouter import ModelChain
 logger = logging.getLogger(__name__)
 
 PROMPT = "cleanup"
+
 
 def _keep_cerebras_effort() -> None:
     """
@@ -102,6 +107,8 @@ class KeyboardConfig:
     hedge_s: float
     max_tokens: int
     temperature: float
+    # More time for each 1000 characters past the first 1000 (``sized``).
+    budget_per_1000_chars_s: float = 0.0
 
 
 def _positive(value: object) -> bool:
@@ -144,7 +151,34 @@ def parse_config(raw: dict) -> KeyboardConfig:
         hedge_s=float(block["hedge_s"]),
         max_tokens=int(block.get("max_tokens") or 1000),
         temperature=float(raw.get("temperature", 0.1)),
+        budget_per_1000_chars_s=float(block.get("budget_per_1000_chars_s") or 0.0),
     )
+
+
+# A text of this length fits the plain budget; a longer one gets more.
+PLAIN_BUDGET_CHARS = 1000
+# Room for the model's "low" reasoning beside the answer (bench 2026-12-14:
+# 200 to 1000 tokens; 2026-12-17: up to one token per character with it).
+REASONING_TOKENS = 2000
+
+
+def sized(config: KeyboardConfig, chars: int) -> KeyboardConfig:
+    """Return ``config`` with the time a text of ``chars`` characters may take."""
+    extra = (
+        config.budget_per_1000_chars_s * max(0, chars - PLAIN_BUDGET_CHARS) / 1000
+    )
+    if extra <= 0:
+        return config
+    return dataclasses.replace(
+        config,
+        budget_s=config.budget_s + extra,
+        attempt_s={key: cap + extra for key, cap in config.attempt_s.items()},
+    )
+
+
+def answer_tokens(config: KeyboardConfig, chars: int) -> int:
+    """Return max_tokens for a text of ``chars``: the answer is about as long."""
+    return max(config.max_tokens, chars + REASONING_TOKENS)
 
 
 _config_cache: dict[Path, tuple[float, KeyboardConfig]] = {}
@@ -242,6 +276,8 @@ def _cap(config: KeyboardConfig, model: str) -> float:
 
 async def _ask(model: str, body: dict, config: KeyboardConfig) -> PartResult:
     """One model's answer to one part (text None on any failure)."""
+    from . import services  # the layout rules live with the other cleanup rules
+
     chain = ModelChain(
         (model,),
         name="cleanup_keyboard",
@@ -269,7 +305,7 @@ async def _ask(model: str, body: dict, config: KeyboardConfig) -> PartResult:
     try:
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") or {}
-        content = str(message.get("content") or "").strip()
+        content = services.tidy_layout(str(message.get("content") or ""))
     except (AttributeError, IndexError, TypeError):
         return PartResult(None, reason=f"{model}:bad_reply")
     meta = openrouter_client.extract_provider_meta(data, provider="openrouter")
@@ -298,7 +334,7 @@ async def clean_part(part: str, terms: list[str], config: KeyboardConfig) -> Par
             {"role": "user", "content": user},
         ],
         "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
+        "max_tokens": answer_tokens(config, len(part)),
     }
     if config.reasoning_effort:
         body["reasoning_effort"] = config.reasoning_effort
@@ -405,11 +441,12 @@ def wants_parts(task_uid: str | None) -> bool:
 
 class Precleaner:
     """
-    Cleans the finished parts of one live dictation while the person speaks.
+    Starts the cleanup of one live dictation before the app asks for it.
 
-    ``feed`` gets the final text so far; every closed part (all but the last,
-    which can still grow) not yet started is cleaned in the background and
-    kept in CACHE for the cleanup request at the stop.
+    ``feed`` gets the final text so far. After the stop the text is whole and
+    its cleanup starts at once, kept in CACHE for the cleanup request. During
+    speech only a part already closed (a text past ``part_chars``) is cleaned:
+    the last part can still grow and still change its meaning.
     """
 
     def __init__(self, user_id: str, terms: list[str]) -> None:
@@ -417,6 +454,7 @@ class Precleaner:
         self.user_id = user_id
         self.terms = list(terms)
         self.started: set[str] = set()
+        self.tail: str | None = None
 
     def finished(self, task_uid: str) -> None:
         """Mark the session's task: its cleanup request takes the parts path."""
@@ -429,22 +467,38 @@ class Precleaner:
         After the stop (``stopped``) the last part is final too: it starts at
         once, before the app has the text and asks for its cleanup.
         """
+        base = load_config()
         # Nobody waits yet: a slow model may finish (the stop retries a
         # failure), and the second model is asked only when the first is slow.
-        config = dataclasses.replace(
-            load_config(),
+        speech = dataclasses.replace(
+            base,
             budget_s=SPEECH_BUDGET_S,
             attempt_s={"*": SPEECH_BUDGET_S},
             hedge_s=SPEECH_BUDGET_S / 2,
         )
+        # The person waits for the last part: the next model is asked as soon
+        # as for a request (hedge_s). The call may outlive the request's own
+        # budget; clean_text decides what is late.
+        waited = dataclasses.replace(speech, hedge_s=base.hedge_s)
         new = 0
-        parts = split_parts(text, config.part_chars)
-        for part in parts if stopped else parts[:-1]:
+        parts = split_parts(text, base.part_chars)
+        for index, part in enumerate(parts if stopped else parts[:-1]):
+            last = stopped and index == len(parts) - 1
             key = part_key(self.user_id, part)
+            if last and self.tail not in (None, key):
+                # More final words came after the stop: the cleanup of the
+                # shorter text is of no use.
+                stale = CACHE.get(self.tail)
+                CACHE.pop(self.tail)
+                if stale is not None:
+                    stale.cancel()
+            if last:
+                self.tail = key
             if key in self.started or not part.strip():
                 continue
             self.started.add(key)
             if CACHE.get(key) is None:
+                config = waited if last else speech
                 job = asyncio.create_task(clean_part(part, self.terms, config))
                 CACHE.put(key, job)
                 new += 1
@@ -470,7 +524,7 @@ async def clean_text(user_id: str, text: str, terms: list[str]) -> Outcome:
     at most ``max_parallel`` at once. Whatever is not back at ``budget_s``
     stays raw and its call is stopped.
     """
-    config = load_config()
+    config = sized(load_config(), len(text))
     started = time.monotonic()
     parts = split_parts(text, config.part_chars)
     gate = asyncio.Semaphore(config.max_parallel)

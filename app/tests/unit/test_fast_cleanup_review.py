@@ -47,8 +47,11 @@ KB_FIRST = "direct:cerebras/inkling-2-small"
 KB_SECOND = "direct:cerebras/gpt-oss-120b"
 MARK = "fast-cleanup-review"
 SENTENCE = "این یک جمله‌ی آزمایشی درباره‌ی جلسه‌ی فردا و گزارش ماهانه است. "
-# Long enough to fill one part of the shipped keyboard block.
-ONE_PART = SENTENCE * (fast_cleanup.load_config().part_chars // len(SENTENCE) + 1)
+# The part size until 2026-12-17. The shipped block now takes a whole dictation
+# as one unit (part_chars = MAX_CLEANUP_CHARS); the parts stay for a live text
+# past that, and their tests run with the old size (the ``quick`` config).
+OLD_PART_CHARS = 900
+ONE_PART = SENTENCE * (OLD_PART_CHARS // len(SENTENCE) + 1)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -96,7 +99,12 @@ def _echo(delay: float = 0.0) -> object:
 def quick(monkeypatch: pytest.MonkeyPatch) -> fast_cleanup.KeyboardConfig:
     """Use the keyboard config with test-sized times."""
     config = dataclasses.replace(
-        fast_cleanup.load_config(), budget_s=0.5, hedge_s=0.15, attempt_s={"*": 0.5}
+        fast_cleanup.load_config(),
+        budget_s=0.5,
+        hedge_s=0.15,
+        attempt_s={"*": 0.5},
+        part_chars=OLD_PART_CHARS,
+        budget_per_1000_chars_s=0.0,
     )
     monkeypatch.setattr(fast_cleanup, "load_config", lambda: config)
     return config
@@ -108,11 +116,9 @@ class TestKeyboardConfig:
         config = fast_cleanup.load_config()
         assert config.models[:2] == (KB_FIRST, KB_SECOND)
         # The cap, not the usual time: a short dictation is back in about 1 s.
-        # 2 s since 2026-12: one call of up to 900 characters, so a numbered list
-        # is not cut between parts (owner 2026-12-11: structure after dictation).
         assert config.budget_s <= 2.0
         assert config.hedge_s < config.budget_s
-        # A 900-char part plus "low" reasoning, far under the whole text's 8000.
+        # The least room for an answer; a long text gets more (answer_tokens).
         assert config.max_tokens <= 2500
         # The quota estimate prices the first model of the block that has a
         # price: inkling-2-small is a free evaluation model until 2027-01-13.
@@ -214,8 +220,11 @@ class TestTodaysAppsKeep0183:
         resp, error = await _route(monkeypatch, model, text, parts=True)
         assert error is None
         assert resp.cleaned is True
-        assert len(calls) > 5
-        assert all(c["max_tokens"] <= 2500 for c in calls)
+        # One unit (owner 2026-12-17): the model sees the whole dictation in
+        # one call, with room for an answer of its length.
+        assert [_content(c) for c in calls] == [text.strip()]
+        assert calls[0]["model"] == KB_FIRST
+        assert calls[0]["max_tokens"] >= len(text)
 
     def test_the_flag_is_remembered_for_the_session_task(self) -> None:
         task_uid = str(uuid4())

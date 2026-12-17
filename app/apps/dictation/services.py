@@ -34,6 +34,7 @@ CLEANUP_CUT = "cleanup_cut"
 CLEANUP_SHORT = "cleanup_short"
 CLEANUP_TIMEOUT = "cleanup_timeout"
 CLEANUP_DROPPED = "cleanup_dropped"
+CLEANUP_ADDED = "cleanup_added"
 # Apps without ``cleanup: true`` (0.1.183 path): past this the person gets
 # their raw text back at once (owner 2026-12-01: «خیلی خیلی سریع»).
 CLEANUP_WAIT_S = 10.0
@@ -44,7 +45,11 @@ RAW_TEXT_ERRORS = frozenset({
     CLEANUP_CUT,
     CLEANUP_SHORT,
     CLEANUP_DROPPED,
+    CLEANUP_ADDED,
 })
+# A stream marker the recogniser left at the end of the text. «<end>» and
+# «[end]» have no word edge after them, so each form is matched on its own.
+END_MARKER = re.compile(r"(?i)(?:<end>|\[end\]|\bend\b)[.\s]*$")
 # What a model reports when its answer hit max_tokens (OpenAI-compatible
 # "length"; "max_tokens" as Gemini and Anthropic name it).
 LENGTH_STOPS = frozenset({"length", "max_tokens"})
@@ -123,13 +128,20 @@ def kept_enough_words(text: str, result: str) -> bool:  # ruff: ignore[complex-s
     if _word_count(text) < MIN_CHECKED_WORDS:
         return True
     spoken, joined_spoken = _norm_words_with_zwnj(text, normalize_digits=True)
-    said, joined_said = _without_structure_commands(spoken, joined_spoken)
+    places: list[int] = []
+    said, joined_said = _without_structure_commands(spoken, joined_spoken, places)
     if not said and spoken:
         return False
     out_spans = _norm_word_spans(result, normalize_digits=True)
     output = [w for w, _, _ in out_spans]
-    _, _, del_indices, opcodes = _analyze_cleanup_diff(
+    dropped, _, del_indices, opcodes = _analyze_cleanup_diff(
         said, output, result, out_spans, joined_said
+    )
+    # A phrase said twice and a statement taken back are edits, not lost text.
+    del_indices = (
+        del_indices
+        | _taken_back_indices(spoken, places, dropped)
+        | _repeated_indices(said, dropped)
     )
     rem = [i for i in range(len(said)) if i not in del_indices]
     if not rem:
@@ -150,7 +162,11 @@ def kept_enough_words(text: str, result: str) -> bool:  # ruff: ignore[complex-s
     for part in range(windows):
         start = len(rem) * part // windows
         stop = len(rem) * (part + 1) // windows
-        if sum(1 for k in rem[start:stop] if k in match_out) < 0.4 * (stop - start):
+        if sum(
+            1 for k in rem[start:stop] if k in match_out
+        ) < 0.4 * (stop - start) and not _written_nearby(
+            said, rem, start, stop, match_out, output
+        ):
             return False
     tail_candidates: list[int] = []
     seen_tail: set[str] = set()
@@ -168,8 +184,45 @@ def kept_enough_words(text: str, result: str) -> bool:  # ruff: ignore[complex-s
     ) >= min(3, len(tail_candidates))
 
 
+# A window the word-by-word comparison lost may only be reordered: this share
+# of its words must then stand in the answer between the window's neighbours.
+_NEARBY_SHARE = 0.6
+_NEARBY_REACH = 12
+
+
+def _written_nearby(
+    said: list[str],
+    rem: list[int],
+    start: int,
+    stop: int,
+    match_out: dict[int, int],
+    output: list[str],
+) -> bool:
+    """Return True when the words of rem[start:stop] stand in the answer there."""
+    lead = rem[max(0, start - _NEARBY_REACH) : start]
+    before = [match_out[k] for k in lead if k in match_out]
+    after = [match_out[k] for k in rem[stop : stop + _NEARBY_REACH] if k in match_out]
+    low = max(0, (before[-1] if before else 0) - _NEARBY_REACH)
+    high = (after[0] if after else len(output)) + _NEARBY_REACH
+    there = set(output[low:high])
+    window = [said[k] for k in rem[start:stop]]
+    return sum(1 for word in window if word in there) >= _NEARBY_SHARE * len(window)
+
+
 # Words a cleanup may drop anywhere (normalised: no diacritics, no ZWNJ).
 _FILLERS = frozenset({"ام", "آآ", "اوم", "اه", "خب", "ببین", "یعنی", "um", "uh"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
+_FILLERS |= {"so", "well"}
+# A hesitation sound however long it was drawn out: «اممم»، «آآآ»، «هممم»، "umm".
+_DRAWN_FILLER = re.compile(
+    r"(?:ا+م+|ا+ه+|آ+|ا+و+م+|ه+و+م+|هم{2,}|u+m+|u+h+|h+m+|er+m*)"  # ruff: ignore[ambiguous-unicode-character-string] -- Persian sounds
+)
+
+
+def _is_filler(word: str) -> bool:
+    """Return True for a word a cleanup may drop anywhere."""
+    return word in _FILLERS or _DRAWN_FILLER.fullmatch(word) is not None
+
+
 _TAIL_FILLERS = _FILLERS | frozenset({"ا", "چیز"})  # ruff: ignore[ambiguous-unicode-character-string] -- Persian words
 # Words that say nothing about the slot «X نه، Y» replaces (review 2).
 _FUNCTION = frozenset({
@@ -362,6 +415,51 @@ _FORMAT_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
     # "Number one …" is written as a numbered item.
     *(("شماره", n) for n in ("یک", "دو", "سه", "چهار", "پنج", "شش")),
 )
+# A spoken bullet starts a «• » line (2026-12-17). Not in the client's
+# KeptWords list, so only the short-text check knows them.
+_BULLET_COMMAND_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("بولت", "پوینت"),
+    ("بولت",),
+    ("مورد", "بعدی"),
+    ("آیتم", "بعدی"),
+    ("bullet", "point"),
+    ("bullet",),
+    ("next", "item"),
+)
+# The speaker drops what they just said: «نه اصلاً علی رو ول کن»، «هیچی
+# بیخیال»، "actually never mind". These words are also ordinary talk («گفتم
+# بیخیال»), so they count only after a turn word and never as reported speech.
+_ABANDON_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("ولش", "کن"),
+    ("ول", "کن"),
+    ("بیخیال",),
+    ("بی", "خیال"),
+    ("صبر", "کن"),
+    ("never", "mind"),
+    ("forget", "that"),
+    ("forget", "it"),
+    ("scratch", "that"),
+)
+_TURN_WORDS = frozenset({"نه", "اصلا", "هیچی", "actually", "no", "oh", "wait"})
+_TURN_REACH = 4
+_SAYING_WORDS = frozenset({
+    "گفتم",
+    "گفت",
+    "گفتن",
+    "گفته",
+    "گفتی",
+    "بگو",
+    "بگم",
+    "میگه",
+    "میگم",
+    "said",
+    "say",
+    "says",
+    "told",
+})
+# A stretch dropped next to an explicit cue is not judged as lost text in a
+# long dictation, up to this many words (a sentence or two taken back).
+_CUE_REACH = 40
 
 
 # Spoken delete commands: «این جمله رو پاک کن»، «حذفش کن»، «ولش کن». When cleanup
@@ -408,6 +506,7 @@ _DELETE_POINTERS = frozenset({
 _DROP_IT = frozenset({("ولش", "کن"), ("بیخیال",), ("بی", "خیال")})
 _POINTED = frozenset({("پاک", "کن"), ("پاک", "کنید"), ("حذف", "کن"), ("حذف", "کنید")})
 _DELETE_REACH_FORWARD = 4
+_POINTER_REACH = 6
 _ERASER_BEFORE = frozenset({"مداد", "یه", "یک", "تخته", "شیشه", "تا"})
 _DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _NON_WORD_ZWNJ_RE = re.compile(r"[^\w\s\u200c]")
@@ -417,7 +516,9 @@ _SPAN_TOKEN_RE = re.compile(r"(?:[^\W\u200c]|[\u064b-\u065f\u0670])+")
 def _points_back(words: list[str], i: int, phrase: tuple[str, ...]) -> bool:
     """Return True when the delete phrase at ``i`` is meant for the keyboard."""
     if phrase in _POINTED:
-        return any(w in _DELETE_POINTERS for w in words[max(0, i - 4) : i])
+        # «این پیام فقط تست بود. پاک کن»: the pointer opens the sentence.
+        reach = words[max(0, i - _POINTER_REACH) : i]
+        return any(w in _DELETE_POINTERS for w in reach)
     if phrase in _DROP_IT:
         after = i + len(phrase)
         said_again = set(words[after : after + 4]) & set(words[max(0, i - 4) : i])
@@ -511,12 +612,13 @@ _BARE_ORDINALS = _ORDINALS | frozenset({"یک", "دو", "سه", "چهار", "پ�
 
 
 def _without_structure_commands(
-    words: list[str], joined_before: list[bool]
+    words: list[str], joined_before: list[bool], places: list[int] | None = None
 ) -> tuple[list[str], list[bool]]:
     """
     Strip spoken structure and command phrases before the share checks.
 
-    Same rule as the keyboard's KeptWords.withoutCommands.
+    Same rule as the keyboard's KeptWords.withoutCommands. ``places`` gets
+    the index in ``words`` of every word that stays.
     """
     out: list[str] = []
     joined_out: list[bool] = []
@@ -543,8 +645,33 @@ def _without_structure_commands(
         else:
             out.append(words[i])
             joined_out.append(joined_before[i])
+            if places is not None:
+                places.append(i)
             i += 1
     return out, joined_out
+
+
+def _taken_back_indices(
+    spoken: list[str], places: list[int], dropped: list[int]
+) -> set[int]:
+    """
+    Return the dropped words (indices after the command strip) the speaker took back.
+
+    A stretch of at most _CUE_REACH dropped words counts when it holds, or
+    stands right next to, an explicit cue («نه ببخشید»، «اصلاً ولش کن»،
+    "never mind"): a correction or an abandoned statement in a long
+    dictation is not lost text. ``places`` maps each index to ``spoken``,
+    where the cue words the strip removed still stand.
+    """
+    found: set[int] = set()
+    for run in _runs(sorted(dropped), set()):
+        if len(run) > _CUE_REACH:
+            continue
+        start = places[run[0] - 1] + 1 if run[0] > 0 else 0
+        stop = places[run[-1] + 1] if run[-1] + 1 < len(places) else len(spoken)
+        if stop > start and _explicit_cue(spoken, start, stop - 1):
+            found.update(run)
+    return found
 
 
 def _norm_word_spans(
@@ -562,8 +689,14 @@ def _norm_word_spans(
     return spans
 
 
-def _format_command_indices(words: list[str], dropped: set[int]) -> set[int]:
+def _format_command_indices(
+    words: list[str],
+    dropped: set[int],
+    phrases: tuple[tuple[str, ...], ...] | None = None,
+) -> set[int]:
     """Return indices inside ``dropped`` covered by explicit spoken layout commands."""
+    if phrases is None:
+        phrases = (*_FORMAT_COMMAND_PHRASES, *_BULLET_COMMAND_PHRASES)
     allowed: set[int] = set()
     i = 0
     n = len(words)
@@ -572,7 +705,7 @@ def _format_command_indices(words: list[str], dropped: set[int]) -> set[int]:
             i += 1
             continue
         matched = 0
-        for phrase in _FORMAT_COMMAND_PHRASES:
+        for phrase in phrases:
             plen = len(phrase)
             if (
                 i + plen <= n
@@ -619,19 +752,48 @@ def _has_phrase(run: list[str], phrases: tuple[tuple[str, ...], ...]) -> bool:
     return False
 
 
-def _correction_cue(words: list[str], first: int, last: int) -> bool:
-    """Return True when words[first..last], dropped, reads as a self-correction."""
+def _abandon_cue(words: list[str], first: int, last: int) -> bool:
+    """Return True when words[first..last] holds a statement being dropped."""
+    for i in range(first, last + 1):
+        for phrase in _ABANDON_PHRASES:
+            end = i + len(phrase)
+            if tuple(words[i:end]) != phrase or end > last + 1:
+                continue
+            before = words[max(first, i - _TURN_REACH) : i]
+            turned = any(w in _TURN_WORDS for w in before)
+            reported = any(w in _SAYING_WORDS for w in words[max(0, i - 2) : i])
+            if turned and not reported:
+                return True
+    return False
+
+
+def _explicit_cue(words: list[str], first: int, last: int) -> bool:
+    """Return True when words[first..last] holds words that take back what was said."""
     run = words[first : last + 1]
     if any(w in _CUES for w in run):
         return True
-    if _has_phrase(run, _CORRECTION_PHRASES):
+    if _has_phrase(run, _CORRECTION_PHRASES) or _abandon_cue(words, first, last):
         return True
     pairs = list(itertools.pairwise(run))
     if any(a == b == "نه" for a, b in pairs):
         return True  # «نه نه»
-    if any(a == "یعنی" and b in {"نه", "منظورم"} for a, b in pairs):
+    return any(a == "یعنی" and b in {"نه", "منظورم"} for a, b in pairs)
+
+
+def _correction_cue(words: list[str], first: int, last: int) -> bool:
+    """Return True when words[first..last], dropped, reads as a self-correction."""
+    run = words[first : last + 1]
+    if _explicit_cue(words, first, last):
         return True
     after = words[last + 1 : last + 5]
+    if (
+        len(run) >= 2
+        and run[-1] == "نه"
+        and run[-2] in _NUMBER_WORDS
+        and after
+        and after[0] in _NUMBER_WORDS
+    ):
+        return True  # «ساعت سه نه چهار»: a number takes the place of a number
     if after and run[0] == after[0] and "نه" not in run:
         return True  # a restart: «من دارم، من فکر کنم»، «دو تا، دو تا»
     for i, word in enumerate(words):
@@ -644,15 +806,33 @@ def _correction_cue(words: list[str], first: int, last: int) -> bool:
     return False
 
 
-def _gap_has_newline(
-    result: str, out_spans: list[tuple[str, int, int]], j1: int, j2: int
-) -> bool:
-    """Return True when ``result`` contains a newline at the gap [j1..j2)."""
+def _gap(result: str, out_spans: list[tuple[str, int, int]], j1: int, j2: int) -> str:
+    """Return what ``result`` holds between its words at the gap [j1..j2)."""
     if not out_spans:
-        return "\n" in result
+        return result
     start = out_spans[j1 - 1][2] if j1 > 0 else 0
     end = out_spans[j2][1] if j2 < len(out_spans) else len(result)
-    return "\n" in result[start:end]
+    return result[start:end]
+
+
+# What parts the items of a list written on one line.
+_ITEM_MARKS = frozenset(":،,؛;")
+
+
+def _layout_command_indices(
+    source: list[str], span: set[int], gap: str
+) -> set[int]:
+    """
+    Return the dropped layout commands of ``span`` that the answer executed.
+
+    A line or paragraph command needs a line break at its place. A spoken
+    bullet may also become a list on one line («کارها: خرید، نظافت»).
+    """
+    if "\n" in gap:
+        return _format_command_indices(source, span)
+    if _ITEM_MARKS & set(gap):
+        return _format_command_indices(source, span, _BULLET_COMMAND_PHRASES)
+    return set()
 
 
 _EMOJI_RE = re.compile("[\U0001f000-\U0001faff\u2600-\u27bf\u2b00-\u2bff\u2190-\u21ff\u2300-\u23ff]")
@@ -692,6 +872,23 @@ def _emoji_title_command_indices(
     return found
 
 
+_NUMBERED_LINE = re.compile(r"^[ \t]*[0-9\u06f0-\u06f9]{1,2}[.)][ \t]+\S", re.MULTILINE)
+
+
+def _list_label_indices(source: list[str], dropped: list[int], result: str) -> set[int]:
+    """
+    Return the dropped spoken list labels the answer wrote as list numbers.
+
+    In «اینتر اول شیر اینتر دوم نون», written as a numbered list of two
+    lines, «اول» and «دوم» went into the numbers. Counts only when the
+    answer has a numbered list.
+    """
+    if len(_NUMBERED_LINE.findall(result)) < 2:
+        return set()
+    labels = _BARE_ORDINALS | _LIST_NUMBER_WORDS
+    return {i for i in dropped if source[i] in labels}
+
+
 def _analyze_cleanup_diff(
     source: list[str],
     output: list[str],
@@ -711,8 +908,8 @@ def _analyze_cleanup_diff(
             span = list(range(i1, i2))
             dropped.extend(span)
             del_dropped.update(span)
-            if _gap_has_newline(result, out_spans, j1, j2):
-                format_cmd_indices.update(_format_command_indices(source, set(span)))
+            gap = _gap(result, out_spans, j1, j2)
+            format_cmd_indices.update(_layout_command_indices(source, set(span), gap))
         elif (
             tag == "replace"
             and "".join(source[i1:i2]) != "".join(output[j1:j2])
@@ -726,10 +923,11 @@ def _analyze_cleanup_diff(
             dropped.extend(span)
             if has_equal:
                 del_dropped.update(span)
-            if _gap_has_newline(result, out_spans, j1, j2):
-                format_cmd_indices.update(_format_command_indices(source, set(span)))
+            gap = _gap(result, out_spans, j1, j2)
+            format_cmd_indices.update(_layout_command_indices(source, set(span), gap))
     del_cmd_indices = _delete_command_indices(source, del_dropped, joined_before)
     et_indices = _emoji_title_command_indices(source, set(dropped), result)
+    et_indices |= _list_label_indices(source, dropped, result)
     return (
         dropped,
         format_cmd_indices | del_cmd_indices | et_indices,
@@ -738,29 +936,47 @@ def _analyze_cleanup_diff(
     )
 
 
+_REPEAT_MAX = 6
+
+
 def _repeated_indices(source: list[str], dropped: list[int]) -> set[int]:
     """
-    Dropped words that only repeat a neighbour: «من من» or «تا فردا تا فردا».
+    Return the dropped words that only repeat a neighbour.
 
-    Removing a stutter is the plain cleanup the person asked for, not a lost word.
-    A one- or two-word stretch counts when the same words stand right before or
-    right after it.
+    «من من» or «می‌خواستم بگم، می‌خواستم بگم».
+    Removing a stutter or a restarted phrase is the plain cleanup the person
+    asked for, not a lost word. A stretch of up to _REPEAT_MAX words counts
+    when the same words stand right before or right after it; a hesitation
+    sound between the two copies («we should uh we should») does not part them.
     """
     gone = set(dropped)
+    kept = [i for i, word in enumerate(source) if not _is_filler(word)]
+    words = [source[i] for i in kept]
     found: set[int] = set()
-    n = len(source)
-    for i in dropped:
-        for size in (1, 2):
-            for start in range(i - size + 1, i + 1):
-                end = start + size
-                if start < 0 or end > n or not set(range(start, end)) <= gone:
-                    continue
-                chunk = source[start:end]
-                if source[end : end + size] == chunk or (
-                    start - size >= 0 and source[start - size : start] == chunk
-                ):
-                    found.update(range(start, end))
+    n = len(words)
+    for size in range(1, _REPEAT_MAX + 1):
+        for start in range(n - 2 * size + 1):
+            first = range(start, start + size)
+            second = range(start + size, start + 2 * size)
+            if words[first.start : first.stop] != words[second.start : second.stop]:
+                continue
+            for copy in (first, second):
+                if all(kept[k] in gone for k in copy):
+                    found.update(kept[k] for k in copy)
+                    break
     return found
+
+
+def _runs(indices: list[int], skip: set[int]) -> list[list[int]]:
+    """Split sorted ``indices`` into stretches parted only by ``skip`` words."""
+    runs: list[list[int]] = []
+    for i in indices:
+        last = runs[-1][-1] if runs else None
+        if last is not None and all(k in skip for k in range(last + 1, i)):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
 
 
 def short_cleanup_ok(text: str, result: str) -> bool:
@@ -769,11 +985,12 @@ def short_cleanup_ok(text: str, result: str) -> bool:
 
     Under MIN_CHECKED_WORDS the word count cannot tell a dropped «آها» or a
     «شنبه نه، یکشنبه بیا» turned into «یکشنبه بیا». The only words that may
-    go are fillers, executed spoken layout commands (when a newline appears at
-    that exact gap in the output), executed spoken delete commands, and one
-    stretch that reads as a self-correction (a cue such as «ببخشید»/«منظورم»/
-    «نه نه»/«دوباره میگم», a restart, or the same slot said again). A long text
-    is left to kept_enough_words.
+    go are fillers, repeated words, executed spoken layout commands (when a
+    newline appears at that exact gap in the output), executed spoken delete
+    commands, and stretches that each read as a self-correction or a statement
+    taken back (a cue such as «ببخشید»/«منظورم»/«نه نه»/«دوباره میگم»/«ولش کن»,
+    a restart, or the same slot said again). A long text is left to
+    kept_enough_words.
     """
     source, joined_before = _norm_words_with_zwnj(text)
     if len(source) >= MIN_CHECKED_WORDS:
@@ -786,22 +1003,94 @@ def short_cleanup_ok(text: str, result: str) -> bool:
     if dropped and output and not any(tag == "equal" for tag, *_ in opcodes):
         return False
     repeats = _repeated_indices(source, dropped)
-    real = [
+    free = {
         i
-        for i in dropped
-        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
-    ]
-    if not real:
-        return True
-    first, last = min(real), max(real)
-    between = [
-        i
-        for i in range(first, last + 1)
-        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
-    ]
-    if set(between) != set(real):
-        return False  # real words dropped in two places
-    return _correction_cue(source, first, last)
+        for i in range(len(source))
+        if _is_filler(source[i]) or i in cmd_indices or i in repeats
+    }
+    real = sorted(i for i in dropped if i not in free)
+    # Every dropped stretch must read as taken back by the speaker.
+    return all(
+        _correction_cue(source, run[0], run[-1]) for run in _runs(real, free)
+    )
+
+
+_LIST_LINE = re.compile(r"^([ \t]*)([0-9\u06f0-\u06f9]{1,2})([.)])(?=[ \t]+\S)")
+_PERSIAN_LETTER = re.compile(r"[\u0621-\u064a\u067e-\u06cc]")
+_TO_PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def tidy_layout(result: str) -> str:
+    """
+    Return a cleanup answer with its layout made regular; no word changes.
+
+    Spaces at line ends go (a model's markdown line break). The numbers of
+    list lines are written in the script of the text: Persian digits in a
+    text with Persian letters, "1." in one without.
+    """
+    persian = _PERSIAN_LETTER.search(result) is not None
+    lines = []
+    for line in result.strip().split("\n"):
+        line = line.rstrip()
+        mark = _LIST_LINE.match(line)
+        if mark:
+            digits = mark.group(2).translate(_DIGITS)
+            if persian:
+                digits = digits.translate(_TO_PERSIAN_DIGITS)
+            line = f"{mark.group(1)}{digits}{line[mark.end(2) :]}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# A cleanup writes the person's words: a few new ones are repairs of misheard
+# words, many are the model talking (an answer, a note, its reasoning).
+MAX_NEW_WORDS = 4
+MAX_NEW_SHARE = 0.3
+
+
+def _plain_tokens(text: str) -> list[list[str]]:
+    """Return each written word of ``text`` as its half-space parts, normalised."""
+    text = _DIACRITICS_RE.sub("", text)
+    text = text.replace("\u064a", "\u06cc").replace("\u0643", "\u06a9").lower()
+    text = _NON_WORD_ZWNJ_RE.sub(" ", text.translate(_DIGITS))
+    tokens = (token.split("\u200c") for token in text.split())
+    words = ([part for part in parts if part] for parts in tokens)
+    return [parts for parts in words if parts]
+
+
+# Endings the recogniser writes joined and a cleanup parts with a half-space.
+_SUFFIXES = ("ها", "های", "هایی", "ی", "ه", "م", "ت", "ش", "مون", "تون", "شون")  # ruff: ignore[ambiguous-unicode-character-string] -- Persian endings
+
+
+def added_too_much(text: str, result: str) -> bool:
+    """
+    Check whether a plain cleanup wrote text the person did not say.
+
+    New words are those of the answer that are not in the dictation, written
+    apart, joined or with a half-space («می خوام» = «می‌خوام» = «میخوام»);
+    list numbers do not count. More than MAX_NEW_WORDS of them and more than
+    MAX_NEW_SHARE of the dictation's word count is not a cleanup.
+    """
+    source = _plain_tokens(text)
+    flat = [part for parts in source for part in parts]
+    known = set(flat)
+    known.update("".join(parts) for parts in source)
+    known.update(a + b for a, b in itertools.pairwise(flat))
+    new = 0
+    for parts in _plain_tokens(result):
+        whole = "".join(parts)
+        if whole.isdigit() or whole in known or all(part in known for part in parts):
+            continue
+        if any(
+            whole.endswith(end) and whole[: -len(end)] in known for end in _SUFFIXES
+        ):
+            continue  # a joined plural written with a half-space
+        if len(parts) > 1 and (parts[0] in {"می", "نمی"} or parts[-1] in _SUFFIXES):
+            joined = [p for p in parts if p not in {"می", "نمی"} | set(_SUFFIXES)]
+            if any("".join(joined) in word for word in known):
+                continue  # a joined verb prefix written with a half-space
+        new += 1
+    return new > MAX_NEW_WORDS and new > MAX_NEW_SHARE * len(flat)
 
 
 def output_failure(style: str | None, text: str, task: PrompticTask) -> str | None:
@@ -820,6 +1109,8 @@ def output_failure(style: str | None, text: str, task: PrompticTask) -> str | No
         reason = CLEANUP_SHORT
     elif style is None and not short_cleanup_ok(text, result):
         reason = CLEANUP_DROPPED
+    elif style is None and added_too_much(text, result):
+        reason = CLEANUP_ADDED
     elif not rewrite_output_ok(style, text, result):
         reason = REWRITE_FAILED
     else:
@@ -848,6 +1139,8 @@ def part_failure(part: str, result: str, meta: dict[str, object]) -> str | None:
         return CLEANUP_SHORT
     if not short_cleanup_ok(part, result):
         return CLEANUP_DROPPED
+    if added_too_much(part, result):
+        return CLEANUP_ADDED
     return None
 
 
@@ -1015,6 +1308,15 @@ async def _whole_text_cleanup(task: PrompticTask, chars: int) -> bool:
     return True
 
 
+async def _tidy_result(task: PrompticTask) -> None:
+    """Store a finished whole-text cleanup with its layout made regular."""
+    if task.task_status != TaskStatusEnum.completed or not task.result:
+        return
+    tidied = tidy_layout(task.result)
+    if tidied != task.result:
+        await task.update_and_emit(result=tidied)
+
+
 # The parts path waits this long for the quota check after the cleanup.
 QUOTA_WAIT_S = 0.5
 # Charges of keyboard cleanups still being written (kept so they are not
@@ -1104,7 +1406,7 @@ async def _keyboard_cleanup(task: PrompticTask, text: str, terms: list[str]) -> 
 
 def _raw_reason(outcome: fast_cleanup.Outcome) -> str:
     """Name why no part came back clean: a rejected answer, else too late."""
-    for name in (CLEANUP_CUT, CLEANUP_SHORT, CLEANUP_DROPPED):
+    for name in (CLEANUP_CUT, CLEANUP_SHORT, CLEANUP_DROPPED, CLEANUP_ADDED):
         if any(name in str(part.reason) for part in outcome.parts):
             return name
     return CLEANUP_TIMEOUT
@@ -1156,7 +1458,7 @@ async def cleanup_dictation(
     # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
     cleaned_input = text
     if style is None:
-        without_marker = re.sub(r"(?i)\b(?:end|<end>|\[end\])\b[.\s]*$", "", text)
+        without_marker = re.sub(END_MARKER, "", text)
         cleaned_input = without_marker.strip() or text
 
     terms = await get_vocabulary_terms(tenant_id=tenant_id, user_id=user_id)
@@ -1200,6 +1502,7 @@ async def cleanup_dictation(
             return task
         if not await _whole_text_cleanup(task, len(cleaned_input)):
             return task
+        await _tidy_result(task)
     else:
         await promptic_services.process_promptic(task, sync=True)
     if task.task_status == TaskStatusEnum.completed and task.result:
