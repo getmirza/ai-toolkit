@@ -167,7 +167,8 @@ async def stop_background_work(app: object, limit: float | None = None) -> bool:
         return True
     logger.warning(
         "Background workers still running after %.0fs; cancelling them. "
-        "Jobs they started are acked and NOT re-queued (see the "
+        "Free-tier jobs they started stay in flight and run again after the "
+        "restart; other started jobs are acked and NOT re-queued (see the "
         "job_interrupted lines); jobs not yet claimed stay queued.",
         limit,
     )

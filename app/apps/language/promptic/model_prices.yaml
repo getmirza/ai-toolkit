@@ -28,6 +28,10 @@ models:
     input: 2.00
     output: 10.00
     source: openrouter anthropic/claude-sonnet-5.5
+  cc/claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    source: openrouter anthropic/claude-haiku-5.5 (same model through the gateway)
   cursor/claude-haiku-5-5:
     input: 0.10
     output: 0.50
@@ -111,6 +115,24 @@ models:
     input: 0.25
     output: 1.50
     source: openrouter google/gemini-3.1-flash-lite (Gemini API, GEMINI_API_KEY)
+  # Evaluation model until 2027-01-13; Cerebras shows no price. $0 here bills the user nothing.
+  direct:cerebras/inkling-2-small:
+    input: 0.00
+    output: 0.00
+    source: cerebras.ai/pricing (evaluation, no price listed), read 2026-12-14
+  # Third-party price listings (Oct 2026); Cerebras' own page shows no table. Confirm before budgeting.
+  direct:cerebras/gpt-oss-120b:
+    input: 0.35
+    output: 0.75
+    source: third-party price lists, 2026-10 (not the Cerebras page)
+  direct:openrouter/minimax/minimax-m3.1-flash:
+    input: 0.15
+    output: 0.60
+    source: openrouter minimax/minimax-m3.1-flash, read 2026-12-14
+  direct:openrouter/z-ai/glm-5.3-flash:
+    input: 0.07
+    output: 0.24
+    source: openrouter z-ai/glm-5.3-flash, read 2026-12-14
   direct:groq/qwen/qwen3.8-27b:
     input: 0.15
     output: 1.875

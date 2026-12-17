@@ -79,3 +79,13 @@ async def test_config_endpoint_merges_release(httpx_mock) -> None:
     assert cfg["latest_version"] == "0.9.32"
     assert cfg["telemetry_enabled"] is True
     assert "sha256" not in cfg
+
+
+def test_the_checksum_is_passed_on_only_when_valid():
+    from apps.dictation.release import _valid
+
+    base = {"latest_version": "1.0", "update_url": "https://getmirza.ir/app/x.apk"}
+    good = "AB" * 32
+    assert _valid({**base, "sha256": good})["sha256"] == good.lower()
+    assert "sha256" not in _valid({**base, "sha256": "nothex"})
+    assert "sha256" not in _valid(base)

@@ -336,3 +336,61 @@ class TestHistoryPublicAudioUrl:
             )
 
         assert items[0]["audio_url"] == "https://getmirza.ir/api/media/v1/f/abc123"
+
+
+def test_cerebras_keeps_reasoning_effort_for_keyboard_cleanup():
+    from apps.dictation import fast_cleanup  # noqa: F401  (installs the shim)
+    from utils.integrations import openrouter as client
+
+    body = {"messages": [], "reasoning_effort": "none"}
+    sent = client.adapt_request("cerebras", "inkling-2-small", body, stream=False)
+    assert sent["reasoning_effort"] == "low"
+    body["reasoning_effort"] = "low"
+    sent = client.adapt_request("cerebras", "gpt-oss-120b", body, stream=False)
+    assert sent["reasoning_effort"] == "low"
+    sent = client.adapt_request("groq", "x", body, stream=False)
+    assert "reasoning_effort" not in sent or sent["reasoning_effort"] != "none"
+
+
+@pytest.mark.parametrize(
+    ("said", "written", "ok"),
+    [
+        ("ممنون از لطفت اموجی قلب", "ممنون از لطفت ❤️", True),
+        ("ممنون از لطفت اموجی قلب", "ممنون از لطفت", False),
+        (
+            "عنوان گزارش هفتگی فروش این هفته ده درصد بیشتر شد",
+            "گزارش هفتگی\n\nفروش این هفته ده درصد بیشتر شد",
+            True,
+        ),
+        ("این عنوان رو بنویس برام لطفا", "این رو بنویس برام لطفا", False),
+        (
+            "عنوان کارهای امروز یک پرامپت رو تست کنیم دو نتیجه رو بنویسیم سه اموجی خنده برای رضا بفرستیم",
+            "کارهای امروز\n\n۱. پرامپت رو تست کنیم\n۲. نتیجه رو بنویسیم\n۳. 😂 برای رضا بفرستیم",
+            True,
+        ),
+    ],
+)
+def test_emoji_and_title_commands_pass_the_cleanup_guard_only_when_executed(said, written, ok):
+    from apps.dictation.services import kept_enough_words, short_cleanup_ok
+
+    assert (short_cleanup_ok(said, written) and kept_enough_words(said, written)) is ok
+
+
+@pytest.mark.parametrize(
+    ("said", "written", "ok"),
+    [
+        ("من من فکر می‌کنم که که باید قیمت رو رو عوض کنیم", "من فکر می‌کنم که باید قیمت رو عوض کنیم", True),
+        ("ما باید باید گزارش رو تا فردا تا فردا تحویل بدیم", "ما باید گزارش رو تا فردا تحویل بدیم", True),
+        ("ما باید گزارش رو تا فردا تحویل بدیم و بعد برگردیم", "ما باید گزارش رو و بعد برگردیم", False),
+    ],
+)
+def test_removing_a_stutter_is_not_a_lost_word(said, written, ok):
+    from apps.dictation.services import short_cleanup_ok
+
+    assert short_cleanup_ok(said, written) is ok
+
+
+def test_emoji_command_misheard_as_moji_still_passes_the_guard():
+    from apps.dictation.services import short_cleanup_ok
+
+    assert short_cleanup_ok("سلام موجی لبخند امروز هوا خوبه", "سلام 😊 امروز هوا خوبه")

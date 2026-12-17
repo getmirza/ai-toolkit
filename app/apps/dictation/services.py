@@ -12,15 +12,17 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from beanie import UpdateResponse
 from fastapi_mongo_base.errors import NotFoundError
 from fastapi_mongo_base.tasks import TaskStatusEnum
+from pymongo.errors import DuplicateKeyError
 
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
 from utils.billing import finance
 
 from . import fast_cleanup
-from .models import DictationVocabulary
+from .models import DictationKeyboardSync, DictationVocabulary
 from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
 
 logger = logging.getLogger(__name__)
@@ -653,6 +655,43 @@ def _gap_has_newline(
     return "\n" in result[start:end]
 
 
+_EMOJI_RE = re.compile("[\U0001f000-\U0001faff\u2600-\u27bf\u2b00-\u2bff\u2190-\u21ff\u2300-\u23ff]")
+# The recogniser also writes «موجی» and «ایمجی» for «اموجی» (owner dictation, 14 Dec 2026).
+_EMOJI_WORDS = frozenset({"اموجی", "ایموجی", "موجی", "امجی", "ایمجی", "emoji"})
+_TITLE_WORDS = frozenset({"عنوان", "تیتر"})
+_EMOJI_NAME_REACH = 3
+_LIST_NUMBER_WORDS = frozenset({"یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده"})
+
+
+def _emoji_title_command_indices(
+    source: list[str], dropped: set[int], result: str
+) -> set[int]:
+    """
+    Spoken «اموجی X» and a leading «عنوان»/«تیتر» that the answer executed.
+
+    «اموجی» plus the up to three dropped words that name it count as executed only
+    when the answer holds an emoji. A first word «عنوان»/«تیتر» counts as executed
+    when it was dropped and the answer has a line break (title line, then text).
+    The client KeptWords does not judge such short texts, and longer ones have room
+    for the two or three dropped words, so no client change is needed.
+    """
+    found: set[int] = set()
+    has_emoji = _EMOJI_RE.search(result) is not None
+    for i in sorted(dropped):
+        if has_emoji and source[i] in _EMOJI_WORDS:
+            found.add(i)
+            # «سه اموجی خنده» in a list: the number turned into «۳.» in the same stretch.
+            if i - 1 in dropped and source[i - 1] in _LIST_NUMBER_WORDS:
+                found.add(i - 1)
+            k = i + 1
+            while k in dropped and k <= i + _EMOJI_NAME_REACH:
+                found.add(k)
+                k += 1
+        elif i == 0 and source[i] in _TITLE_WORDS and "\n" in result.strip():
+            found.add(i)
+    return found
+
+
 def _analyze_cleanup_diff(
     source: list[str],
     output: list[str],
@@ -690,7 +729,38 @@ def _analyze_cleanup_diff(
             if _gap_has_newline(result, out_spans, j1, j2):
                 format_cmd_indices.update(_format_command_indices(source, set(span)))
     del_cmd_indices = _delete_command_indices(source, del_dropped, joined_before)
-    return dropped, format_cmd_indices | del_cmd_indices, del_cmd_indices, opcodes
+    et_indices = _emoji_title_command_indices(source, set(dropped), result)
+    return (
+        dropped,
+        format_cmd_indices | del_cmd_indices | et_indices,
+        del_cmd_indices | et_indices,
+        opcodes,
+    )
+
+
+def _repeated_indices(source: list[str], dropped: list[int]) -> set[int]:
+    """
+    Dropped words that only repeat a neighbour: «من من» or «تا فردا تا فردا».
+
+    Removing a stutter is the plain cleanup the person asked for, not a lost word.
+    A one- or two-word stretch counts when the same words stand right before or
+    right after it.
+    """
+    gone = set(dropped)
+    found: set[int] = set()
+    n = len(source)
+    for i in dropped:
+        for size in (1, 2):
+            for start in range(i - size + 1, i + 1):
+                end = start + size
+                if start < 0 or end > n or not set(range(start, end)) <= gone:
+                    continue
+                chunk = source[start:end]
+                if source[end : end + size] == chunk or (
+                    start - size >= 0 and source[start - size : start] == chunk
+                ):
+                    found.update(range(start, end))
+    return found
 
 
 def short_cleanup_ok(text: str, result: str) -> bool:
@@ -715,14 +785,19 @@ def short_cleanup_ok(text: str, result: str) -> bool:
     )
     if dropped and output and not any(tag == "equal" for tag, *_ in opcodes):
         return False
-    real = [i for i in dropped if source[i] not in _FILLERS and i not in cmd_indices]
+    repeats = _repeated_indices(source, dropped)
+    real = [
+        i
+        for i in dropped
+        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
+    ]
     if not real:
         return True
     first, last = min(real), max(real)
     between = [
         i
         for i in range(first, last + 1)
-        if source[i] not in _FILLERS and i not in cmd_indices
+        if source[i] not in _FILLERS and i not in cmd_indices and i not in repeats
     ]
     if set(between) != set(real):
         return False  # real words dropped in two places
@@ -803,6 +878,98 @@ async def set_vocabulary_terms(
             "terms": terms,
         })
     return await DictationVocabulary.update_item(doc, {"terms": terms})
+
+
+async def _keyboard_sync_doc(
+    *, tenant_id: str, user_id: str
+) -> DictationKeyboardSync | None:
+    return await DictationKeyboardSync.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": False,
+    })
+
+
+async def get_keyboard_sync(
+    *, tenant_id: str, user_id: str
+) -> DictationKeyboardSync | None:
+    """Return the user's synced keyboard settings, if any were saved."""
+    return await _keyboard_sync_doc(tenant_id=tenant_id, user_id=user_id)
+
+
+class KeyboardSyncConflictError(Exception):
+    """The account copy changed since the client read it (``base_version``)."""
+
+    def __init__(self, version: int) -> None:
+        """Keep the account's current version for the 409 answer."""
+        super().__init__(version)
+        self.version = version
+
+
+async def set_keyboard_sync(
+    *,
+    tenant_id: str,
+    user_id: str,
+    changes: dict[str, object],
+    base_version: int | None = None,
+) -> DictationKeyboardSync:
+    """
+    Store the fields in ``changes``; the others keep their saved value.
+
+    Every stored write adds one to ``version``, in one conditional update:
+    with ``base_version`` the write happens only if the account is still at
+    that version, so two writers cannot both pass the check. The write does
+    not go through ``update_item``/``create_item``, so no audit row ever
+    holds pin text.
+    """
+    if "voice_print" in changes and changes["voice_print"] is None:
+        changes = {**changes, "voice_model": None}
+    owner = {"tenant_id": tenant_id, "user_id": user_id, "is_deleted": False}
+    doc = await DictationKeyboardSync.find_one(owner)
+    if doc is None:
+        if base_version not in (None, 0):
+            raise KeyboardSyncConflictError(0)
+        try:
+            return await DictationKeyboardSync(
+                tenant_id=tenant_id, user_id=user_id, **changes, version=1
+            ).insert()
+        except DuplicateKeyError as exc:
+            # Another first write for this user landed in between.
+            raise KeyboardSyncConflictError(1) from exc
+    match = owner if base_version is None else {**owner, "version": base_version}
+    updated = await DictationKeyboardSync.find_one(match).update(
+        {
+            "$set": {**changes, "updated_at": datetime.now(UTC)},
+            "$inc": {"version": 1},
+        },
+        response_type=UpdateResponse.NEW_DOCUMENT,
+    )
+    if updated is None:
+        current = await DictationKeyboardSync.find_one(owner)
+        raise KeyboardSyncConflictError(current.version if current else 0)
+    return updated
+
+
+async def delete_keyboard_sync(*, tenant_id: str, user_id: str) -> None:
+    """
+    Remove the pins from the account; the voice print is left as it is.
+
+    The version goes back to 0, so a phone that synced before sees a lower
+    version, forgets what it synced and offers its own pins again only if
+    its switches are still on.
+    """
+    await DictationKeyboardSync.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "is_deleted": False,
+    }).update({
+        "$set": {
+            "clip_pins": [],
+            "emoji_pins": [],
+            "version": 0,
+            "updated_at": datetime.now(UTC),
+        }
+    })
 
 
 def merge_context_terms(context: object, terms: list[str]) -> object:

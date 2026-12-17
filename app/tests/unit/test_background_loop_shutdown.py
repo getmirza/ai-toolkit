@@ -256,7 +256,11 @@ class TestNoNewJobAfterShutdown:
                     task.cancel()
 
         assert "free_fallback.job_interrupted capability=ocr task=A" in caplog.text
-        assert await redis.llen(queue.INFLIGHT_KEY) == 0  # acked while Redis is open
+        # A cut job is not done: it stays in flight and the next process runs it.
+        assert await redis.llen(queue.INFLIGHT_KEY) == 1
+        assert await queue.recover_inflight(redis) == 1
+        assert await _free_queue(redis) == ["A"]
+        assert await redis.get(queue.SLOT_KEY_PREFIX + "workspace:a") is not None
 
 
 class TestStopSignalDrain:

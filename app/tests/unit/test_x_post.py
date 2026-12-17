@@ -11,6 +11,7 @@ from apps.transcribe.x_post import (
     XPostUnavailableError,
     article_markdown,
     post_from_payload,
+    with_photo_sections,
     x_status_id,
 )
 
@@ -95,6 +96,70 @@ class TestXPostParsing:
         with pytest.raises(XPostUnavailableError):
             post_from_payload(_tweet(text=""))
 
+    def test_photo_post_extracts_photos_and_keeps_has_video_false(self) -> None:
+        photo_url = "https://pbs.twimg.com/media/HXWNgXYXwAAww7v.jpg?name=orig"
+        post = post_from_payload(
+            _tweet(
+                media={
+                    "all": [{"type": "photo", "url": photo_url, "altText": "Chart"}],
+                    "photos": [{"type": "photo", "url": photo_url, "altText": "Chart"}],
+                }
+            )
+        )
+        assert post.has_video is False
+        assert post.photo_urls == (photo_url,)
+        assert post.photo_alts == ("Chart",)
+
+    def test_photo_only_post_does_not_raise_empty(self) -> None:
+        photo_url = "https://pbs.twimg.com/media/ONLY_PHOTO.jpg"
+        post = post_from_payload(
+            _tweet(text="", media={"photos": [{"type": "photo", "url": photo_url}]})
+        )
+        assert post.photo_urls == (photo_url,)
+        assert post.has_video is False
+
+    def test_quoted_article_renders_article_body(self) -> None:
+        post = post_from_payload(
+            _tweet(
+                text="Look at this article",
+                quote={
+                    "author": {"screen_name": "PaulKlayVC"},
+                    "text": "https://x.com/i/article/123",
+                    "article": _ARTICLE,
+                },
+            )
+        )
+        assert "> @PaulKlayVC:" in post.markdown
+        assert "> # Harness Engineering" in post.markdown
+        assert "> Intro line." in post.markdown
+
+    def test_unknown_media_type_is_recorded_as_dropped(self) -> None:
+        post = post_from_payload(
+            _tweet(media={"all": [{"type": "poll_card", "url": "https://x.com/p"}]})
+        )
+        assert post.dropped_media_types == ("poll_card",)
+
+    def test_with_photo_sections_inserts_before_byline_and_skips_no_text_boilerplate(
+        self,
+    ) -> None:
+        url = "https://pbs.twimg.com/media/X.jpg"
+        post = XPost(
+            title="T",
+            markdown="Post body\n\n---\n\nAuthor (@a) — https://x.com/a/status/1",
+            has_video=False,
+            photo_urls=(url,),
+        )
+        with_ocr = with_photo_sections(post, [(url, "", "Databricks\nAppLovin")])
+        assert with_ocr.index("### متن تصویر") > with_ocr.index("Post body")
+        assert with_ocr.index("AppLovin") < with_ocr.index("---")
+        assert f"[مشاهده تصویر]({url})" in with_ocr
+
+        no_text = with_photo_sections(
+            post, [(url, "", "There is no text in the provided image.")]
+        )
+        assert "There is no text" not in no_text
+        assert f"[تصویر پیوست]({url})" in no_text
+
 
 def _task() -> MagicMock:
     task = MagicMock()
@@ -138,6 +203,60 @@ class TestXPostTranscribeRouting:
         assert out.task_status == TaskStatusEnum.completed
         assert out.result == "Body"
         assert out.provider_meta["title"] == "Title"
+        assert out.provider_meta["source"] == "x_post"
+        assert out.provider_meta["has_video"] is False
+        assert out.provider_meta["has_photos"] is False
+
+    async def test_photo_post_ocrs_attached_image_and_records_meta(self) -> None:
+        photo_url = "https://pbs.twimg.com/media/HXWNgXYXwAAww7v.jpg?name=orig"
+        post = XPost(
+            title="Persian founders",
+            markdown="Intro\n\n---\n\nAuthor (@a) — https://x.com/a/status/1",
+            has_video=False,
+            photo_urls=(photo_url,),
+            photo_alts=("",),
+        )
+        task = _task()
+        fake_response = MagicMock(content=b"fake-jpg-bytes")
+        fake_response.raise_for_status = MagicMock()
+        fake_client = AsyncMock()
+        fake_client.get = AsyncMock(return_value=fake_response)
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=None)
+        with (
+            patch.object(services, "fetch_x_post", new=AsyncMock(return_value=post)),
+            patch.object(services.httpx, "AsyncClient", return_value=fake_client),
+            patch(
+                "apps.ocr.ocr_services.ocr_to_text",
+                new=AsyncMock(return_value="AppLovin - Adam Foroughi"),
+            ),
+        ):
+            out = await services.process_transcribe(task)
+
+        assert out.task_status == TaskStatusEnum.completed
+        assert "AppLovin - Adam Foroughi" in out.result
+        assert f"[مشاهده تصویر]({photo_url})" in out.result
+        assert out.provider_meta["has_video"] is False
+        assert out.provider_meta["has_photos"] is True
+        assert out.provider_meta["photo_count"] == 1
+        assert out.provider_meta["photo_ocr_succeeded"] == 1
+        assert out.provider_meta["photo_ocr_failed"] == 0
+
+    async def test_unsafe_photo_url_is_skipped_and_recorded_as_gap(self) -> None:
+        bad_url = "https://127.0.0.1/secret.jpg"
+        post = XPost(
+            title="Title",
+            markdown="Body",
+            has_video=False,
+            photo_urls=(bad_url,),
+        )
+        task = _task()
+        with patch.object(services, "fetch_x_post", new=AsyncMock(return_value=post)):
+            out = await services.process_transcribe(task)
+
+        assert out.task_status == TaskStatusEnum.completed
+        assert out.provider_meta["photo_ocr_failed"] == 1
+        assert out.provider_meta["photo_ocr_succeeded"] == 0
 
     async def test_video_post_falls_back_to_text(self) -> None:
         from apps.transcribe.x_media import XMediaDownloadError
