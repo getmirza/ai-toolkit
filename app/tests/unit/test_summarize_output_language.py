@@ -162,6 +162,25 @@ def test_persian_source_on_auto_names_persian_with_persian_typography() -> None:
 
 
 @pytest.mark.unit
+def test_persian_output_writes_person_and_place_names_in_persian_script() -> None:
+    """A Persian summary of an English source writes میناب, not Minab."""
+    system, _user = _render({"content": ENGLISH, "language": "fa"})
+    assert "person and place names in Persian script" in system
+    assert "Keep technical terms, product names, code, URLs and handles" in system
+    assert "Keep names and technical terms as in the source" not in system
+    assert "script of a person or place name changes to Persian" in system
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("language", ["English", "Arabic", "German"])
+def test_other_output_languages_keep_names_as_in_the_source(language) -> None:
+    system, _user = _render({"content": ENGLISH, "language": language})
+    assert "Keep names and technical terms as in the source." in system
+    assert "year and name exactly as the source has it" in system
+    assert "Persian script" not in system
+
+
+@pytest.mark.unit
 def test_missing_language_variable_follows_the_source() -> None:
     _system, user = _render({"content": ENGLISH})
     assert _named_language(user) == "English"
