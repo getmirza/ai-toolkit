@@ -234,6 +234,82 @@ class TestGuardStillRefuses:
         written = "می‌خوام کتاب‌ها رو فردا به کتابخونه پس بدم، چون مهلتش تموم می‌شه."
         assert not services.added_too_much(said, written)
 
+    def test_an_apology_is_no_cue_to_drop_what_follows_it(self) -> None:
+        said = "ببخشید که دیر جواب دادم این هفته خیلی سرم شلوغ بود " + LONG
+        assert services.part_failure(said, LONG, {}) == services.CLEANUP_SHORT
+
+    def test_a_cue_at_the_start_of_a_short_loss(self) -> None:
+        said = "ببخشید که دیر جواب دادم سرم شلوغ بود فردا میام دفتر"
+        written = "فردا میام دفتر."
+        assert services.part_failure(said, written, {}) == services.CLEANUP_DROPPED
+
+    def test_a_list_does_not_excuse_a_number_lost_elsewhere(self) -> None:
+        said = (
+            "بودجه سه میلیون تومنه و دو تا کار داریم یک خرید سرور دو تمدید دامنه"
+        )
+        kept = "بودجه سه میلیون تومنه و دو تا کار داریم:\n\n۱. خرید سرور\n۲. تمدید دامنه"
+        assert services.part_failure(said, kept, {}) is None
+        lost = kept.replace("سه میلیون", "میلیون")
+        assert services.part_failure(said, lost, {}) == services.CLEANUP_DROPPED
+
+    @pytest.mark.parametrize(
+        ("said", "written"),
+        [
+            (
+                "پول ریکوئست رو مرج کن بعد دیپلوی کن روی استیجینگ",
+                "pull request رو merge کن، بعد deploy کن روی staging.",
+            ),
+            (
+                "برنچ فیچر رو ریبیس کن روی مین و پوش کن بعد پایپلاین رو چک کن",
+                "branch feature رو rebase کن روی main و push کن، بعد pipeline رو چک کن.",
+            ),
+        ],
+    )
+    def test_spoken_tech_words_written_in_latin_are_not_new(
+        self, said: str, written: str
+    ) -> None:
+        assert not services.added_too_much(said, written)
+        assert services.part_failure(said, written, {}) is None
+
+    def test_latin_words_that_sound_like_nothing_said_are_new(self) -> None:
+        said = "پول ریکوئست رو مرج کن بعد دیپلوی کن روی استیجینگ"
+        written = "please review the changes carefully before the weekend"
+        assert services.added_too_much(said, written)
+
+    def test_many_new_words_in_a_long_dictation(self) -> None:
+        note = " توجه کنید که این گزارش را دستیار هوشمند با دقت کامل مرتب کرده و هیچ نکته‌ای جا نمانده است"
+        assert services._new_words(LONG, LONG + note) > services.MAX_NEW_WORDS_LONG
+        assert services.added_too_much(LONG, LONG + note)
+        assert services.part_failure(LONG, LONG + note, {}) is not None
+
+    @pytest.mark.parametrize(
+        ("said", "written"),
+        [
+            ("جلسه فردا ساعت چهار برگزار می‌شه", "جلسه فردا ساعت ۵ برگزار می‌شه."),
+            ("جلسه فردا ساعت چهار برگزار می‌شه", "جلسه فردا ساعت پنج برگزار می‌شه."),
+            ("قیمتش صد و بیست تومنه", "قیمتش ۱۳۰ تومنه."),
+            ("we need three servers", "We need 4 servers."),
+        ],
+    )
+    def test_a_number_nobody_said(self, said: str, written: str) -> None:
+        assert services.invented_number(said, written)
+        assert services.part_failure(said, written, {}) is not None
+
+    @pytest.mark.parametrize(
+        ("said", "written"),
+        [
+            *OWNER_EXAMPLES,
+            ("ساعت سه، نه ببخشید چهار بیا", "ساعت چهار بیا."),
+            ("قیمتش صد و بیست و پنج تومنه", "قیمتش ۱۲۵ تومنه."),
+            ("پنجشنبه ساعت ده بیا", "پنج‌شنبه ساعت ۱۰ بیا."),
+            ("دوتا نون بخر", "دو تا نون بخر."),
+            ("we have three jobs one logs two bugs three release", "We have three jobs:\n\n1. logs\n2. bugs\n3. release"),
+            ("برای سفر بولت پاسپورت بولت شارژر", "برای سفر:\n\n• پاسپورت\n• شارژر"),
+        ],
+    )
+    def test_numbers_that_were_said(self, said: str, written: str) -> None:
+        assert not services.invented_number(said, written)
+
     def test_a_refused_answer_gives_the_raw_text_back(self) -> None:
         assert services.CLEANUP_ADDED in services.RAW_TEXT_ERRORS
 

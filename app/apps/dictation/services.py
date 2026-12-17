@@ -460,6 +460,11 @@ _SAYING_WORDS = frozenset({
 # A stretch dropped next to an explicit cue is not judged as lost text in a
 # long dictation, up to this many words (a sentence or two taken back).
 _CUE_REACH = 40
+# Where in such a stretch the cue must stand, counted from its end: a
+# correction cue is its last words; an abandoning phrase may be followed by
+# a closing clause («… اصلاً ولش کن، اینو بعداً تو جلسه می‌گم»).
+_CUE_ZONE = 4
+_ABANDON_ZONE = 20
 
 
 # Spoken delete commands: «این جمله رو پاک کن»، «حذفش کن»، «ولش کن». When cleanup
@@ -657,11 +662,13 @@ def _taken_back_indices(
     """
     Return the dropped words (indices after the command strip) the speaker took back.
 
-    A stretch of at most _CUE_REACH dropped words counts when it holds, or
-    stands right next to, an explicit cue («نه ببخشید»، «اصلاً ولش کن»،
-    "never mind"): a correction or an abandoned statement in a long
-    dictation is not lost text. ``places`` maps each index to ``spoken``,
-    where the cue words the strip removed still stand.
+    A stretch of at most _CUE_REACH dropped words counts when the cue that
+    takes it back stands at its end or right after it: the old words come
+    first, then «نه ببخشید» (within the last _CUE_ZONE words), or «اصلاً ولش
+    کن» / "never mind" and the few words that close it (_ABANDON_ZONE). A
+    cue word earlier in the stretch explains nothing: «ببخشید که دیر جواب
+    دادم» and the sentences after it are lost text. ``places`` maps each
+    index to ``spoken``, where the cue words the strip removed still stand.
     """
     found: set[int] = set()
     for run in _runs(sorted(dropped), set()):
@@ -669,7 +676,9 @@ def _taken_back_indices(
             continue
         start = places[run[0] - 1] + 1 if run[0] > 0 else 0
         stop = places[run[-1] + 1] if run[-1] + 1 < len(places) else len(spoken)
-        if stop > start and _explicit_cue(spoken, start, stop - 1):
+        if stop <= start:
+            continue
+        if _cue_at_end(spoken, start, stop - 1):
             found.update(run)
     return found
 
@@ -767,12 +776,16 @@ def _abandon_cue(words: list[str], first: int, last: int) -> bool:
     return False
 
 
-def _explicit_cue(words: list[str], first: int, last: int) -> bool:
+def _explicit_cue(
+    words: list[str], first: int, last: int, *, abandon: bool = True
+) -> bool:
     """Return True when words[first..last] holds words that take back what was said."""
     run = words[first : last + 1]
     if any(w in _CUES for w in run):
         return True
-    if _has_phrase(run, _CORRECTION_PHRASES) or _abandon_cue(words, first, last):
+    if _has_phrase(run, _CORRECTION_PHRASES):
+        return True
+    if abandon and _abandon_cue(words, first, last):
         return True
     pairs = list(itertools.pairwise(run))
     if any(a == b == "نه" for a, b in pairs):
@@ -780,10 +793,17 @@ def _explicit_cue(words: list[str], first: int, last: int) -> bool:
     return any(a == "یعنی" and b in {"نه", "منظورم"} for a, b in pairs)
 
 
+def _cue_at_end(words: list[str], first: int, last: int) -> bool:
+    """Return True when words[first..last] ends in the cue that takes it back."""
+    return _explicit_cue(
+        words, max(first, last + 1 - _CUE_ZONE), last, abandon=False
+    ) or _abandon_cue(words, max(first, last + 1 - _ABANDON_ZONE), last)
+
+
 def _correction_cue(words: list[str], first: int, last: int) -> bool:
     """Return True when words[first..last], dropped, reads as a self-correction."""
     run = words[first : last + 1]
-    if _explicit_cue(words, first, last):
+    if _cue_at_end(words, first, last):
         return True
     after = words[last + 1 : last + 5]
     if (
@@ -872,7 +892,7 @@ def _emoji_title_command_indices(
     return found
 
 
-_NUMBERED_LINE = re.compile(r"^[ \t]*[0-9\u06f0-\u06f9]{1,2}[.)][ \t]+\S", re.MULTILINE)
+_NUMBERED_LINE = re.compile(r"^[ \t]*[0-9\u06f0-\u06f9]{1,2}[.)][ \t]+\S")
 
 
 def _list_label_indices(source: list[str], dropped: list[int], result: str) -> set[int]:
@@ -880,13 +900,31 @@ def _list_label_indices(source: list[str], dropped: list[int], result: str) -> s
     Return the dropped spoken list labels the answer wrote as list numbers.
 
     In «اینتر اول شیر اینتر دوم نون», written as a numbered list of two
-    lines, «اول» and «دوم» went into the numbers. Counts only when the
-    answer has a numbered list.
+    lines, «اول» and «دوم» went into the numbers. A label counts only right
+    before the first word of a numbered line, one label per line: a number
+    said elsewhere («سه میلیون») that went is a lost word.
     """
-    if len(_NUMBERED_LINE.findall(result)) < 2:
+    firsts: list[str] = []
+    for line in result.split("\n"):
+        mark = _NUMBERED_LINE.match(line)
+        words = _norm_word_spans(line[mark.end() - 1 :]) if mark else []
+        if words:
+            firsts.append(words[0][0])
+    if len(firsts) < 2:
         return set()
+    gone = set(dropped)
     labels = _BARE_ORDINALS | _LIST_NUMBER_WORDS
-    return {i for i in dropped if source[i] in labels}
+    found: set[int] = set()
+    for i in sorted(dropped):
+        if source[i] not in labels:
+            continue
+        after = i + 1
+        while after in gone:
+            after += 1
+        if after < len(source) and source[after] in firsts:
+            firsts.remove(source[after])
+            found.add(i)
+    return found
 
 
 def _analyze_cleanup_diff(
@@ -1046,6 +1084,11 @@ def tidy_layout(result: str) -> str:
 # words, many are the model talking (an answer, a note, its reasoning).
 MAX_NEW_WORDS = 4
 MAX_NEW_SHARE = 0.3
+# Whatever the length: the correct answers to the lab's 149 cases write at
+# most 3 new words (3% of a long text); the one with 15 had turned spoken
+# Persian into formal Persian.
+MAX_NEW_WORDS_LONG = 12
+MAX_NEW_SHARE_LONG = 0.06
 
 
 def _plain_tokens(text: str) -> list[list[str]]:
@@ -1062,20 +1105,56 @@ def _plain_tokens(text: str) -> list[list[str]]:
 _SUFFIXES = ("ها", "های", "هایی", "ی", "ه", "م", "ت", "ش", "مون", "تون", "شون")  # ruff: ignore[ambiguous-unicode-character-string] -- Persian endings
 
 
-def added_too_much(text: str, result: str) -> bool:
-    """
-    Check whether a plain cleanup wrote text the person did not say.
+# The sound of a letter, for a word said in English and heard in Persian
+# letters («ریکوئست» = "request"). Vowels, «و» and "v"/"w" carry no sound here:
+# Persian writes them or not, and «و» is "o", "u" or "v".
+_PERSIAN_SOUNDS = {
+    "ب": "b", "پ": "p", "ت": "t", "ط": "t", "ث": "s", "س": "s", "ص": "s",
+    "ز": "s", "ذ": "s", "ض": "s", "ظ": "s", "ج": "g", "گ": "g", "ژ": "g",
+    "چ": "C", "ح": "h", "ه": "h", "خ": "X", "د": "d", "ر": "r", "ش": "S",  # ruff: ignore[ambiguous-unicode-character-string] -- Persian letters
+    "ف": "f", "ک": "k", "ق": "k", "غ": "k", "ل": "l", "م": "m", "ن": "n",
+}
+_LATIN_PAIRS = (("ch", "C"), ("sh", "S"), ("kh", "X"), ("ph", "f"), ("ck", "k"))
+_LATIN_PAIRS += (("qu", "k"), ("x", "ks"))
+_LATIN_SOUNDS = {"c": "k", "q": "k", "j": "g", "z": "s"}
+_SOFT_C = re.compile(r"c(?=[eiy])")
+_MIN_SOUNDS = 2
 
-    New words are those of the answer that are not in the dictation, written
-    apart, joined or with a half-space («می خوام» = «می‌خوام» = «میخوام»);
-    list numbers do not count. More than MAX_NEW_WORDS of them and more than
-    MAX_NEW_SHARE of the dictation's word count is not a cleanup.
+
+def _collapsed(sounds: str) -> str:
+    return "".join(a for a, b in itertools.zip_longest(sounds, sounds[1:]) if a != b)
+
+
+def _persian_sounds(word: str) -> str:
+    """Return the consonant sounds of a Persian-script word (a final heh is silent)."""
+    word = word.removesuffix("ه")  # ruff: ignore[ambiguous-unicode-character-string]
+    return _collapsed("".join(_PERSIAN_SOUNDS.get(char, "") for char in word))
+
+
+def _latin_sounds(word: str) -> str:
+    """Return the consonant sounds of a Latin-script word, in the same alphabet."""
+    word = _SOFT_C.sub("s", word.lower())
+    for pair, sound in _LATIN_PAIRS:
+        word = word.replace(pair, sound)
+    sounds = (_LATIN_SOUNDS.get(char, char) for char in word if char not in "aeiouyvw")
+    return _collapsed("".join(sounds))
+
+
+def _new_words(text: str, result: str) -> int:
+    """
+    Count the words of ``result`` that the dictation ``text`` does not hold.
+
+    Not new: a word written apart, joined or with a half-space («می خوام» =
+    «می‌خوام» = «میخوام»), a list number, and an English word the recogniser
+    wrote in Persian letters, when the consonants agree («پول ریکوئست» →
+    "pull request"; at least _MIN_SOUNDS of them, so «او» is no "a").
     """
     source = _plain_tokens(text)
     flat = [part for parts in source for part in parts]
     known = set(flat)
     known.update("".join(parts) for parts in source)
     known.update(a + b for a, b in itertools.pairwise(flat))
+    heard = {_persian_sounds(word) for word in known if not word.isascii()}
     new = 0
     for parts in _plain_tokens(result):
         whole = "".join(parts)
@@ -1089,8 +1168,123 @@ def added_too_much(text: str, result: str) -> bool:
             joined = [p for p in parts if p not in {"می", "نمی"} | set(_SUFFIXES)]
             if any("".join(joined) in word for word in known):
                 continue  # a joined verb prefix written with a half-space
+        if whole.isascii() and whole.isalpha():
+            sounds = _latin_sounds(whole)
+            if len(sounds) >= _MIN_SOUNDS and sounds in heard:
+                continue  # the same word in its own script
         new += 1
-    return new > MAX_NEW_WORDS and new > MAX_NEW_SHARE * len(flat)
+    return new
+
+
+def added_too_much(text: str, result: str) -> bool:
+    """
+    Check whether a plain cleanup wrote text the person did not say.
+
+    More than MAX_NEW_WORDS new words (``_new_words``) and more than
+    MAX_NEW_SHARE of the dictation's word count is not a cleanup; nor is
+    more than MAX_NEW_WORDS_LONG of them in a text of any length (a text of
+    hundreds of words has MAX_NEW_SHARE_LONG of its words instead).
+    """
+    new = _new_words(text, result)
+    words = _word_count(text)
+    if new > max(MAX_NEW_WORDS_LONG, MAX_NEW_SHARE_LONG * words):
+        return True
+    return new > MAX_NEW_WORDS and new > MAX_NEW_SHARE * words
+
+
+# Number words that are also plain words («نه» no, «یه»/«یک» a): not judged.
+_UNSURE_NUMBER_WORDS = frozenset({"نه", "یه", "یک"})
+_ENGLISH_NUMBERS = {
+    word: value
+    for value, word in enumerate((
+        *("zero", "one", "two", "three", "four", "five", "six", "seven"),
+        *("eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"),
+        *("fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"),
+    ))
+} | {
+    "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+    "eighty": 80, "ninety": 90, "hundred": 100, "thousand": 1000,
+}
+_DIGIT_GROUP = re.compile(r"(?<=\d)[,\u066c](?=\d{3}(?!\d))")
+
+
+def _number_tokens(text: str) -> list[list[str]]:
+    """Return the words of ``text`` (see _plain_tokens), "3,000" as one number."""
+    return _plain_tokens(_DIGIT_GROUP.sub("", text.translate(_DIGITS)))
+
+
+def _run_values(run: list[str]) -> set[int]:
+    """Return every value a stretch of number words can stand for, whole or in part."""
+    values: set[int] = set()
+    for i in range(len(run)):
+        for j in range(i + 1, len(run) + 1):
+            value = _spoken_number(run[i:j])
+            if value is not None:
+                values.add(value)
+    return values
+
+
+def _number_runs(words: list[str]) -> list[list[str]]:
+    """Return the stretches of number words in ``words`` («بیست و پنج هزار»)."""
+    runs: list[list[str]] = []
+    run: list[str] = []
+    for word in [*words, ""]:
+        if word in _NUMBER_WORDS or word in _SCALES or (word == "و" and run):
+            run.append(word)
+            continue
+        while run and run[-1] == "و":
+            run.pop()
+        if run:
+            runs.append(run)
+        run = []
+    return runs
+
+
+def _said_numbers(text: str) -> set[int]:
+    """Return every number value the dictation holds, as digits or words."""
+    tokens = _number_tokens(text)
+    words = [part for parts in tokens for part in parts]
+    values = {int(word) for word in words if word.isdigit()}
+    values.update(_ENGLISH_NUMBERS[word] for word in words if word in _ENGLISH_NUMBERS)
+    for run in _number_runs(words):
+        values |= _run_values(run)
+    for word in words:
+        # «پنجشنبه»، «دوتا»: a cleanup may part them with a half-space.
+        values.update(
+            value
+            for number, value in _NUMBER_WORDS.items()
+            if len(word) > len(number) and word.startswith(number)
+        )
+    return values
+
+
+def invented_number(text: str, result: str) -> bool:
+    """
+    Check whether a cleanup wrote a number the person did not say.
+
+    A number in the answer, in digits or as a word of its own, must have its
+    value in the dictation (digits or words, alone or as part of a longer
+    number); the numbers of list lines are layout. A correction keeps a
+    value that was said («سه، نه ببخشید چهار» → «چهار»), so it passes. A
+    wrong time, price or count is the costliest mistake a cleanup can make.
+    """
+    said = _said_numbers(text)
+    lines = (_LIST_LINE.sub(r"\1", line) for line in result.split("\n"))
+    # A word joined to another by a half-space («پنج‌شنبه») is not a number.
+    tokens = _number_tokens("\n".join(lines))
+    words = [parts[0] if len(parts) == 1 else "" for parts in tokens]
+    if any(word.isdigit() and int(word) not in said for word in words):
+        return True
+    for run in _number_runs(words):
+        if _spoken_number(run) in said:
+            continue
+        for word in run:
+            if word in _UNSURE_NUMBER_WORDS:
+                continue
+            value = _NUMBER_WORDS.get(word, _SCALES.get(word))
+            if value is not None and value not in said:
+                return True
+    return False
 
 
 def output_failure(style: str | None, text: str, task: PrompticTask) -> str | None:
@@ -1109,7 +1303,9 @@ def output_failure(style: str | None, text: str, task: PrompticTask) -> str | No
         reason = CLEANUP_SHORT
     elif style is None and not short_cleanup_ok(text, result):
         reason = CLEANUP_DROPPED
-    elif style is None and added_too_much(text, result):
+    elif style is None and (
+        added_too_much(text, result) or invented_number(text, result)
+    ):
         reason = CLEANUP_ADDED
     elif not rewrite_output_ok(style, text, result):
         reason = REWRITE_FAILED
@@ -1139,7 +1335,7 @@ def part_failure(part: str, result: str, meta: dict[str, object]) -> str | None:
         return CLEANUP_SHORT
     if not short_cleanup_ok(part, result):
         return CLEANUP_DROPPED
-    if added_too_much(part, result):
+    if added_too_much(part, result) or invented_number(part, result):
         return CLEANUP_ADDED
     return None
 

@@ -152,8 +152,9 @@ system: |
   Natural paragraphs (no spoken command needed):
   People who dictate a long message do not want one solid block. Break lines where
   the speaker would press enter:
-  - A greeting or opening address («سلام آقای رضایی»، «سلام مریم جان») gets its own
-    line; one blank line after it.
+  - In a message of three sentences or more, a greeting or opening address
+    («سلام آقای رضایی»، «سلام مریم جان») gets its own line; one blank line after it.
+    In a shorter one it stays in its line: «سلام، می‌خواستم بگم فردا جلسه داریم.»
   - Start a new paragraph (blank line between) when the topic or purpose changes:
     after the opening, before a new subject, before a request or an action item, and
     before the closing («ممنون»، «قربونت»، «ارادتمند»، «خدانگهدار») which gets its own line.
