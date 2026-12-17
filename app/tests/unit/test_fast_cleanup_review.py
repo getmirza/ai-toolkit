@@ -41,6 +41,10 @@ from .test_prompt_model_chains import _body
 PROMPTS_DIR = Path(__file__).parents[2] / "apps" / "language" / "promptic" / "prompts"
 GROQ = "direct:groq/openai/gpt-oss-120b"
 LUNA = "direct:openai/gpt-6-luna"
+# The keyboard block's first two models since 2026-12-14 (cleanup.yaml): Groq's
+# free daily cap and OpenAI without credit sent parts back raw.
+KB_FIRST = "direct:cerebras/inkling-2-small"
+KB_SECOND = "direct:cerebras/gpt-oss-120b"
 MARK = "fast-cleanup-review"
 SENTENCE = "این یک جمله‌ی آزمایشی درباره‌ی جلسه‌ی فردا و گزارش ماهانه است. "
 # Long enough to fill one part of the shipped keyboard block.
@@ -102,16 +106,17 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> fast_cleanup.KeyboardConfig:
 class TestKeyboardConfig:
     def test_the_prompt_has_a_valid_keyboard_block(self) -> None:
         config = fast_cleanup.load_config()
-        assert config.models[0] == GROQ
-        assert LUNA in config.models
+        assert config.models[:2] == (KB_FIRST, KB_SECOND)
         # The cap, not the usual time: a short dictation is back in about 1 s.
         # 2 s since 2026-12: one call of up to 900 characters, so a numbered list
         # is not cut between parts (owner 2026-12-11: structure after dictation).
         assert config.budget_s <= 2.0
         assert config.hedge_s < config.budget_s
-        assert config.max_tokens <= 1000  # Groq counts it against its limit
-        # The quota estimate prices the first model of the block.
-        assert config.models[0] == fast_cleanup.KEYBOARD_PRICE_MODEL
+        # A 900-char part plus "low" reasoning, far under the whole text's 8000.
+        assert config.max_tokens <= 2500
+        # The quota estimate prices the first model of the block that has a
+        # price: inkling-2-small is a free evaluation model until 2027-01-13.
+        assert fast_cleanup.KEYBOARD_PRICE_MODEL == KB_SECOND
 
     @pytest.mark.parametrize(
         "block",
@@ -210,7 +215,7 @@ class TestTodaysAppsKeep0183:
         assert error is None
         assert resp.cleaned is True
         assert len(calls) > 5
-        assert all(c["max_tokens"] <= 1000 for c in calls)
+        assert all(c["max_tokens"] <= 2500 for c in calls)
 
     def test_the_flag_is_remembered_for_the_session_task(self) -> None:
         task_uid = str(uuid4())
@@ -270,8 +275,8 @@ class TestReview2:
         self, quick: fast_cleanup.KeyboardConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def model(body: dict, **kwargs: object) -> dict:
-            if body["model"] == GROQ:
-                error = ValueError("no key for direct:groq")
+            if body["model"] == KB_FIRST:
+                error = ValueError("no key for direct:cerebras")
                 raise error
             return _answer("سلام.", body["model"])
 
@@ -365,27 +370,28 @@ class TestBudget:
 
         async def model(body: dict, **kwargs: object) -> dict:
             asked.append(body["model"])
-            await asyncio.sleep(5 if body["model"] == GROQ else 0.05)
+            await asyncio.sleep(5 if body["model"] == KB_FIRST else 0.05)
             return _answer("سلام.", body["model"])
 
         monkeypatch.setattr(or_client, "complete_chat_json", model)
         result = await fast_cleanup.clean_part("سلام", [], quick)
         assert result.text == "سلام."
-        assert result.meta["chain_model"] == LUNA
-        assert asked == [GROQ, LUNA]
+        assert result.meta["chain_model"] == KB_SECOND
+        assert asked == [KB_FIRST, KB_SECOND]
         assert result.seconds < quick.hedge_s + 0.2
 
     async def test_the_second_model_starts_at_once_when_the_first_fails(
         self, quick: fast_cleanup.KeyboardConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def model(body: dict, **kwargs: object) -> dict:
-            if body["model"] == GROQ:
+            if body["model"] == KB_FIRST:
                 raise or_client._upstream_request_error(429, "rate limited")
             return _answer("سلام.", body["model"])
 
         monkeypatch.setattr(or_client, "complete_chat_json", model)
         result = await fast_cleanup.clean_part("سلام", [], quick)
         assert result.text == "سلام."
+        assert result.meta["chain_model"] == KB_SECOND
         assert result.seconds < quick.hedge_s
 
     async def test_a_fast_first_model_is_used_alone(
@@ -399,9 +405,9 @@ class TestBudget:
 
         monkeypatch.setattr(or_client, "complete_chat_json", model)
         await fast_cleanup.clean_part("سلام", [], quick)
-        assert asked == [GROQ]
+        assert asked == [KB_FIRST]
 
-    async def test_reasoning_is_off_in_the_request(
+    async def test_reasoning_is_low_in_the_request(
         self, quick: fast_cleanup.KeyboardConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         bodies: list[dict] = []
@@ -412,7 +418,13 @@ class TestBudget:
 
         monkeypatch.setattr(or_client, "complete_chat_json", model)
         await fast_cleanup.clean_part("سلام", [], quick)
-        assert bodies[0]["reasoning_effort"] == "none"
+        # "low" since 2026-12-14: Cerebras inkling-2-small thinks until
+        # max_tokens without it (empty answers), and has no "none".
+        assert bodies[0]["reasoning_effort"] == "low"
+        cerebras = or_client.adapt_request(
+            "cerebras", "inkling-2-small", bodies[0], stream=False
+        )
+        assert cerebras["reasoning_effort"] == "low"
         groq = direct_providers.adapt_request(
             "groq", "openai/gpt-oss-120b", bodies[0], stream=False
         )
@@ -420,7 +432,7 @@ class TestBudget:
         openai = direct_providers.adapt_request(
             "openai", "gpt-6-luna", bodies[0], stream=False
         )
-        assert openai["reasoning_effort"] == "none"
+        assert openai["reasoning_effort"] == "low"
         gemini = direct_providers.adapt_request(
             "gemini", "gemini-3.5-flash", bodies[0], stream=False
         )
