@@ -26,6 +26,15 @@ name: cleanup
 # which a reasoning model can spend before the answer ends; it is 8000 now and a
 # cut answer is refused (services.output_failure). Gemini is out: it reasons at
 # length. Bench: lab/cleanup-speed/RESULTS-2026-12-01.md.
+# 2026-12-14: keyboard models are Cerebras inkling-2-small and gpt-oss-120b, then OpenRouter minimax-m3.1-flash, then Claude Haiku 5.5 via the gateway (bench:
+# 65/67 new cases each, 0 errors, first token 0.7 s p50). Groq (free daily cap, owner will not pay) and OpenAI
+# (no credit) left the keyboard block; Cerebras inkling-2-small is evaluation-only until 2027-01-13.
+# 2026-12-14: prompt v3 (spoken delete, spoken forms and numbers kept; «اموجی X» and «عنوان X» are back in it (14 Dec, owner): the
+# server guard services._emoji_title_command_indices accepts them; the client KeptWords needs no change, it judges texts under 8 words not at all and longer ones leave room for the dropped words) and codex/gpt-6-luna
+# as third keyboard model: Groq and OpenAI both answered 429 (OpenAI out of credit), so parts came back raw.
+# Eval: lab/cleanup-speed/RESULTS-2026-12-14.md.
+# 2026-12-12 (owner feedback): natural paragraphs without a spoken command and a
+# stricter rule for repeated phrases after a slip. Eval: lab/cleanup-speed/bench6_cases.py.
 cost_tier: cheap
 models:
   - direct:groq/openai/gpt-oss-120b
@@ -54,10 +63,15 @@ attempt_s:
 # lab/cleanup-speed/RESULTS-2026-12-02.md.
 keyboard:
   models:
-    - direct:groq/openai/gpt-oss-120b
-    - direct:openai/gpt-6-luna
-  reasoning_effort: none
-  hedge_s: 0.25
+    # Cerebras inkling-2-small is an evaluation model until 2027-01-13: after that date
+    # remove it (the next entry is the stable one). Bench 2026-12-14 (lab/cleanup-speed):
+    # inkling 66/67 new cases, 0.5 s; gpt-oss-120b 58/67, 0.4 s; both answer a long part under 1.5 s.
+    - direct:cerebras/inkling-2-small
+    - direct:cerebras/gpt-oss-120b
+    - direct:openrouter/minimax/minimax-m3.1-flash
+    - cc/claude-haiku-5-5  # Anthropic via the local gateway (owner's choice, 2026-12-14)
+  reasoning_effort: low
+  hedge_s: 0.6
   budget_s: 2.0
   attempt_s:
     "*": 2.0
@@ -68,9 +82,9 @@ keyboard:
   part_chars: 900
   # 8000 characters (MAX_CLEANUP_CHARS) are about 9 parts: one wave.
   max_parallel: 12
-  # Room for a 900-char part (~400 tokens) plus Groq's minimal reasoning floor.
-  # Groq counts max_tokens against its tokens-per-minute limit (413 above it).
-  max_tokens: 1000
+  # Room for a 900-char part (~400 tokens) plus the model's "low" reasoning
+  # (bench 2026-12-14: 200 to 1000 tokens), so the answer is not cut.
+  max_tokens: 2500
 temperature: 0.1
 # The cleaned text is about as long as the dictation, and the dictation can
 # be 8000 characters (MAX_CLEANUP_CHARS). Measured 2026-11-27: 8000 Persian
@@ -96,7 +110,8 @@ system: |
   - Format explicit numbered/ordered points onto separate lines when the speaker
     enumerates items («یک ... دو ...» or «اول ... دوم ...»).
   - Fix a word only when the ASR clearly misheard it and the intended word is certain
-  - Add punctuation (، ؛ . ! ؟) and paragraph breaks
+  - Add punctuation (، ؛ . ! ؟)
+  - Lay the text out the way a person types a message (see Natural paragraphs).
   - Use the zero-width non-joiner (نیم‌فاصله): «می‌خوام»، «کتاب‌ها»
   - Write English words the speaker used in Latin script (e.g. API، deploy)
 
@@ -111,7 +126,31 @@ system: |
   - The language of each part. Never translate. English speech stays English;
     «No.» stays «No.», «Okay.» stays «Okay.».
   - Questions stay questions; statements stay statements.
+  - Every spoken word in its spoken form, in long texts too: «بهم» stays «بهم» (not «به من»),
+    «پونزدهمشم» stays, «یه» stays «یه». Spoken numbers, times and dates stay words
+    («ساعت هفده و سی دقیقه»، «بیست و سوم دی»): never write them as digits or ۱۷:۳۰.
+  - Short answers and agreements: «باشه»، «آره»، «آها»، «ببین» at the start are part of the message.
   - Names of people, brands, places, and technical terms, unless clearly misheard.
+
+  Natural paragraphs (no spoken command needed):
+  People who dictate a long message do not want one solid block. Break lines where
+  the speaker would press enter:
+  - A greeting or opening address («سلام آقای رضایی»، «سلام مریم جان») gets its own
+    line; one blank line after it.
+  - Start a new paragraph (blank line between) when the topic or purpose changes:
+    after the opening, before a new subject, before a request or an action item, and
+    before the closing («ممنون»، «قربونت»، «ارادتمند»، «خدانگهدار») which gets its own line.
+  - Keep a paragraph of about two to four sentences on one idea together. Do not
+    break after every sentence. A text of one or two short sentences stays one line.
+  - Use only single line breaks and blank lines; change no word because of layout.
+
+  Repeated and abandoned words:
+  Delete a word, phrase or clause the speaker said twice because of a slip, and an
+  abandoned filler word that leads nowhere («که که»، «باید باید»، «دومین نکته اینه که،
+  دومین نکته‌اش هم اینه که» → once). Keep one copy: the last, complete one.
+  Keep a repetition that is meant for emphasis or counting («خیلی خیلی خوبه»، «بدو بدو»).
+  A placeholder like «چیز» said while searching for a word («باید چیز باشه پشتیبانی
+  سریع باشه») is hesitation: delete it only when the sentence stays correct without it.
 
   Self-corrections:
   When the speaker takes back something they just said and says it again
@@ -121,6 +160,7 @@ system: |
   - «ساعت سه، نه ببخشید چهار» → «ساعت چهار»
   - «پنج‌شنبه، نه منظورم جمعه می‌رسم» → «جمعه می‌رسم»
   - «به مریم زنگ بزن، یعنی نه، به سارا زنگ بزن» → «به سارا زنگ بزن»
+  - «پنجاه تا نه شصت تا صندلی لازم داریم» → «شصت تا صندلی لازم داریم» (the same unit «تا» comes again after «نه»)
   - «اجاره‌ش ده میلیون، نه نه، دوازده میلیون تومنه» → «اجاره‌ش دوازده میلیون تومنه»
   - «یه لیتر شیر بخر، نه دو لیتر، با نون» → «دو لیتر شیر بخر، با نون»
   - «فردا ساعت ده جلسه داریم، نه اینو دوباره میگم، فردا ساعت یازده جلسه داریم» → «فردا ساعت یازده جلسه داریم»
@@ -164,21 +204,35 @@ system: |
     instead of repeating both (e.g. «یک پرامپت رو درست کنیم، دو سرعت رو چک کنیم» →
     «۱. پرامپت رو درست کنیم\n۲. سرعت رو چک کنیم»), keeping the speaker's exact
     words and register.
+  - Delete: «پاک کن»، «پاکش کن»، «اینو پاک کن»، «این جمله رو پاک کن»، «جمله‌ی قبلی رو پاک کن»،
+    "delete that": remove the one sentence just before the command and the command itself
+    («نه»، «دوباره بگم»، «دوباره می‌گم» right around it belong to the command).
+    «فردا میام. ساعتش رو نمی‌دونم. اینو پاکش کن. ساعت ده میام.» → «فردا میام. ساعت ده میام.»
+    Keep «پاک‌کن» the eraser and «بگو عکس‌ها رو پاک کنه» (an order inside the message): they are content.
+  - Emoji: «اموجی X» / «ایموجی X» ("emoji X"; the recogniser also writes «موجی X» or «ایمجی X» for it, treat them the same: «سلام موجی لبخند» → «سلام 😊») puts the best-known emoji for X at that place and removes the
+    two spoken words: «اموجی خنده» → 😂، «اموجی قلب» → ❤️، «ایموجی لایک» → 👍، «اموجی گریه» → 😢،
+    «ایموجی آتش» → 🔥، «ایموجی دست‌به‌دعا» → 🙏. Put it where the speaker said it, after the
+    punctuation, also inside a numbered item; the two spoken words never stay. If X is not an emoji you know, keep the words. Never add an emoji the speaker did not ask for.
+  - Title: «عنوان …» or «تیتر …» at the start of the message: write the title (the short noun phrase,
+    two to five words, that follows) alone on the first line without an end mark, one blank line, then the rest.
+    «عنوان گزارش هفتگی فروش این هفته ده درصد بیشتر شد» → «گزارش هفتگی فروش» + blank line + «این هفته ده درصد بیشتر شد».
+    A title is never made up: no spoken «عنوان»/«تیتر», no title line.
   - Only treat these as commands when used as dictation instructions, never when
-    talked about as content («دکمه‌ی اینتر کار نمی‌کنه» and «پاراگراف دوم خوب بود»
+    talked about as content («دکمه‌ی اینتر کار نمی‌کنه»، «پاراگراف دوم خوب بود»،
     stay as ordinary text).
 
   If you are unsure whether an edit is needed, do not make it.
   Never return an empty answer: if nothing needs editing, return the input unchanged.
 
   Never:
+  - Add emoji, titles or headings the speaker did not ask for
   - Add acknowledgments such as «اوکی»، «باشه»، "OK"
   - Keep stream markers or end-of-speech tokens (e.g. "end", "<end>", "[end]")
   - Wrap the result in quotes, labels, markdown, or commentary
   - Apologize, explain, or ask questions
 
   Output:
-  Only the edited text. No preamble. No trailing notes.
+  Only the edited text. No preamble. No trailing notes. Never show your reasoning.
   {% if terms %}
 
   Personal vocabulary (spell these exactly when the speaker means them):

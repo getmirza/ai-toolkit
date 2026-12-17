@@ -42,6 +42,7 @@ from utils.integrations.media import (
     public_media_url,
     upload_file,
 )
+from utils.prom import REGISTRY, Counter
 from utils.secret_scrub import redact_url
 
 from . import (
@@ -60,7 +61,12 @@ from .models import TranscribeTask
 from .schemas import ChunkMetadata
 from .subtitles import SubtitleCue, cues_from_tokens, from_stored, to_stored
 from .x_media import XMediaDownloadError, download_x_audio
-from .x_post import XPost, XPostUnavailableError, fetch_x_post
+from .x_post import (
+    XPost,
+    XPostUnavailableError,
+    fetch_x_post,
+    with_photo_sections,
+)
 from .x_url import is_social_video_url, is_x_video_url
 
 CHUNK_STORAGE_ROOT = Path(Settings.storage_path) / "transcribe-chunks"
@@ -352,12 +358,101 @@ async def _read_x_post(task: TranscribeTask) -> XPost | None:
         return None
 
 
+_ALLOWED_X_PHOTO_HOSTS = frozenset({"pbs.twimg.com", "ton.twimg.com"})
+_MAX_X_PHOTO_BYTES = 15 * 1024 * 1024
+_X_PHOTO_TIMEOUT_S = 20.0
+
+X_POST_MEDIA_GAPS = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_x_post_media_gaps_total",
+        "X post media that could not be extracted or had an unsupported type.",
+        {
+            "reason": (
+                "photo_download_failed",
+                "photo_ocr_failed",
+                "unsupported_media_type",
+                "unsafe_photo_url",
+            )
+        },
+    )
+)
+
+
+def _is_allowed_x_photo_url(url: str) -> bool:
+    """Allow only official X image CDN HTTPS URLs (SSRF boundary)."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() in _ALLOWED_X_PHOTO_HOSTS
+    )
+
+
+async def _ocr_one_x_photo(
+    client: httpx.AsyncClient, url: str, alt_text: str
+) -> tuple[str, str, str, str | None]:
+    """Download and OCR one X photo; never raises. Returns (url, alt, text, failure_reason)."""
+    if not _is_allowed_x_photo_url(url):
+        return url, alt_text, "", "unsafe_photo_url"
+    try:
+        response = await client.get(url)
+        response.raise_for_status()
+        content = response.content
+        if not content or len(content) > _MAX_X_PHOTO_BYTES:
+            return url, alt_text, "", "photo_download_failed"
+    except Exception as exc:
+        logging.warning("X post photo download failed (%s): %s", url, exc)
+        return url, alt_text, "", "photo_download_failed"
+    try:
+        from apps.ocr.ocr_services import ocr_to_text
+
+        extracted = await ocr_to_text(BytesIO(content), block_type="image")
+    except Exception as exc:
+        logging.warning("X post photo OCR failed (%s): %s", url, exc)
+        return url, alt_text, "", "photo_ocr_failed"
+    return url, alt_text, extracted or "", None
+
+
+async def _extract_x_post_photos(
+    post: XPost, task_uid: str
+) -> tuple[list[tuple[str, str, str]], int, int]:
+    """Extract text from photos attached to an X post, best-effort."""
+    if not post.photo_urls:
+        return [], 0, 0
+    alts = post.photo_alts + ("",) * max(0, len(post.photo_urls) - len(post.photo_alts))
+    async with httpx.AsyncClient(
+        timeout=_X_PHOTO_TIMEOUT_S, follow_redirects=True
+    ) as client:
+        results = await asyncio.gather(
+            *(
+                _ocr_one_x_photo(client, url, alt)
+                for url, alt in zip(post.photo_urls, alts, strict=False)
+            )
+        )
+    extractions: list[tuple[str, str, str]] = []
+    succeeded = 0
+    failed = 0
+    for url, alt, extracted, failure_reason in results:
+        extractions.append((url, alt, extracted))
+        if failure_reason:
+            failed += 1
+            X_POST_MEDIA_GAPS.inc(reason=failure_reason)
+            logging.warning(
+                "x_post.media_gap task=%s reason=%s url=%s",
+                task_uid,
+                failure_reason,
+                url,
+            )
+        else:
+            succeeded += 1
+    return extractions, succeeded, failed
+
+
 async def _complete_with_x_post(task: TranscribeTask, post: XPost) -> TranscribeTask:
     """
-    Finish an X task with the post's own text instead of audio.
+    Finish an X task with the post's own text (and photo OCR) instead of audio.
 
-    Text-only posts and X Articles have no audio for Soniox; before this,
-    they ran Cobalt/yt-dlp, failed, and the user got a generic error.
+    Text-only posts, photo posts, and X Articles have no audio for Soniox;
+    before this, they ran Cobalt/yt-dlp, failed, and the user got a generic error.
     Billed like a webpage read, not as a transcription minute.
     """
     amount = finance.estimate_fixed_cost("webpage", "per_request")
@@ -383,15 +478,33 @@ async def _complete_with_x_post(task: TranscribeTask, post: XPost) -> Transcribe
         )
     except Exception as exc:
         finance.log_metering_failure(task.uid, exc, kind="x_post")
-    task.result = post.markdown
+    photo_extractions, ocr_ok, ocr_failed = await _extract_x_post_photos(post, task.uid)
+    for dropped in post.dropped_media_types:
+        X_POST_MEDIA_GAPS.inc(reason="unsupported_media_type")
+        logging.warning(
+            "x_post.media_gap task=%s reason=unsupported_media_type type=%s",
+            task.uid,
+            dropped,
+        )
+    markdown = with_photo_sections(post, photo_extractions)
+    task.result = markdown
     task.task_status = TaskStatusEnum.completed
     task.usage_amount = float(usage.amount) if usage else amount
     task.usage_id = usage.uid if usage else None
-    task.provider_meta = {
+    provider_meta: dict[str, Any] = {
         "provider": "fxtwitter",
         "source": "x_post",
         "title": post.title,
+        "has_video": False,
+        "has_photos": bool(post.photo_urls),
+        "photo_count": len(post.photo_urls),
+        "photo_ocr_succeeded": ocr_ok,
+        "photo_ocr_failed": ocr_failed,
+        "photo_urls": list(post.photo_urls),
     }
+    if post.dropped_media_types:
+        provider_meta["dropped_media_types"] = list(post.dropped_media_types)
+    task.provider_meta = provider_meta
     await task.update_and_emit(task_report="Task processed successfully")
     await conditions.get_conditions().release_condition(task.uid)
     return task

@@ -51,6 +51,8 @@ FIRST_HEARTBEAT_SECONDS = 5.0
 # long; after it the session runs on coins, as before.
 OPEN_TIMEOUT_SECONDS = float(os.getenv("DICTATION_SUB_OPEN_TIMEOUT_SECONDS", "3"))
 REQUEST_TIMEOUT_SECONDS = 10.0
+# The package list asked when nothing is left; past this the card is the old one.
+PACKAGES_TIMEOUT_SECONDS = 3.0
 # A finish that fails is sent again after these waits (seconds): about 50 s in
 # all, most of the 90 s lease, so a short saas restart is ridden out. After
 # that saas settles the session from its last heartbeat.
@@ -169,7 +171,7 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
         response.raise_for_status()
         data = response.json()
     seconds = math.floor(_units(data.get("units_left")))
-    return {
+    body: dict[str, Any] = {
         "active": seconds > 0,
         "seconds_left": seconds,
         "expires_at": data.get("expire_at") if seconds > 0 else None,
@@ -177,6 +179,122 @@ async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:
         "max_sessions": data.get("max_sessions"),
         # The one-per-user free week (saas flags it while it holds hours).
         "trial": bool(data.get("trial")) and seconds > 0,
+    }
+    # Owner, 16 Dec 2026: a used-up plan looked like «never bought» and did not
+    # ask to buy. The packages still in their period tell the size of the
+    # package and that it is used up. Extra fields: an older app ignores them.
+    # Owner, 16 Dec 2026: a plan with time left shows a bar of the package too,
+    # so the size is sent always. A slow answer does not hold the card.
+    try:
+        packages = await asyncio.wait_for(
+            _packages(user_id, workspace_id), PACKAGES_TIMEOUT_SECONDS
+        )
+        body.update(_period(packages, seconds, body["active_sessions"]))
+    except Exception:
+        logger.warning(
+            "dictation_sub.packages_unreadable user=%s", user_id, exc_info=True
+        )
+    return body
+
+
+async def _packages(user_id: str, workspace_id: str | None) -> list[dict[str, Any]]:
+    """Return the user's packages of the asset still in their period, used up or not."""
+    # The personal workspace has the user's id; its packages carry no workspace.
+    if workspace_id == user_id:
+        workspace_id = None
+    rows = await finance.list_all_rows(
+        "/enrollments", {"user_id": user_id, "asset": ASSET}
+    )
+    return [
+        row
+        for row in rows
+        # A pool is the user's own or one workspace's, never both (saas).
+        if row.get("user_id") == user_id and row.get("workspace_id") == workspace_id
+    ]
+
+
+def _period(
+    packages: list[dict[str, Any]], seconds_left: int, live_sessions: int
+) -> dict[str, Any]:
+    """
+    Return the package size and period end, and a card when all is used up.
+
+    ``total_seconds`` and ``period_ends_at`` cover the packages in their
+    period. When none has seconds left, ``card`` is what the app shows instead
+    of its own: the package is used up, buy one to go on. The server words the
+    card, so it can be changed without an app update.
+
+    With seconds left, only the packages that still hold them count: the
+    soonest to expire is drawn first, so they are the latest to expire whose
+    sizes cover what is left. A used-up older package does not halve the bar.
+    """
+    if seconds_left > 0:
+        packages = _holding(packages, seconds_left)
+    total = sum((_size(row) for row in packages), 0.0)
+    if not packages or total <= 0 or not math.isfinite(total):
+        return {}
+    ends = [row.get("expire_at") for row in packages]
+    out: dict[str, Any] = {
+        "total_seconds": math.floor(total),
+        "period_ends_at": None if None in ends else max(ends),
+    }
+    # A live dictation may hold the last seconds; it is not «used up» yet.
+    if seconds_left <= 0 and live_sessions == 0:
+        gift = all(
+            str(row.get("idempotency_key") or "").startswith("trial:")
+            for row in packages
+        )
+        out["card"] = _used_up_card(gift)
+    return out
+
+
+def _size(row: dict[str, Any]) -> float:
+    """Return the dictation seconds one package gave."""
+    return sum(
+        (
+            _units(bundle.get("quota"))
+            for bundle in row.get("bundles") or []
+            if bundle.get("asset") == ASSET
+        ),
+        0.0,
+    )
+
+
+def _holding(packages: list[dict[str, Any]], seconds_left: int) -> list[dict[str, Any]]:
+    """Return the latest-expiring packages whose sizes cover ``seconds_left``."""
+    held: list[dict[str, Any]] = []
+    covered = 0.0
+    for row in sorted(
+        packages, key=lambda r: str(r.get("expire_at") or "9999"), reverse=True
+    ):
+        if covered >= seconds_left:
+            break
+        held.append(row)
+        covered += _size(row)
+    return held
+
+
+def _used_up_card(gift: bool) -> dict[str, Any]:
+    title = (
+        {"fa": "هدیه تمام شد", "en": "Your gift is used up"}
+        if gift
+        else {"fa": "بسته تمام شد", "en": "Your package is used up"}
+    )
+    return {
+        "kind": "ended",
+        "warn": True,
+        "title": title,
+        "body": {
+            "fa": (
+                "برای ادامه‌ی دیکته‌ی آنلاین بسته بخرید. دیکته‌ی آفلاین و تایپ رایگان است."
+            ),
+            "en": (
+                "Buy a package to go on with online dictation."
+                " Offline dictation and typing are free."
+            ),
+        },
+        "action": "buy",
+        "button": {"fa": "خرید بسته", "en": "Buy a package"},
     }
 
 
