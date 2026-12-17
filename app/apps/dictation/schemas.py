@@ -1,9 +1,14 @@
 """Schemas for Mirza Qalam dictation: vocabulary, cleanup, and feedback."""
 
+import base64
+import binascii
+from datetime import datetime
 from typing import Literal
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .actions import PROCESS_PROMPTS
 
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
@@ -102,7 +107,9 @@ class CleanupRequest(BaseModel):
     transcribe_task_uid: str | None = None
     mode: Literal["speed", "accuracy"] | None = Field(
         default="speed",
-        description="Cleanup mode: 'speed' uses ultra-fast LLM; 'accuracy' uses deeper model",
+        description=(
+            "Cleanup mode: 'speed' uses ultra-fast LLM; 'accuracy' uses deeper model"
+        ),
     )
     style: RewriteStyle | None = Field(
         default=None,
@@ -154,14 +161,7 @@ class MeetingProcessRequest(BaseModel):
     """Process raw text into meeting minutes, study notes, or summary."""
 
     text: str = Field(..., min_length=1)
-    template: Literal[
-        "minutes",
-        "pamphlet",
-        "summary",
-        "meeting_minutes",
-        "framework",
-        "translate",
-    ] = Field(
+    template: str = Field(
         default="minutes",
         description=(
             "Target structure: 'minutes' or 'meeting_minutes' (صورت‌جلسه), "
@@ -198,6 +198,15 @@ class MeetingProcessRequest(BaseModel):
             "Asking again with the same value reuses that new one."
         ),
     )
+
+    @field_validator("template")
+    @classmethod
+    def _template_is_offered(cls, value: str) -> str:
+        """Accept only a template there is a prompt for."""
+        if value not in PROCESS_PROMPTS:
+            msg = "unknown template"
+            raise ValueError(msg)
+        return value
 
     @model_validator(mode="after")
     def _translate_names_a_language(self) -> "MeetingProcessRequest":
@@ -240,6 +249,106 @@ class FeedbackRequest(BaseModel):
 
 
 class ProfilePhotoRequest(BaseModel):
-    """A photo already uploaded to Mirza's file service, to become the account's profile photo."""
+    """A photo uploaded to Mirza's file service, to become the profile photo."""
 
     url: str = Field(..., max_length=2048)
+
+
+MAX_CLIP_PINS = 30
+MAX_CLIP_PIN_CHARS = 5000
+MAX_EMOJI_PINS = 24
+MAX_EMOJI_CHARS = 32
+MAX_VOICE_PRINT_BYTES = 8192
+# The whole PUT body; larger requests get 413 before anything is stored.
+MAX_KEYBOARD_SYNC_BYTES = 64 * 1024
+
+
+def _unique_pins(values: list[str], max_chars: int) -> list[str]:
+    """Drop blank and too-long pins and repeats, keeping the order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if not value.strip() or len(value) > max_chars or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+class KeyboardSyncFields(BaseModel):
+    """
+    What the keyboard keeps on the account: pins and the voice print.
+
+    The voice print is the speaker model's output (little-endian float32,
+    base64), never a recording; ``voice_model`` names the model that made it.
+    """
+
+    clip_pins: list[str] = Field(default_factory=list, max_length=MAX_CLIP_PINS)
+    emoji_pins: list[str] = Field(default_factory=list, max_length=MAX_EMOJI_PINS)
+    voice_print: str | None = Field(default=None, max_length=MAX_VOICE_PRINT_BYTES * 2)
+    voice_model: str | None = Field(default=None, max_length=64)
+
+    @field_validator("clip_pins")
+    @classmethod
+    def _clip_pins(cls, value: list[str]) -> list[str]:
+        return _unique_pins(value, MAX_CLIP_PIN_CHARS)
+
+    @field_validator("emoji_pins")
+    @classmethod
+    def _emoji_pins(cls, value: list[str]) -> list[str]:
+        return _unique_pins(value, MAX_EMOJI_CHARS)
+
+    @field_validator("voice_print")
+    @classmethod
+    def _voice_print(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            msg = "voice_print must be base64"
+            raise ValueError(msg) from exc
+        if not raw or len(raw) % 4 or len(raw) > MAX_VOICE_PRINT_BYTES:
+            msg = "voice_print must be float32 values"
+            raise ValueError(msg)
+        return value
+
+    @model_validator(mode="after")
+    def _print_has_model(self) -> "KeyboardSyncFields":
+        if self.voice_print is not None and not self.voice_model:
+            msg = "voice_print needs voice_model"
+            raise ValueError(msg)
+        return self
+
+
+class KeyboardSyncUpdate(KeyboardSyncFields):
+    """
+    A change: only the fields sent are stored; null clears the voice print.
+
+    ``base_version`` is the ``version`` the client last read. When it is sent
+    and the account has moved on, the write is refused with 409 so the client
+    reads again and merges; when it is left out, the last writer wins.
+    """
+
+    base_version: int | None = Field(default=None, ge=0)
+
+
+class KeyboardSyncState(KeyboardSyncFields):
+    """
+    What the account holds; ``updated_at`` is null when nothing was saved.
+
+    ``version`` goes up by one on every stored write (0: nothing saved).
+    """
+
+    version: int = 0
+    updated_at: datetime | None = None
+
+
+class KeyboardSyncSchema(TenantUserEntitySchema):
+    """One keyboard sync document per tenant/user."""
+
+    clip_pins: list[str] = Field(default_factory=list)
+    emoji_pins: list[str] = Field(default_factory=list)
+    voice_print: str | None = None
+    voice_model: str | None = None
+    version: int = 0

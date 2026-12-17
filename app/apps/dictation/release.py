@@ -9,6 +9,7 @@ readable, the static fallback below is used.
 
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -20,7 +21,7 @@ MANIFEST_URL = os.getenv(
     "QALAM_RELEASE_MANIFEST_URL", "http://mirza-downloads/app/latest.json"
 )
 CACHE_SECONDS = 60
-FIELDS = ("latest_version", "min_version", "update_url", "changelog")
+FIELDS = ("latest_version", "min_version", "update_url", "changelog", "sha256")
 FALLBACK: dict[str, Any] = {
     "latest_version": "0.9.0",
     "min_version": "0.6.0",
@@ -44,6 +45,13 @@ def _valid(data: object) -> dict[str, Any] | None:
         out["min_version"] = FALLBACK["min_version"]
     if not isinstance(out["changelog"], str):
         out["changelog"] = ""
+    # Apps from keyboard alpha18 refuse an update without the file's checksum.
+    sha = out["sha256"]
+    valid = isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha)
+    if valid:
+        out["sha256"] = sha.lower()
+    else:
+        del out["sha256"]
     return out
 
 

@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
@@ -20,11 +20,15 @@ from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import metrics, quality, release, services
+from . import actions, metrics, quality, release, services
+from .actions import PROCESS_PROMPTS
 from .schemas import (
+    MAX_KEYBOARD_SYNC_BYTES,
     CleanupRequest,
     CleanupResponse,
     FeedbackRequest,
+    KeyboardSyncState,
+    KeyboardSyncUpdate,
     MeetingProcessRequest,
     MeetingProcessResponse,
     ProfilePhotoRequest,
@@ -36,17 +40,6 @@ from .schemas import (
 router = APIRouter(prefix="/dictation", tags=["Dictation"])
 logger = logging.getLogger(__name__)
 auth = get_usso(raise_exception=True)
-
-# Template -> prompt. The first three are the app's old names, the last two
-# the core skill ids (mirza-core contract/skills.yaml).
-PROCESS_PROMPTS = {
-    "minutes": "minutes",
-    "meeting_minutes": "minutes",
-    "pamphlet": "format_notes",
-    "framework": "format_notes",
-    "summary": "summarize",
-    "translate": "translate",
-}
 
 
 NOTES_HEADER = (
@@ -89,7 +82,8 @@ async def _earlier_result(
         "is_deleted": False,
     }
     done = await (
-        PrompticTask.find({
+        PrompticTask
+        .find({
             **base,
             "task_status": TaskStatusEnum.completed,
             "created_at": {"$gte": since},
@@ -113,9 +107,7 @@ async def _earlier_result(
             {"created_at": {"$gte": now - RUNNING_MAX_AGE}},
         ],
     }
-    running = (
-        await PrompticTask.find(running_query).sort("-created_at").first_or_none()
-    )
+    running = await PrompticTask.find(running_query).sort("-created_at").first_or_none()
     if running is None:
         return None
     for _ in range(RUNNING_WAIT_SECONDS // RUNNING_POLL_SECONDS):
@@ -146,13 +138,13 @@ def _workspace_id(user: UserData) -> str | None:
 
 
 @router.get("/history")
-async def get_dictation_history(
+async def get_dictation_history(  # ruff: ignore[complex-structure] -- three sources, one listing
     limit: int = 20,
     q: str | None = None,
     scope: str = "all",  # "all", "dictation", "transcribe", "ocr"
     user: UserData = Depends(auth),
 ) -> list[dict[str, Any]]:
-    """Return unified history / search results across dictations, transcriptions, and OCR."""
+    """Return history or search results across dictations, transcripts and OCR."""
     from apps.ocr.models import OcrTask
     from apps.transcribe.models import TranscribeTask
 
@@ -170,11 +162,16 @@ async def get_dictation_history(
             internal = (services.Settings.media_base_url or "").rstrip("/")
             if not internal or not url.startswith(internal + "/"):
                 return url
-            public = getattr(services.Settings, "media_public_base_url", "https://getmirza.ir/api/media/v1/")
-            return public.rstrip("/") + url[len(internal):]
+            public = getattr(
+                services.Settings,
+                "media_public_base_url",
+                "https://getmirza.ir/api/media/v1/",
+            )
+            return public.rstrip("/") + url[len(internal) :]
         return rewrite_public_url(url)
 
     import re
+
     tenant_id = require_tenant_id(user)
     user_id = require_user_id(user)
 
@@ -201,10 +198,7 @@ async def get_dictation_history(
             query["prompt_name"] = services.CLEANUP_PROMPT
 
         tasks = (
-            await PrompticTask.find(query)
-            .sort("-created_at")
-            .limit(limit)
-            .to_list()
+            await PrompticTask.find(query).sort("-created_at").limit(limit).to_list()
         )
         for t in tasks:
             if not t.result:
@@ -215,19 +209,23 @@ async def get_dictation_history(
             duration_s: float | None = None
             if tr_task_uid:
                 try:
-                    tr = await TranscribeTask.get_item(tr_task_uid, tenant_id=tenant_id, user_id=user_id)
+                    tr = await TranscribeTask.get_item(
+                        tr_task_uid, tenant_id=tenant_id, user_id=user_id
+                    )
                     if tr and tr.file_url and not tr.file_url.startswith("realtime://"):
                         audio_url = public_media_url(tr.file_url)
                         duration_s = tr.audio_duration_seconds
                 except Exception:
-                    pass
+                    logger.debug("History audio lookup failed", exc_info=True)
 
             items.append({
                 "uid": str(t.uid),
                 "type": "dictation",
                 "title": "پاک‌نویس صوتی",
                 "text": t.result,
-                "raw_text": t.input_variables.get("content") if t.input_variables else None,
+                "raw_text": t.input_variables.get("content")
+                if t.input_variables
+                else None,
                 "audio_url": audio_url,
                 "duration_seconds": duration_s,
                 "created_at": t.created_at.isoformat() if t.created_at else None,
@@ -243,7 +241,8 @@ async def get_dictation_history(
         if regex_pattern:
             tr_query["result"] = regex_pattern
         tr_tasks = (
-            await TranscribeTask.find(tr_query)
+            await TranscribeTask
+            .find(tr_query)
             .sort("-created_at")
             .limit(limit)
             .to_list()
@@ -257,7 +256,9 @@ async def get_dictation_history(
                 "title": "صوت / جلسه پیاده‌شده",
                 "text": tr.result,
                 "raw_text": None,
-                "audio_url": public_media_url(tr.file_url) if (tr.file_url and not tr.file_url.startswith("realtime://")) else None,
+                "audio_url": public_media_url(tr.file_url)
+                if (tr.file_url and not tr.file_url.startswith("realtime://"))
+                else None,
                 "duration_seconds": tr.audio_duration_seconds,
                 "created_at": tr.created_at.isoformat() if tr.created_at else None,
             })
@@ -272,10 +273,7 @@ async def get_dictation_history(
         if regex_pattern:
             ocr_query["result"] = regex_pattern
         ocr_tasks = (
-            await OcrTask.find(ocr_query)
-            .sort("-created_at")
-            .limit(limit)
-            .to_list()
+            await OcrTask.find(ocr_query).sort("-created_at").limit(limit).to_list()
         )
         for ocr in ocr_tasks:
             if not ocr.result:
@@ -298,15 +296,21 @@ async def get_dictation_history(
 
 @router.get("/profile/photo")
 async def get_profile_photo(user: UserData = Depends(auth)) -> dict[str, str | None]:
-    """The photo on the user's profile (null when none), for the apps' account page."""
+    """Return the profile photo (null when none), for the apps' account page."""
     from . import profile_photo
 
     return {"avatar_url": await profile_photo.get_profile_photo(require_user_id(user))}
 
 
 @router.post("/profile/photo")
-async def set_profile_photo(data: ProfilePhotoRequest, user: UserData = Depends(auth)) -> dict[str, str]:
-    """Put a photo uploaded to Mirza's file service on the user's profile (the apps can't, see profile_photo)."""
+async def set_profile_photo(
+    data: ProfilePhotoRequest, user: UserData = Depends(auth)
+) -> dict[str, str]:
+    """
+    Put a photo uploaded to Mirza's file service on the user's profile.
+
+    The apps cannot do this themselves; see ``profile_photo``.
+    """
     from . import profile_photo
 
     url = await profile_photo.set_profile_photo(require_user_id(user), data.url)
@@ -349,6 +353,7 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
     """Return detailed user balance, prepaid coins, headroom, and debt info."""
     from utils.billing.finance import get_ufaas_client
     from utils.billing.saas import QuotaSchema
+
     user_id = require_user_id(user)
     workspace_id = _workspace_id(user)
 
@@ -404,6 +409,7 @@ async def get_app_config() -> dict[str, Any]:
         "offline_model_url": "https://getmirza.ir/api/ai/v1/dictation/models/allahyari-int4.bin",
         "offline_model_size_bytes": 167772160,
         "telemetry_enabled": True,
+        "process_actions": actions.action_list(),
     }
 
 
@@ -411,6 +417,7 @@ async def get_app_config() -> dict[str, Any]:
 async def download_offline_model() -> Response:
     """Stream offline ASR model package."""
     from fastapi.responses import JSONResponse
+
     return JSONResponse(
         status_code=503,
         content={"detail": "مدل آفلاین در حال حاضر روی سرور در دست آماده‌سازی است."},
@@ -418,7 +425,9 @@ async def download_offline_model() -> Response:
 
 
 @router.post("/telemetry", status_code=204)
-async def report_telemetry(data: dict[str, Any], user: UserData | None = Depends(auth)) -> None:
+async def report_telemetry(
+    data: dict[str, Any], user: UserData | None = Depends(auth)
+) -> None:
     """Collect non-blocking error reports, crash logs and usage telemetry."""
     user_id = str(user.uid) if user else "anonymous"
     event_type = data.get("event", "log")
@@ -431,7 +440,7 @@ async def report_telemetry(data: dict[str, Any], user: UserData | None = Depends
     metrics.observe_client_timing(data)
 
 
-async def submit_keyboard_quality(
+async def submit_keyboard_quality(  # ruff: ignore[unused-async] -- FastAPI runs it on the loop
     data: quality.QualityBatch, user: UserData = Depends(auth)
 ) -> None:
     """Accept keyboard quality summaries (counters only). Off unless the flag is set."""
@@ -482,6 +491,67 @@ async def put_vocabulary(
         terms=data.terms,
     )
     return VocabularyUpdate(terms=doc.terms)
+
+
+def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
+    if doc is None:
+        return KeyboardSyncState()
+    return KeyboardSyncState(
+        clip_pins=doc.clip_pins,
+        emoji_pins=doc.emoji_pins,
+        voice_print=doc.voice_print,
+        voice_model=doc.voice_model,
+        version=doc.version,
+        updated_at=doc.updated_at,
+    )
+
+
+@router.get("/keyboard-sync", response_model=KeyboardSyncState)
+async def get_keyboard_sync(user: UserData = Depends(auth)) -> KeyboardSyncState:
+    """Return the caller's keyboard pins and voice print."""
+    doc = await services.get_keyboard_sync(
+        tenant_id=require_tenant_id(user), user_id=require_user_id(user)
+    )
+    return _keyboard_sync_state(doc)
+
+
+@router.put("/keyboard-sync", response_model=KeyboardSyncState)
+async def put_keyboard_sync(
+    data: KeyboardSyncUpdate, request: Request, user: UserData = Depends(auth)
+) -> KeyboardSyncState:
+    """
+    Store the fields sent; fields left out keep their saved value.
+
+    The account comes only from the verified token, never from the body.
+    413 when the body is over 64 KB; 409 when ``base_version`` is stale.
+    """
+    if len(await request.body()) > MAX_KEYBOARD_SYNC_BYTES:
+        raise HTTPException(status_code=413, detail="keyboard sync too large")
+    changes = data.model_dump(exclude_unset=True, exclude={"base_version"})
+    try:
+        doc = await services.set_keyboard_sync(
+            tenant_id=require_tenant_id(user),
+            user_id=require_user_id(user),
+            changes=changes,
+            base_version=data.base_version,
+        )
+    except services.KeyboardSyncConflictError as exc:
+        raise HTTPException(status_code=409, detail={"version": exc.version}) from exc
+    logger.info(
+        "Keyboard sync saved fields=%s version=%d",
+        ",".join(sorted(changes)),
+        doc.version,
+    )
+    return _keyboard_sync_state(doc)
+
+
+@router.delete("/keyboard-sync", status_code=204)
+async def delete_keyboard_sync(user: UserData = Depends(auth)) -> Response:
+    """Remove the caller's keyboard pins from the account (not the voice print)."""
+    await services.delete_keyboard_sync(
+        tenant_id=require_tenant_id(user), user_id=require_user_id(user)
+    )
+    return Response(status_code=204)
 
 
 @router.post("/meeting/process", response_model=MeetingProcessResponse)
@@ -555,10 +625,14 @@ async def process_meeting(
             detail=completed.error or "Meeting processing failed",
             message={
                 "en": "Not enough credit" if insufficient else "Processing failed",
-                "fa": "اعتبار کافی نیست" if insufficient else "پردازش جلسه با خطا مواجه شد",
+                "fa": "اعتبار کافی نیست"
+                if insufficient
+                else "پردازش جلسه با خطا مواجه شد",
             },
         )
-    return MeetingProcessResponse(uid=str(completed.uid), template=data.template, result=completed.result)
+    return MeetingProcessResponse(
+        uid=str(completed.uid), template=data.template, result=completed.result
+    )
 
 
 @router.post("/title", response_model=TitleResponse)
