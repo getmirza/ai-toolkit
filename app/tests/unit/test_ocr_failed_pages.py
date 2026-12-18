@@ -115,6 +115,7 @@ async def _run_di(
     pages: int,
     failed: list[int],
     degraded: list[int] | None = None,
+    markdown: str = "body",
 ):
     from apps.ocr import services as svc
     from apps.ocr.schemas import OcrEngineType
@@ -130,7 +131,7 @@ async def _run_di(
         ]
     )
     result = SimpleNamespace(
-        markdown="body", assets=[], output_dir=out_dir, stats=stats
+        markdown=markdown, assets=[], output_dir=out_dir, stats=stats
     )
     di = MagicMock()
     di.process = AsyncMock(return_value=result)
@@ -215,3 +216,18 @@ async def test_degraded_pages_are_named_and_not_charged(tmp_path: Path) -> None:
     assert output.provider_meta["degraded_pages"] == [2]
     assert "کیفیت" in output.result.splitlines()[0]
     assert "۲" in output.result.splitlines()[0]
+
+
+@pytest.mark.unit
+async def test_document_with_no_text_is_no_text_and_not_charged(
+    tmp_path: Path,
+) -> None:
+    # AI-TOOLKIT-3E: a photo sticker; every page read, none had text.
+    from fastapi_mongo_base.tasks import TaskStatusEnum
+
+    output, _, meter = await _run_di(
+        tmp_path, _task(), pages=1, failed=[], markdown="\n"
+    )
+    meter.assert_not_awaited()
+    assert output.task_status == TaskStatusEnum.error
+    assert output.save_report.await_args.args[0] == "no_text"

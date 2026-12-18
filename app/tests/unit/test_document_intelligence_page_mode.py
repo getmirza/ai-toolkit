@@ -109,6 +109,31 @@ async def test_page_reader_retries_empty_content() -> None:
     assert len(client.bodies) == 2
 
 
+class FinishedEmptyClient(FakeClient):
+    """The real reply for a photo sticker: ended normally ("stop"), no text."""
+
+    async def complete_chat_json(self, body: dict) -> dict:
+        self.bodies.append(body)
+        return {
+            "model": "fake-vlm",
+            "choices": [{"message": {"content": None}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 1279},
+        }
+
+
+@pytest.mark.unit
+async def test_page_reader_takes_a_finished_empty_reply_as_no_text() -> None:
+    # AI-TOOLKIT-3E: the prompt says "output nothing" for a picture with no
+    # text; the reader retried that answer and then failed the page.
+    client = FinishedEmptyClient([""])
+    with patch("apps.ocr.document_intelligence.elements._VLM_RETRY_BACKOFF_SECONDS", 0):
+        reading = await PageReader(["m1"], client=client).read(
+            Image.new("RGB", (50, 50))
+        )
+    assert reading.markdown == ""
+    assert len(client.bodies) == 1
+
+
 @pytest.mark.document_intelligence
 async def test_page_mode_one_call_per_page_and_no_layout_model() -> None:
     client = FakeClient([PAGE_MD])

@@ -162,15 +162,19 @@ class PageReader:
 
         async def _checked(request: dict) -> dict:
             data = await call_fn(request)
-            content = data["choices"][0]["message"].get("content")
-            if not (content or "").strip():
+            choice = data["choices"][0]
+            content = choice["message"].get("content")
+            # A reply ended normally with no text is the prompt's answer for
+            # a picture with no text ("output nothing"), not a failure to
+            # retry (AI-TOOLKIT-3E). A cut-off or bare empty reply still is.
+            if not (content or "").strip() and choice.get("finish_reason") != "stop":
                 error = ValueError("VLM returned empty content")
                 raise error
             return data
 
         t0 = time.time()
         data = await ElementProcessor._call_with_retry(_checked, body)
-        text = data["choices"][0]["message"]["content"].strip()
+        text = (data["choices"][0]["message"].get("content") or "").strip()
         return PageReading(
             markdown=text,
             model=str(data.get("model") or self.models[0]),
@@ -188,6 +192,7 @@ class PageReader:
             self.models,
             name="ocr_page",
             deadline_s=Settings.llm_chain_background_deadline_s,
+            empty_ok=True,
         )
 
         async def _call(body: dict) -> dict:

@@ -654,6 +654,40 @@ async def test_empty_reply_moves_on(routes, keys) -> None:
 
 
 @pytest.mark.unit
+async def test_finished_empty_reply_is_an_answer_when_the_chain_allows(
+    routes, keys
+) -> None:
+    # AI-TOOLKIT-3E: OCR of a photo with no text; Gemini ends with "stop" and
+    # no content. For an empty_ok chain that is the answer, not a failure.
+    empty = (
+        200,
+        {
+            "model": "a",
+            "choices": [{"message": {"content": None}, "finish_reason": "stop"}],
+        },
+        {},
+    )
+    cut = (
+        200,
+        {
+            "model": "a",
+            "choices": [{"message": {"content": None}, "finish_reason": "length"}],
+        },
+        {},
+    )
+    allow = or_client.ModelChain(("a", "b"), empty_ok=True)
+    with _serve(Router({"a": empty, "b": _ok("b", "ok")})):
+        data = await or_client.complete_chat_json(_body(), fallback_models=allow)
+    assert data["chain_model"] == "a"
+    with _serve(Router({"a": cut, "b": _ok("b", "ok")})):
+        data = await or_client.complete_chat_json(_body(), fallback_models=allow)
+    assert data["chain_model"] == "b"  # cut off by the token limit: moves on
+    with _serve(Router({"a": empty, "b": _ok("b", "ok")})):
+        data = await or_client.complete_chat_json(_body(), fallback_models=["a", "b"])
+    assert data["chain_model"] == "b"  # other chains keep the old rule
+
+
+@pytest.mark.unit
 async def test_empty_stream_moves_on(routes, keys) -> None:
     router = Router({"a": _sse("a"), "b": _sse("b", "ok")})
     with _serve(router):
