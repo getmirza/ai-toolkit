@@ -29,6 +29,16 @@ COOLING = (
     },
 )
 BAD_GATEWAY = (502, {"error": {"message": "Bad gateway"}})
+TOO_LARGE = (
+    413,
+    {
+        "error": {
+            "message": "Request too large for model b on tokens per minute (TPM)",
+            "type": "tokens",
+            "code": "rate_limit_exceeded",
+        }
+    },
+)
 
 
 def _ok(model: str) -> tuple[int, dict]:
@@ -133,6 +143,21 @@ async def test_all_models_cooling_are_still_tried(clock) -> None:
 
     # Nothing is left to prefer, so the list is walked in full as before.
     assert router.models == ["a", "b", "a", "b"]
+
+
+async def test_cooling_model_is_tried_last_when_the_ready_ones_fail(clock) -> None:
+    # Production 2026-12-13 (AI-TOOLKIT-38): every model but Groq was cooling,
+    # Groq refused the request as too large for its per-minute limit, and the
+    # chain failed without asking the cooling models, which answered again
+    # seconds later.
+    router = Router({"a": COOLING, "b": _ok("b")})
+    await _call(router, ["a", "b"])  # "a" starts cooling
+    router.replies = {"a": _ok("a"), "b": TOO_LARGE}
+
+    data = await _call(router, ["a", "b"])
+
+    assert router.models == ["a", "b", "b", "a"]
+    assert data["choices"][0]["message"]["content"] == "متن"
 
 
 async def test_other_failures_do_not_start_a_cooldown(clock) -> None:
