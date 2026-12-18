@@ -787,6 +787,9 @@ async def _refine_document_intelligence_markdown(
     return refined, meta, True
 
 
+# Task report of a file whose pages were all read and had no text; callers
+# (the bot) show it as an answer, not as our failure.
+OCR_NO_TEXT = "no_text"
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 _FAILED_PAGES_FA = "> ⚠️ این صفحه‌ها خوانده نشدند و هزینه‌ای برایشان کم نشد: {pages}\n\n"  # ruff: ignore[ambiguous-unicode-character-string]
 _FAILED_PAGES_EN = "> ⚠️ These pages could not be read and were not charged: {pages}\n\n"
@@ -854,6 +857,33 @@ async def _save_mostly_failed(task: OcrTask, failed: int, total: int) -> OcrTask
         total,
     )
     return await save_error(task, f"OCR failed for {failed} of {total} pages")
+
+
+async def _end_without_result(
+    task: OcrTask,
+    result: object,
+    failed: list[int],
+    degraded: list[int],
+    total: int,
+) -> OcrTask | None:
+    """
+    End a task with nothing to deliver, uncharged; None when there is a result.
+
+    Most pages failed: an error. Every page was read and none had text (a
+    photo or sticker, AI-TOOLKIT-3E): the fixed OCR_NO_TEXT report, so the
+    caller can say so instead of getting an empty answer it is charged for.
+    """
+    markdown = str(getattr(result, "markdown", "") or "")
+    no_text = not failed and not degraded and not markdown.strip()
+    if len(failed) * 2 <= total and not no_text:
+        return None
+    import shutil
+
+    shutil.rmtree(result.output_dir, ignore_errors=True)
+    if no_text:
+        logger.info("ocr.no_text task_uid=%s pages=%d; not charged", task.uid, total)
+        return await save_error(task, OCR_NO_TEXT)
+    return await _save_mostly_failed(task, len(failed), total)
 
 
 def _failed_source_pages(result: object, tall: "TallSplit | None") -> list[int]:
@@ -1009,9 +1039,11 @@ async def _process_with_document_intelligence(
     failed_pages = _failed_source_pages(result, tall)
     degraded_pages = _degraded_pages(result, tall)
     delivered_pages = page_count - len(failed_pages) - len(degraded_pages)
-    if len(failed_pages) * 2 > page_count:
-        shutil.rmtree(result.output_dir, ignore_errors=True)
-        return await _save_mostly_failed(task, len(failed_pages), page_count)
+    ended = await _end_without_result(
+        task, result, failed_pages, degraded_pages, page_count
+    )
+    if ended is not None:
+        return ended
     raw = (
         _failed_pages_notice(failed_pages, task, page_count)
         + _degraded_pages_notice(degraded_pages, task)

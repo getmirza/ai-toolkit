@@ -735,6 +735,10 @@ class ModelChain:
     # Seconds one attempt at a chain entry may take ("*": every other entry);
     # None: only the chain's budget and the model's own timeout apply.
     attempt_s: Mapping[str, float] | None = None
+    # An empty reply the model ended normally (finish_reason "stop") is an
+    # answer, not a failure: OCR of a picture with no text (AI-TOOLKIT-3E: a
+    # photo sticker; every model answered "" and the user got an error).
+    empty_ok: bool = False
 
     @property
     def budget_s(self) -> float:
@@ -1791,6 +1795,19 @@ def _is_empty_reply(data: dict) -> bool:
     return not message.get("content") and not message.get("tool_calls")
 
 
+def _finished_empty(data: dict) -> bool:
+    """Return True when the model ended its reply normally with no text."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    choice = choices[0]
+    return (
+        isinstance(choice, dict)
+        and isinstance(choice.get("message"), dict)
+        and choice.get("finish_reason") == "stop"
+    )
+
+
 async def _post_route(
     route: _Route,
     body: dict,
@@ -1798,6 +1815,7 @@ async def _post_route(
     http_timeout: float,
     step: int,
     remaining: float,
+    empty_ok: bool = False,
 ) -> dict:
     """
     Run one chain attempt at ``route``; an empty reply counts as a failure.
@@ -1814,7 +1832,7 @@ async def _post_route(
         remaining=remaining,
         chain_model=route.model,
     )
-    if _is_empty_reply(data):
+    if _is_empty_reply(data) and not (empty_ok and _finished_empty(data)):
         message = f"{route.model}: empty reply"
         raise OpenRouterRetryableError(502, message, failure=_EMPTY_REPLY_FAILURE)
     return data
@@ -1866,7 +1884,12 @@ async def _complete_with_chain(
         remaining = chain.attempt_cap(model, remaining)
         try:
             data = await _post_route(
-                route, body, http_timeout=http_timeout, step=step, remaining=remaining
+                route,
+                body,
+                http_timeout=http_timeout,
+                step=step,
+                remaining=remaining,
+                empty_ok=chain.empty_ok,
             )
         except OpenRouterRequestError as error:
             failure = _attempt_failure(error, route)
