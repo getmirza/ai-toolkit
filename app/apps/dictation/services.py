@@ -1017,6 +1017,17 @@ def _runs(indices: list[int], skip: set[int]) -> list[list[int]]:
     return runs
 
 
+def _mixed_order_changed(text: str, result: str) -> bool:
+    """Reject a permutation of intact English words in mixed dictation."""
+    if not _PERSIAN_LETTER.search(text):
+        return False
+    before = re.findall(r"[a-z]+", text.lower())
+    if len(before) < 2:
+        return False
+    after = re.findall(r"[a-z]+", result.lower())
+    return before != after and sorted(before) == sorted(after)
+
+
 def short_cleanup_ok(text: str, result: str) -> bool:
     """
     Check that a cleanup of a short text dropped no real word without a cue.
@@ -1030,6 +1041,8 @@ def short_cleanup_ok(text: str, result: str) -> bool:
     a restart, or the same slot said again). A long text is left to
     kept_enough_words.
     """
+    if _mixed_order_changed(text, result):
+        return False
     source, joined_before = _norm_words_with_zwnj(text)
     if len(source) >= MIN_CHECKED_WORDS:
         return True
