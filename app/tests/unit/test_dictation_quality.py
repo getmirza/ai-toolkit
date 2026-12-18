@@ -425,6 +425,88 @@ def test_metrics_are_exposed_in_the_registry() -> None:
     assert "mirza_toolkit_keyboard_change_bucket_total" in rendered
 
 
+# --- Behaviour trace (contract "kind = trace") -------------------------------
+
+
+def trace_item(events: list[str] | None = None, **over: object) -> dict:
+    item = {
+        "schema": 1,
+        "id": str(uuid.uuid4()),
+        "kind": "trace",
+        "platform": "android",
+        "keyboard": "voice",
+        "app_version": "1.4.2",
+        "window_ms": 8000,
+        "events": events if events is not None else ["L0", "S1", "V24", "B1", "B0"],
+    }
+    item.update(over)
+    return item
+
+
+def test_voice_after_outcomes_decide_by_the_next_event() -> None:
+    assert quality.voice_after_outcomes(["V24", "B1"]) == ["deleted"]
+    assert quality.voice_after_outcomes(["V24", "D03"]) == ["deleted"]
+    assert quality.voice_after_outcomes(["V24", "L2"]) == ["continued"]
+    assert quality.voice_after_outcomes(["V24", "B5"]) == ["idle"]  # 5 s or more
+    assert quality.voice_after_outcomes(["L0", "V24"]) == ["idle"]  # nothing follows
+    assert quality.voice_after_outcomes(["L0", "S1"]) == []
+    assert quality.voice_after_outcomes(["V11", "B0", "V12", "S3"]) == [
+        "deleted",
+        "continued",
+    ]
+
+
+async def test_trace_is_accepted_counted_and_forwarded(client, rybbit) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "voice"}
+    deleted_before = quality.VOICE_AFTER.value(outcome="deleted", **labels)
+    back_before = quality.TRACE_EVENTS_TOTAL.value(event_class="B", **labels)
+    item = trace_item()
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+
+    assert quality.VOICE_AFTER.value(outcome="deleted", **labels) == deleted_before + 1
+    assert (
+        quality.TRACE_EVENTS_TOTAL.value(event_class="B", **labels) == back_before + 2
+    )
+    assert [r["json"]["event_name"] for r in rybbit] == ["typing_trace"]
+    sent = rybbit[0]["json"]
+    assert sent["anonymous_id"] == item["id"]
+    assert set(sent) <= quality.ALLOWED_PAYLOAD_KEYS | {"site_id"}
+    props = json.loads(sent["properties"])
+    assert props["events"] == "L0,S1,V24,B1,B0"
+    assert set(props) <= quality.ALLOWED_PROPERTY_KEYS
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [],
+        ["a0"],  # a letter is never a class
+        ["L6"],  # gap digit out of range
+        ["L"],  # no gap digit
+        ["L01"],  # size digit on an unsized class
+        ["V2"],  # sized class without size digit
+        ["V25"],  # size digit out of range
+        ["L0"] * (quality.TRACE_MAX_EVENTS + 1),
+    ],
+)
+async def test_invalid_trace_events_are_rejected(client, events: list[str]) -> None:
+    assert (await _post(client, [trace_item(events)])).status_code == 422
+
+
+@pytest.mark.parametrize("key", ["text", "word", "key_codes", "positions"])
+async def test_trace_with_extra_key_is_rejected(client, key: str) -> None:
+    assert (await _post(client, [trace_item(**{key: "x"})])).status_code == 422
+
+
+def test_trace_model_accepts_exactly_the_contract_keys() -> None:
+    assert quality.TraceSummary.model_config["extra"] == "forbid"
+    assert _schema_keys(quality.TraceSummary) == {
+        "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
+        "events",
+    }  # fmt: skip
+
+
 # --- Device contract fixtures ------------------------------------------------
 # The bodies come from the keyboard side (QualityContractFixtureTest in the flow repo,
 # dictation/src/test/resources/quality-fixtures/). The copies in fixtures/quality/ are
@@ -448,11 +530,78 @@ def _delivered_items(doc: dict) -> list[dict]:
     return [item for body in _delivered_bodies(doc) for item in body["items"]]
 
 
+def _keytrace_event_names(item: dict) -> list[str]:
+    names = ["kb_trace_summary"] + ["kb_key_stats"] * len(item["keys"])
+    names += ["kb_correction"] * len(item["episodes"])
+    for name, field in (
+        ("kb_problem_backspace_burst", "bs_bursts"),
+        ("kb_problem_missed_key", "missed_suspects"),
+        ("kb_problem_slow_key", "slow_keys"),
+    ):
+        if item[field] > 0:
+            names.append(name)
+    if "env" in item:
+        names.append("kb_env")
+    ui = item.get("ui")
+    if ui:
+        names.append("kb_session_story")
+        names += ["kb_struggle"] * len(ui["sig"])
+        actions = {entry.split("@")[0] for entry in ui["tl"]}
+        for opens, done in quality.FEATURE_STEPS.values():
+            names += ["kb_feature_open"] * (opens in actions)
+            names += ["kb_feature_done"] * (done in actions)
+        names += ["kb_feature_time"] * len(ui["ttf"])
+    return names
+
+
 def _expected_events(item: dict) -> list[tuple[str, str]]:
     """(event_name, anonymous_id) for each Rybbit event one summary must produce."""
     if item["kind"] == "typing":
         return [("typing_summary", item["id"])]
+    if item["kind"] == "trace":
+        return [("typing_trace", item["id"])]
+    if item["kind"] == "keytrace":
+        return [(name, item["anon"]) for name in _keytrace_event_names(item)]
     return [(f"voice_{stage}", item["turn"]) for stage in item["stages"]]
+
+
+def _add_trace_moves(add, base: dict[str, str], events: list[str]) -> None:
+    for event in events:
+        add(quality.TRACE_EVENTS_TOTAL, {**base, "event_class": event[0]}, 1)
+    for outcome in quality.voice_after_outcomes(events):
+        add(quality.VOICE_AFTER, {**base, "outcome": outcome}, 1)
+
+
+def _add_keytrace_moves(add, base: dict[str, str], item: dict) -> None:
+    add(quality.KEYTRACE_TOTAL, base, 1)
+    for problem, field in (
+        ("bs_burst", "bs_bursts"),
+        ("missed_key", "missed_suspects"),
+        ("slow_key", "slow_keys"),
+        ("extra_key", "extra_keys"),
+    ):
+        add(quality.KEYTRACE_PROBLEMS, {**base, "problem": problem}, item[field])
+    for episode in item["episodes"]:
+        add(quality.KEYTRACE_EPISODES, {**base, "edit_type": episode["et"]}, 1)
+    host = item.get("host", {}).get("cat", "other")
+    device = item.get("env", {}).get("model", "other")
+    add(quality.KEYTRACE_HOST_TOTAL, {**base, "host": host}, 1)
+    add(quality.KEYTRACE_DEVICE_TOTAL, {**base, "device": device}, 1)
+    ui = item.get("ui")
+    if ui:
+        add(quality.KEYTRACE_FRICTION, base, ui["fr"])
+        for signal, count in ui["sig"].items():
+            add(quality.KEYTRACE_STRUGGLE, {**base, "signal": signal}, count)
+            add(
+                quality.KEYTRACE_STRUGGLE_HOST,
+                {**base, "signal": signal, "host": host},
+                count,
+            )
+            add(
+                quality.KEYTRACE_STRUGGLE_DEVICE,
+                {**base, "signal": signal, "device": device},
+                count,
+            )
 
 
 def _expected_moves(items: list[dict]) -> collections.Counter:
@@ -460,7 +609,7 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
     moves: collections.Counter = collections.Counter()
 
     def add(counter, labels: dict[str, str], amount: float) -> None:
-        moves[(counter, tuple(sorted(labels.items())))] += amount
+        moves[counter, tuple(sorted(labels.items()))] += amount
 
     for item in items:
         base = {
@@ -474,14 +623,30 @@ def _expected_moves(items: list[dict]) -> collections.Counter:
             add(quality.ACTIVE_MS, base, item["active_ms"])
             add(quality.LONG_PAUSES, base, item["long_pauses"])
             for source in ("swipe", "paste", "voice"):
-                add(quality.INSERTED_CHARS, {**base, "source": source}, item[f"{source}_chars"])
+                add(
+                    quality.INSERTED_CHARS,
+                    {**base, "source": source},
+                    item[f"{source}_chars"],
+                )
             for event in SWIPE_EVENTS:
-                add(quality.SWIPE_EVENTS_TOTAL, {**base, "event": event}, item[f"swipe_{event}"])
+                add(
+                    quality.SWIPE_EVENTS_TOTAL,
+                    {**base, "event": event},
+                    item[f"swipe_{event}"],
+                )
+        elif item["kind"] == "trace":
+            _add_trace_moves(add, base, item["events"])
+        elif item["kind"] == "keytrace":
+            _add_keytrace_moves(add, base, item)
         else:
             for stage in item["stages"]:
                 add(quality.VOICE_STAGES, {**base, "stage": stage}, 1)
             if "change_pct_bucket" in item:
-                add(quality.CHANGE_BUCKETS, {**base, "bucket": item["change_pct_bucket"]}, 1)
+                add(
+                    quality.CHANGE_BUCKETS,
+                    {**base, "bucket": item["change_pct_bucket"]},
+                    1,
+                )
     return moves
 
 
@@ -513,15 +678,42 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
     # Each forwarded event carries the values of the summary it came from.
     for item in items:
         if item["kind"] == "typing":
-            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]]
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]
+            ]
             assert [c["event_name"] for c in calls] == ["typing_summary"]
             props = json.loads(calls[0]["properties"])
             for field in quality.TYPING_FIELDS:
                 assert props[field] == item[field], field
             assert props["schema"] == item["schema"]
             assert props["window_ms"] == item["window_ms"]
+        elif item["kind"] == "keytrace":
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["anon"]
+            ]
+            assert sorted(c["event_name"] for c in calls) == sorted(
+                _keytrace_event_names(item)
+            )
+            corrections = [
+                json.loads(c["properties"])
+                for c in calls
+                if c["event_name"] == "kb_correction"
+            ]
+            assert [c.get("wrong") for c in corrections] == [
+                e.get("w") for e in item["episodes"]
+            ]
+        elif item["kind"] == "trace":
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["id"]
+            ]
+            assert [c["event_name"] for c in calls] == ["typing_trace"]
+            props = json.loads(calls[0]["properties"])
+            assert props["events"] == ",".join(item["events"])
+            assert props["window_ms"] == item["window_ms"]
         else:
-            calls = [c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["turn"]]
+            calls = [
+                c["json"] for c in rybbit if c["json"]["anonymous_id"] == item["turn"]
+            ]
             assert len(calls) == len(item["stages"])
             for call in calls:
                 props = json.loads(call["properties"])
@@ -530,7 +722,7 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
 
 
 def test_fixture_set_is_complete() -> None:
-    assert len(FIXTURES) == 18
+    assert len(FIXTURES) == 21
 
 
 @pytest.mark.parametrize("path", FIXTURES, ids=lambda p: p.stem)
@@ -608,10 +800,328 @@ async def test_injected_identifying_key_is_422_and_never_echoed(
 
 async def test_duplicate_voice_stage_is_422(client, rybbit) -> None:
     item = voice_item(
-        stages=["start", "result", "edit_enter", "back_to_typing", "edit_enter",
-                "back_to_typing", "insert_edited"],
+        stages=[
+            "start",
+            "result",
+            "edit_enter",
+            "back_to_typing",
+            "edit_enter",
+            "back_to_typing",
+            "insert_edited",
+        ],
     )
     response = await _post(client, [item])
     await quality.FORWARDER.flush()
     assert response.status_code == 422
     assert rybbit == []
+
+
+# --- Detailed trace (contract "kind = keytrace", schema 2, opt-in) -----------
+
+
+def keytrace_item(**over: object) -> dict:
+    item = {
+        "schema": 2,
+        "id": str(uuid.uuid4()),
+        "kind": "keytrace",
+        "platform": "android",
+        "keyboard": "full",
+        "app_version": "1.4.2",
+        "window_ms": 9000,
+        "anon": str(uuid.uuid4()),
+        "lang": "fa",
+        "field": "text",
+        **dict.fromkeys(quality.KEYTRACE_COUNTS, 0),
+        "taps": 12,
+        "backspaces": 3,
+        "bs_bursts": 1,
+        "missed_suspects": 1,
+        "extra_keys": 4,
+        "keys": [
+            {"k": "ر", "n": 4, "dx": 70, "dy": 3, "edge": 0, "out": 2, "bs": 1,
+             "miss": 1, "gap": 300},
+            {"k": "space", "n": 2, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0,
+             "miss": 0, "gap": 250},
+        ],
+        "episodes": [
+            {"w": "eh", "f": "he", "del": 2, "cost": 4, "ov": 0, "ms": 700,
+             "et": "transposition"},
+            {"del": 5, "cost": 10, "ov": 0, "ms": 900, "et": "removed", "td": True},
+        ],
+    }  # fmt: skip
+    item.update(over)
+    return item
+
+
+async def test_keytrace_is_accepted_counted_and_forwarded_as_readable_events(
+    client, rybbit
+) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
+    before = quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
+    item = keytrace_item()
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+    assert (
+        quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
+        == before + 1
+    )
+    names = sorted(r["json"]["event_name"] for r in rybbit)
+    assert names == sorted(_keytrace_event_names(item))
+    assert {r["json"]["anonymous_id"] for r in rybbit} == {item["anon"]}
+    for call in rybbit:
+        payload = call["json"]
+        assert not {"user_id", "ip_address"} & set(payload)
+        assert set(json.loads(payload["properties"])) <= quality.ALLOWED_PROPERTY_KEYS
+    correction = next(
+        json.loads(r["json"]["properties"])
+        for r in rybbit
+        if r["json"]["event_name"] == "kb_correction"
+        and "wrong" in json.loads(r["json"]["properties"])
+    )
+    assert (correction["wrong"], correction["fixed"], correction["cost"]) == (
+        "eh",
+        "he",
+        4,
+    )
+
+
+@pytest.mark.parametrize(
+    "episode",
+    [
+        {
+            "w": "mail me@example.com",
+            "del": 2,
+            "cost": 4,
+            "ov": 0,
+            "ms": 1,
+            "et": "other",
+        },
+        {"w": "call 09123456789", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "pin 1234", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {
+            "f": "see https://x.org",
+            "del": 2,
+            "cost": 4,
+            "ov": 0,
+            "ms": 1,
+            "et": "other",
+        },
+        {"w": "mirza.ir", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "x" * 30, "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "a" * 200, "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"w": "ab", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other", "td": True},
+        {"w": "", "del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "other"},
+        {"del": 0, "cost": 0, "ov": 0, "ms": 1, "et": "other"},
+        {"del": 2, "cost": 4, "ov": 0, "ms": 1, "et": "guess"},
+    ],
+)
+async def test_keytrace_refuses_text_the_device_should_have_scrubbed(
+    client, rybbit, episode: dict
+) -> None:
+    response = await _post(client, [keytrace_item(episodes=[episode])])
+    assert response.status_code == 422
+    assert "example" not in response.text and "0912" not in response.text
+    await quality.FORWARDER.flush()
+    assert rybbit == []
+
+
+async def test_keytrace_accepts_masked_digits() -> None:
+    quality.Episode.model_validate({
+        "w": "ساعت ##",
+        "f": "ساعت ##",
+        "del": 2,
+        "cost": 4,
+        "ov": 0,
+        "ms": 1,
+        "et": "other",
+    })
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": 1},  # a detailed item is schema 2
+        {"anon": "not-a-uuid"},
+        {"anon": None},
+        {"lang": "de"},
+        {"field": "password"},
+        {"user_id": "u1"},
+        {"account": "a"},
+        {"device_id": "d"},
+        {"text": "hello"},
+        {"keys": [{"k": "5", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "hello", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "a", "n": 1, "dx": 999, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0}]},
+        {"keys": [{"k": "a", "n": 1, "dx": 0, "dy": 0, "edge": 0, "out": 0, "bs": 0, "miss": 0, "gap": 0, "order": 1}]},
+        {"taps": -1},
+        {"episodes": [None]},
+    ],
+)  # fmt: skip
+async def test_invalid_keytrace_is_rejected(client, change: dict) -> None:
+    assert (await _post(client, [keytrace_item(**change)])).status_code == 422
+
+
+async def test_keytrace_lists_are_capped(client) -> None:
+    key = {
+        "k": "a",
+        "n": 1,
+        "dx": 0,
+        "dy": 0,
+        "edge": 0,
+        "out": 0,
+        "bs": 0,
+        "miss": 0,
+        "gap": 0,
+    }
+    too_many_keys = [dict(key)] * (quality.KEYTRACE_MAX_KEYS + 1)
+    episode = {"del": 1, "cost": 1, "ov": 0, "ms": 1, "et": "unknown"}
+    too_many_episodes = [dict(episode)] * (quality.KEYTRACE_MAX_EPISODES + 1)
+    assert (await _post(client, [keytrace_item(keys=too_many_keys)])).status_code == 422
+    assert (
+        await _post(client, [keytrace_item(episodes=too_many_episodes)])
+    ).status_code == 422
+
+
+def test_keytrace_model_accepts_exactly_the_contract_keys() -> None:
+    assert quality.KeyTraceSummary.model_config["extra"] == "forbid"
+    assert _schema_keys(quality.KeyTraceSummary) == {
+        "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
+        "anon", "lang", "field", "keys", "episodes", "host", "env", "ui",
+        *quality.KEYTRACE_COUNTS,
+    }  # fmt: skip
+    assert not {"user_id", "account", "device_id", "ip"} & _schema_keys(
+        quality.KeyTraceSummary
+    )
+
+
+async def test_keytrace_flag_off_answers_204_and_forwards_nothing(
+    client, rybbit, monkeypatch
+) -> None:
+    monkeypatch.setattr(Settings, "quality_telemetry_enabled", False)
+    assert (await _post(client, [keytrace_item()])).status_code == 204
+    await quality.FORWARDER.flush()
+    assert rybbit == []
+
+
+# --- Host app, env block and struggle signals (design doc, sections h to j) --
+
+
+def env_block(**over: object) -> dict:
+    env = {
+        "maker": "samsung", "model": "SM-A546E", "sdk": 34, "os": "14", "w": 411,
+        "h": 914, "dpi": 420, "locale": "fa-IR", "build": 131,
+        "set": {"layout": "persian_full", "theme": "dark", "dark": True,
+                "key_font": 100, "langs": "en-fa", "offline_model": False},
+        "imes": ["com.google.android.inputmethod.latin"],
+    }  # fmt: skip
+    env.update(over)
+    return env
+
+
+def ui_block(**over: object) -> dict:
+    ui = {
+        "tl": ["emoji_open@0", "emoji_tab@1", "emoji_tab@2", "emoji_tab@3",
+               "emoji_close@4"],
+        "sig": {"emoji_not_found": 1},
+        "ttf": {},
+        "fr": 3,
+    }  # fmt: skip
+    ui.update(over)
+    return ui
+
+
+async def test_context_is_accepted_counted_and_forwarded_per_host_and_device(
+    client, rybbit
+) -> None:
+    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
+    host = {"cat": "bale", "pkg": "ir.nasim"}
+    before = (
+        quality.KEYTRACE_STRUGGLE_HOST.value(
+            signal="emoji_not_found", host="bale", **labels
+        ),
+        quality.KEYTRACE_STRUGGLE_DEVICE.value(
+            signal="emoji_not_found", device="SM-A546E", **labels
+        ),
+        quality.KEYTRACE_HOST_TOTAL.value(host="bale", **labels),
+    )
+    item = keytrace_item(host=host, env=env_block(), ui=ui_block())
+    assert (await _post(client, [item])).status_code == 204
+    await quality.FORWARDER.flush()
+    after = (
+        quality.KEYTRACE_STRUGGLE_HOST.value(
+            signal="emoji_not_found", host="bale", **labels
+        ),
+        quality.KEYTRACE_STRUGGLE_DEVICE.value(
+            signal="emoji_not_found", device="SM-A546E", **labels
+        ),
+        quality.KEYTRACE_HOST_TOTAL.value(host="bale", **labels),
+    )
+    assert [a - b for a, b in zip(after, before, strict=True)] == [1, 1, 1]
+    events = {
+        c["json"]["event_name"]: json.loads(c["json"]["properties"]) for c in rybbit
+    }
+    assert {"kb_env", "kb_session_story", "kb_struggle", "kb_feature_open"} <= set(
+        events
+    )
+    for name in ("kb_trace_summary", "kb_key_stats", "kb_env", "kb_struggle"):
+        assert events[name]["host"] == "bale"
+        assert events[name]["host_pkg"] == "ir.nasim"
+        assert events[name]["device_model"] == "SM-A546E"
+    assert events["kb_env"]["set_layout"] == "persian_full"
+    assert events["kb_env"]["imes"] == "com.google.android.inputmethod.latin"
+    assert events["kb_session_story"]["story"].startswith("emoji_open@0,emoji_tab@1")
+    assert "kb_feature_done" not in events  # nobody picked an emoji
+
+
+async def test_old_device_without_context_is_still_accepted(client, rybbit) -> None:
+    assert (await _post(client, [keytrace_item()])).status_code == 204
+    await quality.FORWARDER.flush()
+    names = {c["json"]["event_name"] for c in rybbit}
+    assert not names & {"kb_env", "kb_session_story", "kb_struggle"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"host": {"cat": "bale", "pkg": "org.telegram.messenger"}},
+        {"host": {"cat": "other", "pkg": "com.bank.secret.app"}},
+        {"host": {"cat": "banking"}},
+        {"host": {"cat": "bale", "extra": 1}},
+        {"env": env_block(set={"note": "my text"})},
+        {"env": env_block(set={"layout": "my own layout"})},
+        {"env": env_block(set={"key_font": 9999})},
+        {"env": env_block(set={"sound": "yes"})},
+        {"env": env_block(imes=["hello world"])},
+        {"env": env_block(imes=["com.a.b"] * 9)},
+        {"env": env_block(model="SM-A546E; serial=1234")},
+        {"env": env_block(device_id="abc")},
+        {"env": env_block(maker="Samsung")},
+        {"ui": ui_block(tl=["my secret text@3"])},
+        {"ui": ui_block(tl=["emoji_open@1"] * 41)},
+        {"ui": ui_block(sig={"made_up": 1})},
+        {"ui": ui_block(ttf={"keyboard": 5})},
+        {"ui": ui_block(fr=101)},
+        {"ui": ui_block(extra=1)},
+    ],
+)
+async def test_context_outside_the_allow_lists_is_rejected(client, change) -> None:
+    assert (await _post(client, [keytrace_item(**change)])).status_code == 422
+
+
+def test_device_label_is_capped_and_well_formed() -> None:
+    assert quality.device_label("SM-A546E") == "SM-A546E"
+    assert quality.device_label("bad model;drop") == quality.OTHER
+    quality._seen_devices.clear()
+    for index in range(quality.MAX_DEVICE_LABELS):
+        quality.device_label(f"Model{index}")
+    assert quality.device_label("OneTooMany") == quality.OTHER
+    assert quality.device_label("Model0") == "Model0"
+    quality._seen_devices.clear()
+
+
+def test_every_host_package_is_in_exactly_one_category() -> None:
+    seen: dict[str, str] = {}
+    for cat, packages in quality.HOST_PACKAGES.items():
+        for package in packages:
+            assert package not in seen, (package, cat, seen[package])
+            seen[package] = cat
