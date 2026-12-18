@@ -585,8 +585,10 @@ def _add_keytrace_moves(add, base: dict[str, str], item: dict) -> None:
         add(quality.KEYTRACE_EPISODES, {**base, "edit_type": episode["et"]}, 1)
     host = item.get("host", {}).get("cat", "other")
     device = item.get("env", {}).get("model", "other")
-    add(quality.KEYTRACE_HOST_TOTAL, {**base, "host": host}, 1)
-    add(quality.KEYTRACE_DEVICE_TOTAL, {**base, "device": device}, 1)
+    # Host and device counters drop the version (series count stays bounded).
+    coarse = {**base, "app_version": "other"}
+    add(quality.KEYTRACE_HOST_TOTAL, {**coarse, "host": host}, 1)
+    add(quality.KEYTRACE_DEVICE_TOTAL, {**coarse, "device": device}, 1)
     ui = item.get("ui")
     if ui:
         add(quality.KEYTRACE_FRICTION, base, ui["fr"])
@@ -594,12 +596,12 @@ def _add_keytrace_moves(add, base: dict[str, str], item: dict) -> None:
             add(quality.KEYTRACE_STRUGGLE, {**base, "signal": signal}, count)
             add(
                 quality.KEYTRACE_STRUGGLE_HOST,
-                {**base, "signal": signal, "host": host},
+                {**coarse, "signal": signal, "host": host},
                 count,
             )
             add(
                 quality.KEYTRACE_STRUGGLE_DEVICE,
-                {**base, "signal": signal, "device": device},
+                {**coarse, "signal": signal, "device": device},
                 count,
             )
 
@@ -1033,7 +1035,7 @@ def ui_block(**over: object) -> dict:
 async def test_context_is_accepted_counted_and_forwarded_per_host_and_device(
     client, rybbit
 ) -> None:
-    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
+    labels = {"platform": "android", "app_version": "other", "keyboard": "full"}
     host = {"cat": "bale", "pkg": "ir.nasim"}
     before = (
         quality.KEYTRACE_STRUGGLE_HOST.value(

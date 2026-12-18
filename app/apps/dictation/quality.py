@@ -314,7 +314,7 @@ HOST_PACKAGES: dict[str, frozenset[str]] = {
     "other": frozenset(),
 }  # fmt: skip
 HOST_CATEGORIES = tuple(sorted(HOST_PACKAGES))
-_PKG_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[A-Za-z0-9_]+){1,6}$")
+_PKG_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z0-9_]+){1,6}")
 _MAKER_RE = re.compile(r"^[a-z0-9][a-z0-9 _.-]{0,23}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.+-]{0,39}$")
 _OS_RE = re.compile(r"^[A-Za-z0-9.]{1,12}$")
@@ -425,7 +425,7 @@ class EnvModel(BaseModel):
     @field_validator("imes")
     @classmethod
     def _imes_are_package_ids(cls, value: list[str]) -> list[str]:
-        if not all(_PKG_RE.match(item) for item in value):
+        if not all(len(item) <= 60 and _PKG_RE.fullmatch(item) for item in value):
             raise ValueError(_BAD_IME)
         return value
 
@@ -439,7 +439,7 @@ def _setting_ok(key: str, value: object) -> bool:
     if key in SETTING_FLAGS:
         return type(value) is bool
     if key == "langs":
-        return isinstance(value, str) and bool(_LANGS_RE.match(value))
+        return isinstance(value, str) and bool(_LANGS_RE.fullmatch(value))
     return False
 
 
@@ -457,7 +457,7 @@ class UiModel(BaseModel):
     @classmethod
     def _timeline_is_actions_and_seconds(cls, value: list[str]) -> list[str]:
         for entry in value:
-            match = _TIMELINE_RE.match(entry)
+            match = _TIMELINE_RE.fullmatch(entry)
             if not match or match[1] not in UI_ACTIONS or int(match[2]) > 86_400:
                 raise ValueError(_BAD_UI)
         return value
@@ -743,14 +743,16 @@ def _record_keytrace(item: KeyTraceSummary, labels: dict[str, str]) -> None:
         KEYTRACE_EPISODES.inc(edit_type=episode.et, **labels)
     host = item.host.cat if item.host else OTHER
     device = item.env.model if item.env else OTHER
-    KEYTRACE_HOST_TOTAL.inc(host=host, **labels)
-    KEYTRACE_DEVICE_TOTAL.inc(device=device, **labels)
+    # Host and device multiply the series count: drop the version from them.
+    coarse = {**labels, "app_version": OTHER}
+    KEYTRACE_HOST_TOTAL.inc(host=host, **coarse)
+    KEYTRACE_DEVICE_TOTAL.inc(device=device, **coarse)
     if item.ui:
         KEYTRACE_FRICTION.inc(item.ui.fr, **labels)
         for signal, count in item.ui.sig.items():
             KEYTRACE_STRUGGLE.inc(count, signal=signal, **labels)
-            KEYTRACE_STRUGGLE_HOST.inc(count, signal=signal, host=host, **labels)
-            KEYTRACE_STRUGGLE_DEVICE.inc(count, signal=signal, device=device, **labels)
+            KEYTRACE_STRUGGLE_HOST.inc(count, signal=signal, host=host, **coarse)
+            KEYTRACE_STRUGGLE_DEVICE.inc(count, signal=signal, device=device, **coarse)
 
 
 def record_metrics(items: list[AnySummary]) -> None:
@@ -962,6 +964,9 @@ class RybbitError(Exception):
 def _event(
     name: str, anonymous_id: str, keyboard: str, props: dict[str, Any]
 ) -> dict[str, Any] | None:
+    if not set(props) <= ALLOWED_PROPERTY_KEYS:
+        FORWARDS.inc(outcome="dropped")
+        return None
     properties = json.dumps(props, separators=(",", ":"), sort_keys=True)
     if len(properties) > RYBBIT_PROPERTY_LIMIT:
         FORWARDS.inc(outcome="dropped")

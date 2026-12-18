@@ -119,9 +119,10 @@ def drop_http_402_event(event: Event, hint: Hint) -> Event | None:
 # type we do not read is an answer to tell the user, not a fault of ours.
 # Matched by class name so this module imports nothing from the apps; the
 # guard test in tests/unit/test_sentry_filters.py checks every name resolves.
-EXPECTED_OUTCOME_EXCEPTIONS = frozenset(
-    {"NoClearSpeechError", "UnsupportedLanguageError"}
-)
+EXPECTED_OUTCOME_EXCEPTIONS = frozenset({
+    "NoClearSpeechError",
+    "UnsupportedLanguageError",
+})
 
 
 def event_is_expected_user_outcome(event: Event, hint: Hint | None) -> bool:
@@ -337,14 +338,29 @@ def _process_event(event: Event, hint: Hint) -> Event | None:
     if event_is_duplicate_handler_log(event, hint):
         return None
     tag_app_trace_id(event)
+    strip_quality_body(event)
     scrub_data(event)
     shrink_oversized_event(event)
     return event
 
 
+QUALITY_PATH = "/dictation/quality"
+
+
+def strip_quality_body(event: Event) -> None:
+    """Remove the request body of keyboard quality errors (user typing data)."""
+    request = event.get("request")
+    if not isinstance(request, dict):
+        return
+    url = request.get("url")
+    if isinstance(url, str) and url.split("?", 1)[0].rstrip("/").endswith(QUALITY_PATH):
+        request.pop("data", None)
+
+
 def _scrubbed_only(event: Event, failure: str) -> Event | None:
     """Fallback after a hook failure: send the event, but only once scrubbed."""
     try:
+        strip_quality_body(event)
         scrub_data(event)
     except Exception:
         logger.warning("Sentry event dropped: it could not be scrubbed", exc_info=True)
