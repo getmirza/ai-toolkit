@@ -135,3 +135,51 @@ def test_a_title_with_a_handle_compiles_to_pdf(tmp_path: Path) -> None:
     compile_typst(typ, out, workdir=tmp_path)
 
     assert out.read_bytes().startswith(b"%PDF")
+
+
+# 2026-12-15 (MIRZA-BOT-27): a translated puzzle book had lines such as
+# "*«مجاور» یعنی ..." where "*" is a footnote mark with no closing "*". Typst
+# read it as an unclosed bold and the PDF was never made, on every retry.
+UNPAIRED_STAR_LINES = (
+    "*«مجاور» یعنی در سمت چپ، راست، بالا یا پایین، در همان اتاق\n\n"
+    "- *«مجاور» = در همان اتاق\n\n"
+    "a * b and a _ c\n\n"
+    "# *heading\n\n"
+    "| *cell | b |\n| --- | --- |\n| x | y |\n"
+)
+
+
+@pytest.mark.unit
+def test_an_unpaired_emphasis_mark_stays_text() -> None:
+    source = emit_markdown(UNPAIRED_STAR_LINES, raw_formulas=True)
+
+    assert r"[\*«مجاور» یعنی" in source
+    assert r"- \*«مجاور»" in source
+    assert r"a \* b and a \_ c" in source
+    assert r"= \*heading" in source
+    assert r"[\*cell]" in source
+
+
+@pytest.mark.unit
+def test_paired_emphasis_next_to_an_unpaired_mark_is_kept() -> None:
+    source = emit_markdown("*bold* and a lone * here, $x$ and *a $y$ b*\n")
+
+    # The last "*" of an odd run is the unpaired one; earlier pairs stay
+    # emphasis, also when a pair spans a formula.
+    assert r"*bold* and a lone \* here" in source
+    assert "*a #mitex(" in source
+    assert ") b*" in source
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("typst") is None, reason="needs the typst binary")
+def test_an_unpaired_star_compiles_to_pdf(tmp_path: Path) -> None:
+    typ = tmp_path / "doc.typ"
+    out = tmp_path / "doc.pdf"
+    typ.write_text(
+        emit_markdown(UNPAIRED_STAR_LINES, raw_formulas=True), encoding="utf-8"
+    )
+
+    compile_typst(typ, out, workdir=tmp_path)
+
+    assert out.read_bytes().startswith(b"%PDF")
