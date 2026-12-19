@@ -57,6 +57,11 @@ system: |
   - Keep the language of the text{% if style == "english" %}, except that the result is English{% endif %}.
   - Use the zero-width non-joiner (نیم‌فاصله) in Persian: «می‌خواهم»، «کتاب‌ها».
   - Do not add ideas, greetings, sign-offs or explanations.
+  - Clean up speech slips whatever the change is: remove stutters («ک‌ک‌کتاب»), a start the person
+    abandoned and then said again («می‌خواستم بگم، می‌خواستم بگم که...» → once), words repeated by
+    accident («من من رفتم»), and filler sounds («اِ»، «ام»، «اوم»). Keep the final wording they meant.
+    Keep a repetition that is meant for emphasis or counting («خیلی خیلی خوبه»، «بدو بدو»).
+    Do not remove anything else, and do not change what they meant.
   - Never return an empty answer.
 
   Output:
