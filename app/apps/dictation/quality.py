@@ -103,6 +103,16 @@ class TypingSummary(_Summary):
     swipe_corrected: Count
     swipe_deleted: Count
     swipe_unknown: Count
+    # Why a delete run began (what was done last) and slips fixed at once. Older apps leave them out: read as 0.
+    del_after_letter: Count = 0
+    del_after_space: Count = 0
+    del_after_swipe: Count = 0
+    del_after_suggest: Count = 0
+    del_after_voice: Count = 0
+    del_after_paste: Count = 0
+    del_after_other: Count = 0
+    quick_fixes: Count = 0
+    suggest_picked: Count = 0
 
 
 class VoiceSummary(_Summary):
@@ -124,9 +134,9 @@ class VoiceSummary(_Summary):
 
 TRACE_MAX_EVENTS = 200
 # Class letter, gap digit (0-5), and for the sized classes a size digit (1-4).
-TRACE_EVENT_PATTERN = r"^(?:[LSBCK][0-5]|[TWXVD][0-5][1-4])$"
+TRACE_EVENT_PATTERN = r"^(?:[LSBCK][0-5]|[TWXVDP][0-5][1-4])$"
 TraceEvent = Annotated[str, StringConstraints(pattern=TRACE_EVENT_PATTERN)]
-TRACE_CLASSES = ("L", "S", "B", "C", "K", "T", "W", "X", "V", "D")
+TRACE_CLASSES = ("L", "S", "B", "C", "K", "T", "W", "X", "V", "D", "P")
 VOICE_AFTER_WINDOW_GAP = 4  # gap digit up to 4 means under 5 s
 VOICE_AFTER_OUTCOMES = ("deleted", "continued", "idle")
 
@@ -633,6 +643,12 @@ SWIPE_EVENTS_TOTAL = _counter(
     "Swipe outcomes (full keyboard only).",
     event=SWIPE_EVENTS,
 )
+DELETE_CAUSES = ("letter", "space", "swipe", "suggest", "voice", "paste", "other")
+DELETE_CAUSE_TOTAL = _counter(
+    "mirza_toolkit_keyboard_delete_cause_total",
+    "Delete runs by what the person did just before (full and voice keyboards).",
+    cause=DELETE_CAUSES,
+)
 VOICE_STAGES = _counter(
     "mirza_toolkit_keyboard_voice_stage_total",
     "Dictation turns that reached each stage.",
@@ -783,6 +799,8 @@ def record_metrics(items: list[AnySummary]) -> None:
             for event in SWIPE_EVENTS:
                 count = getattr(item, f"swipe_{event}")
                 SWIPE_EVENTS_TOTAL.inc(count, event=event, **labels)
+            for cause in DELETE_CAUSES:
+                DELETE_CAUSE_TOTAL.inc(getattr(item, f"del_after_{cause}"), cause=cause, **labels)
             continue
         for stage in item.stages:
             VOICE_STAGES.inc(stage=stage, **labels)

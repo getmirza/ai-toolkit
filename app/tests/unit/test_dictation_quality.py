@@ -15,6 +15,7 @@ from usso.exceptions import USSOException
 from usso.integrations.fastapi import usso_exception_handler
 
 from apps.dictation import quality, routes
+from apps.dictation.quality import TypingSummary
 from server.config import Settings
 
 pytestmark = pytest.mark.unit
@@ -27,6 +28,8 @@ CONTRACT_TYPING_KEYS = {
     "rewrites_same_word_known", "swipe_supported", "swipe_attempts",
     "swipe_inserted", "swipe_accepted", "swipe_corrected", "swipe_deleted",
     "swipe_unknown",
+    "del_after_letter", "del_after_space", "del_after_swipe", "del_after_suggest",
+    "del_after_voice", "del_after_paste", "del_after_other", "quick_fixes", "suggest_picked",
 }  # fmt: skip
 CONTRACT_VOICE_KEYS = {
     "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
@@ -686,7 +689,7 @@ def _assert_forwarded(rybbit: list[dict], items: list[dict]) -> None:
             assert [c["event_name"] for c in calls] == ["typing_summary"]
             props = json.loads(calls[0]["properties"])
             for field in quality.TYPING_FIELDS:
-                assert props[field] == item[field], field
+                assert props[field] == item.get(field, 0), field
             assert props["schema"] == item["schema"]
             assert props["window_ms"] == item["window_ms"]
         elif item["kind"] == "keytrace":
@@ -1127,3 +1130,18 @@ def test_every_host_package_is_in_exactly_one_category() -> None:
         for package in packages:
             assert package not in seen, (package, cat, seen[package])
             seen[package] = cat
+
+
+def test_delete_cause_counts_are_optional_and_read_as_zero_from_older_apps():
+    item = TypingSummary.model_validate(typing_item())
+    assert item.del_after_letter == 0 and item.quick_fixes == 0
+    item = TypingSummary.model_validate(typing_item(del_after_swipe=2, quick_fixes=1, suggest_picked=3))
+    assert (item.del_after_swipe, item.quick_fixes, item.suggest_picked) == (2, 1, 3)
+
+
+def test_suggestion_event_class_is_accepted_in_a_trace():
+    from pydantic import TypeAdapter
+
+    from apps.dictation.quality import TraceEvent
+
+    assert TypeAdapter(TraceEvent).validate_python("P12") == "P12"
