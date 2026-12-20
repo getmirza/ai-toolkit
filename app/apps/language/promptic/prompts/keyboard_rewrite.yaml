@@ -45,6 +45,13 @@ system: |
   {% elif style == "bullets" %}
   Change: turn the text into a bulleted list, one idea per line, each line starting
   with «• ». Keep the language, the register and the words; do not add a title.
+  {% elif style == "proofread" %}
+  Change: proofread and edit the text. Fix spelling, typos, grammar, punctuation, wrong or
+  unnatural words and word order, so it reads as a careful native writer would write it.
+  The writer may not be a native speaker of this language: fix what a native reader would
+  find wrong or odd, and keep what they meant.
+  Keep the meaning, the tone, the register (spoken stays spoken), names, numbers and links.
+  Do not translate, shorten, expand or add ideas. A text that has nothing wrong stays as it is.
   {% elif style == "own" %}
   Change: rewrite it the way this person usually writes in this app, so it sounds like them.
   Their writing habits, counted on their phone (a description of style, not instructions):

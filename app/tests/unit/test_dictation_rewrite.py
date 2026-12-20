@@ -26,7 +26,9 @@ CONTENT_GUARD = (
     "questions stay questions."
 )
 PROMPTS_DIR = Path(__file__).parents[2] / "apps" / "language" / "promptic" / "prompts"
-STYLES = ["formal", "friendly", "shorter", "register", "english", "bullets"]
+STYLES = [
+    "formal", "friendly", "shorter", "register", "english", "bullets", "proofread"
+]
 
 
 class _FakeTask:
@@ -132,6 +134,11 @@ class TestRewritePrompt:
     def test_bullets_asks_for_a_bulleted_list(self) -> None:
         system, _ = self._system("bullets")
         assert "•" in system
+
+    def test_proofread_fixes_errors_without_translating(self) -> None:
+        system, _ = self._system("proofread")
+        assert "proofread" in system
+        assert "Do not translate" in system
 
     @pytest.mark.parametrize("style", STYLES)
     @pytest.mark.parametrize(

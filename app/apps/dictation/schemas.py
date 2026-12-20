@@ -13,13 +13,23 @@ from .actions import PROCESS_PROMPTS
 MAX_TERMS = 200
 MAX_TERM_CHARS = 64
 MAX_CLEANUP_CHARS = 8000
-# Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, bullets.
-REWRITE_STYLES = ("formal", "friendly", "shorter", "register", "english", "bullets")
+# Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, proofread
+# (owner, 20 Dec 2026: replaces bullets in the app; bullets stays for older apps).
+REWRITE_STYLES = (
+    "formal", "friendly", "shorter", "register", "english", "bullets", "proofread"
+)
 # «مثل خودم» (spec ص۹, «لحن‌یاد»): the one style that needs ``tone_profile``,
 # so it is not in REWRITE_STYLES (the styles that stand alone).
 OWN_STYLE = "own"
 RewriteStyle = Literal[
-    "formal", "friendly", "shorter", "register", "english", "bullets", "own"
+    "formal",
+    "friendly",
+    "shorter",
+    "register",
+    "english",
+    "bullets",
+    "proofread",
+    "own",
 ]
 MAX_TONE_PROFILE_CHARS = 300
 # Everything a tone profile may say. The phone sends keys from this list,
@@ -116,7 +126,8 @@ class CleanupRequest(BaseModel):
         description=(
             "Rewrite instead of cleanup: 'formal', 'friendly', 'shorter', "
             "'register' (spoken <-> written Persian), 'english' (natural English), "
-            "'bullets', 'own' (the person's own tone; needs `tone_profile`). "
+            "'bullets', 'proofread' (fix spelling, grammar and wording), "
+            "'own' (the person's own tone; needs `tone_profile`). "
             "Empty means plain cleanup."
         ),
     )
