@@ -326,13 +326,29 @@ async def _prepare_video_audio(task: TranscribeTask) -> None:
     # Switch to the extracted audio only once it is readable; on failure the
     # caller logs it and keeps the original video URL.
     await wait_until_readable(audio_url)
+    _remember_video_source(task)
     task.file_url = audio_url
     task._file_content = BytesIO(audio_bytes)
     logging.info("Task %s video audio extracted -> %s", task.uid, audio_url)
 
 
+def _remember_video_source(task: TranscribeTask) -> None:
+    """Keep where the picture came from before the task is swapped to sound.
+
+    The subtitled-video export burns the lines into this source again.
+    """
+    meta = task.meta_data or {}
+    url = task.file_url
+    if meta.get("video_source_url") or not isinstance(url, str):
+        return  # a retry sees the sound; keep the first record
+    if len(url) > 2048 or not url.startswith(("http://", "https://")):
+        return
+    task.meta_data = {**meta, "video_source_url": url}
+
+
 async def _prepare_x_video(task: TranscribeTask) -> None:
     """Resolve an X URL and replace it with an owned Media URL."""
+    _remember_video_source(task)
     audio = await download_x_audio(
         task.file_url,
         cobalt_url=Settings.cobalt_api_url,

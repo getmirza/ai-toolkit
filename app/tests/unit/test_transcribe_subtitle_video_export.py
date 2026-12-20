@@ -224,3 +224,148 @@ class TestBurnWithFfmpeg:
         assert err.value.code == "source_too_long"
         burn.assert_not_awaited()
         meter.assert_not_awaited()
+
+
+def _linked(**meta: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        uid="t2", user_id="u1", workspace_id=None,
+        file_url="http://media:8000/audio", meta_data=meta,
+    )  # fmt: skip
+
+
+@pytest.mark.unit
+class TestVideoSources:
+    """Where the picture comes from: our file, else the post it was taken from."""
+
+    def test_an_uploaded_video_kept_before_the_swap_comes_first(self) -> None:
+        task = _linked(video_source_url="http://media:8000/original")
+        with patch.object(export, "is_media_url", lambda u: "media:8000" in u):
+            found = export._video_sources(task)
+        assert found == [
+            ("media", "http://media:8000/original"),
+            ("media", "http://media:8000/audio"),
+        ]
+
+    def test_an_x_or_instagram_post_is_a_source_and_youtube_is_not(self) -> None:
+        x = "https://x.com/u/status/123"
+        task = _linked(source_url=x + "?s=20", origin_url="https://youtu.be/abcdefghijk")
+        with patch.object(export, "is_media_url", lambda u: "media:8000" in u):
+            found = export._video_sources(task)
+            reel = export._video_sources(
+                _linked(origin_url="https://instagram.com/reel/AbC/")
+            )
+        assert found == [
+            ("media", "http://media:8000/audio"),
+            ("social", x + "?s=20"),
+        ]
+        assert ("social", "https://instagram.com/reel/AbC/") in reel
+
+    async def test_a_link_task_burns_the_downloaded_post_not_the_sound(
+        self, tmp_path
+    ) -> None:
+        video = _black_video(tmp_path / "post.mp4")
+        sound = tmp_path / "sound.mp3"
+        subprocess.run(  # noqa: S603
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=2", str(sound)],
+            check=True,
+        )  # fmt: skip
+
+        async def fetch(url, dst):
+            dst.write_bytes(sound.read_bytes())
+
+        async def social(url, dst, **kwargs):
+            dst.write_bytes(video.read_bytes())
+
+        sources = [("media", "http://media:8000/audio"), ("social", "https://x.com/u/status/1")]
+        with (
+            patch.object(export, "_fetch_to_file", fetch),
+            patch.object(export, "download_social_video", social),
+        ):
+            await export._fetch_video(sources, tmp_path / "src")
+        assert await export._has_video(tmp_path / "src")
+
+    async def test_a_post_over_the_size_cap_is_refused(self, tmp_path) -> None:
+        async def social(url, dst, **kwargs):
+            raise export.XMediaDownloadError("source_too_large")
+
+        with (
+            patch.object(export, "download_social_video", social),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export._fetch_video([("social", "https://x.com/u/status/1")], tmp_path / "s")
+        assert err.value.code == "source_too_large"
+
+    async def test_a_post_that_cannot_be_fetched_is_unavailable(self, tmp_path) -> None:
+        async def social(url, dst, **kwargs):
+            raise export.XMediaDownloadError("social_video_unavailable")
+
+        with (
+            patch.object(export, "download_social_video", social),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export._fetch_video([("social", "https://x.com/u/status/1")], tmp_path / "s")
+        assert err.value.code == "source_unavailable"
+
+
+@pytest.mark.unit
+class TestRememberVideoSource:
+    def _task(self, url, meta=None):
+        return SimpleNamespace(file_url=url, meta_data=meta)
+
+    def test_records_once_and_never_overwrites_on_retry(self) -> None:
+        from apps.transcribe.services import _remember_video_source
+
+        task = self._task("http://media:8000/v")
+        _remember_video_source(task)
+        task.file_url = "http://media:8000/audio"
+        _remember_video_source(task)
+        assert task.meta_data["video_source_url"] == "http://media:8000/v"
+
+    @pytest.mark.parametrize("url", [None, "data:video/mp4;base64,AAAA", "x" * 3000])
+    def test_ignores_values_that_are_not_a_short_http_url(self, url) -> None:
+        from apps.transcribe.services import _remember_video_source
+
+        task = self._task(url)
+        _remember_video_source(task)
+        assert task.meta_data is None
+
+
+@pytest.mark.unit
+class TestSocialDownload:
+    async def test_a_hls_stream_over_the_cap_is_stopped_by_the_hook(self, tmp_path) -> None:
+        from apps.transcribe import x_media
+
+        class FakeYDL:
+            def __init__(self, options):
+                self.hook = options["progress_hooks"][0]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def download(self, urls):
+                self.hook({"downloaded_bytes": 999})
+
+        with (
+            patch("yt_dlp.YoutubeDL", FakeYDL),
+            pytest.raises(x_media.XMediaDownloadError, match="source_too_large"),
+        ):
+            await x_media.download_social_video(
+                "https://x.com/u/status/1", tmp_path / "v", cobalt_url="", max_bytes=100
+            )
+
+    async def test_a_cobalt_failure_falls_back_to_yt_dlp(self, tmp_path) -> None:
+        from apps.transcribe import x_media
+
+        calls = []
+        with (
+            patch.object(x_media, "_cobalt_video_to_file", AsyncMock(side_effect=x_media.XMediaDownloadError("media_not_found"))),
+            patch.object(x_media, "_yt_dlp_video_to_file", lambda *a: calls.append(a) or (tmp_path / "v").write_bytes(b"x")),
+        ):
+            await x_media.download_social_video(
+                "https://x.com/u/status/1", tmp_path / "v", cobalt_url="http://c", max_bytes=100
+            )
+        assert calls
