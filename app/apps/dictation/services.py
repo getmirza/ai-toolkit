@@ -27,7 +27,12 @@ from utils.billing import finance
 
 from . import fast_cleanup
 from .models import DictationKeyboardSync, DictationVocabulary
-from .schemas import MAX_TITLE_INPUT_CHARS, TARGET_LANGUAGES, normalize_terms
+from .schemas import (
+    MAX_TITLE_INPUT_CHARS,
+    TARGET_LANGUAGES,
+    WRITE_KINDS,
+    normalize_terms,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1716,6 +1721,7 @@ async def cleanup_dictation(
     tone_profile: str | None = None,
     target_language: str | None = None,
     tidy: bool = False,
+    write_kind: str | None = None,
 ) -> PrompticTask:
     """
     Run the ``cleanup`` prompt synchronously with the user's vocabulary.
@@ -1757,6 +1763,9 @@ async def cleanup_dictation(
         input_variables["style"] = style
         meta_data["style"] = style
         key_parts = f"{REWRITE_PROMPT}:{style}:{key_parts}"
+    if write_kind:
+        input_variables["kind"] = WRITE_KINDS[write_kind]
+        key_parts = f"{write_kind}:{key_parts}"
     if target_language:
         input_variables["target"] = TARGET_LANGUAGES[target_language]
         key_parts = f"{target_language}:{key_parts}"

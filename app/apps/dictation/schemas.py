@@ -41,6 +41,16 @@ TARGET_LANGUAGES = {
     "nl": "Dutch",
     "ru": "Russian",
 }
+# «نویسنده» (owner, 20 Dec 2026): the person's idea, keywords or draft becomes a
+# whole text of one kind. The phone sends one of these codes; only the server's own
+# English name reaches the prompt.
+WRITE_STYLE = "write"
+WRITE_KINDS = {
+    "message": "a chat message",
+    "email": "an email",
+    "post": "a short social-media post",
+    "reply": "a reply to a message the person received",
+}
 RewriteStyle = Literal[
     "formal",
     "friendly",
@@ -49,6 +59,7 @@ RewriteStyle = Literal[
     "english",
     "bullets",
     "proofread",
+    "write",
     "translate",
     "own",
 ]
@@ -156,6 +167,7 @@ class CleanupRequest(BaseModel):
             "'register' (spoken <-> written Persian), 'english' (natural English), "
             "'bullets', 'proofread' (fix spelling, grammar and wording), 'translate' (needs "
             "`target_language`), "
+            "'write' (write a whole text from the person's idea; needs `write_kind`), "
             "'own' (the person's own tone; needs `tone_profile`). "
             "Empty means plain cleanup."
         ),
@@ -178,6 +190,22 @@ class CleanupRequest(BaseModel):
         ),
     )
 
+    write_kind: str | None = Field(
+        default=None,
+        description=(
+            "Only with style 'write': the kind of text to write, one of WRITE_KINDS "
+            "('message', 'email', 'post', 'reply'); anything else is 422."
+        ),
+    )
+
+    @field_validator("write_kind")
+    @classmethod
+    def _known_write_kind(cls, value: str | None) -> str | None:
+        if value is not None and value not in WRITE_KINDS:
+            msg = "write_kind is not one of the supported kinds"
+            raise ValueError(msg)
+        return value
+
     @field_validator("target_language")
     @classmethod
     def _known_language(cls, value: str | None) -> str | None:
@@ -198,6 +226,9 @@ class CleanupRequest(BaseModel):
             raise ValueError(msg)
         if (self.style == TRANSLATE_STYLE) != (self.target_language is not None):
             msg = "style 'translate' and target_language go together"
+            raise ValueError(msg)
+        if (self.style == WRITE_STYLE) != (self.write_kind is not None):
+            msg = "style 'write' and write_kind go together"
             raise ValueError(msg)
         return self
 

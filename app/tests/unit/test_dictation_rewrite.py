@@ -406,3 +406,47 @@ class TestPlanCover:
             for _ in range(services.PLAN_DAILY_EDITS):
                 assert await services.plan_covers("u-cap", None) is True
             assert await services.plan_covers("u-cap", None) is False
+
+
+@pytest.mark.unit
+class TestWriter:
+    def test_write_goes_with_a_known_kind(self) -> None:
+        assert CleanupRequest(text="x", style="write", write_kind="email")
+        with pytest.raises(ValueError, match="go together"):
+            CleanupRequest(text="x", style="write")
+        with pytest.raises(ValueError, match="go together"):
+            CleanupRequest(text="x", style="formal", write_kind="email")
+        with pytest.raises(ValueError, match="supported"):
+            CleanupRequest(text="x", style="write", write_kind="novel")
+
+    def test_the_prompt_names_the_kind_and_forbids_inventing(self) -> None:
+        engine = PromptEngine(base_dir=PROMPTS_DIR)
+        system, user, _ = engine.generate(
+            PROMPTS_DIR / "keyboard_rewrite.yaml",
+            {"content": "IDEA", "style": "write", "terms": "", "kind": "an email"},
+        )
+        assert "an email" in system and "Write from it" in system
+        assert "never invent a fact" in system
+        assert "IDEA" in user
+
+    async def test_the_service_sends_the_kind_to_the_prompt(self) -> None:
+        task = MagicMock(uid="p1")
+        with (
+            patch.object(services, "get_vocabulary_terms", AsyncMock(return_value=[])),
+            patch.object(
+                services.PrompticTask, "create_item", AsyncMock(return_value=task)
+            ) as create_item,
+            patch.object(services.promptic_services, "process_promptic", AsyncMock()),
+            patch.object(services, "plan_covers", AsyncMock(return_value=False)),
+        ):
+            await services.cleanup_dictation(
+                text="دعوت به جلسه",
+                tenant_id="t",
+                user_id="u",
+                workspace_id=None,
+                style="write",
+                write_kind="email",
+            )
+        payload = create_item.await_args.args[0]
+        assert payload["input_variables"]["kind"] == "an email"
+        assert payload["input_variables"]["style"] == "write"

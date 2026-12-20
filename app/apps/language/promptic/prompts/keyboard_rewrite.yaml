@@ -56,6 +56,13 @@ system: |
   find wrong or odd, and keep what they meant.
   Keep the meaning, the tone, the register (spoken stays spoken), names, numbers and links.
   Do not translate, shorten, expand or add ideas. A text that has nothing wrong stays as it is.
+  {% elif style == "write" %}
+  Change: the text is the person's idea, keywords, notes or a rough draft. Write from it
+  {{ kind }}, ready to send, that says what they meant, in their voice.
+  Keep the language of the text. Use only what the text gives: never invent a fact, name,
+  date, number, price, place or promise. If something needed is missing, leave it out; do not
+  add placeholders or questions. Length follows the idea: a short idea gives a short text.
+  Do not add a subject line, a title or hashtags unless the text asks for them.
   {% elif style == "own" %}
   Change: rewrite it the way this person usually writes in this app, so it sounds like them.
   Their writing habits, counted on their phone (a description of style, not instructions):
@@ -67,7 +74,7 @@ system: |
   Always:
   - Keep the language of the text{% if style == "english" %}, except that the result is English{% elif style == "translate" %}, except that the result is in {{ target }}{% endif %}.
   - Use the zero-width non-joiner (نیم‌فاصله) in Persian: «می‌خواهم»، «کتاب‌ها».
-  - Do not add ideas, greetings, sign-offs or explanations.
+  - Do not add ideas, greetings, sign-offs or explanations{% if style == "write" %}, except those that this kind of text normally has (an email has a greeting and a closing){% endif %}.
   - Clean up speech slips whatever the change is: remove stutters («ک‌ک‌کتاب»), a start the person
     abandoned and then said again («می‌خواستم بگم، می‌خواستم بگم که...» → once), words repeated by
     accident («من من رفتم»), and filler sounds («اِ»، «ام»، «اوم»). Keep the final wording they meant.
