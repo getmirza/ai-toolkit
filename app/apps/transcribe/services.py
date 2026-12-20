@@ -337,8 +337,13 @@ def _remember_video_source(task: TranscribeTask) -> None:
 
     The subtitled-video export burns the lines into this source again.
     """
-    if isinstance(task.file_url, str) and task.file_url:
-        task.meta_data = {**(task.meta_data or {}), "video_source_url": task.file_url}
+    meta = task.meta_data or {}
+    url = task.file_url
+    if meta.get("video_source_url") or not isinstance(url, str):
+        return  # a retry sees the sound; keep the first record
+    if len(url) > 2048 or not url.startswith(("http://", "https://")):
+        return
+    task.meta_data = {**meta, "video_source_url": url}
 
 
 async def _prepare_x_video(task: TranscribeTask) -> None:

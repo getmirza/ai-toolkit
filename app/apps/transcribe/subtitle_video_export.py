@@ -223,6 +223,7 @@ async def _fetch_video(sources: list[tuple[str, str]], src: Path) -> None:
                     src,
                     cobalt_url=Settings.cobalt_api_url,
                     max_bytes=Settings.highlight_clip_max_source_bytes,
+                    timeout_seconds=Settings.highlight_clip_timeout_seconds,
                 )
             except XMediaDownloadError as exc:
                 if str(exc) == "source_too_large":

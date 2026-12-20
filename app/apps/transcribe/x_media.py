@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -186,10 +187,25 @@ async def _cobalt_video_to_file(
                     handle.write(chunk)
 
 
-def _yt_dlp_video_to_file(url: str, dst: Path, max_bytes: int) -> None:
+def _yt_dlp_video_to_file(
+    url: str, dst: Path, max_bytes: int, timeout_seconds: float
+) -> None:
     from yt_dlp import YoutubeDL
 
+    started = time.monotonic()
+
+    def guard(status: dict[str, object]) -> None:
+        # ``max_filesize`` only skips files whose size is known up front (HLS
+        # streams do not tell it), and a thread cannot be cancelled: stop here.
+        done = status.get("downloaded_bytes")
+        if isinstance(done, int | float) and done > max_bytes:
+            raise XMediaDownloadError("source_too_large")
+        if time.monotonic() - started > timeout_seconds:
+            raise XMediaDownloadError("social_video_unavailable")
+
     options = {
+        "progress_hooks": [guard],
+        "socket_timeout": 30,
         "format": "bv*[height<=720]+ba/b[height<=720]/b",
         "merge_output_format": "mp4",
         "outtmpl": str(dst.with_suffix("")) + ".%(ext)s",
@@ -201,12 +217,19 @@ def _yt_dlp_video_to_file(url: str, dst: Path, max_bytes: int) -> None:
     with YoutubeDL(options) as downloader:
         downloader.download([url])
     produced = dst.with_suffix(".mp4")
-    if produced != dst:
+    if produced != dst and produced.exists():
         produced.replace(dst)
+    if dst.exists() and dst.stat().st_size > max_bytes:
+        raise XMediaDownloadError("source_too_large")
 
 
 async def download_social_video(
-    url: str, dst: Path, *, cobalt_url: str, max_bytes: int
+    url: str,
+    dst: Path,
+    *,
+    cobalt_url: str,
+    max_bytes: int,
+    timeout_seconds: float = 2400,
 ) -> None:
     """
     Save the video (picture and sound) of a public X or Instagram post to ``dst``.
@@ -228,7 +251,9 @@ async def download_social_video(
         else:
             return
     try:
-        await run_sync(_yt_dlp_video_to_file, url, dst, max_bytes)
+        await run_sync(_yt_dlp_video_to_file, url, dst, max_bytes, timeout_seconds)
+    except XMediaDownloadError:
+        raise
     except (DownloadError, OSError, RuntimeError) as exc:
         raise XMediaDownloadError("social_video_unavailable") from exc
     if not dst.exists() or dst.stat().st_size == 0:

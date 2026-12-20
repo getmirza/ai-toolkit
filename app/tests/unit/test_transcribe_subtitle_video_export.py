@@ -306,3 +306,66 @@ class TestVideoSources:
         ):
             await export._fetch_video([("social", "https://x.com/u/status/1")], tmp_path / "s")
         assert err.value.code == "source_unavailable"
+
+
+@pytest.mark.unit
+class TestRememberVideoSource:
+    def _task(self, url, meta=None):
+        return SimpleNamespace(file_url=url, meta_data=meta)
+
+    def test_records_once_and_never_overwrites_on_retry(self) -> None:
+        from apps.transcribe.services import _remember_video_source
+
+        task = self._task("http://media:8000/v")
+        _remember_video_source(task)
+        task.file_url = "http://media:8000/audio"
+        _remember_video_source(task)
+        assert task.meta_data["video_source_url"] == "http://media:8000/v"
+
+    @pytest.mark.parametrize("url", [None, "data:video/mp4;base64,AAAA", "x" * 3000])
+    def test_ignores_values_that_are_not_a_short_http_url(self, url) -> None:
+        from apps.transcribe.services import _remember_video_source
+
+        task = self._task(url)
+        _remember_video_source(task)
+        assert task.meta_data is None
+
+
+@pytest.mark.unit
+class TestSocialDownload:
+    async def test_a_hls_stream_over_the_cap_is_stopped_by_the_hook(self, tmp_path) -> None:
+        from apps.transcribe import x_media
+
+        class FakeYDL:
+            def __init__(self, options):
+                self.hook = options["progress_hooks"][0]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def download(self, urls):
+                self.hook({"downloaded_bytes": 999})
+
+        with (
+            patch("yt_dlp.YoutubeDL", FakeYDL),
+            pytest.raises(x_media.XMediaDownloadError, match="source_too_large"),
+        ):
+            await x_media.download_social_video(
+                "https://x.com/u/status/1", tmp_path / "v", cobalt_url="", max_bytes=100
+            )
+
+    async def test_a_cobalt_failure_falls_back_to_yt_dlp(self, tmp_path) -> None:
+        from apps.transcribe import x_media
+
+        calls = []
+        with (
+            patch.object(x_media, "_cobalt_video_to_file", AsyncMock(side_effect=x_media.XMediaDownloadError("media_not_found"))),
+            patch.object(x_media, "_yt_dlp_video_to_file", lambda *a: calls.append(a) or (tmp_path / "v").write_bytes(b"x")),
+        ):
+            await x_media.download_social_video(
+                "https://x.com/u/status/1", tmp_path / "v", cobalt_url="http://c", max_bytes=100
+            )
+        assert calls
