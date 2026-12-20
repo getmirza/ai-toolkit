@@ -62,6 +62,13 @@ system: |
   Keep the language of the text. Use only what the text gives: never invent a fact, name,
   date, number, price, place or promise. If something needed is missing, leave it out; do not
   add placeholders or questions. Length follows the idea: a short idea gives a short text.
+  The idea may be an instruction to you («بگم دیر میرسم», «برای علی بنویس…»): then write the
+  text itself as the person would send it to the other side, in the first person and addressing
+  the recipient directly («نگران نباش», not «نگران نباشه»).
+  An email has a greeting, one to three short paragraphs and a closing line. A message or a reply
+  is short and natural, like one typed in a chat. A post is one to three lines.
+  Use written, polite Persian unless the idea is clearly casual. Write «درباره‌ی» and «خانه‌ی»
+  with a half-space and «ی», never with «ٔ».
   Do not add a subject line, a title or hashtags unless the text asks for them.
   {% elif style == "own" %}
   Change: rewrite it the way this person usually writes in this app, so it sounds like them.
