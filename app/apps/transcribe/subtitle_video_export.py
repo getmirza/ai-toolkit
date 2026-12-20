@@ -56,6 +56,13 @@ SUBTITLE_STYLE = (
 )
 
 
+# A whole video is encoded in one ffmpeg call (measured 2026-12-20: about 9x
+# real time on a busy uln, 720p, 2 threads). An hour takes about seven minutes,
+# well inside the call's limit; longer sources would hold the single ffmpeg slot
+# for a quarter of an hour or more and then be killed.
+MAX_SOURCE_SECONDS = 3600
+
+
 @dataclass(frozen=True, slots=True)
 class SubtitleVideo:
     """A subtitled video stored in Media."""
@@ -97,6 +104,7 @@ async def _burn(src: Path, srt: Path, dst: Path, duration: float) -> None:
         "-maxrate", f"{kbps}k", "-bufsize", f"{2 * kbps}k", "-threads", "2",
         "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart", str(dst),
+        timeout=Settings.highlight_clip_timeout_seconds,
     )  # fmt: skip
 
 
@@ -142,17 +150,18 @@ async def export_subtitle_video(task: object, language: str | None) -> SubtitleV
         raise AudioExportError("insufficient_quota")
     await _check_rate(str(task.user_id))
     logger.info("subtitle_video.start task=%s language=%s", task.uid, key)
-    try:
-        # A translation is billed by ``export_subtitles`` itself, once per
-        # language; the original lines are free.
-        subtitles = await export_subtitles(task, language)
-    except SubtitleExportError as exc:
-        raise AudioExportError(exc.code) from exc
     with tempfile.TemporaryDirectory(prefix="subtitle-video-") as directory:
         folder = Path(directory)
         dst = folder / "subtitled.mp4"
         try:
             async with asyncio.timeout(Settings.highlight_clip_timeout_seconds):
+                # A translation is billed by ``export_subtitles`` itself, once
+                # per language; the original lines are free. It runs inside the
+                # deadline, so the whole request ends before the bot gives up.
+                try:
+                    subtitles = await export_subtitles(task, language)
+                except SubtitleExportError as exc:
+                    raise AudioExportError(exc.code) from exc
                 duration, amount = await _make_under_slot(
                     task, url, subtitles.content, workspace_id, folder, dst
                 )
@@ -183,7 +192,8 @@ async def _make_under_slot(
         if not await _has_video(src):
             raise AudioExportError("not_video")
         duration = await probe_duration_s(src)
-        if duration > Settings.highlight_clip_max_source_seconds:
+        limit = min(MAX_SOURCE_SECONDS, Settings.highlight_clip_max_source_seconds)
+        if duration > limit:
             raise AudioExportError("source_too_long")
         amount = finance.estimate_subtitle_video_cost(duration / 60)
         quota = await finance.check_quota(

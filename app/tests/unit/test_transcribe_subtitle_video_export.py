@@ -205,3 +205,22 @@ class TestBurnWithFfmpeg:
             await export.export_subtitle_video(_task(), None)
         assert err.value.code == "too_large"
         meter.assert_not_awaited()
+
+    async def test_a_source_over_the_cap_is_refused_before_any_encode(
+        self, tmp_path
+    ) -> None:
+        src = _black_video(tmp_path / "s.mp4")
+        meter, burn = AsyncMock(), AsyncMock()
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(export, "MAX_SOURCE_SECONDS", 1),
+            patch.object(export, "_burn", burn),
+            patch.object(finance, "meter_cost", meter),
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await export.export_subtitle_video(_task(), None)
+        assert err.value.code == "source_too_long"
+        burn.assert_not_awaited()
+        meter.assert_not_awaited()
