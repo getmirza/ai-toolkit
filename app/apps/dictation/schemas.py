@@ -50,6 +50,9 @@ WRITE_KINDS = {
     "email": "an email",
     "post": "a short social-media post",
     "reply": "a reply to a message the person received",
+    # «مستند برای حرفم»: not written by the model; a real quotation found on the
+    # web and checked against its source (apps/dictation/quotes.py).
+    "quote": "a real quotation that backs the point",
 }
 RewriteStyle = Literal[
     "formal",

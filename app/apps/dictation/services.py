@@ -22,10 +22,11 @@ from pymongo.errors import DuplicateKeyError
 
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
+from apps.openai_compat.web_search import run_search
 from apps.transcribe import dictation_sub
 from utils.billing import finance
 
-from . import fast_cleanup
+from . import fast_cleanup, quotes
 from .models import DictationKeyboardSync, DictationVocabulary
 from .schemas import (
     MAX_TITLE_INPUT_CHARS,
@@ -1763,7 +1764,14 @@ async def cleanup_dictation(
         input_variables["style"] = style
         meta_data["style"] = style
         key_parts = f"{REWRITE_PROMPT}:{style}:{key_parts}"
-    if write_kind:
+    found: list[dict] = []
+    if write_kind == quotes.QUOTE_KIND:
+        # Real sources first; the model only picks from them (apps/dictation/quotes.py).
+        found = (await run_search(quotes.search_query(cleaned_input))).results
+        input_variables["style"] = "quote"
+        input_variables["sources"] = quotes.sources_text(found) or "(no results)"
+        key_parts = f"{write_kind}:{key_parts}"
+    elif write_kind:
         input_variables["kind"] = WRITE_KINDS[write_kind]
         key_parts = f"{write_kind}:{key_parts}"
     if target_language:
@@ -1794,6 +1802,20 @@ async def cleanup_dictation(
     else:
         with _covered(covered):
             await promptic_services.process_promptic(task, sync=True)
+    if (
+        write_kind == quotes.QUOTE_KIND
+        and task.task_status == TaskStatusEnum.completed
+        and task.result
+        and not quotes.already_built(text, task.result)
+    ):
+        built = quotes.build(text, task.result, found)
+        if built is None:
+            logger.warning("dictation.quote_refused task=%s sources=%d", task.uid, len(found))
+            await task.update_and_emit(
+                result=None, error=REWRITE_FAILED, task_status=TaskStatusEnum.error
+            )
+        else:
+            await task.update_and_emit(result=built)
     if task.task_status == TaskStatusEnum.completed and task.result:
         failure = output_failure(style, text, task)
         if failure:
