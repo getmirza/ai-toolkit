@@ -49,19 +49,40 @@ def _user() -> SimpleNamespace:
     return SimpleNamespace(uid="u1", tenant_id="t1", workspace_id="ws1")
 
 
-async def _run_service(style: str | None, text: str = "سلام خوبی") -> dict:
+async def _run_service(
+    style: str | None,
+    text: str = "سلام خوبی",
+    *,
+    plan: bool = False,
+    voice: str | None = None,
+    tidy: bool = False,
+) -> dict:
     task = MagicMock(uid="p1")
+    paid: list[bool] = []
+
+    async def process(*_a: object, **_k: object) -> None:
+        paid.append(services.promptic_services._PLAN_PAID.get())
+
     with (
         patch.object(services, "get_vocabulary_terms", AsyncMock(return_value=[])),
         patch.object(
             services.PrompticTask, "create_item", AsyncMock(return_value=task)
         ) as create_item,
-        patch.object(services.promptic_services, "process_promptic", AsyncMock()),
+        patch.object(services.promptic_services, "process_promptic", process),
+        patch.object(services, "plan_covers", AsyncMock(return_value=plan)),
     ):
         await services.cleanup_dictation(
-            text=text, tenant_id="t", user_id="u", workspace_id="ws", style=style
+            text=text,
+            tenant_id="t",
+            user_id="u",
+            workspace_id="ws",
+            style=style,
+            transcribe_task_uid=voice,
+            tidy=tidy,
         )
-    return create_item.await_args.args[0]
+    payload = create_item.await_args.args[0]
+    payload["_paid"] = paid[0] if paid else None
+    return payload
 
 
 @pytest.mark.unit
@@ -93,6 +114,26 @@ class TestRewriteService:
         assert payload["workspace_id"] == "ws"
         assert payload["meta_data"]["source"] == "dictation"
         assert payload["meta_data"]["style"] == "formal"
+
+    async def test_a_plan_with_time_left_pays_an_ai_edit(self) -> None:
+        # Owner, 20 Dec 2026: the free week and the packages include the AI row.
+        assert (await _run_service("formal", plan=True))["_paid"] is True
+        assert (await _run_service(None, plan=True, tidy=True))["_paid"] is True
+
+    async def test_without_a_plan_coins_pay_as_before(self) -> None:
+        assert (await _run_service("formal", plan=False))["_paid"] is False
+
+    async def test_a_dictation_cleanup_is_never_covered_here(self) -> None:
+        # Its own rules (the subscription session) decide; the plan covers typed edits only.
+        assert (await _run_service(None, plan=True, voice="t-voice"))["_paid"] is False
+        assert (await _run_service(None, plan=True))["_paid"] is False
+
+    async def test_tidy_of_written_text_has_its_own_prompt(self) -> None:
+        payload = await _run_service(None, tidy=True)
+        assert payload["prompt_name"] == "keyboard_tidy"
+        # An app that does not say «tidy» (a dictation) keeps the dictation cleanup.
+        assert (await _run_service(None, voice="t-voice"))["prompt_name"] == "cleanup"
+        assert (await _run_service(None))["prompt_name"] == "cleanup"
 
     async def test_no_style_keeps_the_cleanup_prompt(self) -> None:
         payload = await _run_service(None)
@@ -343,3 +384,25 @@ class TestRewriteRefund:
         cancel, _, task = await self._run(monkeypatch, "Hi, I will come tomorrow.")
         assert task.task_status == TaskStatusEnum.completed
         cancel.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestPlanCover:
+    async def test_saas_that_does_not_answer_makes_nothing_free(self) -> None:
+        services._PLAN_SEEN.clear()
+        services._PLAN_NONE.clear()
+        with patch.object(
+            services.dictation_sub, "plan_active", AsyncMock(return_value=False)
+        ):
+            assert await services.plan_covers("u-x", None) is False
+
+    async def test_a_person_over_the_daily_cap_pays_coins(self) -> None:
+        services._PLAN_SEEN.clear()
+        services._PLAN_NONE.clear()
+        services._PLAN_USED.clear()
+        with patch.object(
+            services.dictation_sub, "plan_active", AsyncMock(return_value=True)
+        ):
+            for _ in range(services.PLAN_DAILY_EDITS):
+                assert await services.plan_covers("u-cap", None) is True
+            assert await services.plan_covers("u-cap", None) is False

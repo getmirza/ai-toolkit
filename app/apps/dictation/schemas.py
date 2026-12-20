@@ -142,6 +142,13 @@ class CleanupRequest(BaseModel):
             "Cleanup mode: 'speed' uses ultra-fast LLM; 'accuracy' uses deeper model"
         ),
     )
+    tidy: bool = Field(
+        default=False,
+        description=(
+            "The keyboard's «مرتب کن» on written text: layout only, no dictation "
+            "clean-up. Sent by the keyboard's tidy button, never by a dictation."
+        ),
+    )
     style: RewriteStyle | None = Field(
         default=None,
         description=(

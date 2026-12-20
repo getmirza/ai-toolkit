@@ -670,6 +670,7 @@ async def cleanup(
             transcribe_task_uid=data.transcribe_task_uid,
             mode=data.mode or "speed",
             style=data.style,
+            tidy=data.tidy,
             tone_profile=data.tone_profile,
             target_language=data.target_language,
         )

@@ -51,6 +51,8 @@ FIRST_HEARTBEAT_SECONDS = 5.0
 # long; after it the session runs on coins, as before.
 OPEN_TIMEOUT_SECONDS = float(os.getenv("DICTATION_SUB_OPEN_TIMEOUT_SECONDS", "3"))
 REQUEST_TIMEOUT_SECONDS = 10.0
+# The plan question before an AI edit must not hold the keyboard.
+PLAN_TIMEOUT_SECONDS = 1.5
 # The package list asked when nothing is left; past this the card is the old one.
 PACKAGES_TIMEOUT_SECONDS = 3.0
 # A finish that fails is sent again after these waits (seconds): about 50 s in
@@ -148,6 +150,31 @@ async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = await client.post(path, json=body, timeout=REQUEST_TIMEOUT_SECONDS)
         response.raise_for_status()
         return response.json()
+
+
+async def plan_active(user_id: str, workspace_id: str | None) -> bool:
+    """
+    Tell whether the keyboard plan (free week or paid package) has time left.
+
+    The keyboard's AI edits are included in the plan (owner, 20 Dec 2026): a person
+    with seconds left uses them without coins. False when saas cannot answer, so a
+    failure never makes anything free; the coin check then decides as before.
+    """
+    params: dict[str, str] = {"user_id": user_id, "asset": ASSET}
+    if workspace_id:
+        params["workspace_id"] = workspace_id
+    if finance.resource_variant:
+        params["variant"] = finance.resource_variant
+    try:
+        async with finance.get_ufaas_client() as client:
+            response = await client.get(
+                "/sessions/summary", params=params, timeout=PLAN_TIMEOUT_SECONDS
+            )
+            response.raise_for_status()
+            return math.floor(_units(response.json().get("units_left"))) > 0
+    except Exception:
+        logger.warning("dictation_sub.plan_active: saas did not answer", exc_info=True)
+        return False
 
 
 async def summary(user_id: str, workspace_id: str | None) -> dict[str, Any]:

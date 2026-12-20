@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
 # Bound how many chunks of a long document are translated/processed at
 # once -- fast enough for a whole book without hammering the provider
 # with dozens of simultaneous requests.
@@ -298,6 +299,21 @@ def waiting() -> Iterator[None]:
         yield
     finally:
         _WAITING.reset(token)
+
+
+# Set only in-process by the dictation service for a task the keyboard plan pays;
+# never read from a request or from task metadata (a client can write those).
+_PLAN_PAID: ContextVar[bool] = ContextVar("promptic_plan_paid", default=False)
+
+
+@contextmanager
+def plan_paid() -> Iterator[None]:
+    """Run the prompts inside as paid by the keyboard plan: no coin gate, no charge."""
+    token = _PLAN_PAID.set(True)
+    try:
+        yield
+    finally:
+        _PLAN_PAID.reset(token)
 
 
 def prompt_model_chain(
@@ -640,12 +656,18 @@ async def process_promptic(
         # dozens of calls (a whole book), so discovering insufficient
         # funds only after the fact would mean paying for work the user
         # can't afford and then failing to bill it.
+        # A task the keyboard plan pays (set by the dictation service only) has no coin gate.
+        plan_paid = _PLAN_PAID.get()
         estimated = _estimate_preflight_cost(model_cfg, task.input_variables)
-        quota = await finance.check_quota(
-            task.user_id,
-            estimated,
-            raise_exception=False,
-            workspace_id=task.workspace_id,
+        quota = (
+            estimated
+            if plan_paid
+            else await finance.check_quota(
+                task.user_id,
+                estimated,
+                raise_exception=False,
+                workspace_id=task.workspace_id,
+            )
         )
         if quota < estimated:
             await task.update_and_emit(
@@ -696,26 +718,31 @@ async def process_promptic(
         # result -- the LLM cost was already spent, so the task still
         # completes for the user; the estimated amount is kept on the task
         # for later reconciliation even though it wasn't actually recorded.
-        try:
-            # Shielded: a caller that stops waiting (the keyboard's cleanup
-            # wait) must not cut the charge from its ledger row; with the row
-            # written, the refund sweep gives a failed task's charge back.
-            metered = await asyncio.shield(
-                finance.meter_cost(
-                    task.user_id,
-                    amount,
-                    meta_data={
-                        "service": "promptic",
-                        "prompt": task.prompt_name,
-                        "provider_meta": provider_meta,
-                        "task_uid": task.uid,
-                    },
-                    workspace_id=task.workspace_id,
+        metered = None
+        if plan_paid:
+            # The keyboard plan pays: nothing is metered.
+            amount = 0.0
+        else:
+            try:
+                # Shielded: a caller that stops waiting (the keyboard's cleanup
+                # wait) must not cut the charge from its ledger row; with the row
+                # written, the refund sweep gives a failed task's charge back.
+                metered = await asyncio.shield(
+                    finance.meter_cost(
+                        task.user_id,
+                        amount,
+                        meta_data={
+                            "service": "promptic",
+                            "prompt": task.prompt_name,
+                            "provider_meta": provider_meta,
+                            "task_uid": task.uid,
+                        },
+                        workspace_id=task.workspace_id,
+                    )
                 )
-            )
-        except Exception:
-            logger.exception("Failed to meter promptic usage for task %s", task.uid)
-            metered = None
+            except Exception:
+                logger.exception("Failed to meter promptic usage for task %s", task.uid)
+                metered = None
 
         if not result:
             raise RuntimeError("Model returned an empty result")

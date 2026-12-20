@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import hashlib
 import itertools
 import logging
 import math
 import re
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,6 +22,7 @@ from pymongo.errors import DuplicateKeyError
 
 from apps.language.promptic import services as promptic_services
 from apps.language.promptic.models import PrompticTask
+from apps.transcribe import dictation_sub
 from utils.billing import finance
 
 from . import fast_cleanup
@@ -38,6 +42,48 @@ CLEANUP_ADDED = "cleanup_added"
 # Apps without ``cleanup: true`` (0.1.183 path): past this the person gets
 # their raw text back at once (owner 2026-12-01: «خیلی خیلی سریع»).
 CLEANUP_WAIT_S = 10.0
+# The keyboard's AI edits of written text are included in the keyboard plan (owner,
+# 20 Dec 2026). A person with plan time left pays no coins for them, up to this many
+# a day per person; past it the coin check decides as before. Counted per process, so
+# it is a guard against abuse, not an exact meter.
+PLAN_DAILY_EDITS = 300
+PLAN_CACHE_S = 60.0
+PLAN_NO_CACHE_S = 15.0
+_PLAN_SEEN: dict[str, float] = {}
+_PLAN_NONE: dict[str, float] = {}
+_PLAN_USED: dict[str, tuple[str, int]] = {}
+
+
+async def plan_covers(user_id: str, workspace_id: str | None) -> bool:
+    """
+    Whether this AI edit is paid by the keyboard plan.
+
+    True only when saas says the plan has time left (a failed question is False, so
+    nothing becomes free) and the person is under today's cap.
+    """
+    now = time.monotonic()
+    key = f"{user_id}:{workspace_id}"
+    if _PLAN_NONE.get(key, 0.0) > now:
+        return False
+    if _PLAN_SEEN.get(key, 0.0) < now:
+        if not await dictation_sub.plan_active(user_id, workspace_id):
+            _PLAN_NONE[key] = now + PLAN_NO_CACHE_S
+            return False
+        _PLAN_SEEN[key] = now + PLAN_CACHE_S
+    today = datetime.now(UTC).date().isoformat()
+    day, used = _PLAN_USED.get(user_id, (today, 0))
+    if day != today:
+        _PLAN_USED.clear()
+        used = 0
+    if used >= PLAN_DAILY_EDITS:
+        logger.warning("dictation.plan_cap user=%s edits=%d", user_id, used)
+        return False
+    _PLAN_USED[user_id] = (today, used + 1)
+    logger.info("dictation.plan_covered user=%s edits_today=%d", user_id, used + 1)
+    return True
+
+
+TIDY_PROMPT = "keyboard_tidy"
 # A keyboard cleanup that ended with one of these gives the raw text back
 # (200, cleaned=false), never an error.
 RAW_TEXT_ERRORS = frozenset({
@@ -1487,7 +1533,19 @@ def merge_context_terms(context: object, terms: list[str]) -> object:
     return merged
 
 
-async def _whole_text_cleanup(task: PrompticTask, chars: int) -> bool:
+@contextlib.contextmanager
+def _covered(covered: bool) -> Iterator[None]:
+    """Inside, the prompts are paid by the keyboard plan when [covered]."""
+    if not covered:
+        yield
+        return
+    with promptic_services.plan_paid():
+        yield
+
+
+async def _whole_text_cleanup(
+    task: PrompticTask, chars: int, covered: bool = False
+) -> bool:
     """
     Run a plain cleanup as 0.1.183 did (apps without ``cleanup: true``).
 
@@ -1496,7 +1554,7 @@ async def _whole_text_cleanup(task: PrompticTask, chars: int) -> bool:
     the route gives the raw text. Return False then.
     """
     try:
-        with promptic_services.waiting():
+        with promptic_services.waiting(), _covered(covered):
             await asyncio.wait_for(
                 promptic_services.process_promptic(task, sync=True), CLEANUP_WAIT_S
             )
@@ -1657,6 +1715,7 @@ async def cleanup_dictation(
     style: str | None = None,
     tone_profile: str | None = None,
     target_language: str | None = None,
+    tidy: bool = False,
 ) -> PrompticTask:
     """
     Run the ``cleanup`` prompt synchronously with the user's vocabulary.
@@ -1667,7 +1726,7 @@ async def cleanup_dictation(
     """
     # Only plain dictation cleanup strips ASR markers. Rewrites accept typed text.
     cleaned_input = text
-    if style is None:
+    if style is None and not tidy:
         without_marker = re.sub(END_MARKER, "", text)
         cleaned_input = without_marker.strip() or text
 
@@ -1685,7 +1744,14 @@ async def cleanup_dictation(
         "transcribe_task_uid": transcribe_task_uid,
     }
     prompt_name = "cleanup_accuracy" if mode == "accuracy" else CLEANUP_PROMPT
-    key_parts = f"{CLEANUP_PROMPT}:{user_id}:{mode}:{text}:{','.join(terms)}"
+    # «مرتب کن» on written text (no dictation task): its own layout-first prompt.
+    if tidy and not style:
+        prompt_name = TIDY_PROMPT
+    key_parts = f"{prompt_name}:{user_id}:{mode}:{text}:{','.join(terms)}"
+    # The keyboard's AI edits of written text are included in the keyboard plan
+    # (the free week too): with seconds left they cost no coins (owner, 20 Dec
+    # 2026). Only this server sets the flag; a failed check never makes it free.
+    covered = (bool(style) or tidy) and await plan_covers(user_id, workspace_id)
     if style:
         prompt_name = REWRITE_PROMPT
         input_variables["style"] = style
@@ -1713,11 +1779,12 @@ async def cleanup_dictation(
         if fast_cleanup.wants_parts(transcribe_task_uid):
             await _keyboard_cleanup(task, cleaned_input, terms)
             return task
-        if not await _whole_text_cleanup(task, len(cleaned_input)):
+        if not await _whole_text_cleanup(task, len(cleaned_input), covered):
             return task
         await _tidy_result(task)
     else:
-        await promptic_services.process_promptic(task, sync=True)
+        with _covered(covered):
+            await promptic_services.process_promptic(task, sync=True)
     if task.task_status == TaskStatusEnum.completed and task.result:
         failure = output_failure(style, text, task)
         if failure:
