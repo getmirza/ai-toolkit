@@ -41,6 +41,7 @@ from apps.transcribe.realtime_sessions import router as realtime_sessions_router
 from apps.transcribe.reconciler import run_transcribe_reconciler
 from apps.transcribe.routes import router as transcribe_router
 from apps.transcribe.subtitle_routes import router as subtitle_exports_router
+from apps.transcribe.subtitle_video_routes import router as subtitle_videos_router
 from apps.videogen.routes import router as videogen_router
 from apps.voicemorph.routes import router as voicemorph_router
 from apps.webpage.routes import router as webpage_router
@@ -136,6 +137,7 @@ for router in [
     audio_exports_router,
     highlight_clips_router,
     subtitle_exports_router,
+    subtitle_videos_router,
     dictation_router,
     estimates_router,
     gistjudge_router,

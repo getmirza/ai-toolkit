@@ -84,7 +84,7 @@ def is_media_url(url: str) -> bool:
     return is_media_file_url(url)
 
 
-async def _run(*command: str) -> bytes:
+async def _run(*command: str, timeout: float = FFMPEG_TIMEOUT_SECONDS) -> bytes:
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -92,7 +92,7 @@ async def _run(*command: str) -> bytes:
     )
     try:
         stdout, stderr = await asyncio.wait_for(
-            process.communicate(), FFMPEG_TIMEOUT_SECONDS
+            process.communicate(), timeout
         )
     except TimeoutError:
         process.kill()
