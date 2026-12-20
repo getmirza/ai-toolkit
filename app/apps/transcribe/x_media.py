@@ -148,3 +148,88 @@ async def download_x_audio(url: str, *, cobalt_url: str) -> XAudio:
             continue
         return XAudio(content=content, filename="social_video.mp3")
     raise XMediaDownloadError("recovery_exhausted", plan=plan)
+
+
+async def _cobalt_video_to_file(
+    url: str, cobalt_url: str, dst: Path, max_bytes: int
+) -> None:
+    """Stream the picture of a public social video to ``dst`` through Cobalt."""
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10, read=300, write=30, pool=10),
+        follow_redirects=True,
+    ) as client:
+        response = await client.post(
+            cobalt_url.rstrip("/"),
+            headers={"Accept": "application/json"},
+            json={
+                "url": url,
+                "downloadMode": "auto",
+                "videoQuality": "720",
+                "disableMetadata": True,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        media_url = _extract_media_url(payload) if isinstance(payload, dict) else None
+        if media_url is None:
+            raise XMediaDownloadError("media_not_found")
+        async with client.stream("GET", media_url) as media:
+            media.raise_for_status()
+            if int(media.headers.get("content-length") or 0) > max_bytes:
+                raise XMediaDownloadError("source_too_large")
+            total = 0
+            with dst.open("wb") as handle:
+                async for chunk in media.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise XMediaDownloadError("source_too_large")
+                    handle.write(chunk)
+
+
+def _yt_dlp_video_to_file(url: str, dst: Path, max_bytes: int) -> None:
+    from yt_dlp import YoutubeDL
+
+    options = {
+        "format": "bv*[height<=720]+ba/b[height<=720]/b",
+        "merge_output_format": "mp4",
+        "outtmpl": str(dst.with_suffix("")) + ".%(ext)s",
+        "max_filesize": max_bytes,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    with YoutubeDL(options) as downloader:
+        downloader.download([url])
+    produced = dst.with_suffix(".mp4")
+    if produced != dst:
+        produced.replace(dst)
+
+
+async def download_social_video(
+    url: str, dst: Path, *, cobalt_url: str, max_bytes: int
+) -> None:
+    """
+    Save the video (picture and sound) of a public X or Instagram post to ``dst``.
+
+    Cobalt first, then yt-dlp, as ``download_x_audio`` does for the sound.
+    Raises ``XMediaDownloadError`` (``source_too_large`` when over ``max_bytes``).
+    """
+    if not is_social_video_url(url):
+        raise XMediaDownloadError("unsupported_url")
+    if cobalt_url:
+        try:
+            await _cobalt_video_to_file(url, cobalt_url, dst, max_bytes)
+        except XMediaDownloadError as exc:
+            if str(exc) == "source_too_large":
+                raise
+            logger.warning("Cobalt could not give the social video: %s", exc)
+        except httpx.HTTPError as exc:
+            logger.warning("Cobalt could not give the social video: %s", exc)
+        else:
+            return
+    try:
+        await run_sync(_yt_dlp_video_to_file, url, dst, max_bytes)
+    except (DownloadError, OSError, RuntimeError) as exc:
+        raise XMediaDownloadError("social_video_unavailable") from exc
+    if not dst.exists() or dst.stat().st_size == 0:
+        raise XMediaDownloadError("social_video_unavailable")

@@ -5,8 +5,9 @@ Source: product request 2026-12-20 (the bot offers, besides the SRT file, the
 video itself with subtitles on it). The lines are the ones ``subtitle_export``
 makes (original language free, a translation billed once per language and
 kept on the task); this module only draws them onto the video with ffmpeg.
-Only a video the user sent (the Media file of a transcribe task) is used:
-links keep their sound only. Sizes, time and rate limits are the highlight
+The picture comes from the Media file of the task (a video the user sent),
+or, for an X or Instagram link (which keep their sound only), from the post
+itself, fetched again. YouTube is not offered. Sizes, time and rate limits are the highlight
 clip's, because both are one local re-encode; the price has its own entry
 (``finance.estimate_subtitle_video_cost``).
 """
@@ -43,6 +44,8 @@ from .subtitle_export import (
     SubtitleExportError,
     export_subtitles,
 )
+from .x_media import XMediaDownloadError, download_social_video
+from .x_url import is_social_video_url
 
 logger = logging.getLogger(__name__)
 
@@ -133,8 +136,8 @@ def _idempotency_key(task_uid: str, language: str) -> str:
 
 async def export_subtitle_video(task: object, language: str | None) -> SubtitleVideo:
     """Burn the subtitles of a transcribe ``task`` into its video, bill it, store it."""
-    url = str(getattr(task, "file_url", "") or "")
-    if not is_media_url(url):
+    sources = _video_sources(task)
+    if not sources:
         raise AudioExportError("unsupported_source")
     key = language or ORIGINAL
     if language is not None and language not in LANGUAGES:
@@ -163,7 +166,7 @@ async def export_subtitle_video(task: object, language: str | None) -> SubtitleV
                 except SubtitleExportError as exc:
                     raise AudioExportError(exc.code) from exc
                 duration, amount = await _make_under_slot(
-                    task, url, subtitles.content, workspace_id, folder, dst
+                    task, sources, subtitles.content, workspace_id, folder, dst
                 )
                 if dst.stat().st_size > Settings.highlight_clip_max_bytes:
                     raise AudioExportError("too_large")
@@ -177,9 +180,64 @@ async def export_subtitle_video(task: object, language: str | None) -> SubtitleV
             raise AudioExportError("media_unreadable") from exc
 
 
+def _video_sources(task: object) -> list[tuple[str, str]]:
+    """
+    Return where the picture may come from, best first, as (kind, url).
+
+    ``media``: a file of ours (the video the user sent, kept by the toolkit as
+    ``video_source_url`` before it swapped the task to the extracted sound).
+    ``social``: an X or Instagram post, which is downloaded again.
+    """
+    meta = getattr(task, "meta_data", None)
+    meta = meta if isinstance(meta, dict) else {}
+    found: list[tuple[str, str]] = []
+    for raw in (
+        meta.get("video_source_url"),
+        getattr(task, "file_url", None),
+        meta.get("source_url"),
+        meta.get("origin_url"),
+    ):
+        if not isinstance(raw, str) or not raw:
+            continue
+        if is_media_url(raw):
+            item = ("media", raw)
+        elif is_social_video_url(raw):
+            item = ("social", raw)
+        else:
+            continue
+        if item not in found:
+            found.append(item)
+    return found
+
+
+async def _fetch_video(sources: list[tuple[str, str]], src: Path) -> None:
+    """Put the first source that has a picture into ``src``."""
+    seen_file = False
+    for kind, url in sources:
+        if kind == "media":
+            await _fetch_to_file(url, src)
+        else:
+            try:
+                await download_social_video(
+                    url,
+                    src,
+                    cobalt_url=Settings.cobalt_api_url,
+                    max_bytes=Settings.highlight_clip_max_source_bytes,
+                )
+            except XMediaDownloadError as exc:
+                if str(exc) == "source_too_large":
+                    raise AudioExportError("source_too_large") from exc
+                logger.warning("subtitle_video.social_failed %s", exc)
+                continue
+        seen_file = True
+        if await _has_video(src):
+            return
+    raise AudioExportError("not_video" if seen_file else "source_unavailable")
+
+
 async def _make_under_slot(
     task: object,
-    url: str,
+    sources: list[tuple[str, str]],
     srt: str,
     workspace_id: str | None,
     folder: Path,
@@ -188,9 +246,7 @@ async def _make_under_slot(
     """Fetch, price-check and encode while owning the single ffmpeg slot."""
     async with _FFMPEG_SLOTS:
         src = folder / "source"
-        await _fetch_to_file(url, src)
-        if not await _has_video(src):
-            raise AudioExportError("not_video")
+        await _fetch_video(sources, src)
         duration = await probe_duration_s(src)
         limit = min(MAX_SOURCE_SECONDS, Settings.highlight_clip_max_source_seconds)
         if duration > limit:
