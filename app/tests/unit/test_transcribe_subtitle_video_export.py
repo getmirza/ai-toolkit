@@ -1,0 +1,207 @@
+"""Unit tests for the subtitled video (a user's video with subtitles burned in)."""
+
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from apps.transcribe import subtitle_video_export as export
+from apps.transcribe.audio_export import AudioExportError
+from apps.transcribe.subtitle_export import SubtitleExport, SubtitleExportError
+from utils.billing import finance
+
+needs_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg is not installed",
+)
+SRT = "1\n00:00:00,000 --> 00:00:02,500\nسلام دنیا، این یک آزمون است\n"
+
+
+def _task() -> SimpleNamespace:
+    return SimpleNamespace(
+        uid="t1", user_id="u1", workspace_id=None, file_url="http://media:8000/f"
+    )
+
+
+def _black_video(path: Path, seconds: int = 3) -> Path:
+    subprocess.run(  # noqa: S603
+        [
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+            f"color=c=black:duration={seconds}:size=640x360:rate=10",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", str(path),
+        ],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+def _brightest_bottom_pixel(path: Path, at: float) -> int:
+    """Return the brightest grey value in the lower third of the frame at ``at``."""
+    raw = subprocess.run(  # noqa: S603
+        [
+            "ffmpeg", "-v", "error", "-ss", str(at), "-i", str(path),
+            "-frames:v", "1", "-vf", "crop=iw:ih/3:0:ih*2/3,format=gray",
+            "-f", "rawvideo", "-",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout  # fmt: skip
+    return max(raw)
+
+
+@pytest.mark.unit
+class TestFilter:
+    def test_the_filter_scales_draws_the_file_and_gives_plain_pixels(self) -> None:
+        filtergraph = export.build_video_filter(720, Path("/tmp/x/subtitles.srt"))
+        assert filtergraph.startswith("scale=-2:'min(720,")
+        assert "subtitles=/tmp/x/subtitles.srt:force_style='" in filtergraph
+        assert "FontName=Vazirmatn" in filtergraph
+        assert filtergraph.endswith("format=yuv420p")
+
+
+@pytest.mark.unit
+class TestRefusals:
+    async def test_a_source_that_is_not_our_media_is_refused_before_any_work(
+        self,
+    ) -> None:
+        task = SimpleNamespace(uid="t", user_id="u1", file_url="https://evil.test/v")
+        with (
+            patch.object(export, "export_subtitles", AsyncMock()) as lines,
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export.export_subtitle_video(task, None)
+        assert err.value.code == "unsupported_source"
+        lines.assert_not_awaited()
+
+    async def test_an_unknown_language_is_refused(self) -> None:
+        with (
+            patch.object(export, "is_media_url", return_value=True),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export.export_subtitle_video(_task(), "xx")
+        assert err.value.code == "unsupported_language"
+
+    async def test_no_credit_for_the_cheapest_video_means_no_translation_no_download(
+        self,
+    ) -> None:
+        lines, fetch = AsyncMock(), AsyncMock()
+        with (
+            patch.object(export, "is_media_url", return_value=True),
+            patch.object(export, "export_subtitles", lines),
+            patch.object(export, "_fetch_to_file", fetch),
+            patch.object(finance, "check_quota", AsyncMock(return_value=0.1)),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export.export_subtitle_video(_task(), "en")
+        assert err.value.code == "insufficient_quota"
+        lines.assert_not_awaited()
+        fetch.assert_not_awaited()
+
+    async def test_a_task_without_timed_lines_gets_the_subtitle_code(self) -> None:
+        with (
+            patch.object(export, "is_media_url", return_value=True),
+            patch.object(export, "_check_rate", AsyncMock()),
+            patch.object(finance, "check_quota", AsyncMock(return_value=100.0)),
+            patch.object(
+                export,
+                "export_subtitles",
+                AsyncMock(side_effect=SubtitleExportError("no_timestamps")),
+            ),
+            pytest.raises(AudioExportError) as err,
+        ):
+            await export.export_subtitle_video(_task(), None)
+        assert err.value.code == "no_timestamps"
+
+
+@pytest.mark.unit
+@needs_ffmpeg
+class TestBurnWithFfmpeg:
+    def _patches(self, source: Path, *, quota: float = 100.0):
+        async def fetch(url: str, path: Path) -> None:
+            shutil.copy(source, path)
+
+        return (
+            patch.object(export, "is_media_url", return_value=True),
+            patch.object(export, "_check_rate", AsyncMock()),
+            patch.object(export, "_fetch_to_file", fetch),
+            patch.object(finance, "check_quota", AsyncMock(return_value=quota)),
+            patch.object(
+                export,
+                "export_subtitles",
+                AsyncMock(return_value=SubtitleExport("a.srt", SRT, "orig", 1)),
+            ),
+            patch.object(export, "upload_file", AsyncMock(return_value="http://m/o")),
+            patch.object(export, "wait_until_readable", AsyncMock()),
+        )
+
+    async def test_the_subtitles_are_on_the_picture_and_billed_once(
+        self, tmp_path
+    ) -> None:
+        src = _black_video(tmp_path / "s.mp4")
+        meter = AsyncMock(return_value=SimpleNamespace(amount=1.0))
+        seen: dict[str, Path] = {}
+
+        async def upload(file, **kwargs):
+            out = tmp_path / "out.mp4"
+            out.write_bytes(file.read())
+            seen["out"] = out
+            return "http://m/o"
+
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patch.object(export, "upload_file", upload),
+            patches[6],
+            patch.object(finance, "meter_cost", meter),
+        ):  # fmt: skip
+            video = await export.export_subtitle_video(_task(), None)
+        assert video.url == "http://m/o" and video.usage_amount == 1.0
+        assert video.filename == "subtitled_t1.orig.mp4"
+        # The source is black: a bright pixel low in the frame is the text.
+        assert _brightest_bottom_pixel(seen["out"], 1.0) > 200
+        assert _brightest_bottom_pixel(seen["out"], 2.9) < 40  # after the cue
+        args = meter.await_args
+        assert args.args[:2] == ("u1", finance.estimate_subtitle_video_cost(0.05))
+        assert args.kwargs["idempotency_key"].startswith("subtitle_video:t1:")
+
+    async def test_a_file_without_picture_is_refused_and_not_charged(
+        self, tmp_path
+    ) -> None:
+        audio = tmp_path / "a.mp3"
+        subprocess.run(  # noqa: S603
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=2", str(audio)],
+            check=True,
+        )  # fmt: skip
+        meter = AsyncMock()
+        patches = self._patches(audio)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(finance, "meter_cost", meter),
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await export.export_subtitle_video(_task(), None)
+        assert err.value.code == "not_video"
+        meter.assert_not_awaited()
+
+    async def test_a_video_too_big_for_the_limit_is_refused_and_not_charged(
+        self, tmp_path
+    ) -> None:
+        src = _black_video(tmp_path / "s.mp4")
+        meter = AsyncMock()
+        patches = self._patches(src)
+        with (
+            patches[0], patches[1], patches[2], patches[3], patches[4],
+            patches[5], patches[6],
+            patch.object(export.Settings, "highlight_clip_max_bytes", 100),
+            patch.object(finance, "meter_cost", meter),
+            pytest.raises(AudioExportError) as err,
+        ):  # fmt: skip
+            await export.export_subtitle_video(_task(), None)
+        assert err.value.code == "too_large"
+        meter.assert_not_awaited()

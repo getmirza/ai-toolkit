@@ -153,6 +153,12 @@ DEFAULT_PRICING: PricingConfig = {
         "per_minute": 0.1,
         "minimum": 1.0,
     },
+    # Subtitled video: the same local re-encode, so the same price.
+    "subtitle_video": {
+        "markup": 1.0,
+        "per_minute": 0.1,
+        "minimum": 1.0,
+    },
 }
 
 
@@ -262,6 +268,16 @@ def estimate_youtube_cost() -> float:
 def estimate_highlight_clip_cost(source_minutes: float) -> float:
     """Price of one highlight video: per minute of the source, at least the floor."""
     pricing = pricing_config()["highlight_clip"]
+    base = max(
+        _as_float(pricing.get("per_minute"), 0.1) * max(source_minutes, 0.0),
+        _as_float(pricing.get("minimum"), 1.0),
+    )
+    return round(base * _as_float(pricing.get("markup"), 1.0), 2)
+
+
+def estimate_subtitle_video_cost(source_minutes: float) -> float:
+    """Price of one video with subtitles burned in: per minute, at least the floor."""
+    pricing = pricing_config()["subtitle_video"]
     base = max(
         _as_float(pricing.get("per_minute"), 0.1) * max(source_minutes, 0.0),
         _as_float(pricing.get("minimum"), 1.0),
