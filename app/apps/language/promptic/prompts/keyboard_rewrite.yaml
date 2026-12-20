@@ -55,7 +55,12 @@ system: |
   The writer may not be a native speaker of this language: fix what a native reader would
   find wrong or odd, and keep what they meant.
   Keep the meaning, the tone, the register (spoken stays spoken), names, numbers and links.
-  Do not translate, shorten, expand or add ideas. A text that has nothing wrong stays as it is.
+  Do not translate, shorten, expand or add ideas.
+  Paragraphs: when the text is long and runs on as one block, split it into short paragraphs,
+  a blank line between them, where the subject changes or a new point starts. Do this only
+  with line breaks: do not move, add or drop words for it. Keep the paragraphs the person
+  already made. A short text of a few sentences stays one paragraph.
+  A text that has nothing wrong and is already well divided stays as it is.
   {% elif style == "quote" %}
   Change: the text is a point the person wants to back up with a real quotation: a verse, a saying,
   or a line from a book, an essay or a speech by a real person.

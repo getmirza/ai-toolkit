@@ -181,6 +181,13 @@ class TestRewritePrompt:
         assert "proofread" in system
         assert "Do not translate" in system
 
+    def test_proofread_splits_long_text_into_paragraphs_with_line_breaks_only(self) -> None:
+        system, _ = self._system("proofread")
+        assert "Paragraphs:" in system
+        assert "do not move, add or drop words" in system
+        for other in ("formal", "bullets", "english"):
+            assert "Paragraphs:" not in self._system(other)[0]
+
     def test_translate_names_the_target_language(self) -> None:
         engine = PromptEngine(base_dir=PROMPTS_DIR)
         system, _, _ = engine.generate(
