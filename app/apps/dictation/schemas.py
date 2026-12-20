@@ -21,6 +21,26 @@ REWRITE_STYLES = (
 # «مثل خودم» (spec ص۹, «لحن‌یاد»): the one style that needs ``tone_profile``,
 # so it is not in REWRITE_STYLES (the styles that stand alone).
 OWN_STYLE = "own"
+# «ترجمه» with a target language (owner, 20 Dec 2026): the phone sends one of
+# these codes; only the server's own English name reaches the prompt.
+TRANSLATE_STYLE = "translate"
+TARGET_LANGUAGES = {
+    "en": "English",
+    "fa": "Persian",
+    "ar": "Arabic",
+    "tr": "Turkish",
+    "az": "Azerbaijani (Latin script)",
+    "ckb": "Kurdish (Sorani)",
+    "ps": "Pashto",
+    "ur": "Urdu",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "ru": "Russian",
+}
 RewriteStyle = Literal[
     "formal",
     "friendly",
@@ -29,6 +49,7 @@ RewriteStyle = Literal[
     "english",
     "bullets",
     "proofread",
+    "translate",
     "own",
 ]
 MAX_TONE_PROFILE_CHARS = 300
@@ -126,7 +147,8 @@ class CleanupRequest(BaseModel):
         description=(
             "Rewrite instead of cleanup: 'formal', 'friendly', 'shorter', "
             "'register' (spoken <-> written Persian), 'english' (natural English), "
-            "'bullets', 'proofread' (fix spelling, grammar and wording), "
+            "'bullets', 'proofread' (fix spelling, grammar and wording), 'translate' (needs "
+            "`target_language`), "
             "'own' (the person's own tone; needs `tone_profile`). "
             "Empty means plain cleanup."
         ),
@@ -141,6 +163,22 @@ class CleanupRequest(BaseModel):
         ),
     )
 
+    target_language: str | None = Field(
+        default=None,
+        description=(
+            "Only with style 'translate': the language to translate into, one of "
+            "TARGET_LANGUAGES (for example 'en', 'fa', 'ar'); anything else is 422."
+        ),
+    )
+
+    @field_validator("target_language")
+    @classmethod
+    def _known_language(cls, value: str | None) -> str | None:
+        if value is not None and value not in TARGET_LANGUAGES:
+            msg = "target_language is not one of the supported languages"
+            raise ValueError(msg)
+        return value
+
     @field_validator("tone_profile")
     @classmethod
     def _tone_keys_only(cls, value: str | None) -> str | None:
@@ -150,6 +188,9 @@ class CleanupRequest(BaseModel):
     def _own_goes_with_a_profile(self) -> "CleanupRequest":
         if (self.style == OWN_STYLE) != (self.tone_profile is not None):
             msg = "style 'own' and tone_profile go together"
+            raise ValueError(msg)
+        if (self.style == TRANSLATE_STYLE) != (self.target_language is not None):
+            msg = "style 'translate' and target_language go together"
             raise ValueError(msg)
         return self
 

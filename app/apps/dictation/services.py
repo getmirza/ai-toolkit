@@ -23,7 +23,7 @@ from utils.billing import finance
 
 from . import fast_cleanup
 from .models import DictationKeyboardSync, DictationVocabulary
-from .schemas import MAX_TITLE_INPUT_CHARS, normalize_terms
+from .schemas import MAX_TITLE_INPUT_CHARS, TARGET_LANGUAGES, normalize_terms
 
 logger = logging.getLogger(__name__)
 
@@ -1656,6 +1656,7 @@ async def cleanup_dictation(
     mode: str = "speed",
     style: str | None = None,
     tone_profile: str | None = None,
+    target_language: str | None = None,
 ) -> PrompticTask:
     """
     Run the ``cleanup`` prompt synchronously with the user's vocabulary.
@@ -1690,6 +1691,9 @@ async def cleanup_dictation(
         input_variables["style"] = style
         meta_data["style"] = style
         key_parts = f"{REWRITE_PROMPT}:{style}:{key_parts}"
+    if target_language:
+        input_variables["target"] = TARGET_LANGUAGES[target_language]
+        key_parts = f"{target_language}:{key_parts}"
     if tone_profile:
         input_variables["tone"] = tone_lines(tone_profile)
         key_parts = f"{tone_profile}:{key_parts}"

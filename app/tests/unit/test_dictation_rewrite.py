@@ -140,6 +140,24 @@ class TestRewritePrompt:
         assert "proofread" in system
         assert "Do not translate" in system
 
+    def test_translate_names_the_target_language(self) -> None:
+        engine = PromptEngine(base_dir=PROMPTS_DIR)
+        system, _, _ = engine.generate(
+            PROMPTS_DIR / "keyboard_rewrite.yaml",
+            {"content": "x", "style": "translate", "terms": "", "target": "German"},
+        )
+        assert "translate into natural German" in system
+        assert "the result is in German" in system
+
+    def test_translate_goes_with_a_known_target_language(self) -> None:
+        assert CleanupRequest(text="x", style="translate", target_language="ar")
+        with pytest.raises(ValueError, match="go together"):
+            CleanupRequest(text="x", style="translate")
+        with pytest.raises(ValueError, match="go together"):
+            CleanupRequest(text="x", style="formal", target_language="fa")
+        with pytest.raises(ValueError, match="supported"):
+            CleanupRequest(text="x", style="translate", target_language="xx")
+
     @pytest.mark.parametrize("style", STYLES)
     @pytest.mark.parametrize(
         "content",

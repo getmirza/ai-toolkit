@@ -671,6 +671,7 @@ async def cleanup(
             mode=data.mode or "speed",
             style=data.style,
             tone_profile=data.tone_profile,
+            target_language=data.target_language,
         )
     except BaseException:
         metrics.CLEANUP_SECONDS.observe(

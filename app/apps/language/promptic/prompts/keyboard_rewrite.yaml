@@ -42,6 +42,10 @@ system: |
   Change: translate into natural English, as a fluent native speaker would write
   this message. Not word for word. Keep names, numbers, links and the tone.
   Text that is already English stays as it is.
+  {% elif style == "translate" %}
+  Change: translate into natural {{ target }}, as a fluent native speaker would write
+  this message. Not word for word. Keep names, numbers, links and the tone.
+  Text that is already in {{ target }} stays as it is.
   {% elif style == "bullets" %}
   Change: turn the text into a bulleted list, one idea per line, each line starting
   with «• ». Keep the language, the register and the words; do not add a title.
@@ -61,7 +65,7 @@ system: |
   {% endif %}
 
   Always:
-  - Keep the language of the text{% if style == "english" %}, except that the result is English{% endif %}.
+  - Keep the language of the text{% if style == "english" %}, except that the result is English{% elif style == "translate" %}, except that the result is in {{ target }}{% endif %}.
   - Use the zero-width non-joiner (نیم‌فاصله) in Persian: «می‌خواهم»، «کتاب‌ها».
   - Do not add ideas, greetings, sign-offs or explanations.
   - Clean up speech slips whatever the change is: remove stutters («ک‌ک‌کتاب»), a start the person
