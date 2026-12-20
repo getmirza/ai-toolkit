@@ -25,9 +25,35 @@ _NOT_WORD = re.compile(r"[^\w]+", re.UNICODE)
 _FENCE = re.compile(r"^```(?:json)?|```$", re.MULTILINE)
 
 
+# Only these sites are used: they print the verse or the saying with its real
+# author. Quote-collection sites are full of wrong attributions (a verse "of
+# Rumi" that Rumi never wrote), and a source that is wrong makes the answer wrong.
+TRUSTED_SITES = (
+    "ganjoor.net",
+    "fa.wikiquote.org",
+    "en.wikiquote.org",
+    "fa.wikisource.org",
+    "en.wikisource.org",
+    "paulgraham.com",
+)
+
+
 def search_query(text: str) -> str:
     """Return the web search for a quotation that backs ``text``."""
-    return f"{text.strip()[:MAX_QUERY_CHARS]} شعر یا جمله‌ی معروف با نام گوینده quote"
+    return (
+        f"{text.strip()[:MAX_QUERY_CHARS]} شعر یا جمله‌ی معروف "
+        "گنجور ویکی‌گفتاور wikiquote ganjoor"
+    )
+
+
+def trusted(results: list[dict]) -> list[dict]:
+    """Keep the results of the trusted sites."""
+    kept = []
+    for item in results:
+        host = (urlparse(str(item.get("url", ""))).hostname or "").removeprefix("www.")
+        if host in TRUSTED_SITES:
+            kept.append(item)
+    return kept
 
 
 def sources_text(results: list[dict]) -> str:

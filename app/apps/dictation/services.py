@@ -1767,7 +1767,9 @@ async def cleanup_dictation(
     found: list[dict] = []
     if write_kind == quotes.QUOTE_KIND:
         # Real sources first; the model only picks from them (apps/dictation/quotes.py).
-        found = (await run_search(quotes.search_query(cleaned_input))).results
+        found = quotes.trusted(
+            (await run_search(quotes.search_query(cleaned_input))).results
+        )
         input_variables["style"] = "quote"
         input_variables["sources"] = quotes.sources_text(found) or "(no results)"
         key_parts = f"{write_kind}:{key_parts}"
@@ -1810,7 +1812,9 @@ async def cleanup_dictation(
     ):
         built = quotes.build(text, task.result, found)
         if built is None:
-            logger.warning("dictation.quote_refused task=%s sources=%d", task.uid, len(found))
+            logger.warning(
+                "dictation.quote_refused task=%s sources=%d", task.uid, len(found)
+            )
             await task.update_and_emit(
                 result=None, error=REWRITE_FAILED, task_status=TaskStatusEnum.error
             )

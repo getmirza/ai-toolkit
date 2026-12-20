@@ -19,13 +19,22 @@ RESULTS = [
         "url": "https://ganjoor.net/moulavi/shams/ghazalsh/sh519",
         "snippet": POEM,
     },
-    {"title": "Before the Startup", "url": "https://paulgraham.com/b.html", "snippet": "x"},
+    {
+        "title": "Before the Startup",
+        "url": "https://paulgraham.com/b.html",
+        "snippet": "x",
+    },
 ]
 TEXT = "صبر کردن مهمه"
 
 
 def _answer(**fields: object) -> str:
-    return json.dumps({"n": 1, "quote": "ای دل فرو رو در غمش", "author": "مولانا", **fields})
+    return json.dumps({
+        "n": 1,
+        "quote": "ای دل فرو رو در غمش",
+        "author": "مولانا",
+        **fields,
+    })
 
 
 @pytest.mark.unit
@@ -39,7 +48,9 @@ class TestBuild:
         assert quotes.build(TEXT, raw, RESULTS)
 
     def test_refuses_a_quote_that_is_not_in_the_source(self) -> None:
-        assert quotes.build(TEXT, _answer(quote="صبر کن که صبر تلخ است"), RESULTS) is None
+        assert (
+            quotes.build(TEXT, _answer(quote="صبر کن که صبر تلخ است"), RESULTS) is None
+        )
 
     def test_refuses_the_quote_of_another_result(self) -> None:
         assert quotes.build(TEXT, _answer(n=2), RESULTS) is None
@@ -135,3 +146,17 @@ class TestService:
         run = await self._run('{"none": true}', [])
         assert run.task.task_status == TaskStatusEnum.error
         assert run.payload["input_variables"]["sources"] == "(no results)"
+
+
+@pytest.mark.unit
+def test_only_trusted_sites_are_used() -> None:
+    mixed = [
+        {"url": "https://www.ganjoor.net/a"},
+        {"url": "https://adsio.ir/q"},
+        {"url": "https://fa.wikiquote.org/x"},
+        {"url": "https://ganjoor.net.evil.com/x"},
+    ]
+    assert [item["url"] for item in quotes.trusted(mixed)] == [
+        "https://www.ganjoor.net/a",
+        "https://fa.wikiquote.org/x",
+    ]
