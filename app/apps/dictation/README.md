@@ -27,3 +27,55 @@ socket, then the raw transcript is turned into typed text.
 Terms are added to Soniox `context.terms` when a realtime session opens
 (`apps/transcribe/realtime.py`) and listed in the cleanup prompt. A vocabulary
 lookup failure never blocks the session.
+
+## Keyboard intelligence (schema 3)
+
+The Android outbox posts field-level typing summaries and voice turns to the existing
+authenticated quality endpoint. This branch requires fresh opt-in. The field session
+UUID joins turns to typing, the item UUID deduplicates retries, and counters describe
+the reaction to an engine action. There is no account join or global user count.
+Do not infer unique people or replay individual keystrokes. The service discards
+legacy detailed key traces. Legacy coarse reports remain on the existing path.
+Schema 3 never goes to Rybbit. MongoDB database keyboard_quality uses a 35-day
+TTL for windows and generated reports. Expiration runs asynchronously.
+
+The product owner reviews the daily and weekly summaries on
+/back-office/keyboard-quality/ via human-only ai/backoffice read access to
+GET /api/ai/v1/dictation/quality/intelligence. Operations owns missing data
+and stale reports. The existing background worker checks each 15 minutes,
+upserting the last complete UTC day and Monday-based week. Reports use receipt
+time, including offline retries. Compare the latest two observed stable numeric
+versions in the same period. Interactive comparison supports prereleases and
+defaults to the preceding period. Feature selection filters issues only.
+
+Effort is typed plus deleted graphemes per field session. Each session contributes
+at most once to friction, 1 for the highest confidence tier, 0.5 for medium and
+0 for low. Quality is 100 minus friction percent. These are provisional weights.
+Manual typing, an isolated backspace and pauses alone carry no penalty.
+Swipe success excludes pending outcomes and includes attempts without insertion
+as possible failures. Coverage is resolved outcomes per insertion. Suggestion
+acceptance divides explicit picks by eligible strip updates. Voice fallback
+requires the matching voice session. Latencies include recording or gesture
+time. Zero exposure yields null. The issue rate is affected sessions divided
+by all filtered sessions. Severity, evidence confidence and reach are ordered
+separately. New or worsening issues require at least 30 sessions per group,
+five affected sessions and disjoint 95% Wilson intervals. Cohort mix, multiple
+comparisons and repeated sessions can bias this screen. Confirm causes with
+controlled reproduction. No automatic finding constitutes a verified cause.
+
+For gaps, check the feature switch, active worker, storage errors, TTL index,
+queue drops, app version and consented field eligibility before interpreting a
+quiet period. No global installation denominator exists. A device that never
+reconnects cannot report a loss. Deploy the receiver before the new client.
+Rollback by disabling QUALITY_TELEMETRY_ENABLED and the Android build switch.
+Disabled requests are acknowledged and dropped. Preserve the legacy trace
+discard on rollback. Do not copy production data into fixture tests.
+
+On uln with an isolated loopback Mongo container, run from ai-toolkit/app.
+The optional wire case uses a JVM keyboard queue, real loopback HTTP, test
+auth overrides and a random test database removed on exit. Set QUALITY_ANDROID_ROOT
+to the mirza-flow checkout and QUALITY_TEST_MONGO_PORT to the disposable port.
+
+```sh
+.venv/bin/python -m pytest -q --no-cov tests/unit/test_product_intelligence.py tests/unit/test_dictation_quality.py tests/unit/test_sentry_quality_body.py
+```

@@ -736,7 +736,7 @@ async def test_device_fixture_is_accepted_counted_and_forwarded(
 ) -> None:
     doc = _load(path)
     bodies = _delivered_bodies(doc)
-    items = _delivered_items(doc)
+    items = [i for i in _delivered_items(doc) if i["kind"] != "keytrace"]
     moves = _expected_moves(items)
     before = _read(moves)
     accepted_before = quality.BATCHES.value(outcome="accepted")
@@ -858,36 +858,20 @@ def keytrace_item(**over: object) -> dict:
     return item
 
 
-async def test_keytrace_is_accepted_counted_and_forwarded_as_readable_events(
-    client, rybbit
-) -> None:
-    labels = {"platform": "android", "app_version": "1.4.2", "keyboard": "full"}
-    before = quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
-    item = keytrace_item()
-    assert (await _post(client, [item])).status_code == 204
+async def test_mixed_legacy_trace_is_discarded(client, rybbit, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from apps.dictation import quality_store
+
+    persist = AsyncMock()
+    monkeypatch.setattr(quality_store, "persist", persist)
+    legacy = typing_item()
+    items = _product_pair()
+    response = await _post(client, [keytrace_item(), legacy, *items])
+    assert response.status_code == 204
     await quality.FORWARDER.flush()
-    assert (
-        quality.KEYTRACE_EPISODES.value(edit_type="transposition", **labels)
-        == before + 1
-    )
-    names = sorted(r["json"]["event_name"] for r in rybbit)
-    assert names == sorted(_keytrace_event_names(item))
-    assert {r["json"]["anonymous_id"] for r in rybbit} == {item["anon"]}
-    for call in rybbit:
-        payload = call["json"]
-        assert not {"user_id", "ip_address"} & set(payload)
-        assert set(json.loads(payload["properties"])) <= quality.ALLOWED_PROPERTY_KEYS
-    correction = next(
-        json.loads(r["json"]["properties"])
-        for r in rybbit
-        if r["json"]["event_name"] == "kb_correction"
-        and "wrong" in json.loads(r["json"]["properties"])
-    )
-    assert (correction["wrong"], correction["fixed"], correction["cost"]) == (
-        "eh",
-        "he",
-        4,
-    )
+    assert [row.id for row in persist.await_args.args[0]] == [i["id"] for i in items]
+    _assert_forwarded(rybbit, [legacy])
 
 
 @pytest.mark.parametrize(
@@ -1035,7 +1019,7 @@ def ui_block(**over: object) -> dict:
     return ui
 
 
-async def test_context_is_accepted_counted_and_forwarded_per_host_and_device(
+async def test_legacy_debug_context_is_not_counted_or_forwarded(
     client, rybbit
 ) -> None:
     labels = {"platform": "android", "app_version": "other", "keyboard": "full"}
@@ -1061,21 +1045,8 @@ async def test_context_is_accepted_counted_and_forwarded_per_host_and_device(
         ),
         quality.KEYTRACE_HOST_TOTAL.value(host="bale", **labels),
     )
-    assert [a - b for a, b in zip(after, before, strict=True)] == [1, 1, 1]
-    events = {
-        c["json"]["event_name"]: json.loads(c["json"]["properties"]) for c in rybbit
-    }
-    assert {"kb_env", "kb_session_story", "kb_struggle", "kb_feature_open"} <= set(
-        events
-    )
-    for name in ("kb_trace_summary", "kb_key_stats", "kb_env", "kb_struggle"):
-        assert events[name]["host"] == "bale"
-        assert events[name]["host_pkg"] == "ir.nasim"
-        assert events[name]["device_model"] == "SM-A546E"
-    assert events["kb_env"]["set_layout"] == "persian_full"
-    assert events["kb_env"]["imes"] == "com.google.android.inputmethod.latin"
-    assert events["kb_session_story"]["story"].startswith("emoji_open@0,emoji_tab@1")
-    assert "kb_feature_done" not in events  # nobody picked an emoji
+    assert after == before
+    assert not rybbit
 
 
 async def test_old_device_without_context_is_still_accepted(client, rybbit) -> None:
@@ -1145,3 +1116,117 @@ def test_suggestion_event_class_is_accepted_in_a_trace():
     from apps.dictation.quality import TraceEvent
 
     assert TypeAdapter(TraceEvent).validate_python("P12") == "P12"
+
+
+def _product_pair():
+    common = {
+        "schema": 3,
+        "session_id": str(uuid.uuid4()),
+        "language": "fa",
+        "context": "prose",
+        "device": "phone",
+        "os_major": 15,
+        "app_version": "1.0.37-alpha104",
+    }
+    return [
+        typing_item(
+            **common,
+            suggest_shown=1,
+            suggest_missing=0,
+            auto_applied=1,
+            auto_reversed=1,
+            swipe_retry=1,
+            swipe_manual=0,
+            voice_manual=1,
+            voice_retry=0,
+            delete_bursts=0,
+            swipe_ms=40,
+            swipe_timed=2,
+            send_failures=0,
+            dropped=0,
+        ),
+        voice_item(
+            **common, stages=["start", "failed"], result_ms=None, change_pct_bucket=None
+        ),
+    ]
+
+
+async def test_product_retry_and_privacy(client, rybbit, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from pymongo.errors import AutoReconnect
+
+    from apps.dictation import quality_store
+
+    items = _product_pair()
+    coll = AsyncMock()
+    get = AsyncMock(side_effect=[AutoReconnect("private"), coll, coll])
+    monkeypatch.setattr(quality_store, "collection", get)
+    failure = await _post(client, items)
+    assert failure.status_code == 503
+    assert "private" not in failure.text
+    for _ in range(2):
+        assert (await _post(client, items)).status_code == 204
+    for call, item in zip(coll.update_one.await_args_list, items, strict=False):
+        assert call.args[0] == {"_id": item["id"]}
+        doc = call.args[1]["$setOnInsert"]
+        assert doc["session_id"] == item["session_id"]
+        assert doc["schema"] == 3
+        assert "created_at" in doc
+        assert not set(FORBIDDEN_KEYS).intersection(doc)
+        assert call.kwargs["upsert"]
+    assert coll.update_one.await_count == 4
+    await quality.FORWARDER.flush()
+    assert not rybbit
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"context": "private"},
+        {"app_version": "private"},
+        {"schema": 2},
+        {"language": "private"},
+        {"typed_chars": True},
+        {"auto_reversed": -1},
+        {"text": "private"},
+        {"session_id": "private"},
+        {"os_major": 100},
+    ],
+)
+async def test_product_rejects_unbounded_data(client, bad):
+    response = await _post(client, [_product_pair()[0] | bad])
+    assert response.status_code == 422
+    assert "private" not in response.text
+
+
+async def test_product_disposable_mongo(client, rybbit, monkeypatch):
+    """Exercise concurrent HTTP retries on a local disposable Mongo container."""
+    import asyncio
+    import os
+
+    from pymongo import AsyncMongoClient
+
+    from apps.dictation import quality_store
+
+    port = os.getenv("QUALITY_TEST_MONGO_PORT")
+    if not port:
+        pytest.skip("set QUALITY_TEST_MONGO_PORT to an isolated loopback Mongo")
+    async with AsyncMongoClient("127.0.0.1", int(port), timeoutMS=5000) as mongo:
+        database = f"quality_test_{uuid.uuid4().hex}"
+        monkeypatch.setattr(
+            quality_store, "_client", {"keyboard_quality": mongo[database]}
+        )
+        monkeypatch.setattr(quality_store, "_ready", False)
+        items = _product_pair()
+        try:
+            responses = await asyncio.gather(*(_post(client, items) for _ in range(4)))
+            assert all(response.status_code == 204 for response in responses)
+            coll = await quality_store.collection()
+            assert await coll.count_documents({}) == 2
+            assert await coll.distinct("session_id") == [items[0]["session_id"]]
+            indexes = await coll.index_information()
+            assert indexes["created_at_1"]["expireAfterSeconds"] == 35 * 86400
+            assert not rybbit
+        finally:
+            await mongo.drop_database(database)

@@ -16,6 +16,7 @@ from apps.converter.errors import (
 )
 from apps.converter.routes import router as artifact_convert_router
 from apps.converter.task_routes import router as conversions_router
+from apps.dictation import quality_reports
 from apps.dictation.routes import router as dictation_router
 from apps.gistjudge.routes import router as gistjudge_router
 from apps.imagination.routes import router as imagination_router
@@ -33,8 +34,8 @@ from apps.texttospeech.routes import router as texttospeech_router
 from apps.trace.routes import router as trace_router
 from apps.transcribe import live_timeline
 from apps.transcribe.audio_routes import router as audio_exports_router
-from apps.transcribe.highlight_routes import router as highlight_clips_router
 from apps.transcribe.estimate_routes import router as estimates_router
+from apps.transcribe.highlight_routes import router as highlight_clips_router
 from apps.transcribe.queue_worker import run_transcribe_queue_worker
 from apps.transcribe.realtime import run_after_finish_worker
 from apps.transcribe.realtime_sessions import router as realtime_sessions_router
@@ -83,6 +84,7 @@ async def run_background_workers() -> None:
         content_cache.run_reconciler(),
         webhook_outbox.run_worker(),
         refunds.run_worker(),
+        quality_reports.run_worker(),
     )
 
 
@@ -121,7 +123,7 @@ app.add_middleware(
 
 
 @app.get("/metrics", include_in_schema=False)
-async def metrics() -> Response:
+async def metrics() -> Response:  # ruff: ignore[unused-async] - keep the existing ASGI metrics handler
     """Prometheus scrape target; reachable on the Docker network only."""
     return Response(REGISTRY.render(), media_type=CONTENT_TYPE)
 
@@ -139,6 +141,7 @@ for router in [
     subtitle_exports_router,
     subtitle_videos_router,
     dictation_router,
+    quality_reports.router,
     estimates_router,
     gistjudge_router,
     prompts_router,
