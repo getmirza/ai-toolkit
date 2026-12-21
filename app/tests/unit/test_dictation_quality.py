@@ -1145,3 +1145,14 @@ def test_suggestion_event_class_is_accepted_in_a_trace():
     from apps.dictation.quality import TraceEvent
 
     assert TypeAdapter(TraceEvent).validate_python("P12") == "P12"
+
+
+def test_quick_fixes_and_suggestion_picks_reach_the_metrics():
+    item = TypingSummary.model_validate(
+        typing_item(app_version="9.9.1", quick_fixes=2, suggest_picked=5)
+    )
+    quality.record_metrics([item])
+    lines = quality.REGISTRY.render().splitlines()
+    rows = [r for r in lines if "typing_event_total{" in r and 'app_version="9.9.1"' in r]
+    assert any('event="suggest_picked"' in r and r.endswith(" 5") for r in rows), rows
+    assert any('event="quick_fix"' in r and r.endswith(" 2") for r in rows), rows

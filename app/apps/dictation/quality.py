@@ -649,6 +649,12 @@ DELETE_CAUSE_TOTAL = _counter(
     "Delete runs by what the person did just before (full and voice keyboards).",
     cause=DELETE_CAUSES,
 )
+TYPING_EVENTS = ("quick_fix", "suggest_picked")
+TYPING_EVENT_TOTAL = _counter(
+    "mirza_toolkit_keyboard_typing_event_total",
+    "Quick one-letter fixes and suggestion picks (context of corrections).",
+    event=TYPING_EVENTS,
+)
 VOICE_STAGES = _counter(
     "mirza_toolkit_keyboard_voice_stage_total",
     "Dictation turns that reached each stage.",
@@ -801,6 +807,10 @@ def record_metrics(items: list[AnySummary]) -> None:
                 SWIPE_EVENTS_TOTAL.inc(count, event=event, **labels)
             for cause in DELETE_CAUSES:
                 DELETE_CAUSE_TOTAL.inc(getattr(item, f"del_after_{cause}"), cause=cause, **labels)
+            TYPING_EVENT_TOTAL.inc(item.quick_fixes, event="quick_fix", **labels)
+            TYPING_EVENT_TOTAL.inc(
+                item.suggest_picked, event="suggest_picked", **labels
+            )
             continue
         for stage in item.stages:
             VOICE_STAGES.inc(stage=stage, **labels)

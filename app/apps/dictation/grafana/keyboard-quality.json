@@ -311,6 +311,127 @@
    "transformations": []
   },
   {
+   "id": 10,
+   "title": "Corrections per 100 words by version (estimate)",
+   "type": "barchart",
+   "description": "Delete runs (any cause) + swipe words swapped for another suggestion, per 100 words. Words = (typed + swipe + voice clusters) / 5 until the keyboard sends a word count. Goal: 0.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 40,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "xField": "app_version"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "100 * (sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"corrected\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "corrections / 100 words",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": []
+  },
+  {
+   "id": 11,
+   "title": "Corrections per 100 words by cause and version",
+   "type": "table",
+   "description": "Which action came just before the correction. other = no Mirza action within the window (caret moved, old text).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 40,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {},
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"letter\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "letter",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "B",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"space\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "space",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "C",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"swipe\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "swipe",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "D",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"suggest\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "suggest",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "E",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"voice\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "voice",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "F",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"paste\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "paste",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "G",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_delete_cause_total{keyboard=~\"$keyboard\",cause=\"other\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "other",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "H",
+     "expr": "100 * sum by (app_version) (increase(mirza_toolkit_keyboard_swipe_total{keyboard=~\"$keyboard\",event=\"corrected\"}[$__range])) / ((sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) + (sum by (app_version) (increase(mirza_toolkit_keyboard_inserted_chars_total{keyboard=~\"$keyboard\",source=~\"swipe|voice\"}[$__range])) or sum by (app_version) (increase(mirza_toolkit_keyboard_typed_chars_total{keyboard=~\"$keyboard\"}[$__range])) * 0)) / 5)",
+     "legendFormat": "swipe_swapped",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": [
+    {
+     "id": "merge"
+    }
+   ]
+  },
+  {
    "id": 9,
    "title": "Dictation funnel counts by stage",
    "type": "table",

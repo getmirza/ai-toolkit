@@ -34,6 +34,16 @@ v = lambda s: inc("voice_stage_total", f',stage="{s}"')
 voice_insert = f'({v("insert")} + {v("insert_edited")}) / {v("start")}'
 voice_edit = f'{v("insert_edited")} / ({v("insert")} + {v("insert_edited")})'
 voice_unknown = f'{v("end_unknown")} / {v("start")}'
+# Corrections per 100 words (owner's goal: zero corrections). A correction is one delete run (any cause) or a swipe
+# word swapped for another suggestion; swipe_deleted is not added again (it is also a del_after_swipe run).
+# The device sends no word count yet: words are estimated as inserted clusters / 5 (gap, see ../CORRECTIONS.md).
+WORD_CLUSTERS = 5
+# "a + (b or a * 0)": a version with no swipe (voice keyboard) or no inserts still gets a value.
+plus = lambda a, b: f"({a} + ({b} or {a} * 0))"
+corrections = plus(inc("delete_cause_total"), inc("swipe_total", ',event="corrected"'))
+words = f'({plus(inc("typed_chars_total"), inc("inserted_chars_total", ",source=~\"swipe|voice\""))} / {WORD_CLUSTERS})'
+per_100 = lambda e: f"100 * {e} / {words}"
+causes = ("letter", "space", "swipe", "suggest", "voice", "paste", "other")
 buckets = inc("change_bucket_total").replace("sum by (app_version)", "sum by (bucket)")
 
 dash = {
@@ -57,6 +67,10 @@ dash = {
         panel(7, "Dictation: ended without insert or cancel (unknown) / started", [("unknown", voice_unknown)], 0, 24, "percentunit"),
         {**panel(8, "Dictation edit change (percent buckets)", [("count", buckets)], 12, 24, "short"),
          "options": {"xField": "bucket"}},
+        panel(10, "Corrections per 100 words by version (estimate)", [("corrections / 100 words", per_100(corrections))], 0, 40, "short",
+              desc="Delete runs (any cause) + swipe words swapped for another suggestion, per 100 words. Words = (typed + swipe + voice clusters) / 5 until the keyboard sends a word count. Goal: 0."),
+        panel(11, "Corrections per 100 words by cause and version", [(c, per_100(inc("delete_cause_total", f',cause="{c}"'))) for c in causes] + [("swipe_swapped", per_100(inc("swipe_total", ',event="corrected"')))], 12, 40, "short", kind="table",
+              desc="Which action came just before the correction. other = no Mirza action within the window (caret moved, old text)."),
         panel(9, "Dictation funnel counts by stage", [(s, v(s)) for s in ("start", "result", "edit_enter", "back_to_typing", "insert", "insert_edited", "cancel", "end_unknown")], 0, 32, "short", kind="table"),
     ],
 }
