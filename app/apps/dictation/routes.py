@@ -20,7 +20,7 @@ from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import actions, metrics, quality, release, services
+from . import actions, metrics, quality, release, services, words
 from .actions import PROCESS_PROMPTS
 from .schemas import (
     MAX_KEYBOARD_SYNC_BYTES,
@@ -731,3 +731,5 @@ async def feedback(
         rating=data.rating,
         note=data.note,
     )
+
+router.include_router(words.router)
