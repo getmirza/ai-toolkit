@@ -224,6 +224,17 @@ async def test_android_http(monkeypatch):
                     assert data["current"]["sessions"] == 1
                     assert data["current"]["windows"] == 2
                     assert data["current"]["effort"] == 4
+                    assert data["current"]["work_ms"] == 500
+                    assert data["current"]["action_count"] == 3
+                    assert data["current"]["switches"] == 1
+                    assert data["current"]["action_score"] == 3
+                    assert [a["kind"] for a in data["recent_actions"]] == [
+                        "auto_undo",
+                        "auto_apply",
+                        "switch",
+                    ]
+                    assert data["options"]["model"] == ["Pixel 8"]
+                    assert data["options"]["network_type"] == ["wifi"]
                     assert data["current"]["auto_reversal"] == 100
                     assert data["current"]["voice_fallback"] == 100
                     assert {i["code"] for i in data["issues"]} >= {
@@ -235,3 +246,47 @@ async def test_android_http(monkeypatch):
                 server.should_exit = True
                 await task
                 await mongo.drop_database(db.name)
+
+
+def test_action_evidence():
+    actions = [
+        {"kind": "delete_word", "source": "swipe", "target": "manual", "at_ms": 200},
+        {"kind": "switch", "source": "manual", "target": "voice", "at_ms": 500},
+        {"kind": "auto_undo", "source": "auto", "target": "manual", "at_ms": 800},
+    ]
+    rows = [
+        row(
+            actions=actions,
+            work_ms=800,
+            typed_chars=20,
+            deleted_chars=10,
+            active_ms=200,
+            model="SM-A52",
+            network_type="wifi",
+        ),
+        row(2),
+    ]
+    data = analyze(rows, NOW, 7, model="SM-A52", network_type="wifi")
+    m = data["current"]
+    assert m["action_count"] == 3 and m["switches"] == 1 and m["backspaces"] == 1
+    assert m["deletes_per_100"] == 5
+    assert m["corrections"] == 1 and m["action_score"] == 5
+    assert m["work_ms"] == 800 and m["active_ms"] == 200
+    assert data["action_groups"][0]["kind"] == "auto_undo"
+    assert {a["ordinal"] for a in data["recent_actions"]} == {1, 2, 3}
+    assert all(
+        not {"session_id", "model", "network_type"}.intersection(a)
+        for a in data["recent_actions"]
+    )
+    assert analyze([row()], NOW, 7)["current"]["backspaces"] is None
+    assert analyze([row(actions=[], work_ms=0)], NOW, 7)["current"]["backspaces"] == 0
+
+
+def test_action_sample_bound():
+    action = {"kind": "delete", "source": "manual", "target": "manual", "at_ms": 0}
+    data = analyze(
+        [row(i, actions=[action] * 128, work_ms=0) for i in range(3)], NOW, 7
+    )
+    assert len(data["recent_actions"]) == 50
+    assert data["action_groups"][0]["count"] == 384
+    assert data["action_groups"][0]["sessions"] == 3

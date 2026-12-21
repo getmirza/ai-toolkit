@@ -5,7 +5,15 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from math import sqrt
 
-DIMENSIONS = ("app_version", "language", "device", "os_major", "context")
+DIMENSIONS = (
+    "app_version",
+    "language",
+    "device",
+    "os_major",
+    "context",
+    "model",
+    "network_type",
+)
 # feature, individual severity, confidence in the signal, testable lead, next check
 RULES = {
     "auto_reversed": (
@@ -142,6 +150,75 @@ def pct(n: float, d: int) -> float | None:
     return round(100 * n / d, 2) if d and n <= d else None
 
 
+def action_points(action: dict) -> int:
+    """Provisional compensation evidence, independent of severity and raw effort."""
+    kind = action["kind"]
+    if kind == "auto_undo":
+        return 3
+    if kind in {"rewrite", "swipe_fix"}:
+        return 2
+    if kind in {"delete", "delete_word"}:
+        return 2 if action["source"] in {"auto", "swipe", "voice", "suggest"} else 1
+    return 0
+
+
+class ActionEvidence:
+    """Bounded de-identified sample plus complete groups for the selected period."""
+
+    def __init__(self) -> None:
+        """One instance per admin query."""
+        self.groups = Counter()
+        self.sessions = defaultdict(set)
+        self.sample = []
+        self.number = 0
+
+    def add(self, r: dict) -> None:
+        """Read most recently received summaries first."""
+        if not r.get("actions"):
+            return
+        self.number += 1
+        for ordinal, action in reversed(list(enumerate(r["actions"], 1))):
+            key = (
+                action["kind"],
+                action["source"],
+                action["target"],
+                action_points(action),
+            )
+            self.groups[key] += 1
+            self.sessions[key].add(r["session_id"])
+            if len(self.sample) < 50:
+                self.sample.append({
+                    **{
+                        k: r.get(k, "unknown")
+                        for k in DIMENSIONS
+                        if k not in {"model", "network_type"}
+                    },
+                    **action,
+                    "score": key[-1],
+                    "window": self.number,
+                    "ordinal": ordinal,
+                    "date": r["created_at"].date().isoformat(),
+                })
+
+    def ranked(self) -> list[dict]:
+        """Sort by evidence strength then affected sessions and frequency."""
+        groups = [
+            {
+                "kind": key[0],
+                "source": key[1],
+                "target": key[2],
+                "score": key[3],
+                "count": count,
+                "points": key[3] * count,
+                "sessions": len(self.sessions[key]),
+            }
+            for key, count in self.groups.items()
+        ]
+        return sorted(
+            groups, key=lambda g: (g["score"], g["sessions"], g["count"]), reverse=True
+        )
+
+
 class Window:
     """Incremental counts and distinct random sessions, without retaining events."""
 
@@ -171,6 +248,18 @@ class Window:
             voice_timed=int(r.get("result_ms") is not None),
             swipe_failed=max(0, c["swipe_attempts"] - c["swipe_inserted"]),
         )
+        c["typing_windows"] = int(r["kind"] == "typing")
+        if r.get("actions") is not None:
+            c["instrumented"] = 1
+            c["observed_chars"] = c["typed_chars"]
+            for action in r["actions"]:
+                c["action_count"] += 1
+                c["action_score"] += action_points(action)
+                c["backspaces"] += int(action["kind"] in {"delete", "delete_word"})
+                c["corrections"] += int(
+                    action["kind"] in {"rewrite", "auto_undo", "swipe_fix"}
+                )
+                c["switches"] += int(action["kind"] == "switch")
         counts.update(c)
         for key in RULES:
             if c[key]:
@@ -215,6 +304,21 @@ class Window:
             if c["voice_timed"]
             else None,
         }
+        metrics["deletes_per_100"] = (
+            round(100 * c["backspaces"] / c["observed_chars"], 2)
+            if c["observed_chars"]
+            else None
+        )
+        metrics["active_ms"] = c["active_ms"] if c["typing_windows"] else None
+        for key in (
+            "work_ms",
+            "action_count",
+            "action_score",
+            "backspaces",
+            "corrections",
+            "switches",
+        ):
+            metrics[key] = c[key] if c["instrumented"] else None
         return metrics, counts, affected
 
 
@@ -247,6 +351,7 @@ class Comparison:
         self.feature = feature
         self.filters = filters
         self.options = defaultdict(set)
+        self.evidence = ActionEvidence()
         self.current = Window()
         self.previous = Window()
         self.daily = defaultdict(Window)
@@ -259,7 +364,7 @@ class Comparison:
         start = now - timedelta(days=days)
         for r in rows:
             for key in DIMENSIONS:
-                if key in r:
+                if key in r and (key != "model" or len(self.options[key]) < 500):
                     self.options[key].add(str(r[key]))
             if any(v and str(r.get(k)) != v for k, v in filters.items()):
                 continue
@@ -267,6 +372,7 @@ class Comparison:
             if start <= t < now and (
                 not app_version or r["app_version"] == app_version
             ):
+                self.evidence.add(r)
                 self.current.add(r)
                 self.recent |= t >= now - timedelta(days=1)
                 self.daily[t.date()].add(r)
@@ -316,11 +422,18 @@ class Comparison:
         )
 
         gaps = self._gaps(metrics, c, a, m)
+        if c["typing_windows"] > c["instrumented"]:
+            gaps.append(
+                f"ثبت جداگانه‌ی اقدام‌ها در {c['instrumented']} از "
+                f"{c['typing_windows']} بازه‌ی تایپ فعال بوده است"
+            )
         trend = [
             {"date": d.isoformat(), **w.result()[0]}
             for d, w in sorted(self.daily.items())
         ]
         return {
+            "action_groups": self.evidence.ranked(),
+            "recent_actions": self.evidence.sample,
             "options": {k: sorted(self.options[k]) for k in DIMENSIONS},
             "current": metrics,
             "previous": before,
