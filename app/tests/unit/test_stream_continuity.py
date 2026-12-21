@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from apps.transcribe import realtime, stream_continuity as sc
-from usso import UserData
+from types import SimpleNamespace
 
 
 def test_frame_round_trip():
@@ -35,7 +35,7 @@ def test_gate_orders_dedups_and_flags_gaps():
 def _session(**overrides):
     values = {
         "websocket": MagicMock(),
-        "user": UserData(user_id="u", token="t"),
+        "user": SimpleNamespace(uid="u", tenant_id="t", workspace_id="w"),
         "session_id": "s-test",
         "soniox_config": {},
         "audio_format": "pcm_s16le",
