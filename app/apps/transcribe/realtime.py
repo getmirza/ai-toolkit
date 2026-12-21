@@ -43,7 +43,7 @@ from utils.lifecycle import wait_for_shutdown
 from utils.prom import REGISTRY, Counter
 from utils.tracing import get_trace_id, stamp_meta
 
-from . import dictation_sub, live_speakers, live_timeline
+from . import dictation_sub, live_speakers, live_timeline, stream_continuity
 from .circuit_breaker import PROVIDERS, BacklogMonitor, stt_circuit_breaker
 from .models import TranscribeTask
 from .speechmatics_rt import (
@@ -1027,6 +1027,8 @@ class _Session:
     # The Qalam app names each live link of a recording, so the recording's
     # file task can use what the link covered (live_timeline, compose).
     link_id: str | None = None
+    # Protocol 2 (client sent ``proto: 2``): audio frames carry a sequence header.
+    seq_gate: stream_continuity.SeqGate | None = None
     # Session time Soniox made final: (where its stream began, how far it got).
     soniox_span: tuple[float, float] | None = None
     progress: dict[str, Any] = field(
@@ -1173,6 +1175,8 @@ async def _open_session(
             else None
         ),
     )
+    if client_config.get("proto") == stream_continuity.PROTO_SEQUENCED:
+        session.seq_gate = stream_continuity.SeqGate()
     if client_config.get("cleanup") is True:
         from apps.dictation.fast_cleanup import Precleaner
 
@@ -1257,13 +1261,48 @@ async def _send_progress(session: _Session) -> None:
     if now - session.progress_sent_at < PROGRESS_INTERVAL_S:
         return
     session.progress_sent_at = now
-    await _send_client(session, {"type": "progress", "received_ms": round(received)})
+    payload: dict[str, Any] = {"type": "progress", "received_ms": round(received)}
+    if session.seq_gate is not None:
+        payload["ack"] = session.seq_gate.acked
+    await _send_client(session, payload)
+
+
+async def _unwrap_sequenced(session: _Session, data: bytes) -> bytes:
+    """Payload of a new protocol-2 frame; empty for a duplicate, gap or bad frame."""
+    gate = session.seq_gate
+    assert gate is not None
+    try:
+        frame = stream_continuity.parse_frame(data)
+    except stream_continuity.FrameError:
+        await _send_client(
+            session,
+            {"type": "error", "code": "bad_frame", "retryable": False,
+             "detail": "Audio frame is shorter than its header"},
+        )
+        return b""
+    verdict = gate.admit(frame.seq)
+    if verdict is stream_continuity.Verdict.GAP:
+        # Frames the client thinks arrived did not. Say so; never splice silently.
+        await _send_client(
+            session,
+            {"type": "error", "code": "seq_gap", "retryable": True,
+             "expected": gate.next_seq, "got": frame.seq,
+             "detail": "Audio frames are missing; resend from expected"},
+        )
+        return b""
+    if verdict is stream_continuity.Verdict.DUPLICATE:
+        return b""
+    return frame.payload
 
 
 async def _on_client_audio(
     session: _Session, queue: asyncio.Queue[_ClientItem], data: bytes
 ) -> None:
-    if not data:
+    if session.seq_gate is not None:
+        data = await _unwrap_sequenced(session, data)
+        if not data:
+            return
+    elif not data:
         # An empty binary frame has always meant end of stream on this socket.
         _request_end(session, queue)
         return
