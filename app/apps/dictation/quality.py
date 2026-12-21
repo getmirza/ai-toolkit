@@ -103,7 +103,7 @@ class TypingSummary(_Summary):
     swipe_corrected: Count
     swipe_deleted: Count
     swipe_unknown: Count
-    # Why a delete run began (what was done last) and slips fixed at once. Older apps leave them out: read as 0.
+    # Delete run causes and immediate fixes. Older clients omit these counts.
     del_after_letter: Count = 0
     del_after_space: Count = 0
     del_after_swipe: Count = 0
@@ -516,10 +516,59 @@ class KeyTraceSummary(_Summary):
     ui: UiModel | None = None
 
 
-QualityItem = Annotated[
-    TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary,
-    Field(discriminator="kind"),
-]
+class _ProductContext(BaseModel):
+    """Only coarse categories and a fresh random field session are accepted."""
+
+    session_id: Uuid
+    language: Literal["fa", "en", "other", "unknown"]
+    context: Literal["prose", "structured", "unknown"]
+    device: Literal["phone", "tablet", "unknown"]
+    os_major: Annotated[StrictInt, Field(ge=0, le=50)]
+
+    @field_validator("app_version", check_fields=False)
+    @classmethod
+    def _version(cls, value: str) -> str:
+        if not re.fullmatch(
+            r"[0-9]{1,3}(\.[0-9]{1,3}){1,3}(-[a-z0-9]{1,16}){0,2}", value
+        ):
+            message = "invalid version"
+            raise ValueError(message)
+        return value
+
+
+class ProductTyping(TypingSummary, _ProductContext):
+    """On-device attribution within a single keyboard window."""
+
+    schema_version: Literal[3] = Field(alias="schema")
+    suggest_shown: Count
+    suggest_missing: Count
+    auto_applied: Count
+    auto_reversed: Count
+    swipe_retry: Count
+    swipe_manual: Count
+    voice_manual: Count
+    voice_retry: Count
+    delete_bursts: Count
+    swipe_ms: Millis
+    swipe_timed: Count
+    send_failures: Count
+    dropped: Count
+
+
+class ProductVoice(VoiceSummary, _ProductContext):
+    """A voice attempt within the same field as its typing summary."""
+
+    schema_version: Literal[3] = Field(alias="schema")
+    stages: list[Stage | Literal["failed"]] = Field(min_length=1, max_length=9)
+
+
+QualityItem = (
+    Annotated[
+        TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary,
+        Field(discriminator="kind"),
+    ]
+    | Annotated[ProductTyping | ProductVoice, Field(discriminator="kind")]
+)
 
 
 class QualityBatch(BaseModel):
@@ -718,7 +767,15 @@ BATCHES = REGISTRY.register(
     Counter(
         "mirza_toolkit_keyboard_quality_batches_total",
         "Keyboard quality batches by outcome.",
-        {"outcome": ("accepted", "disabled", "rate_limited")},
+        {
+            "outcome": (
+                "accepted",
+                "disabled",
+                "rate_limited",
+                "storage_error",
+                "stored",
+            )
+        },
     )
 )
 FORWARDS = REGISTRY.register(
@@ -749,26 +806,21 @@ def voice_after_outcomes(events: list[str]) -> list[str]:
 AnySummary = TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary
 
 
-def _record_keytrace(item: KeyTraceSummary, labels: dict[str, str]) -> None:
-    KEYTRACE_TOTAL.inc(**labels)
-    KEYTRACE_PROBLEMS.inc(item.bs_bursts, problem="bs_burst", **labels)
-    KEYTRACE_PROBLEMS.inc(item.missed_suspects, problem="missed_key", **labels)
-    KEYTRACE_PROBLEMS.inc(item.slow_keys, problem="slow_key", **labels)
-    KEYTRACE_PROBLEMS.inc(item.extra_keys, problem="extra_key", **labels)
-    for episode in item.episodes:
-        KEYTRACE_EPISODES.inc(edit_type=episode.et, **labels)
-    host = item.host.cat if item.host else OTHER
-    device = item.env.model if item.env else OTHER
-    # Host and device multiply the series count: drop the version from them.
-    coarse = {**labels, "app_version": OTHER}
-    KEYTRACE_HOST_TOTAL.inc(host=host, **coarse)
-    KEYTRACE_DEVICE_TOTAL.inc(device=device, **coarse)
-    if item.ui:
-        KEYTRACE_FRICTION.inc(item.ui.fr, **labels)
-        for signal, count in item.ui.sig.items():
-            KEYTRACE_STRUGGLE.inc(count, signal=signal, **labels)
-            KEYTRACE_STRUGGLE_HOST.inc(count, signal=signal, host=host, **coarse)
-            KEYTRACE_STRUGGLE_DEVICE.inc(count, signal=signal, device=device, **coarse)
+def _record_typing(item: TypingSummary, labels: dict[str, str]) -> None:
+    TYPED_CHARS.inc(item.typed_chars, **labels)
+    DELETED_CHARS.inc(item.deleted_chars, **labels)
+    ACTIVE_MS.inc(item.active_ms, **labels)
+    LONG_PAUSES.inc(item.long_pauses, **labels)
+    INSERTED_CHARS.inc(item.swipe_chars, source="swipe", **labels)
+    INSERTED_CHARS.inc(item.paste_chars, source="paste", **labels)
+    INSERTED_CHARS.inc(item.voice_chars, source="voice", **labels)
+    for event in SWIPE_EVENTS:
+        count = getattr(item, f"swipe_{event}")
+        SWIPE_EVENTS_TOTAL.inc(count, event=event, **labels)
+    for cause in DELETE_CAUSES:
+        DELETE_CAUSE_TOTAL.inc(
+            getattr(item, f"del_after_{cause}"), cause=cause, **labels
+        )
 
 
 def record_metrics(items: list[AnySummary]) -> None:
@@ -780,7 +832,6 @@ def record_metrics(items: list[AnySummary]) -> None:
             "keyboard": item.keyboard,
         }
         if isinstance(item, KeyTraceSummary):
-            _record_keytrace(item, labels)
             continue
         if isinstance(item, TraceSummary):
             for event in item.events:
@@ -789,18 +840,7 @@ def record_metrics(items: list[AnySummary]) -> None:
                 VOICE_AFTER.inc(outcome=outcome, **labels)
             continue
         if isinstance(item, TypingSummary):
-            TYPED_CHARS.inc(item.typed_chars, **labels)
-            DELETED_CHARS.inc(item.deleted_chars, **labels)
-            ACTIVE_MS.inc(item.active_ms, **labels)
-            LONG_PAUSES.inc(item.long_pauses, **labels)
-            INSERTED_CHARS.inc(item.swipe_chars, source="swipe", **labels)
-            INSERTED_CHARS.inc(item.paste_chars, source="paste", **labels)
-            INSERTED_CHARS.inc(item.voice_chars, source="voice", **labels)
-            for event in SWIPE_EVENTS:
-                count = getattr(item, f"swipe_{event}")
-                SWIPE_EVENTS_TOTAL.inc(count, event=event, **labels)
-            for cause in DELETE_CAUSES:
-                DELETE_CAUSE_TOTAL.inc(getattr(item, f"del_after_{cause}"), cause=cause, **labels)
+            _record_typing(item, labels)
             continue
         for stage in item.stages:
             VOICE_STAGES.inc(stage=stage, **labels)
@@ -1000,158 +1040,6 @@ def _event(
     }
 
 
-def _env_properties(env: EnvModel) -> dict[str, Any]:
-    props: dict[str, Any] = {
-        "device_maker": env.maker,
-        "os": env.os,
-        "screen_w": env.w,
-        "screen_h": env.h,
-        "dpi": env.dpi,
-        "locale": env.locale,
-        "build": env.build,
-        "imes": ",".join(env.imes),
-    }
-    props.update({f"set_{key}": value for key, value in env.set.items()})
-    return props
-
-
-# A feature's funnel: the action that opens it and the action that means it worked.
-FEATURE_STEPS: dict[str, tuple[str, str]] = {
-    "emoji": ("emoji_open", "emoji_pick"),
-    "clip": ("clip_open", "clip_paste"),
-    "voice": ("voice_start", "voice_insert"),
-    "settings": ("settings_open", "settings_change"),
-}
-
-
-def _ui_events(
-    item: KeyTraceSummary, scope: dict[str, Any]
-) -> list[dict[str, Any] | None]:
-    """Session story, struggle signals, funnel steps and time to result of one item."""
-    ui = item.ui
-    assert ui is not None  # ruff: ignore[assert]
-    kb = item.keyboard
-    anon = item.anon
-    names = [entry.split("@")[0] for entry in ui.tl]
-    events: list[dict[str, Any] | None] = [
-        _event(
-            "kb_session_story",
-            anon,
-            kb,
-            {
-                **scope,
-                "story": ",".join(ui.tl),
-                "actions": len(ui.tl),
-                "friction": ui.fr,
-            },
-        )
-    ]
-    events.extend(
-        _event(
-            "kb_struggle",
-            anon,
-            kb,
-            {**scope, "signal": signal, "count": count, "friction": ui.fr},
-        )
-        for signal, count in ui.sig.items()
-    )
-    for feature, (opens, done) in FEATURE_STEPS.items():
-        if opens in names:
-            events.append(
-                _event("kb_feature_open", anon, kb, {**scope, "feature": feature})
-            )
-        if done in names:
-            events.append(
-                _event("kb_feature_done", anon, kb, {**scope, "feature": feature})
-            )
-    events.extend(
-        _event(
-            "kb_feature_time",
-            anon,
-            kb,
-            {**scope, "feature": feature, "ms_to_result": ms},
-        )
-        for feature, ms in ui.ttf.items()
-    )
-    return events
-
-
-def _keytrace_events(
-    item: KeyTraceSummary, base: dict[str, Any]
-) -> list[dict[str, Any] | None]:
-    """Map one detailed trace to readable Rybbit events (anonymous id = random id)."""
-    kb = item.keyboard
-    anon = item.anon
-    scope = {**base, "lang": item.lang, "field": item.field}
-    if item.host:
-        scope["host"] = item.host.cat
-        if item.host.pkg:
-            scope["host_pkg"] = item.host.pkg
-    if item.env:
-        scope["device_model"] = item.env.model
-        scope["sdk"] = item.env.sdk
-    events: list[dict[str, Any] | None] = [
-        _event(
-            "kb_trace_summary",
-            anon,
-            kb,
-            {**scope, **{name: getattr(item, name) for name in KEYTRACE_COUNTS}},
-        )
-    ]
-    if item.env:
-        events.append(
-            _event("kb_env", anon, kb, {**scope, **_env_properties(item.env)})
-        )
-    if item.ui:
-        events.extend(_ui_events(item, scope))
-    events.extend(
-        _event(
-            "kb_key_stats",
-            anon,
-            kb,
-            {
-                **scope,
-                "key": key.k,
-                "n": key.n,
-                "dx": key.dx,
-                "dy": key.dy,
-                "edge": key.edge,
-                "out": key.out,
-                "bs": key.bs,
-                "miss": key.miss,
-                "gap": key.gap,
-            },
-        )
-        for key in item.keys
-    )
-    for episode in item.episodes:
-        props: dict[str, Any] = {
-            **scope,
-            "deleted": episode.deleted,
-            "cost": episode.cost,
-            "overdelete": episode.ov,
-            "ms": episode.ms,
-            "edit_type": episode.et,
-            "text_dropped": episode.td,
-        }
-        if episode.w is not None:
-            props["wrong"] = episode.w
-        if episode.f is not None:
-            props["fixed"] = episode.f
-        events.append(_event("kb_correction", anon, kb, props))
-    problems = (
-        ("kb_problem_backspace_burst", item.bs_bursts, {"max": item.bs_burst_max}),
-        ("kb_problem_missed_key", item.missed_suspects, {}),
-        ("kb_problem_slow_key", item.slow_keys, {"max_ms": item.slow_max_ms}),
-    )
-    events.extend(
-        _event(name, anon, kb, {**scope, "count": count, **extra})
-        for name, count, extra in problems
-        if count > 0
-    )
-    return events
-
-
 def rybbit_events(
     items: list[AnySummary],
 ) -> list[dict[str, Any]]:
@@ -1166,7 +1054,6 @@ def rybbit_events(
             "window_ms": item.window_ms,
         }
         if isinstance(item, KeyTraceSummary):
-            events.extend(_keytrace_events(item, base))
             continue
         if isinstance(item, TraceSummary):
             props = {**base, "events": ",".join(item.events)}

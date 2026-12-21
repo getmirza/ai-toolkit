@@ -20,7 +20,7 @@ from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
 from utils.usso import get_usso
 
-from . import actions, metrics, quality, release, services, words
+from . import actions, metrics, quality, quality_store, release, services, words
 from .actions import PROCESS_PROMPTS
 from .schemas import (
     MAX_KEYBOARD_SYNC_BYTES,
@@ -440,7 +440,7 @@ async def report_telemetry(
     metrics.observe_client_timing(data)
 
 
-async def submit_keyboard_quality(  # ruff: ignore[unused-async] -- FastAPI runs it on the loop
+async def submit_keyboard_quality(
     data: quality.QualityBatch, user: UserData = Depends(auth)
 ) -> None:
     """Accept keyboard quality summaries (counters only). Off unless the flag is set."""
@@ -450,14 +450,35 @@ async def submit_keyboard_quality(  # ruff: ignore[unused-async] -- FastAPI runs
     if not quality.RATE_LIMITER.allow(str(user.uid)):
         quality.BATCHES.inc(outcome="rate_limited")
         raise HTTPException(status_code=429, detail="rate limited")
-    fresh = [item for item in data.items if quality.DEDUPE.first_time(item.id)]
+    product = []
+    legacy = []
+    for item in data.items:
+        # Legacy traces may contain text and key identities. Acknowledge to
+        # drain old outboxes, but never persist, count or forward them.
+        if isinstance(item, quality.KeyTraceSummary):
+            continue
+        if isinstance(item, (quality.ProductTyping, quality.ProductVoice)):
+            product.append(item)
+        else:
+            legacy.append(item)
+    if product:
+        try:
+            async with asyncio.timeout(8):
+                await quality_store.persist(product)
+        except Exception:
+            quality.BATCHES.inc(outcome="storage_error")
+            raise HTTPException(status_code=503, detail="retry later") from None
+        if not legacy:
+            quality.BATCHES.inc(outcome="stored")
+            return None
+    fresh = [item for item in legacy if quality.DEDUPE.first_time(item.id)]
     quality.record_metrics(fresh)
     quality.FORWARDER.submit(quality.rybbit_events(fresh))
     quality.BATCHES.inc(outcome="accepted")
     logger.info(
         "Keyboard quality batch: accepted=%d duplicate=%d",
         len(fresh),
-        len(data.items) - len(fresh),
+        len(legacy) - len(fresh),
     )
     return None
 
@@ -731,5 +752,6 @@ async def feedback(
         rating=data.rating,
         note=data.note,
     )
+
 
 router.include_router(words.router)
