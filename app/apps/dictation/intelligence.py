@@ -260,6 +260,11 @@ class Window:
                     action["kind"] in {"rewrite", "auto_undo", "swipe_fix"}
                 )
                 c["switches"] += int(action["kind"] == "switch")
+                c["voice_returns"] += int(
+                    action["kind"] == "switch"
+                    and action["source"] == "voice"
+                    and action["target"] == "manual"
+                )
         counts.update(c)
         for key in RULES:
             if c[key]:
@@ -309,6 +314,7 @@ class Window:
             if c["observed_chars"]
             else None
         )
+        metrics["auto_undos"] = c["auto_reversed"] if c["typing_windows"] else None
         metrics["active_ms"] = c["active_ms"] if c["typing_windows"] else None
         for key in (
             "work_ms",
@@ -317,6 +323,7 @@ class Window:
             "backspaces",
             "corrections",
             "switches",
+            "voice_returns",
         ):
             metrics[key] = c[key] if c["instrumented"] else None
         return metrics, counts, affected
