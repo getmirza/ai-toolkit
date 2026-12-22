@@ -522,6 +522,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
         emoji_pins=doc.emoji_pins,
         voice_print=doc.voice_print,
         voice_model=doc.voice_model,
+        settings=getattr(doc, "settings", None),
         version=doc.version,
         updated_at=doc.updated_at,
     )
@@ -529,7 +530,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
 
 @router.get("/keyboard-sync", response_model=KeyboardSyncState)
 async def get_keyboard_sync(user: UserData = Depends(auth)) -> KeyboardSyncState:
-    """Return the caller's keyboard pins and voice print."""
+    """Return the caller's keyboard pins, voice print and settings."""
     doc = await services.get_keyboard_sync(
         tenant_id=require_tenant_id(user), user_id=require_user_id(user)
     )
