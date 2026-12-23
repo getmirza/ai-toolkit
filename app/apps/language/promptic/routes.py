@@ -12,7 +12,12 @@ from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from server.config import Settings
-from utils.auth import authorize_create_on_behalf, require_tenant_id, require_user_id
+from utils.auth import (
+    authorize_create_on_behalf,
+    is_free_fallback_denied,
+    require_tenant_id,
+    require_user_id,
+)
 from utils.task_routes import AbstractTaskUSSORouter, bind_router
 from utils.tracing import stamp_meta
 
@@ -105,6 +110,8 @@ class PrompticRouter(AbstractTaskUSSORouter):
             "user_id": data.user_id or require_user_id(user),
             "tenant_id": tenant_id,
             "workspace_id": data.workspace_id,
+            # Raw API-key callers never get the free tier.
+            "fallback_denied": is_free_fallback_denied(request=request, user=user),
         })
 
         item.task_status = TaskStatusEnum.processing

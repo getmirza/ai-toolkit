@@ -30,7 +30,7 @@ async def _queued_uids(redis: fakeredis.FakeAsyncRedis, key: str) -> list[str]:
 def _enabled(**overrides: object):
     values = {
         "free_fallback_enabled": True,
-        "free_fallback_capabilities": "chat,tts,stt,ocr",
+        "free_fallback_capabilities": "chat,tts,stt,ocr,text",
         "openrouter_api_key": "or-key",
         "free_tts_base_url": "http://tts",
         "free_stt_base_url": "http://stt",
