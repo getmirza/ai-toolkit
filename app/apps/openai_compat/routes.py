@@ -227,6 +227,7 @@ async def chat_completions(
         workspace_id=workspace_id,
         allow_free_fallback=allow_fallback,
         web_search=True,
+        ask_before_free=body.get("ask_before_free_fallback") is True,
     )
 
 

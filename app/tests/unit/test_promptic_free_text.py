@@ -23,6 +23,7 @@ def _task(prompt_name: str, **attrs: object) -> MagicMock:
     task.uid = "task_1"
     task.fallback_denied = False
     task.is_free_fallback = False
+    task.ask_before_free_fallback = False
 
     async def _update_and_emit(**kwargs: object) -> MagicMock:
         for key, value in kwargs.items():
@@ -123,3 +124,12 @@ async def test_failed_free_run_still_asks_for_a_top_up() -> None:
 
     assert task.task_status == TaskStatusEnum.error
     assert task.error == "insufficient_quota"
+
+
+@pytest.mark.unit
+async def test_client_that_asks_first_gets_free_available_not_a_run() -> None:
+    task = _task("translate", ask_before_free_fallback=True)
+    calls, _ = await _run(task)
+
+    assert task.error == "insufficient_quota:free_available"
+    assert not calls

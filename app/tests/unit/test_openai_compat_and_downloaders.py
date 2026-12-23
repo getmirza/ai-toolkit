@@ -13,6 +13,8 @@ import httpx
 import pytest
 from fastapi.responses import Response
 
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
+
 from apps.openai_compat import audio as openai_audio
 from apps.openai_compat import services as openai_services
 from apps.youtube import services as youtube_services
@@ -893,6 +895,15 @@ class TestOpenAICompatGraceTier:
             await openai_services.handle_non_stream_chat(
                 _GRACE_BODY, user_id="u1", model="m"
             )
+
+    async def test_client_that_asks_first_gets_free_available(self) -> None:
+        p1, p2, p3 = self._patches()
+        with p1, p2 as engine, p3, pytest.raises(BaseHTTPException) as exc:
+            await openai_services.handle_non_stream_chat(
+                _GRACE_BODY, user_id="u1", model="m", ask_before_free=True
+            )
+        assert exc.value.error_code == "insufficient_quota_free_available"
+        engine.assert_not_called()
 
     async def test_paid_reply_has_no_markers(self) -> None:
         mock_resp = MagicMock(status_code=200)
