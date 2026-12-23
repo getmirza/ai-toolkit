@@ -1122,6 +1122,27 @@ def test_image_edits_route_requires_image_with_openai_error():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("asked", "forwarded"),
+    [("none", "none"), ("low", "low"), ("huge", None), (None, None)],
+)
+def test_chat_route_forwards_a_known_reasoning_effort(asked, forwarded):
+    # A thinking model takes seconds longer; a caller may turn that off.
+    reply = AsyncMock(return_value={"choices": []})
+    body = {"model": "mirza-chat", "messages": [{"role": "user", "content": "hi"}]}
+    if asked:
+        body["reasoning_effort"] = asked
+    with (
+        patch.object(openai_routes.services, "handle_non_stream_chat", reply),
+        TestClient(_routes_app()) as client,
+    ):
+        response = client.post("/openai/v1/chat/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    assert reply.await_args.args[0].get("reasoning_effort") == forwarded
+
+
+@pytest.mark.unit
 def test_openai_errors_include_openai_error_object():
     error = openai_routes.services.openai_error(
         400, "invalid_request_error", "Unknown or unavailable speech model"
