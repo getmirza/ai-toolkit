@@ -33,7 +33,12 @@ def test_post_endpoint_is_promptic_create_task_item_override() -> None:
 
 
 @pytest.mark.asyncio
-async def test_post_endpoint_adds_prompt_name_and_idempotency_key() -> None:
+@pytest.mark.parametrize(
+    ("headers", "denied"), [({}, False), ({"x-api-key": "key"}, True)]
+)
+async def test_post_endpoint_adds_prompt_name_and_idempotency_key(
+    headers: dict, denied: bool
+) -> None:
     router = PrompticRouter()
     post_route = next(
         route
@@ -63,7 +68,7 @@ async def test_post_endpoint_adds_prompt_name_and_idempotency_key() -> None:
         ) as create_item,
     ):
         result = await post_route.endpoint(
-            request=MagicMock(),
+            request=SimpleNamespace(headers=headers),
             prompt_name=prompt_name,
             data=data,
             background_tasks=background_tasks,
@@ -76,3 +81,4 @@ async def test_post_endpoint_adds_prompt_name_and_idempotency_key() -> None:
     assert result is item
     assert payload["prompt_name"] == prompt_name
     assert payload["idempotency_key"] == expected_key
+    assert payload["fallback_denied"] is denied
