@@ -281,6 +281,7 @@ async def handle_non_stream_chat(
     workspace_id: str | None = None,
     allow_free_fallback: bool = True,
     web_search: bool = False,
+    ask_before_free: bool = False,
 ) -> JSONResponse:
     """
     Non-streaming completion with quota check + metering.
@@ -293,6 +294,13 @@ async def handle_non_stream_chat(
     if allow_free_fallback and await free_engine.should_fallback(
         user_id, estimated, workspace_id=workspace_id
     ):
+        if ask_before_free:
+            raise BaseHTTPException(
+                status_code=402,
+                error_code="insufficient_quota_free_available",
+                detail="insufficient_quota:free_available",
+                message={"en": "Not enough credit", "fa": "اعتبار کافی نیست"},
+            )
         try:
             return await _grace_chat_response(body, stream=False)
         except Exception:
