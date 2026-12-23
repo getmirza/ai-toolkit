@@ -73,7 +73,7 @@ class TestPolicy:
     @pytest.mark.parametrize(
         ("setting", "capability"),
         [
-            ("openrouter_api_key", Capability.chat),
+            ("free_text_models", Capability.chat),
             ("free_tts_base_url", Capability.tts),
             ("free_stt_base_url", Capability.stt),
         ],

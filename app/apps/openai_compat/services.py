@@ -160,12 +160,11 @@ def grace_headers() -> dict[str, str]:
 
 
 async def _free_reply_text(body: dict) -> tuple[str, str]:
-    """Run the free engine; return (content, model)."""
-    engine = free_engine.get_engine()
-    data = await engine.complete(body["messages"])
+    """Run the free models; return (content, model)."""
+    data = await free_engine.complete(body["messages"])
     choices = data.get("choices") or []
     content = (choices[0].get("message") or {}).get("content") or "" if choices else ""
-    return content, str(data.get("model") or engine.model)
+    return content, str(data.get("model") or "free")
 
 
 async def _grace_chat_response(
@@ -294,7 +293,11 @@ async def handle_non_stream_chat(
     if allow_free_fallback and await free_engine.should_fallback(
         user_id, estimated, workspace_id=workspace_id
     ):
-        return await _grace_chat_response(body, stream=False)
+        try:
+            return await _grace_chat_response(body, stream=False)
+        except Exception:
+            # Fall through to the quota error, so the user can still top up.
+            logger.exception("free_fallback.chat_failed")
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
 
     meter = {
@@ -528,7 +531,11 @@ async def handle_stream_chat(
     if allow_free_fallback and await free_engine.should_fallback(
         user_id, estimated, workspace_id=workspace_id
     ):
-        return await _grace_chat_response(body, stream=True)
+        try:
+            return await _grace_chat_response(body, stream=True)
+        except Exception:
+            # Fall through to the quota error, so the user can still top up.
+            logger.exception("free_fallback.chat_failed")
     await finance.check_quota_or_error(user_id, estimated, workspace_id=workspace_id)
     return StreamingResponse(
         _stream_chat_events(

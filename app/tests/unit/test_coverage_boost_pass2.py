@@ -726,7 +726,7 @@ class TestMiscSmallModules:
 
         req.json = AsyncMock(return_value={"stream": True, "model": "m"})
 
-        async def gen(body, user_id=""):
+        async def gen(body, user_id="", **kwargs):
             yield b"data"
 
         with patch(

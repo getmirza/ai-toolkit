@@ -56,6 +56,7 @@ async def proxy_chat_completions(
     payload: dict,
     *,
     user_id: str,
+    allow_free_fallback: bool = True,
 ) -> tuple[bytes, str | None, int]:
     """Forward a non-streaming chat completion via shared openai_compat path."""
     if not payload.get("model"):
@@ -65,6 +66,7 @@ async def proxy_chat_completions(
         user_id=user_id,
         model=payload["model"],
         service="completion",
+        allow_free_fallback=allow_free_fallback,
     )
     return bytes(response.body), "application/json", response.status_code
 
@@ -73,11 +75,17 @@ async def proxy_chat_completions_raw_stream(
     payload: dict,
     *,
     user_id: str = "anonymous",
+    allow_free_fallback: bool = True,
 ) -> AsyncIterator[bytes]:
     """Forward streaming chat completions using shared openai_compat metering."""
     if not payload.get("model"):
         payload = {**payload, "model": Settings.default_model}
-    streaming = await handle_stream_chat(payload, user_id=user_id, service="completion")
+    streaming = await handle_stream_chat(
+        payload,
+        user_id=user_id,
+        service="completion",
+        allow_free_fallback=allow_free_fallback,
+    )
     async for chunk in streaming.body_iterator:
         if isinstance(chunk, bytes):
             yield chunk

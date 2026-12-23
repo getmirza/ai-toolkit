@@ -515,9 +515,13 @@ async def complete_assistant_message(
     if allow_free_fallback and await free_engine.should_fallback(
         user_id, estimated, workspace_id=thread.workspace_id
     ):
-        return await free_engine.complete_free_reply(
-            thread=thread, user_id=user_id, msgs=msgs
-        )
+        try:
+            return await free_engine.complete_free_reply(
+                thread=thread, user_id=user_id, msgs=msgs
+            )
+        except Exception:
+            # Fall through to the quota error, so the user can still top up.
+            logger.exception("free_fallback.chat_failed")
     await finance.check_quota_or_error(
         user_id, estimated, workspace_id=thread.workspace_id
     )

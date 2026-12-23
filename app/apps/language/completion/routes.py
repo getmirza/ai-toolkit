@@ -13,7 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi_mongo_base.errors import BadRequestError
 from usso import UserData
 
-from utils.auth import require_user_id
+from utils.auth import is_free_fallback_denied, require_user_id
 from utils.usso import get_usso
 
 from .services import proxy_chat_completions, proxy_chat_completions_raw_stream
@@ -45,16 +45,22 @@ async def openai_compatible_chat_completions(
         )
 
     user_id = require_user_id(user)
+    # Raw API-key callers never get the free tier.
+    allow_free = not is_free_fallback_denied(request=request, user=user)
 
     if body.get("stream") is True:
 
         async def passthrough() -> AsyncIterator[bytes]:
-            async for chunk in proxy_chat_completions_raw_stream(body, user_id=user_id):
+            async for chunk in proxy_chat_completions_raw_stream(
+                body, user_id=user_id, allow_free_fallback=allow_free
+            ):
                 yield chunk
 
         return StreamingResponse(passthrough(), media_type="text/event-stream")
 
-    raw, ctype, status = await proxy_chat_completions(body, user_id=user_id)
+    raw, ctype, status = await proxy_chat_completions(
+        body, user_id=user_id, allow_free_fallback=allow_free
+    )
     return Response(
         content=raw,
         status_code=status,
