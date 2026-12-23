@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 _TIMESTAMP = re.compile(r"\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]")
 
@@ -94,6 +98,56 @@ def cues_from_tokens(tokens: Sequence[Any], offset_ms: int = 0) -> list[Subtitle
             flush()
     flush()
     return cues
+
+
+def cues_from_words(words: Sequence[dict[str, Any]]) -> list[SubtitleCue]:
+    """
+    Group the local engine's timed words into cues.
+
+    Words are [{"word", "start", "end"}] in seconds, grouped by the same rules
+    as Soniox tokens.
+    """
+    try:
+        return cues_from_tokens([
+            SimpleNamespace(
+                text=f" {word.get('word') or ''}",
+                start_ms=round(_seconds(word.get("start")) * 1000),
+                end_ms=round(_seconds(word.get("end")) * 1000),
+            )
+            for word in words
+        ])
+    except Exception:
+        logger.exception("transcribe.subtitle_cues_failed")
+        return []
+
+
+def cues_from_segments(segments: Sequence[Any]) -> list[SubtitleCue]:
+    """
+    Split stored speaker segments into cues.
+
+    A segment can be 20 seconds long and has no word times, so each word gets a
+    share of the segment's time by its length. Used for results saved without
+    cues.
+    """
+    words: list[dict[str, Any]] = []
+    for segment in segments:
+        item = segment if isinstance(segment, dict) else segment.model_dump()
+        parts = str(item.get("text") or "").split()
+        if not parts:
+            continue
+        start = _seconds(item.get("start"))
+        span = max(_seconds(item.get("end")) - start, 0.0)
+        total = sum(len(part) for part in parts)
+        done = 0
+        for part in parts:
+            begin = start + span * done / total
+            done += len(part)
+            words.append({
+                "word": part,
+                "start": begin,
+                "end": start + span * done / total,
+            })
+    return cues_from_words(words)
 
 
 def _seconds(value: object) -> float:
