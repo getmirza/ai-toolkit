@@ -194,6 +194,9 @@ async def chat_completions(
         or_body["max_tokens"] = max_tokens
     if stream:
         or_body["stream"] = True
+    effort = body.get("reasoning_effort")
+    if effort in ("none", "minimal", "low", "medium", "high"):
+        or_body["reasoning_effort"] = effort
 
     user_id = require_user_id(user)
     workspace_raw = getattr(user, "workspace_id", None)
