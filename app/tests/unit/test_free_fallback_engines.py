@@ -267,56 +267,14 @@ class TestOcrEngine:
 
 @pytest.mark.unit
 class TestChatEngine:
-    @pytest.mark.parametrize(
-        ("header", "attempt", "expected"),
-        [("3", 0, 3.0), ("999", 0, 10.0), ("soon", 2, 4.0), (None, 0, 1.0)],
-    )
-    def test_retry_delay(
-        self, header: str | None, attempt: int, expected: float
-    ) -> None:
-        headers = {"retry-after": header} if header is not None else {}
-        resp = httpx.Response(429, headers=headers)
-        assert chat_engine.retry_delay(resp, attempt) == expected
-
-    def _engine(self, retries: int = 2) -> chat_engine.FreeChatEngine:
-        return chat_engine.FreeChatEngine(
-            base_url="http://or/api/v1/",
-            api_key="k",
-            model="free:m",
-            max_retries=retries,
-        )
-
-    async def test_complete_retries_429_then_succeeds(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        url = "http://or/api/v1/chat/completions"
-        httpx_mock.add_response(url=url, status_code=429, headers={"retry-after": "0"})
-        httpx_mock.add_response(url=url, json={"choices": []})
-
-        assert await self._engine().complete([{"role": "user", "content": "hi"}]) == {
-            "choices": []
-        }
-        first = httpx_mock.get_requests()[0]
-        assert first.headers["authorization"] == "Bearer k"
-        assert json.loads(first.content)["model"] == "free:m"
-
-    async def test_complete_raises_after_retries(self, httpx_mock: HTTPXMock) -> None:
-        url = "http://or/api/v1/chat/completions"
-        httpx_mock.add_response(url=url, status_code=429, headers={"retry-after": "0"})
-        httpx_mock.add_response(url=url, status_code=429, headers={"retry-after": "0"})
-        with pytest.raises(httpx.HTTPStatusError):
-            await self._engine(retries=1).complete([])
-
-    def test_get_engine_reads_settings(self) -> None:
-        with patch.multiple(
-            Settings,
-            openrouter_base_url="http://or",
-            openrouter_api_key="k",
-            free_chat_model="free:m",
-            free_chat_max_retries=5,
-        ):
-            engine = chat_engine.get_engine()
-        assert (engine.model, engine.max_retries) == ("free:m", 5)
+    async def test_complete_uses_only_the_free_models(self) -> None:
+        with patch.object(
+            chat_engine.openrouter_client, "complete_chat_json", AsyncMock()
+        ) as call:
+            await chat_engine.complete([{"role": "user", "content": "hi"}])
+        chain = call.await_args.kwargs["fallback_models"]
+        assert list(chain.models) == list(Settings.free_text_models)
+        assert call.await_args.args[0]["model"] == chain.models[0]
 
     async def test_should_fallback_skips_quota_when_disabled(self) -> None:
         with (
@@ -352,11 +310,9 @@ class TestChatEngine:
     async def test_complete_free_reply_persists_notice(
         self, response: dict, content: str
     ) -> None:
-        engine = MagicMock(model="free:m")
-        engine.complete = AsyncMock(return_value=response)
         thread = MagicMock(uid="th")
         with (
-            patch.object(chat_engine, "get_engine", return_value=engine),
+            patch.object(chat_engine, "complete", AsyncMock(return_value=response)),
             patch.object(chat_engine.ChatMessage, "create_item", AsyncMock()) as create,
         ):
             await chat_engine.complete_free_reply(thread=thread, user_id="u", msgs=[])
