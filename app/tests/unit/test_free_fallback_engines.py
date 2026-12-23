@@ -15,6 +15,7 @@ from apps.ocr import free_engine as ocr_engine
 from apps.texttospeech import free_engine as tts_engine
 from apps.transcribe import free_engine as stt_engine
 from apps.transcribe.auto_structure import should_auto_structure
+from apps.transcribe.subtitles import SubtitleCue
 from server.config import Settings
 from utils.free_fallback import RouteResult
 
@@ -124,7 +125,9 @@ class TestSttEngine:
         task.file_content = AsyncMock(return_value=BytesIO(b"audio"))
         engine = MagicMock(model="nemo")
         engine.transcribe_result = AsyncMock(
-            return_value=stt_engine.SidecarResult("متن", 0.0, [], "fa", "nemo")
+            return_value=stt_engine.SidecarResult(
+                "متن", 0.0, [{"word": "متن", "start": 1.0, "end": 1.5}], "fa", "nemo"
+            )
         )
         services = stt_engine.services
         with (
@@ -139,9 +142,12 @@ class TestSttEngine:
             await stt_engine.run_free_task("task-1")
 
         assert prepare.await_count == int(social)
-        save_result.assert_awaited_once_with(
-            task, "متن", usage_amount=0.0, speaker_info=None
-        )
+        save_result.assert_awaited_once()
+        assert save_result.await_args.args == (task, "متن")
+        assert save_result.await_args.kwargs["usage_amount"] == pytest.approx(0)
+        assert save_result.await_args.kwargs["cues"] == [
+            SubtitleCue(1000, 1500, "متن")
+        ]
         assert task.provider == stt_engine.PROVIDER
         assert task.fallback_state == "completed"
 
