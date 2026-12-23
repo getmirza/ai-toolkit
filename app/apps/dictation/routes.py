@@ -635,6 +635,9 @@ async def process_meeting(
             "client": "qalam",
             "notes": bool(notes),
         },
+        # The app cannot show the free-result notice yet, and a weak result
+        # would be replayed by _earlier_result after a top-up.
+        "fallback_denied": True,
     })
     completed = await process_promptic(task)
     if completed.task_status != TaskStatusEnum.completed or not completed.result:

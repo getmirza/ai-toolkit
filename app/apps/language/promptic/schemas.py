@@ -6,6 +6,7 @@ from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import Field
 
+from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -23,7 +24,9 @@ class PrompticCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     )
 
 
-class PrompticSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema):
+class PrompticSchema(
+    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+):
     """Complete promptic schema with lifecycle tracking."""
 
     user_id: str

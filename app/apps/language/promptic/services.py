@@ -24,7 +24,7 @@ from utils.billing.free_models import is_free_model
 from utils.integrations import openrouter as openrouter_client
 from utils.integrations.openrouter import ModelChain
 
-from . import meaning_review
+from . import free_text, meaning_review
 from .engine import PromptEngine
 from .engine.chunking import overlap_tail, split_balanced, split_into_chunks
 from .engine.output_language import (
@@ -632,6 +632,7 @@ async def process_promptic(
         return task
 
     notes_job: asyncio.Task | None = None
+    unfunded = False
     try:
         engine = PromptEngine(base_dir=prompts_dir)
         model_cfg = engine.load_model_config(prompt_path)
@@ -669,12 +670,15 @@ async def process_promptic(
                 workspace_id=task.workspace_id,
             )
         )
-        if quota < estimated:
-            await task.update_and_emit(
-                error="insufficient_quota",
-                task_status=TaskStatusEnum.error,
-            )
-            return task
+        unfunded = quota < estimated
+        if unfunded:
+            if not free_text.is_allowed(task):
+                await task.update_and_emit(
+                    error="insufficient_quota",
+                    task_status=TaskStatusEnum.error,
+                )
+                return task
+            model_cfg = free_text.free_config(model_cfg)
 
         chunk_max_chars = model_cfg.get("chunk_max_chars")
         content = task.input_variables.get("content")
@@ -719,8 +723,8 @@ async def process_promptic(
         # completes for the user; the estimated amount is kept on the task
         # for later reconciliation even though it wasn't actually recorded.
         metered = None
-        if plan_paid:
-            # The keyboard plan pays: nothing is metered.
+        if plan_paid or unfunded:
+            # The keyboard plan pays, or a free model ran: nothing is metered.
             amount = 0.0
         else:
             try:
@@ -749,6 +753,14 @@ async def process_promptic(
         if timed_segments:
             result = apply_times(result, timed_segments, spans=task.prompt_name == "highlights")
 
+        if unfunded:
+            free_text.mark(task)
+            logger.info(
+                "free_fallback.text_served task=%s prompt=%s model=%s",
+                task.uid,
+                task.prompt_name,
+                provider_meta.get("model"),
+            )
         await task.update_and_emit(
             result=result,
             provider_meta=provider_meta,
@@ -764,7 +776,8 @@ async def process_promptic(
         # retry or clearly report that summarization did not complete.
         await task.update_and_emit(
             result=None,
-            error=str(e),
+            # Without credit a failed free run still has to offer a top-up.
+            error="insufficient_quota" if unfunded else str(e),
             task_status=TaskStatusEnum.error,
         )
     finally:
