@@ -66,7 +66,7 @@ class FreeFallbackFieldsMixin(BaseModel):
 def _engine_configured(capability: Capability) -> bool:
     """Return True when the free engine for ``capability`` can run."""
     if capability is Capability.chat:
-        return bool(Settings.openrouter_api_key)
+        return bool(Settings.free_text_models)
     if capability is Capability.tts:
         return bool(Settings.free_tts_base_url)
     if capability is Capability.stt:

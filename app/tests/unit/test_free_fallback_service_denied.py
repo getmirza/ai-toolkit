@@ -120,20 +120,33 @@ class TestTaskStamping:
 
 
 @pytest.mark.unit
+class TestBearerKeyWithoutHeader:
+    """A key sent as Bearer is still a service caller."""
+
+    @pytest.mark.parametrize(
+        "user",
+        [
+            SimpleNamespace(claims={"claims": {"sub_type": "api_key"}}, scopes=[]),
+            SimpleNamespace(claims={}, amr=["api_key"], scopes=[]),
+        ],
+    )
+    def test_denied(self, user: SimpleNamespace) -> None:
+        assert auth.is_free_fallback_denied(request=None, user=user)
+
+
 class TestChatCompletions:
     """Denied callers hit the standard 402; the free engine is never called."""
 
     async def _call(self, fn, **kwargs):
-        engine = MagicMock()
         with (
             patch(
                 "apps.openai_compat.services.free_engine.should_fallback",
                 AsyncMock(return_value=True),
             ) as should,
             patch(
-                "apps.openai_compat.services.free_engine.get_engine",
-                return_value=engine,
-            ),
+                "apps.openai_compat.services.free_engine.complete",
+                new_callable=AsyncMock,
+            ) as complete,
             patch(
                 "apps.openai_compat.services.finance.check_quota",
                 new_callable=AsyncMock,
@@ -143,7 +156,7 @@ class TestChatCompletions:
         ):
             await fn(_BODY, user_id="u1", allow_free_fallback=False, **kwargs)
         should.assert_not_awaited()
-        engine.complete.assert_not_called()
+        complete.assert_not_called()
         assert exc.value.status_code == 402
         assert exc.value.error_code == "insufficient_quota"
 

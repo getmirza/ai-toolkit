@@ -328,7 +328,7 @@ class Settings(config.Settings):
     free_chat_model: str = os.getenv(
         "FREE_CHAT_MODEL", "codex/gpt-6-luna"
     )
-    # Translation and notes for users without credit: zero-priced models only,
+    # Translation, notes and chat for users without credit: zero-priced models,
     # tried in order. Enabled by "text" in FREE_FALLBACK_CAPABILITIES.
     free_text_models: ClassVar[list[str]] = [
         model.strip()
@@ -337,7 +337,6 @@ class Settings(config.Settings):
         ).split(",")
         if model.strip()
     ]
-    free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
     # Platform credits empty (upstream HTTP 402): serve LLM calls with
     # free models and log platform_credits.exhausted at CRITICAL.
     # Independent of FREE_FALLBACK_ENABLED. Rollback: set to false.

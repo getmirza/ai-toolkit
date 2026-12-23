@@ -122,7 +122,16 @@ def is_free_fallback_denied(
 
 def _is_service_principal(user: object) -> bool:
     claims = getattr(user, "claims", None) or {}
-    return claims.get("sub_type") in ("agent", "api_key")
+    # usso stores a verify response nested under "claims", and a key sent as
+    # Bearer has no x-api-key header: check both places and the auth method.
+    nested = claims.get("claims")
+    sub_type = claims.get("sub_type") or (
+        nested.get("sub_type") if isinstance(nested, dict) else None
+    )
+    methods = set(getattr(user, "amr", None) or [])
+    return sub_type in ("agent", "api_key") or bool(
+        methods & {"api_key", "client_credentials", "agent_jwt"}
+    )
 
 
 def can_act_on_behalf(user: object) -> bool:
