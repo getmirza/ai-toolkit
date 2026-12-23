@@ -678,6 +678,12 @@ async def process_promptic(
                     task_status=TaskStatusEnum.error,
                 )
                 return task
+            if task.ask_before_free_fallback is True:
+                await task.update_and_emit(
+                    error=free_text.FREE_AVAILABLE_ERROR,
+                    task_status=TaskStatusEnum.error,
+                )
+                return task
             model_cfg = free_text.free_config(model_cfg)
 
         chunk_max_chars = model_cfg.get("chunk_max_chars")

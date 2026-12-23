@@ -18,6 +18,9 @@ from utils.free_fallback.routing import is_offered
 if TYPE_CHECKING:
     from .models import PrompticTask
 
+# Without credit, a client that asks its user first gets this instead of a run.
+FREE_AVAILABLE_ERROR = "insufficient_quota:free_available"
+
 # Actions a user asks for. Automatic passes (titles, keyboard cleanup) stay paid.
 FREE_TEXT_PROMPTS = frozenset({
     "translate",
