@@ -88,6 +88,9 @@ class StreamEvent(TypedDict, total=False):
     capture_to_send_ms: int
     queue_ms: int
     connect_ms: int
+    dns_ms: int
+    tcp_ms: int  # meaningless behind a VPN; keep with vpn_active
+    tls_ms: int
     app_rtt_ms: int
     ack_latency_ms: int
     relay_ms: int
@@ -98,6 +101,11 @@ class StreamEvent(TypedDict, total=False):
     finalize_ms: int
     render_ms: int
     lag_ms: int  # transcript behind audio timeline, when provider gives offsets
+    # Audio in seconds (developer report and production use the same names).
+    path: str  # live | phone | file: how the audio travelled, not the route
+    audio_s: float  # recorded
+    unsent_s: float  # not yet sent at release
+    heard_s: float  # confirmed by the server at release
     # Counters.
     frames_sent: int
     frames_acked: int
