@@ -55,7 +55,7 @@ Reading: B takes most of C's benefit for class (a) at none of its cost, because 
 4. Before building: use the developer report to collect 3 days of connect records on both routes, with VPN on and off, to confirm or reject the lost-SYN hypothesis.
 5. Before the inner node is a candidate: it needs the audio relay. Deploying it on Mobin shares a host with the payment gateways and needs the owner's approval.
 
-Verify before building B: the main server opens no saas session or lease until the config message (to confirm in realtime.py), so a closed loser costs nothing.
+Checked in `realtime.py` (`handle_realtime_session`): before the config message the server does auth, accept and one read-only quota check (`finance.check_quota`). The session, billing lease and recording start only after the config. So a loser closed before its config costs one auth and one quota read, nothing else. Measure that load before raising K above 2.
 
 ## 5. One record format
 
