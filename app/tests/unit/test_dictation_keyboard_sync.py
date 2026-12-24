@@ -343,3 +343,11 @@ class TestKeyboardSyncHttp:
             )
         assert answer.status_code == 409
         assert answer.json()["detail"] == {"version": 5}
+
+
+@pytest.mark.unit
+def test_developer_switch_is_on_only_for_listed_accounts(monkeypatch) -> None:
+    client = _client()
+    assert client.get("/dictation/developer").json() == {"developer": False}
+    monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other, u1")
+    assert client.get("/dictation/developer").json() == {"developer": True}

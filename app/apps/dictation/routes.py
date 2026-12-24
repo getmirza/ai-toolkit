@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -398,6 +399,17 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
         "minutes_remaining": int(total_coins * 2),
         "plan_name": "طرح استاندارد میرزا",
     }
+
+
+@router.get("/developer")
+async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
+    """
+    Whether this account has the developer switch (the keyboard's developer report).
+
+    The accounts are the user ids in ``DICTATION_DEVELOPER_USERS``, comma separated.
+    """
+    ids = os.getenv("DICTATION_DEVELOPER_USERS", "").split(",")
+    return {"developer": require_user_id(user) in {i.strip() for i in ids if i.strip()}}
 
 
 @router.get("/config")
