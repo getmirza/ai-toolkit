@@ -32,6 +32,7 @@ from pydantic import (
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 from server.config import Settings
@@ -516,8 +517,52 @@ class KeyTraceSummary(_Summary):
     ui: UiModel | None = None
 
 
+InputMode = Literal["manual", "swipe", "suggest", "voice", "auto", "paste", "other"]
+
+
+class InputAction(BaseModel):
+    """The parent UUID and zero-based position identify one action across retries."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal[
+        "delete",
+        "delete_word",
+        "rewrite",
+        "auto_apply",
+        "auto_undo",
+        "swipe_fix",
+        "suggest_pick",
+        "switch",
+    ]
+    source: InputMode
+    target: InputMode
+    at_ms: Annotated[StrictInt, Field(ge=0, le=MAX_MS, multiple_of=100)]
+
+    @model_validator(mode="after")
+    def _transition(self) -> "InputAction":
+        if self.kind == "switch" and self.source == self.target:
+            message = "unchanged modality"
+            raise ValueError(message)
+        return self
+
+
 class _ProductContext(BaseModel):
     """Only coarse categories and a fresh random field session are accepted."""
+
+    model: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9 ._+-]{1,40}$")] = (
+        "unknown"
+    )
+    network_type: Literal["wifi", "cellular", "other", "unknown"] = "unknown"
+
+    @field_validator("model")
+    @classmethod
+    def _model(cls, value: str) -> str:
+        if not re.search(r"[A-Za-z]", value) or re.search(
+            r"[0-9]{7}|(?:[0-9]{1,3}\.){3}[0-9]", value
+        ):
+            message = "invalid device model"
+            raise ValueError(message)
+        return value
 
     session_id: Uuid
     language: Literal["fa", "en", "other", "unknown"]
@@ -553,6 +598,21 @@ class ProductTyping(TypingSummary, _ProductContext):
     swipe_timed: Count
     send_failures: Count
     dropped: Count
+    actions: list[InputAction] | None = Field(default=None, max_length=128)
+    work_ms: Millis | None = None
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "ProductTyping":
+        if (self.actions is None) != (self.work_ms is None):
+            message = "incomplete action coverage"
+            raise ValueError(message)
+        if self.actions and any(
+            a.at_ms > b.at_ms
+            for a, b in zip(self.actions, self.actions[1:], strict=False)
+        ):
+            message = "out-of-order actions"
+            raise ValueError(message)
+        return self
 
 
 class ProductVoice(VoiceSummary, _ProductContext):

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -400,6 +401,17 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
     }
 
 
+@router.get("/developer")
+async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
+    """
+    Whether this account has the developer switch (the keyboard's developer report).
+
+    The accounts are the user ids in ``DICTATION_DEVELOPER_USERS``, comma separated.
+    """
+    ids = os.getenv("DICTATION_DEVELOPER_USERS", "").split(",")
+    return {"developer": require_user_id(user) in {i.strip() for i in ids if i.strip()}}
+
+
 @router.get("/config")
 async def get_app_config() -> dict[str, Any]:
     """Provide dynamic app configuration, latest version and monitoring endpoints."""
@@ -522,6 +534,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
         emoji_pins=doc.emoji_pins,
         voice_print=doc.voice_print,
         voice_model=doc.voice_model,
+        settings=getattr(doc, "settings", None),
         version=doc.version,
         updated_at=doc.updated_at,
     )
@@ -529,7 +542,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
 
 @router.get("/keyboard-sync", response_model=KeyboardSyncState)
 async def get_keyboard_sync(user: UserData = Depends(auth)) -> KeyboardSyncState:
-    """Return the caller's keyboard pins and voice print."""
+    """Return the caller's keyboard pins, voice print and settings."""
     doc = await services.get_keyboard_sync(
         tenant_id=require_tenant_id(user), user_id=require_user_id(user)
     )
@@ -634,6 +647,9 @@ async def process_meeting(
             "client": "qalam",
             "notes": bool(notes),
         },
+        # The app cannot show the free-result notice yet, and a weak result
+        # would be replayed by _earlier_result after a top-up.
+        "fallback_denied": True,
     })
     completed = await process_promptic(task)
     if completed.task_status != TaskStatusEnum.completed or not completed.result:

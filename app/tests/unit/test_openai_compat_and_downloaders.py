@@ -13,6 +13,8 @@ import httpx
 import pytest
 from fastapi.responses import Response
 
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
+
 from apps.openai_compat import audio as openai_audio
 from apps.openai_compat import services as openai_services
 from apps.youtube import services as youtube_services
@@ -829,17 +831,14 @@ class TestOpenAICompatGraceTier:
     """Unfunded chat answers on the free model and carries grace markers."""
 
     def _patches(self, *, fallback: bool = True):
-        engine = MagicMock()
-        engine.model = "google/gemma-4-31b-it:free"
-        engine.complete = AsyncMock(return_value=_GRACE_FREE_JSON)
         return (
             patch(
                 "apps.openai_compat.services.free_engine.should_fallback",
                 AsyncMock(return_value=fallback),
             ),
             patch(
-                "apps.openai_compat.services.free_engine.get_engine",
-                return_value=engine,
+                "apps.openai_compat.services.free_engine.complete",
+                AsyncMock(return_value=_GRACE_FREE_JSON),
             ),
             patch(
                 "apps.openai_compat.services.finance.meter_cost",
@@ -877,6 +876,34 @@ class TestOpenAICompatGraceTier:
         assert "سلام" in raw
         assert '"fallback_tier": "grace"' in raw
         assert raw.endswith("data: [DONE]\n\n")
+
+    async def test_failed_free_models_still_ask_for_a_top_up(self) -> None:
+        p1, _, p3 = self._patches()
+        with (
+            p1,
+            p3,
+            patch(
+                "apps.openai_compat.services.free_engine.complete",
+                AsyncMock(side_effect=RuntimeError("free models exhausted")),
+            ),
+            patch(
+                "apps.openai_compat.services.finance.check_quota_or_error",
+                AsyncMock(side_effect=PermissionError("insufficient_quota")),
+            ),
+            pytest.raises(PermissionError),
+        ):
+            await openai_services.handle_non_stream_chat(
+                _GRACE_BODY, user_id="u1", model="m"
+            )
+
+    async def test_client_that_asks_first_gets_free_available(self) -> None:
+        p1, p2, p3 = self._patches()
+        with p1, p2 as engine, p3, pytest.raises(BaseHTTPException) as exc:
+            await openai_services.handle_non_stream_chat(
+                _GRACE_BODY, user_id="u1", model="m", ask_before_free=True
+            )
+        assert exc.value.error_code == "insufficient_quota_free_available"
+        engine.assert_not_called()
 
     async def test_paid_reply_has_no_markers(self) -> None:
         mock_resp = MagicMock(status_code=200)

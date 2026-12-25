@@ -28,6 +28,7 @@ from .free_engine import (
     get_engine,
 )
 from .models import TranscribeTask
+from .subtitles import cues_from_words
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ async def process_economy(
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
+        cues=cues_from_words(words),
         speaker_info=speaker_info,
     )
     diarizer.follow_up(saved, finish_speakers)

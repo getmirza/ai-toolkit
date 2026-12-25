@@ -79,3 +79,38 @@ to the mirza-flow checkout and QUALITY_TEST_MONGO_PORT to the disposable port.
 ```sh
 .venv/bin/python -m pytest -q --no-cov tests/unit/test_product_intelligence.py tests/unit/test_dictation_quality.py tests/unit/test_sentry_quality_body.py
 ```
+
+### Action evidence in schema 3
+
+Use the receiver supporting the optional actions and work_ms pair before upgrading
+the client. Old summaries without the pair have unknown action coverage. The app
+requires renewed consent. A summary UUID and action index identify a logical
+action, preserved across retries. The only time attached to an action is the
+100 ms rounded offset from field entry. Up to 128 edits and modality changes
+are carried per summary. Normal text keystrokes, characters, key labels and
+touch coordinates are excluded. Device model comes from Android Build.MODEL.
+The field-level network_type uses the existing stream_quality_events.py
+transport vocabulary with unknown for missing observation. No route, address,
+operator or wireless name is collected. Model and connection class are filters,
+excluded from individual sample rows. Model choices are limited to 500.
+
+Interpret the scores as hypotheses about extra effort. Switching input methods,
+picking a suggestion and applying autocorrection score zero. Delete and word
+delete count one action regardless of characters removed and score one point,
+or two after recent automatic, swipe, suggestion or voice output. Delete then
+retype and changing a swipe result score two. Explicit autocorrection reversal
+scores three. A press can generate both a delete and its semantic outcome.
+Points are evidence totals, never physical click counts or confirmed defects.
+Corrections count rewrites, swipe fixes and reversals. The delete rate divides
+delete actions by manually typed graphemes in instrumented summaries only,
+scaled to 100. It can exceed 100 and is undefined without manual typing.
+work_ms sums gaps of up to two seconds across observed interactions.
+active_ms covers manual activity only. Neither measures foreground uptime.
+
+The admin API returns counts across all matching summaries and at most 50 recent
+actions, ordered by summary receipt then reverse array order. Window numbers
+expire with the response. The keyboard product owner should review the daily
+and weekly rates alongside sample coverage and the matching version baseline.
+For a cross-component render test, set QUALITY_TEST_RESPONSE to an unused
+temporary file in the Python report test and reuse the path in user-dashboard
+with bun test src/sections/back-office/keyboard-quality.

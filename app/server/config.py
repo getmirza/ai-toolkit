@@ -296,7 +296,7 @@ class Settings(config.Settings):
         os.getenv("FREE_FALLBACK_ENABLED", "false").lower() == "true"
     )
     free_fallback_capabilities: str = os.getenv(
-        "FREE_FALLBACK_CAPABILITIES", "chat,tts,stt,ocr"
+        "FREE_FALLBACK_CAPABILITIES", "chat,tts,stt,ocr,text"
     )
     # Free jobs (TTS/STT/OCR) share this many server-wide slots; clamped to 1..5.
     free_fallback_max_workers: int = int(os.getenv("FREE_FALLBACK_MAX_WORKERS", "5"))
@@ -328,7 +328,15 @@ class Settings(config.Settings):
     free_chat_model: str = os.getenv(
         "FREE_CHAT_MODEL", "codex/gpt-6-luna"
     )
-    free_chat_max_retries: int = int(os.getenv("FREE_CHAT_MAX_RETRIES", "3"))
+    # Translation, notes and chat for users without credit: zero-priced models,
+    # tried in order. Enabled by "text" in FREE_FALLBACK_CAPABILITIES.
+    free_text_models: ClassVar[list[str]] = [
+        model.strip()
+        for model in os.getenv(
+            "FREE_TEXT_MODELS", "auto/best-free,direct:openrouter/openrouter/free"
+        ).split(",")
+        if model.strip()
+    ]
     # Platform credits empty (upstream HTTP 402): serve LLM calls with
     # free models and log platform_credits.exhausted at CRITICAL.
     # Independent of FREE_FALLBACK_ENABLED. Rollback: set to false.
@@ -401,6 +409,8 @@ class Settings(config.Settings):
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
+    # SOCKS tunnel to a server in Iran, for links unreachable from here.
+    iran_proxy_url: str | None = os.getenv("IRAN_PROXY_URL") or None
     pricing: ClassVar[dict] = json.loads(os.getenv("AI_TOOLKIT_PRICING", "{}"))
 
     transcribe_enable_chunking: bool = (

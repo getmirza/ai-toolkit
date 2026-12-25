@@ -1506,7 +1506,7 @@ async def set_keyboard_sync(
 
 async def delete_keyboard_sync(*, tenant_id: str, user_id: str) -> None:
     """
-    Remove the pins from the account; the voice print is left as it is.
+    Remove the pins from the account; voice print and settings are left.
 
     The version goes back to 0, so a phone that synced before sees a lower
     version, forgets what it synced and offers its own pins again only if

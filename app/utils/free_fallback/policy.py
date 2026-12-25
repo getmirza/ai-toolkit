@@ -49,6 +49,7 @@ class Capability(StrEnum):
     tts = "tts"
     stt = "stt"
     ocr = "ocr"
+    text = "text"
 
 
 class FreeFallbackFieldsMixin(BaseModel):
@@ -65,11 +66,13 @@ class FreeFallbackFieldsMixin(BaseModel):
 def _engine_configured(capability: Capability) -> bool:
     """Return True when the free engine for ``capability`` can run."""
     if capability is Capability.chat:
-        return bool(Settings.openrouter_api_key)
+        return bool(Settings.free_text_models)
     if capability is Capability.tts:
         return bool(Settings.free_tts_base_url)
     if capability is Capability.stt:
         return bool(Settings.free_stt_base_url)
+    if capability is Capability.text:
+        return bool(Settings.free_text_models)
     return True  # OCR runs on the in-process PaddleOCR engine.
 
 

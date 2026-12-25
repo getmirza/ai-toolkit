@@ -28,6 +28,17 @@ def _is_rtl_paragraph(text: str) -> bool:
     return ratio > 0.4
 
 
+# Code, formulas and addresses say nothing about the language of a document.
+_NOT_PROSE_RE = re.compile(
+    r"```.*?```|`[^`]*`|\$\$.*?\$\$|\$[^$\n]+\$|https?://\S+", re.S
+)
+
+
+def _is_rtl_document(markdown: str) -> bool:
+    letters = [c for c in _NOT_PROSE_RE.sub(" ", markdown) if c.isalpha()]
+    return sum(_is_rtl_char(c) for c in letters) > len(letters) / 2
+
+
 def _typst_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -87,7 +98,7 @@ def _markup_text(value: str) -> str:
 
 def _formula(value: str, *, raw: bool) -> str:
     if raw:
-        return f'#text("{_typst_string(value)}")'
+        return f'#text(dir: ltr, "{_typst_string(value)}")'
     return f'#mitex("{_typst_string(value)}")'
 
 
@@ -109,6 +120,15 @@ def emit_markdown(  # ruff: ignore[complex-structure]
     """Convert headings, text, lists, tables, code, images, and formulas."""
     paths = image_paths or {}
     lines = [f'#import "{MITEX_PACKAGE}": mitex', ""] if not raw_formulas else []
+    # A mostly Persian document is right-to-left as a whole: per-paragraph
+    # direction left lists, headings and tables laid out left-to-right.
+    rtl_document = _is_rtl_document(markdown)
+    if rtl_document:
+        lines += [
+            '#set text(dir: rtl, lang: "fa")',
+            "#show raw: set text(dir: ltr)",
+            "#set raw(align: left)",
+        ]
     source_lines = markdown.replace("\r\n", "\n").splitlines()
     i = 0
     while i < len(source_lines):
@@ -200,5 +220,9 @@ def emit_markdown(  # ruff: ignore[complex-structure]
             i += 1
         text = " ".join(paragraph)
         body = _inline(text, raw_formulas=raw_formulas)
-        lines.append(f"#text(dir: rtl)[{body}]" if _is_rtl_paragraph(text) else body)
+        if _is_rtl_paragraph(text):
+            body = f"#text(dir: rtl)[{body}]"
+        elif rtl_document and any(char.isalpha() for char in text):
+            body = f"#text(dir: ltr)[{body}]"
+        lines.append(body)
     return "\n\n".join(lines) + "\n"

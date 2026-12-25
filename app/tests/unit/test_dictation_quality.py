@@ -1019,9 +1019,7 @@ def ui_block(**over: object) -> dict:
     return ui
 
 
-async def test_legacy_debug_context_is_not_counted_or_forwarded(
-    client, rybbit
-) -> None:
+async def test_legacy_debug_context_is_not_counted_or_forwarded(client, rybbit) -> None:
     labels = {"platform": "android", "app_version": "other", "keyboard": "full"}
     host = {"cat": "bale", "pkg": "ir.nasim"}
     before = (
@@ -1106,7 +1104,9 @@ def test_every_host_package_is_in_exactly_one_category() -> None:
 def test_delete_cause_counts_are_optional_and_read_as_zero_from_older_apps():
     item = TypingSummary.model_validate(typing_item())
     assert item.del_after_letter == 0 and item.quick_fixes == 0
-    item = TypingSummary.model_validate(typing_item(del_after_swipe=2, quick_fixes=1, suggest_picked=3))
+    item = TypingSummary.model_validate(
+        typing_item(del_after_swipe=2, quick_fixes=1, suggest_picked=3)
+    )
     assert (item.del_after_swipe, item.quick_fixes, item.suggest_picked) == (2, 1, 3)
 
 
@@ -1230,3 +1230,46 @@ async def test_product_disposable_mongo(client, rybbit, monkeypatch):
             assert not rybbit
         finally:
             await mongo.drop_database(database)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"model": "123456789"},
+        {"model": "192.168.1.1"},
+        {"network_type": "my-router"},
+        {
+            "actions": [
+                {
+                    "kind": "delete",
+                    "source": "auto",
+                    "target": "manual",
+                    "at_ms": 100,
+                    "text": "private",
+                }
+            ]
+        },
+        {
+            "actions": [
+                {"kind": "switch", "source": "voice", "target": "voice", "at_ms": 100}
+            ]
+        },
+        {
+            "actions": [
+                {"kind": "delete", "source": "manual", "target": "manual", "at_ms": 101}
+            ]
+        },
+        {
+            "actions": [
+                {"kind": "delete", "source": "manual", "target": "manual", "at_ms": 100}
+            ]
+            * 129
+        },
+    ],
+)
+async def test_bad_action_metadata(client, bad):
+    response = await _post(
+        client, [_product_pair()[0] | {"work_ms": 0, "actions": []} | bad]
+    )
+    assert response.status_code == 422
+    assert "private" not in response.text

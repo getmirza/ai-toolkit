@@ -2,11 +2,20 @@
 
 import base64
 import binascii
+import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from .actions import PROCESS_PROMPTS
 
@@ -354,6 +363,21 @@ MAX_EMOJI_CHARS = 32
 MAX_VOICE_PRINT_BYTES = 8192
 # The whole PUT body; larger requests get 413 before anything is stored.
 MAX_KEYBOARD_SYNC_BYTES = 64 * 1024
+MAX_SETTINGS = 64
+MAX_SETTING_TEXT_CHARS = 64
+SETTING_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+# A setting is a switch, a number, a choice's name or a list of names (the
+# languages that are on): never free text.
+SettingValue = (
+    StrictBool
+    | StrictInt
+    | Annotated[StrictStr, Field(max_length=MAX_SETTING_TEXT_CHARS)]
+    | Annotated[
+        list[Annotated[StrictStr, Field(max_length=MAX_SETTING_TEXT_CHARS)]],
+        Field(max_length=MAX_SETTINGS),
+    ]
+)
 
 
 def _unique_pins(values: list[str], max_chars: int) -> list[str]:
@@ -370,16 +394,30 @@ def _unique_pins(values: list[str], max_chars: int) -> list[str]:
 
 class KeyboardSyncFields(BaseModel):
     """
-    What the keyboard keeps on the account: pins and the voice print.
+    What the keyboard keeps on the account: pins, voice print and settings.
 
     The voice print is the speaker model's output (little-endian float32,
     base64), never a recording; ``voice_model`` names the model that made it.
+    ``settings`` are the keyboard's own choices (layout, sizes, switches,
+    languages) under short names; the keyboard sends them whole.
     """
 
     clip_pins: list[str] = Field(default_factory=list, max_length=MAX_CLIP_PINS)
     emoji_pins: list[str] = Field(default_factory=list, max_length=MAX_EMOJI_PINS)
     voice_print: str | None = Field(default=None, max_length=MAX_VOICE_PRINT_BYTES * 2)
     voice_model: str | None = Field(default=None, max_length=64)
+    settings: dict[str, SettingValue] | None = Field(
+        default=None, max_length=MAX_SETTINGS
+    )
+
+    @field_validator("settings")
+    @classmethod
+    def _settings(cls, value: dict | None) -> dict | None:
+        for name in value or {}:
+            if not SETTING_NAME.fullmatch(name):
+                msg = "setting names are short lower-case words"
+                raise ValueError(msg)
+        return value
 
     @field_validator("clip_pins")
     @classmethod
@@ -444,4 +482,5 @@ class KeyboardSyncSchema(TenantUserEntitySchema):
     emoji_pins: list[str] = Field(default_factory=list)
     voice_print: str | None = None
     voice_model: str | None = None
+    settings: dict[str, bool | int | str | list[str]] | None = None
     version: int = 0

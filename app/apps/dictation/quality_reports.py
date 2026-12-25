@@ -24,7 +24,7 @@ async def _snapshot(
 ) -> dict:
     query = {"created_at": {"$gte": end - timedelta(days=days * 2), "$lt": end}}
     comparison = Comparison(end, days, **filters)
-    cursor = coll.find(query, {"_id": 0}).batch_size(500)
+    cursor = coll.find(query, {"_id": 0}).sort("created_at", -1).batch_size(500)
     async with cursor:
         while batch := await cursor.to_list(length=500):
             await asyncio.to_thread(comparison.extend, batch)
@@ -99,11 +99,13 @@ async def intelligence(
     baseline_version: str | None = None,
     language: str | None = None,
     device: str | None = None,
+    model: str | None = None,
+    network_type: str | None = None,
     os_major: str | None = None,
     context: str | None = None,
     feature: Literal["swipe", "suggest", "auto", "voice", "typing"] | None = None,
 ) -> dict:
-    """Return aggregates only. Never return session IDs or raw windows."""
+    """Return aggregates and a limited action sample without persistent IDs."""
     response.headers["Cache-Control"] = "private, no-store"
     if days not in (1, 7, 14) or (
         baseline_version and (not app_version or app_version == baseline_version)
@@ -122,6 +124,8 @@ async def intelligence(
         baseline_version=baseline_version,
         language=language,
         device=device,
+        model=model,
+        network_type=network_type,
         os_major=os_major,
         context=context,
         feature=feature,

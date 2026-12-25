@@ -28,6 +28,7 @@ from utils.free_fallback.routing import begin_processing
 
 from . import diarizer, services
 from .models import TranscribeTask
+from .subtitles import cues_from_words
 
 logger = logging.getLogger(__name__)
 
@@ -354,7 +355,11 @@ async def run_free_task(uid: str) -> None:
         task, words, audio_seconds=task.audio_duration, engine=PROVIDER
     )
     saved = await services.save_result(
-        task, text, usage_amount=0.0, speaker_info=speaker_info
+        task,
+        text,
+        usage_amount=0.0,
+        cues=cues_from_words(words),
+        speaker_info=speaker_info,
     )
     diarizer.follow_up(saved, finish_speakers)
     await conditions.get_conditions().release_condition(task.uid)

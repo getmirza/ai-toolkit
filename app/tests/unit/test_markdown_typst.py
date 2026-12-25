@@ -32,7 +32,7 @@ def test_emit_markdown_raw_formulas_skips_mitex_import() -> None:
     source = emit_markdown("سلام $ x^2 $\n", raw_formulas=True)
     assert "@preview/mitex" not in source
     assert "#mitex(" not in source
-    assert '#text(" x^2 ")' in source
+    assert '#text(dir: ltr, " x^2 ")' in source
 
 
 @pytest.mark.unit
@@ -183,3 +183,27 @@ def test_an_unpaired_star_compiles_to_pdf(tmp_path: Path) -> None:
     compile_typst(typ, out, workdir=tmp_path)
 
     assert out.read_bytes().startswith(b"%PDF")
+
+
+@pytest.mark.unit
+def test_persian_document_lists_and_headings_are_right_to_left() -> None:
+    source = emit_markdown("## عنوان\n\n- انگل (Parasite): مهمان ناخوانده در بدن میزبان زندگی می‌کند\n\nHello world\n")
+    assert source.index("#set text(dir: rtl") < source.index("== ")
+    assert "#text(dir: ltr)[Hello world]" in source
+    assert "#set text(dir: rtl" not in emit_markdown("- English item\n")
+
+
+@pytest.mark.unit
+def test_document_direction_follows_the_prose_not_code_or_a_title() -> None:
+    code = "```\n" + "print(value)\n" * 40 + "```"
+    assert "#set text(dir: rtl" in emit_markdown(f"متن فارسی است\n\n{code}\n")
+    english = "# گزارش\n\n" + "This report is written in English. " * 5
+    assert "#set text(dir: rtl" not in emit_markdown(english)
+
+
+@pytest.mark.unit
+def test_persian_document_with_code_compiles() -> None:
+    pdf = markdown_text_to_pdf(
+        "## نمونه\n\n- تابع `foo(bar);` را صدا بزن\n\n```\nfoo(bar);\n```\n"
+    )
+    assert pdf.startswith(b"%PDF")
