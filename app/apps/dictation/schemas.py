@@ -484,3 +484,36 @@ class KeyboardSyncSchema(TenantUserEntitySchema):
     voice_model: str | None = None
     settings: dict[str, bool | int | str | list[str]] | None = None
     version: int = 0
+
+
+MAX_DEVICE_INSTALLS = 20
+MAX_DEVICE_VERSIONS = 30
+
+
+class DeviceReport(BaseModel):
+    """
+    The phone and app a signed-in keyboard runs on (owner, 25 Dec 2026).
+
+    No hardware number: Android gives apps no IMEI, so ``install_id`` is a
+    random id of this installation.
+    """
+
+    install_id: str = Field(..., pattern=r"^[A-Za-z0-9-]{8,64}$")
+    app_id: str = Field(..., max_length=100)
+    version: str = Field(..., max_length=40)
+    version_code: int = Field(default=0, ge=0)
+    installer: str = Field(default="", max_length=100)
+    manufacturer: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=60)
+    android: str = Field(default="", max_length=20)
+    sdk: int = Field(default=0, ge=0)
+    locale: str = Field(default="", max_length=35)
+    screen: str = Field(default="", max_length=30)
+    ram_mb: int = Field(default=0, ge=0)
+    abi: str = Field(default="", max_length=30)
+
+
+class KeyboardDeviceSchema(DeviceReport, TenantUserEntitySchema):
+    """One document per installation; ``versions`` is when each was first seen."""
+
+    versions: list[dict[str, str]] = Field(default_factory=list)

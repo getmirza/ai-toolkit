@@ -27,6 +27,7 @@ from .schemas import (
     MAX_KEYBOARD_SYNC_BYTES,
     CleanupRequest,
     CleanupResponse,
+    DeviceReport,
     FeedbackRequest,
     KeyboardSyncState,
     KeyboardSyncUpdate,
@@ -410,6 +411,17 @@ async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
     """
     ids = os.getenv("DICTATION_DEVELOPER_USERS", "").split(",")
     return {"developer": require_user_id(user) in {i.strip() for i in ids if i.strip()}}
+
+
+@router.put("/device", status_code=204)
+async def put_device(data: DeviceReport, user: UserData = Depends(auth)) -> Response:
+    """Keep which phone and app version this signed-in installation runs on."""
+    await services.save_keyboard_device(
+        tenant_id=require_tenant_id(user),
+        user_id=require_user_id(user),
+        report=data,
+    )
+    return Response(status_code=204)
 
 
 @router.get("/config")
