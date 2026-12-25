@@ -6,6 +6,7 @@ import json
 from enum import StrEnum
 from io import BytesIO
 
+import pymupdf
 from fastapi import Form
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import BaseEntitySchema
@@ -44,12 +45,48 @@ class OcrRefineMode(StrEnum):
     on = "on"
 
 
-class OcrTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
+def _first_pages(content: BytesIO, pages: int) -> BytesIO:
+    """Return a PDF of the first ``pages`` pages; anything else is unchanged."""
+    data = content.getvalue()
+    if not data.startswith(b"%PDF"):
+        return content
+    with pymupdf.open(stream=data, filetype="pdf") as document:
+        if document.page_count <= pages:
+            return content
+        document.select(list(range(pages)))
+        return BytesIO(document.tobytes(garbage=1))
+
+
+class FirstPagesMixin:
+    """Read the file to process: cut to ``max_pages`` when that is set."""
+
+    max_pages: int | None
+
+    async def file_content(self) -> BytesIO:
+        """Return the file, or its first ``max_pages`` pages."""
+        content = await self._source_content()
+        if self.max_pages and not getattr(self, "_cut", False):
+            self._file_content = content = _first_pages(content, self.max_pages)
+            self._cut = True
+        return content
+
+
+class OcrTaskSchemaCreate(
+    FirstPagesMixin, TaskCreateFieldsMixin, WorkspaceScopedSchema
+):
     """Schema for creating a new OCR task."""
 
     file_url: str = Field(
         min_length=1,
         description="The URL of the file or base64 encoded data to be OCRed",
+    )
+    max_pages: int | None = Field(
+        None,
+        ge=1,
+        description=(
+            "Process only the first pages of a PDF (a user whose credit covers "
+            "part of a file). Only those pages are read and charged."
+        ),
     )
     webhook_custom_headers: dict | None = Field(
         None, description="Custom headers to send with the OCR result"
@@ -92,7 +129,7 @@ class OcrTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
         """Check if the file URL points to a PDF file."""
         return self.file_url.endswith(".pdf")
 
-    async def file_content(self) -> BytesIO:
+    async def _source_content(self) -> BytesIO:
         """Fetch and return file content from URL or data URL."""
         if hasattr(self, "_file_content"):
             return getattr(self, "_file_content", BytesIO())
@@ -203,6 +240,7 @@ class OcrTaskBase64Schema(TaskCreateFieldsMixin):
 
 
 class OcrTaskSchema(
+    FirstPagesMixin,
     InlineSourceGuardMixin,
     FreeFallbackFieldsMixin,
     StoredTaskMixin,
@@ -220,6 +258,7 @@ class OcrTaskSchema(
     ocr_engine: OcrEngineType | None = None
     ocr_refine: OcrRefineMode | None = None
     ocr_instruction: str | None = None
+    max_pages: int | None = None
     result: str | None = None
     usage_amount: float | None = None
     usage_id: str | None = None
@@ -230,7 +269,7 @@ class OcrTaskSchema(
         """Check if the file URL points to a PDF file."""
         return self.file_url.endswith(".pdf")
 
-    async def file_content(self) -> BytesIO:
+    async def _source_content(self) -> BytesIO:
         """Fetch and return file content from URL or data URL."""
         if hasattr(self, "_file_content"):
             return getattr(self, "_file_content", BytesIO())

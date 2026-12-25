@@ -1,0 +1,47 @@
+"""A file can be processed only up to the pages the user's credit covers."""
+
+import base64
+from io import BytesIO
+
+import pymupdf
+import pytest
+
+from apps.ocr.schemas import OcrTaskSchema, OcrTaskSchemaCreate
+
+
+def pdf_url(pages: int) -> str:
+    with pymupdf.open() as document:
+        for _ in range(pages):
+            document.new_page()
+        data = document.tobytes()
+    return "data:application/pdf;base64," + base64.b64encode(data).decode()
+
+
+async def page_count(task: OcrTaskSchemaCreate) -> int:
+    content = await task.file_content()
+    with pymupdf.open(stream=BytesIO(content.getvalue()), filetype="pdf") as document:
+        return document.page_count
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_only_the_first_pages_are_processed_even_when_read_twice() -> None:
+    task = OcrTaskSchemaCreate(file_url=pdf_url(9), max_pages=4)
+    assert await page_count(task) == 4
+    assert await page_count(task) == 4
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_without_a_limit_or_with_a_short_file_nothing_is_cut() -> None:
+    assert await page_count(OcrTaskSchemaCreate(file_url=pdf_url(3))) == 3
+    assert await page_count(OcrTaskSchemaCreate(file_url=pdf_url(3), max_pages=50)) == 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_the_stored_task_reads_the_same_cut_file() -> None:
+    task = OcrTaskSchema(
+        user_id="u", tenant_id="t", file_url=pdf_url(9), max_pages=2
+    )
+    assert await page_count(task) == 2

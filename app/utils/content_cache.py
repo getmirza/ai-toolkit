@@ -161,7 +161,7 @@ async def cache_key(task: ExtractionTask) -> str | None:
         return None
     options = {
         key: getattr(task, key, None)
-        for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction")
+        for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction", "max_pages")
     }
     if type(task).__name__ == "TranscribeTask":
         options.update({
