@@ -14,7 +14,12 @@ class PrompticTask(TenantUserEntity, PrompticSchema):
     class Settings(TenantUserEntity.Settings):
         """Beanie document settings with promptic indexes."""
 
-        name = "promptic"
+        # The base Settings is abstract; inheriting that would drop this model from
+        # the startup model discovery (fastapi_mongo_base.db.mongo).
+        __abstract__ = False
+        # Without discovery the model used its parent's collection, so production
+        # tasks are stored there. Keep the name, or those tasks disappear.
+        name = "TenantUserEntity"
         indexes: ClassVar[list[IndexModel]] = [
             *TenantUserEntity.Settings.indexes,
             IndexModel([("idempotency_key", ASCENDING)]),
