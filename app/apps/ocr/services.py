@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -126,6 +127,28 @@ class PipelineAssets(Protocol):
 
     def get_assets(self) -> list[dict]:
         """Return uploaded/local figure assets from a finished pipeline run."""
+
+
+async def _short_of_coins(task: OcrTask, pages: int, engine: str) -> str | None:
+    """
+    Return the error report when the balance does not cover ``pages``.
+
+    Compares the balance with the price that will be metered, not with the
+    number of pages: a page costs more than a coin.
+    """
+    # In Decimal like the balance: as a float 8.4 is above Decimal("8.4").
+    estimate = finance.estimate_ocr_cost(pages=pages, engine=engine)
+    cost = Decimal(str(round(estimate, 2)))
+    quota = await finance.check_quota(
+        task.user_id,
+        cost,
+        raise_exception=False,
+        workspace_id=task.workspace_id,
+    )
+    if quota >= cost:
+        return None
+    logging.error("Insufficient quota for task %s", task.uid)
+    return f"insufficient_quota:{quota}:{cost}"
 
 
 async def _meter_usage(
@@ -275,17 +298,8 @@ async def _process_fast_single_page(
         if not pages:
             return None
 
-        quota = await finance.check_quota(
-            task.user_id,
-            len(pages),
-            raise_exception=False,
-            workspace_id=task.workspace_id,
-        )
-        if quota < len(pages):
-            logging.error("Insufficient quota for task %s", task.uid)
-            return await _route_unfunded(
-                task, f"insufficient_quota:{quota}:{len(pages)}"
-            )
+        if short := await _short_of_coins(task, len(pages), engine.value):
+            return await _route_unfunded(task, short)
 
         text_pages = await process_pages_batch(pages, max_concurrent=10, model=model)
         result = "\n\n".join([t for t in text_pages if t])
@@ -341,16 +355,8 @@ async def _run_legacy_engine_ocr(
             task, f"Failed to prepare pages for file type: {file_type}"
         )
 
-    # Check quota
-    quota = await finance.check_quota(
-        task.user_id,
-        len(pages),
-        raise_exception=False,
-        workspace_id=task.workspace_id,
-    )
-    if quota < len(pages):
-        logging.error("Insufficient quota for task %s", task.uid)
-        return await _route_unfunded(task, f"insufficient_quota:{quota}:{len(pages)}")
+    if short := await _short_of_coins(task, len(pages), engine.value):
+        return await _route_unfunded(task, short)
 
     if engine in (OcrEngineType.paddle, OcrEngineType.paddleocr_vl_1_5):
         text_pages: list[str] | list[str | None] = await process_pages_with_paddle(
@@ -696,14 +702,8 @@ async def _process_with_pipeline(
     page_count = count_pdf_bytes(file_content) if file_type == "application/pdf" else 1
     if page_count < 1:
         return await save_error(task, "Document has no pages")
-    quota = await finance.check_quota(
-        task.user_id,
-        page_count,
-        raise_exception=False,
-        workspace_id=task.workspace_id,
-    )
-    if quota < page_count:
-        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
+    if short := await _short_of_coins(task, page_count, engine.value):
+        return await _route_unfunded(task, short)
 
     pipeline = DocumentPipeline(
         dpi=getattr(Settings, "ocr_pipeline_dpi", 300),
@@ -1003,14 +1003,8 @@ async def _process_with_document_intelligence(
     page_count = count_pdf_bytes(file_content) if file_type == "application/pdf" else 1
     if page_count < 1:
         return await save_error(task, "Document has no pages")
-    quota = await finance.check_quota(
-        task.user_id,
-        page_count,
-        raise_exception=False,
-        workspace_id=task.workspace_id,
-    )
-    if quota < page_count:
-        return await _route_unfunded(task, f"insufficient_quota:{quota}:{page_count}")
+    if short := await _short_of_coins(task, page_count, engine.value):
+        return await _route_unfunded(task, short)
 
     filename = f"document{_EXTENSION_BY_MIME.get(file_type, '')}"
     tall = _split_tall_pages(file_content, file_type)

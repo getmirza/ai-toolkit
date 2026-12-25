@@ -2,6 +2,7 @@
 
 import logging
 import shutil
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 
@@ -67,13 +68,14 @@ async def process_compressed_archive(
 
     results = await archive_utils.run_directory_files(temp_dir, get_pages)
     total_pages = sum(pages for pages in results if pages)
+    cost = Decimal(str(round(finance.estimate_ocr_cost(pages=total_pages), 2)))
     quota = await finance.check_quota(
         task.user_id,
-        total_pages,
+        cost,
         raise_exception=False,
         workspace_id=task.workspace_id,
     )
-    if quota < total_pages:
+    if quota < cost:
         return await save_error(task, "Insufficient quota")
 
     await archive_utils.process_directory_files(
