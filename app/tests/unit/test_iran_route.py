@@ -141,7 +141,24 @@ class TestWebpage:
     async def test_a_login_page_is_not_given_as_the_content(self) -> None:
         task = await self._run(LOGIN)
         assert task.task_status == TaskStatusEnum.error
-        assert task.result == "Jina Reader error: 422"
+        assert task.result == "link_login_required"
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            # A public article with a login pop-up in the header.
+            "<header><div class='modal'><input type='password'></div></header>"
+            "<p>" + "متن عمومی. " * 40 + "</p>",
+            # ASP.NET: the whole page is one form, with a login box in it.
+            "<form id='aspnetForm'><input type='password'><p>"
+            + "متن عمومی. " * 300
+            + "</p></form>",
+        ],
+    )
+    async def test_a_public_page_with_a_login_box_is_read(self, page) -> None:
+        task = await self._run(page.encode())
+        assert task.task_status == TaskStatusEnum.completed
+        assert "متن عمومی" in task.result
 
     async def test_an_unreachable_page_keeps_the_reader_error(self) -> None:
         task = await self._run(None)

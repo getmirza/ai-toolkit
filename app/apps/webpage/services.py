@@ -36,19 +36,31 @@ _MIN_PAGE_CHARS = 200
 _LOGIN_PAGE_CHARS = 2000
 
 
+# Task error code the bot turns into "this link asks you to sign in".
+LOGIN_REQUIRED_CODE = "link_login_required"
+
+
+class LoginWallError(Exception):
+    """The link leads to a sign-in page, not to content."""
+
+
 def _readable_text(body: bytes) -> str | None:
-    """Title and visible text of an HTML page; None for a login wall or a shell."""
+    """Title and visible text of an HTML page; None for an empty shell."""
     soup = BeautifulSoup(body, "html.parser")
-    asks_password = soup.find("input", {"type": "password"}) is not None
     title = soup.title.get_text(strip=True) if soup.title else ""
+    # Side login boxes and pop-ups sit on public pages too; drop them first.
+    # Forms stay: ASP.NET sites wrap the whole page in one.
     for tag in soup(["script", "style", "noscript", "template", "nav", "footer",
-                     "header", "aside", "form", "head"]):  # fmt: skip
+                     "header", "aside", "head"]):  # fmt: skip
         tag.decompose()
+    for popup in soup.select("[class*=modal], [role=dialog]"):
+        popup.decompose()
+    asks_password = soup.find("input", {"type": "password"}) is not None
     lines = (line.strip() for line in soup.get_text("\n").splitlines())
     text = "\n".join(line for line in lines if line)
     if asks_password and len(text) < _LOGIN_PAGE_CHARS:
         iran_route.ATTEMPTS.inc(kind="webpage", outcome="login")
-        return None
+        raise LoginWallError
     if len(text) < _MIN_PAGE_CHARS:
         return None
     return f"Title: {title}\n\n{text}" if title else text
@@ -66,6 +78,8 @@ async def _read_from_iran(url: str) -> str | None:
     # Parsing a large page takes seconds; keep it off the event loop.
     try:
         return await asyncio.to_thread(_readable_text, fetched[1])
+    except LoginWallError:
+        raise
     except Exception:
         # Hostile markup (very deep nesting) must not leave the task unfinished.
         logger.warning("iran_route.unreadable_page", exc_info=True)
@@ -91,8 +105,12 @@ async def _read_page(url: str) -> tuple[str | None, str, str]:
         if content.strip():
             return content, "jina-reader", ""
         error = "No content extracted from webpage"
-    if retry and (content := await _read_from_iran(url)):
-        return content, "iran-route", ""
+    if retry:
+        try:
+            if content := await _read_from_iran(url):
+                return content, "iran-route", ""
+        except LoginWallError:
+            return None, "", LOGIN_REQUIRED_CODE
     return None, "", error
 
 
