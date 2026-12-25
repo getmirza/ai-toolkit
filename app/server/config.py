@@ -409,6 +409,8 @@ class Settings(config.Settings):
     )
 
     minutes_price: float = float(os.getenv("MINUTES_PRICE", 1))
+    # SOCKS tunnel to a server in Iran, for links unreachable from here.
+    iran_proxy_url: str | None = os.getenv("IRAN_PROXY_URL") or None
     pricing: ClassVar[dict] = json.loads(os.getenv("AI_TOOLKIT_PRICING", "{}"))
 
     transcribe_enable_chunking: bool = (

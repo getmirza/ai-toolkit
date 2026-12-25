@@ -6,6 +6,7 @@ from io import BytesIO
 
 import httpx
 
+from . import iran_route
 from .gdrive import (
     gdrive_direct_download_url,
     is_gdrive_url,
@@ -158,14 +159,38 @@ async def _maybe_confirm_gdrive_download(
 
 
 async def download_bytes(url: str, *, http_timeout: float | None = 120.0) -> BytesIO:
-    """Download a URL into an in-memory bytes buffer with SSRF protection."""
+    """
+    Download a URL into an in-memory bytes buffer with SSRF protection.
+
+    A network failure or location refusal is tried once more from Iran; if that
+    fails too, the first error is the one raised.
+    """
     assert_safe_url(url)
+    # Drive refuses Iran, so a second try there cannot help.
+    second_try = not is_gdrive_url(url) and iran_route.allowed_for(url)
+    try:
+        return await _download_direct(url, http_timeout, short_connect=second_try)
+    except httpx.HTTPError as exc:
+        if second_try and iran_route.worth_retrying(exc):
+            fetched = await iran_route.try_fetch(url, "file")
+            if fetched is not None:
+                return BytesIO(fetched[1])
+        raise
+
+
+async def _download_direct(
+    url: str, http_timeout: float | None, *, short_connect: bool
+) -> BytesIO:
+    """Fetch from this server, with the retries our own storage needs."""
     download_url = resolve_gdrive_download_url(url) if is_gdrive_url(url) else url
     assert_safe_url(download_url)
 
     async with httpx.AsyncClient(
         follow_redirects=False,
-        timeout=http_timeout,
+        # A silent host should not use the whole timeout before the second try.
+        timeout=httpx.Timeout(http_timeout, connect=iran_route.CONNECT_SECONDS)
+        if short_connect
+        else http_timeout,
     ) as client:
         # Media storage can be eventually consistent immediately after an
         # upload: the object may briefly 404 or return an empty/truncated

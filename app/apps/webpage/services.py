@@ -1,13 +1,15 @@
-"""Webpage extraction services using Jina Reader."""
+"""Webpage extraction services: Jina Reader, then the Iran route."""
 
 import logging
 import re
 from urllib.parse import urlparse
 
 import httpx
+from bs4 import BeautifulSoup
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
 from utils.billing import finance
+from utils.downloaders import iran_route
 
 from .models import WebpageTask
 
@@ -27,8 +29,65 @@ def _page_title(content: str, url: str) -> str:
     return path_name.replace("-", " ").replace("_", " ").strip() or parsed.netloc
 
 
+# Less text than this is an empty shell or an error page, not the content.
+_MIN_PAGE_CHARS = 200
+# A password box on a page shorter than this is a login wall, not an article.
+_LOGIN_PAGE_CHARS = 2000
+
+
+def _readable_text(body: bytes) -> str | None:
+    """Title and visible text of an HTML page; None for a login wall or a shell."""
+    soup = BeautifulSoup(body, "html.parser")
+    asks_password = soup.find("input", {"type": "password"}) is not None
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    for tag in soup(["script", "style", "noscript", "template", "nav", "footer",
+                     "header", "aside", "form", "head"]):  # fmt: skip
+        tag.decompose()
+    lines = (line.strip() for line in soup.get_text("\n").splitlines())
+    text = "\n".join(line for line in lines if line)
+    if asks_password and len(text) < _LOGIN_PAGE_CHARS:
+        iran_route.ATTEMPTS.inc(kind="webpage", outcome="login")
+        return None
+    if len(text) < _MIN_PAGE_CHARS:
+        return None
+    return f"Title: {title}\n\n{text}" if title else text
+
+
+async def _read_from_iran(url: str) -> str | None:
+    """Read the page ourselves from Iran, when the reader service cannot."""
+    if not iran_route.allowed_for(url):
+        return None
+    fetched = await iran_route.try_fetch(url, "webpage")
+    if fetched is None or "html" not in fetched[0]:
+        return None
+    return _readable_text(fetched[1])
+
+
+async def _read_page(url: str) -> tuple[str | None, str, str]:
+    """Return (content, provider, error); content is None when both ways fail."""
+    reader_url = f"{JINA_READER_BASE}{url}"
+    retry = True
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            response = await client.get(reader_url)
+            response.raise_for_status()
+            content = response.text
+    except httpx.HTTPStatusError as exc:
+        error = f"Jina Reader error: {exc.response.status_code}"
+        retry = exc.response.status_code != 404
+    except httpx.RequestError as exc:
+        error = f"Request failed: {exc}"
+    else:
+        if content.strip():
+            return content, "jina-reader", ""
+        error = "No content extracted from webpage"
+    if retry and (content := await _read_from_iran(url)):
+        return content, "iran-route", ""
+    return None, "", error
+
+
 async def process_webpage(task: WebpageTask) -> WebpageTask:
-    """Fetch readable page content via Jina Reader and save the result."""
+    """Fetch readable page content and save the result."""
     amount = finance.estimate_fixed_cost("webpage", "per_request")
     quota = await finance.check_quota(
         task.user_id,
@@ -41,26 +100,10 @@ async def process_webpage(task: WebpageTask) -> WebpageTask:
         await task.save_report("insufficient_quota")
         return task
 
-    reader_url = f"{JINA_READER_BASE}{task.url}"
-    try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-            response = await client.get(reader_url)
-            response.raise_for_status()
-            content = response.text
-    except httpx.HTTPStatusError as exc:
+    content, provider, error = await _read_page(task.url)
+    if content is None:
         task.task_status = TaskStatusEnum.error
-        task.result = f"Jina Reader error: {exc.response.status_code}"
-        await task.save_report(task.result)
-        return task
-    except httpx.RequestError as exc:
-        task.task_status = TaskStatusEnum.error
-        task.result = f"Request failed: {exc}"
-        await task.save_report(task.result)
-        return task
-
-    if not content.strip():
-        task.task_status = TaskStatusEnum.error
-        task.result = "No content extracted from webpage"
+        task.result = error
         await task.save_report(task.result)
         return task
 
@@ -73,7 +116,7 @@ async def process_webpage(task: WebpageTask) -> WebpageTask:
             amount,
             meta_data={
                 "service": "webpage",
-                "provider": "jina-reader",
+                "provider": provider,
                 "task_uid": task.uid,
             },
             workspace_id=task.workspace_id,
@@ -83,7 +126,7 @@ async def process_webpage(task: WebpageTask) -> WebpageTask:
     task.usage_amount = float(usage.amount) if usage else amount
     task.usage_id = usage.uid if usage else None
     task.provider_meta = {
-        "provider": "jina-reader",
+        "provider": provider,
         "url": task.url,
         "title": _page_title(content, task.url),
         "usage": {"amount": amount},

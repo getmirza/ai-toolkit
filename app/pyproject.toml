@@ -1,6 +1,6 @@
 [project]
 name = "ai-tools"
-version = "0.1.206"
+version = "0.1.207"
 description = "AI Toolkit — multi-model AI processing service with an OpenAI-compatible upstream for chat, media, language, and document workflows"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -11,7 +11,8 @@ dependencies = [
     "fastapi-mongo-base[sentry]>=1.8.13",
     # 3.x drops StarletteIntegration(transaction_style=...); the server did not start (15 Dec 2026).
     "sentry-sdk>=2.78,<3",
-    "httpx>=0.28.1",
+    "httpx[socks]>=0.28.1",
+    "beautifulsoup4>=4.12",
     "latex2mathml>=3.77.0",
     "matplotlib>=3.10",
     "opencv-python-headless>=4.10.0",
