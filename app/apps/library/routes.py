@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from usso import UserData
 
-from utils.auth import require_tenant_id, require_user_id
+from utils.auth import require_tenant_id, require_user_id, resolve_on_behalf_ids
 from utils.tracing import get_trace_id
 from utils.usso import get_usso
 
@@ -249,19 +249,30 @@ async def upsert_ask_thread_message(
 
 
 @router.post("/ask", response_model=AskResponse)
-async def ask_library(data: AskRequest, user: UserData = Depends(auth)) -> AskResponse:
+async def ask_library(
+    data: AskRequest, request: Request, user: UserData = Depends(auth)
+) -> AskResponse:
     """
     Answer a question from one file or the whole library, citing file and moment.
 
     Charged from the account's credit only when the model is asked; a question
-    with nothing to go on (no ready text, no matching passage) is free.
+    with nothing to go on (no ready text, no matching passage) is free. A service
+    key with AI admin may name the user it asks for (the bot), like /convert.
     """
     tenant_id, user_id = _who(user)
     workspace = getattr(user, "workspace_id", None)
+    user_id, workspace = resolve_on_behalf_ids(
+        request,
+        user_id,
+        workspace if isinstance(workspace, str) else None,
+        user=user,
+        override_user_id=data.user_id,
+        override_workspace_id=data.workspace_id,
+    )
     return await ask.run(
         data,
         tenant_id=tenant_id,
         user_id=user_id,
-        workspace_id=workspace if isinstance(workspace, str) else None,
+        workspace_id=workspace,
         trace_id=get_trace_id(),
     )

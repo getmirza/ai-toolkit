@@ -278,6 +278,9 @@ class AskRequest(BaseModel):
     thread_ref: ClientRef | None = None
     question_ref: ClientRef | None = None
     answer_ref: ClientRef | None = None
+    # A service key acting for a user (the bot); ignored for signed-in people.
+    user_id: str | None = Field(default=None, max_length=64)
+    workspace_id: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def _thread_needs_message_refs(self) -> AskRequest:
