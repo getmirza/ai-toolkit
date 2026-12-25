@@ -161,7 +161,7 @@ async def cache_key(task: ExtractionTask) -> str | None:
         return None
     options = {
         key: getattr(task, key, None)
-        for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction", "max_pages")
+        for key in ("provider", "model", "ocr_engine", "ocr_refine", "ocr_instruction")
     }
     if type(task).__name__ == "TranscribeTask":
         options.update({
@@ -186,6 +186,9 @@ async def cache_key(task: ExtractionTask) -> str | None:
             options["economy_engine"] = 2
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
+        if ocr.max_pages:
+            # Only when set: a new key for every file would forget saved results.
+            options["max_pages"] = ocr.max_pages
         options.update({
             "ocr_engine": ocr.ocr_engine or Settings.ocr_engine,
             "ocr_refine": ocr.ocr_refine or ("on" if Settings.ocr_refine else "off"),
