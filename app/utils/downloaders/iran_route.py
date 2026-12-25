@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 MAX_BYTES = 200 * 1024 * 1024
 TOTAL_SECONDS = 300.0
 CONNECT_SECONDS = 15.0
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+# A file is held in memory and passes through a small server: a few at a time.
+_SLOTS = asyncio.Semaphore(3)
 # Refusals that can depend on where the request comes from.
 _RETRY_STATUS = frozenset({403, 451})
 # Ours answer from anywhere; do not send our own files through Iran.
@@ -64,10 +67,20 @@ def worth_retrying(exc: httpx.HTTPError) -> bool:
     return isinstance(exc, httpx.TransportError)
 
 
-async def fetch(url: str) -> tuple[str, bytes]:
-    """Return (content type, body) of ``url`` fetched from Iran."""
+async def fetch(
+    url: str, *, max_bytes: int = MAX_BYTES, only_type: str = ""
+) -> tuple[str, bytes]:
+    """
+    Return (content type, body) of ``url`` fetched from Iran.
+
+    ``only_type`` must appear in the content type, checked before the body is
+    read. When every slot is taken the call fails at once instead of queueing.
+    """
     assert_safe_url(url, allow_data=False)
+    if _SLOTS.locked():
+        raise httpx.TransportError("Iran route busy")
     async with (
+        _SLOTS,
         asyncio.timeout(TOTAL_SECONDS),
         httpx.AsyncClient(
             proxy=Settings.iran_proxy_url,
@@ -82,20 +95,25 @@ async def fetch(url: str) -> tuple[str, bytes]:
                     assert_safe_url(url, allow_data=False)
                     continue
                 response.raise_for_status()
+                content_type = response.headers.get("content-type", "")
+                if only_type not in content_type:
+                    raise httpx.TransportError("unwanted content type")
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body += chunk
-                    if len(body) > MAX_BYTES:
+                    if len(body) > max_bytes:
                         raise TooLargeError("too large for the Iran route")
-                return response.headers.get("content-type", ""), bytes(body)
+                return content_type, bytes(body)
     raise httpx.TransportError("too many redirects")
 
 
-async def try_fetch(url: str, kind: str) -> tuple[str, bytes] | None:
+async def try_fetch(
+    url: str, kind: str, *, max_bytes: int = MAX_BYTES, only_type: str = ""
+) -> tuple[str, bytes] | None:
     """``fetch`` that records the outcome and returns None on any failure."""
     host = urlparse(url).hostname
     try:
-        result = await fetch(url)
+        result = await fetch(url, max_bytes=max_bytes, only_type=only_type)
     except Exception as exc:
         ATTEMPTS.inc(kind=kind, outcome="failed")
         logger.warning(

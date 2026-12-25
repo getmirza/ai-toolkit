@@ -1,5 +1,6 @@
 """Webpage extraction services: Jina Reader, then the Iran route."""
 
+import asyncio
 import logging
 import re
 from urllib.parse import urlparse
@@ -57,10 +58,13 @@ async def _read_from_iran(url: str) -> str | None:
     """Read the page ourselves from Iran, when the reader service cannot."""
     if not iran_route.allowed_for(url):
         return None
-    fetched = await iran_route.try_fetch(url, "webpage")
-    if fetched is None or "html" not in fetched[0]:
+    fetched = await iran_route.try_fetch(
+        url, "webpage", max_bytes=iran_route.MAX_PAGE_BYTES, only_type="html"
+    )
+    if fetched is None:
         return None
-    return _readable_text(fetched[1])
+    # Parsing a large page takes seconds; keep it off the event loop.
+    return await asyncio.to_thread(_readable_text, fetched[1])
 
 
 async def _read_page(url: str) -> tuple[str | None, str, str]:

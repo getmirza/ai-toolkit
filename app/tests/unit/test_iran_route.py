@@ -1,5 +1,6 @@
 """The second try through the Iran route for links our server cannot fetch."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -50,6 +51,36 @@ class TestPolicy:
         monkeypatch.setattr(Settings, "iran_proxy_url", "socks5://tunnel:1080")
         with pytest.raises(Exception, match=r"rivate|locked"):
             await iran_route.fetch("http://127.0.0.1/")
+
+
+@pytest.mark.unit
+class TestLimits:
+    @pytest.fixture
+    def server(self, route, monkeypatch):
+        monkeypatch.setattr(iran_route, "assert_safe_url", lambda *a, **k: None)
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, headers={"content-type": "video/mp4"}, content=b"x" * 100
+            )
+        )
+        real = httpx.AsyncClient
+        monkeypatch.setattr(
+            iran_route.httpx,
+            "AsyncClient",
+            lambda **_: real(transport=transport),
+        )
+
+    async def test_size_and_type_are_bounded(self, server) -> None:
+        assert (await iran_route.fetch(URL))[1] == b"x" * 100
+        with pytest.raises(iran_route.TooLargeError):
+            await iran_route.fetch(URL, max_bytes=10)
+        with pytest.raises(httpx.TransportError, match="content type"):
+            await iran_route.fetch(URL, only_type="html")
+
+    async def test_a_full_route_fails_at_once(self, server, monkeypatch) -> None:
+        monkeypatch.setattr(iran_route, "_SLOTS", asyncio.Semaphore(0))
+        with pytest.raises(httpx.TransportError, match="busy"):
+            await iran_route.fetch(URL)
 
 
 @pytest.mark.unit
