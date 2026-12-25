@@ -38,9 +38,13 @@ ATTEMPTS = REGISTRY.register(
     Counter(
         "mirza_toolkit_iran_route_total",
         "Second tries through the Iran route, by what was fetched and how it ended.",
-        {"kind": ("file", "webpage"), "outcome": ("ok", "failed", "login")},
+        {"kind": ("file", "webpage"), "outcome": ("ok", "failed", "busy", "login")},
     )
 )
+
+
+class BusyError(httpx.TransportError):
+    """Every slot of the route is taken."""
 
 
 class TooLargeError(httpx.TransportError):
@@ -78,7 +82,7 @@ async def fetch(
     """
     assert_safe_url(url, allow_data=False)
     if _SLOTS.locked():
-        raise httpx.TransportError("Iran route busy")
+        raise BusyError("Iran route busy")
     async with (
         _SLOTS,
         asyncio.timeout(TOTAL_SECONDS),
@@ -115,7 +119,8 @@ async def try_fetch(
     try:
         result = await fetch(url, max_bytes=max_bytes, only_type=only_type)
     except Exception as exc:
-        ATTEMPTS.inc(kind=kind, outcome="failed")
+        outcome = "busy" if isinstance(exc, BusyError) else "failed"
+        ATTEMPTS.inc(kind=kind, outcome=outcome)
         logger.warning(
             "iran_route.failed kind=%s host=%s %s", kind, host, type(exc).__name__
         )

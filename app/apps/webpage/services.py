@@ -64,7 +64,13 @@ async def _read_from_iran(url: str) -> str | None:
     if fetched is None:
         return None
     # Parsing a large page takes seconds; keep it off the event loop.
-    return await asyncio.to_thread(_readable_text, fetched[1])
+    try:
+        return await asyncio.to_thread(_readable_text, fetched[1])
+    except Exception:
+        # Hostile markup (very deep nesting) must not leave the task unfinished.
+        logger.warning("iran_route.unreadable_page", exc_info=True)
+        iran_route.ATTEMPTS.inc(kind="webpage", outcome="failed")
+        return None
 
 
 async def _read_page(url: str) -> tuple[str | None, str, str]:
