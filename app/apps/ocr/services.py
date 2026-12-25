@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -135,7 +136,9 @@ async def _short_of_coins(task: OcrTask, pages: int, engine: str) -> str | None:
     Compares the balance with the price that will be metered, not with the
     number of pages: a page costs more than a coin.
     """
-    cost = round(finance.estimate_ocr_cost(pages=pages, engine=engine), 2)
+    # In Decimal like the balance: as a float 8.4 is above Decimal("8.4").
+    estimate = finance.estimate_ocr_cost(pages=pages, engine=engine)
+    cost = Decimal(str(round(estimate, 2)))
     quota = await finance.check_quota(
         task.user_id,
         cost,
@@ -145,7 +148,7 @@ async def _short_of_coins(task: OcrTask, pages: int, engine: str) -> str | None:
     if quota >= cost:
         return None
     logging.error("Insufficient quota for task %s", task.uid)
-    return f"insufficient_quota:{quota}:{cost:.10g}"
+    return f"insufficient_quota:{quota}:{cost}"
 
 
 async def _meter_usage(

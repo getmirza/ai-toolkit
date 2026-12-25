@@ -67,3 +67,18 @@ async def test_the_balance_is_compared_with_the_price_not_the_page_count() -> No
         patch.object(services.finance, "check_quota", AsyncMock(return_value=274)),
     ):
         assert await services._short_of_coins(task, 228, "pipeline") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_a_balance_equal_to_the_price_is_enough() -> None:
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from apps.ocr import services
+
+    task = SimpleNamespace(uid="t", user_id="u", workspace_id=None)
+    balance = AsyncMock(return_value=Decimal("8.4"))
+    with patch.object(services.finance, "check_quota", balance):
+        assert await services._short_of_coins(task, 7, "pipeline") is None

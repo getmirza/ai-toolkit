@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -364,7 +365,7 @@ class TestOcrQuotaAndErrorHandling:
 
         # Verify quota was checked with correct parameters
         mock_check_quota.assert_called_once_with(
-            "user_123", 2.4, raise_exception=False, workspace_id=None
+            "user_123", Decimal("2.4"), raise_exception=False, workspace_id=None
         )
 
     async def test_usage_metered_after_processing(self) -> None:
