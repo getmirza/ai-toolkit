@@ -153,10 +153,10 @@ DEFAULT_PRICING: PricingConfig = {
         "per_minute": 0.1,
         "minimum": 1.0,
     },
-    # Subtitled video: the same local re-encode, so the same price.
+    # Subtitled video: owner's price (2026-12-25), exactly 1.2 per minute.
     "subtitle_video": {
         "markup": 1.0,
-        "per_minute": 0.1,
+        "per_minute": 1.2,
         "minimum": 1.0,
     },
 }

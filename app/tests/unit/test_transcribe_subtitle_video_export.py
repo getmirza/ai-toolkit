@@ -54,12 +54,22 @@ def _brightest_bottom_pixel(path: Path, at: float) -> int:
 
 
 @pytest.mark.unit
+class TestPrice:
+    def test_one_minute_costs_one_point_two_coins_with_a_floor_of_one(self) -> None:
+        assert finance.estimate_subtitle_video_cost(10) == 12.0
+        assert finance.estimate_subtitle_video_cost(1) == 1.2
+        assert finance.estimate_subtitle_video_cost(0.05) == 1.0
+
+
+@pytest.mark.unit
 class TestFilter:
     def test_the_filter_scales_draws_the_file_and_gives_plain_pixels(self) -> None:
         filtergraph = export.build_video_filter(720, Path("/tmp/x/subtitles.srt"))
         assert filtergraph.startswith("scale=-2:'min(720,")
         assert "subtitles=/tmp/x/subtitles.srt:force_style='" in filtergraph
         assert "FontName=Vazirmatn" in filtergraph
+        # Direction is taken from each line, or Persian punctuation jumps sides.
+        assert "Encoding=-1" in filtergraph
         assert filtergraph.endswith("format=yuv420p")
 
 
