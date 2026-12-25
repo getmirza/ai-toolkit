@@ -290,3 +290,21 @@ def test_action_sample_bound():
     assert len(data["recent_actions"]) == 50
     assert data["action_groups"][0]["count"] == 384
     assert data["action_groups"][0]["sessions"] == 3
+
+
+def test_golden_goal_counts_actual_transitions_without_claiming_failure():
+    actions = [
+        {"kind": "switch", "source": "voice", "target": "manual", "at_ms": 100},
+        {"kind": "switch", "source": "manual", "target": "voice", "at_ms": 200},
+        {"kind": "delete_word", "source": "suggest", "target": "manual", "at_ms": 300},
+        {"kind": "auto_undo", "source": "auto", "target": "manual", "at_ms": 400},
+    ]
+    data = analyze(
+        [row(actions=actions, work_ms=400, auto_applied=1, auto_reversed=1)], NOW, 7
+    )
+    assert data["current"]["voice_returns"] == 1
+    assert data["current"]["backspaces"] == 1
+    assert data["current"]["auto_undos"] == 1
+    assert data["current"]["voice_fallback"] is None
+    assert data["action_groups"][0]["kind"] == "auto_undo"
+    assert analyze([row()], NOW, 7)["current"]["voice_returns"] is None

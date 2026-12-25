@@ -15,6 +15,8 @@ from apps.dictation import routes, services
 from apps.dictation.schemas import (
     MAX_CLIP_PIN_CHARS,
     MAX_EMOJI_PINS,
+    MAX_SETTING_TEXT_CHARS,
+    MAX_SETTINGS,
     KeyboardSyncUpdate,
 )
 
@@ -46,6 +48,38 @@ class TestKeyboardSyncUpdate:
                 KeyboardSyncUpdate(voice_print=bad, voice_model="campp")
         with pytest.raises(ValidationError):
             KeyboardSyncUpdate(voice_print=PRINT)
+
+    def test_settings_are_plain_values_under_short_names(self) -> None:
+        settings = {
+            "key_borders": True,
+            "height": 115,
+            "symbols_layout": "samsung",
+            "languages": ["fa", "en"],
+        }
+        assert KeyboardSyncUpdate(settings=settings).settings == settings
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"Key Borders": True},
+            {"x" * 41: True},
+            {"note": "x" * (MAX_SETTING_TEXT_CHARS + 1)},
+            {"languages": ["x" * (MAX_SETTING_TEXT_CHARS + 1)]},
+            {"languages": [1, 2]},
+            {"nested": {"a": 1}},
+            {"ratio": 1.5},
+            {"nothing": None},
+            {f"k{i}": True for i in range(MAX_SETTINGS + 1)},
+        ],
+    )
+    def test_settings_refuse_free_text_and_odd_shapes(self, bad: dict) -> None:
+        with pytest.raises(ValidationError):
+            KeyboardSyncUpdate(settings=bad)
+
+    def test_settings_left_out_are_not_a_change(self) -> None:
+        assert "settings" not in KeyboardSyncUpdate(emoji_pins=[]).model_dump(
+            exclude_unset=True
+        )
 
     def test_only_the_fields_sent_are_changes(self) -> None:
         data = KeyboardSyncUpdate(emoji_pins=["😀"])
@@ -171,6 +205,7 @@ class TestKeyboardSyncServices:
         assert update["version"] == 0
         assert "voice_print" not in update
         assert "voice_model" not in update
+        assert "settings" not in update
 
 
 @pytest.mark.unit
@@ -182,7 +217,37 @@ class TestKeyboardSyncRoutes:
             state = await routes.get_keyboard_sync(user=_user())
         assert state.clip_pins == []
         assert state.voice_print is None
+        assert state.settings is None
         assert state.updated_at is None
+
+    async def test_saved_settings_come_back(self) -> None:
+        doc = _doc()
+        doc.settings = {"key_borders": False}
+        with patch.object(
+            routes.services, "get_keyboard_sync", AsyncMock(return_value=doc)
+        ):
+            state = await routes.get_keyboard_sync(user=_user())
+        assert state.settings == {"key_borders": False}
+
+    def test_put_stores_the_settings_whole_and_logs_no_value(self) -> None:
+        doc = _doc()
+        doc.settings = {"symbols_layout": "google"}
+        with (
+            patch.object(
+                routes.services, "set_keyboard_sync", AsyncMock(return_value=doc)
+            ) as save,
+            patch.object(routes.logger, "info") as log,
+        ):
+            answer = _client().put(
+                "/dictation/keyboard-sync",
+                json={"settings": {"symbols_layout": "google"}},
+            )
+        assert answer.status_code == 200
+        assert save.await_args.kwargs["changes"] == {
+            "settings": {"symbols_layout": "google"}
+        }
+        assert answer.json()["settings"] == {"symbols_layout": "google"}
+        assert "google" not in str(log.call_args)
 
     async def test_put_sends_only_the_fields_given(self) -> None:
         with patch.object(
@@ -209,6 +274,7 @@ def _doc() -> SimpleNamespace:
         emoji_pins=["😀"],
         voice_print=None,
         voice_model=None,
+        settings=None,
         version=1,
         updated_at=None,
     )
@@ -277,3 +343,11 @@ class TestKeyboardSyncHttp:
             )
         assert answer.status_code == 409
         assert answer.json()["detail"] == {"version": 5}
+
+
+@pytest.mark.unit
+def test_developer_switch_is_on_only_for_listed_accounts(monkeypatch) -> None:
+    client = _client()
+    assert client.get("/dictation/developer").json() == {"developer": False}
+    monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other, u1")
+    assert client.get("/dictation/developer").json() == {"developer": True}

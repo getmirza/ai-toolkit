@@ -55,7 +55,9 @@ logger = logging.getLogger(__name__)
 SUBTITLE_STYLE = (
     "FontName=Vazirmatn,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,"
     "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,"
-    "Alignment=2,MarginV=14"
+    "Alignment=2,MarginV=14,"
+    # -1: libass takes each line's direction from its text (RTL for Persian).
+    "Encoding=-1"
 )
 
 

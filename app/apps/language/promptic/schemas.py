@@ -6,6 +6,7 @@ from fastapi_mongo_base.schemas import BaseEntitySchema
 from fastapi_mongo_base.tasks import TaskCreateFieldsMixin
 from pydantic import Field
 
+from utils.free_fallback.policy import FreeFallbackFieldsMixin
 from utils.stored_task import StoredTaskMixin
 from utils.workspace import WorkspaceScopedSchema
 
@@ -21,11 +22,27 @@ class PrompticCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
         default=None,
         description="Custom idempotency key for deduplication",
     )
+    ask_before_free_fallback: bool = Field(
+        default=False,
+        description=(
+            "Without credit, fail with insufficient_quota:free_available instead "
+            "of running free, so the client can ask the user first"
+        ),
+    )
 
 
-class PrompticSchema(StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema):
+class PrompticSchema(
+    FreeFallbackFieldsMixin, StoredTaskMixin, WorkspaceScopedSchema, BaseEntitySchema
+):
     """Complete promptic schema with lifecycle tracking."""
 
+    ask_before_free_fallback: bool = Field(
+        default=False,
+        description=(
+            "Without credit, fail with insufficient_quota:free_available instead "
+            "of running free, so the client can ask the user first"
+        ),
+    )
     user_id: str
     tenant_id: str
     input_variables: dict[str, object] = Field(

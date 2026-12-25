@@ -34,6 +34,7 @@ from utils.billing import finance
 
 from .subtitles import (
     SubtitleCue,
+    cues_from_segments,
     format_srt,
     from_stored,
     parse_timestamped_transcript,
@@ -103,14 +104,15 @@ class SubtitleExport:
 
 
 def task_cues(task: SubtitleTask) -> list[SubtitleCue]:
-    """Return a task's stored cues, else those of a timestamped transcript."""
+    """Return stored cues, else timestamped lines, else timed segments."""
     stored = getattr(task, "subtitle_cues", None)
     if stored:
         return from_stored(stored)
     try:
-        return parse_timestamped_transcript(getattr(task, "result", None) or "")
+        parsed = parse_timestamped_transcript(getattr(task, "result", None) or "")
     except ValueError:
-        return []
+        parsed = []
+    return parsed or cues_from_segments(getattr(task, "segments", None) or [])
 
 
 def export_filename(task: SubtitleTask, language: str) -> str:

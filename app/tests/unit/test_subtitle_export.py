@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fastapi_mongo_base.tasks import TaskStatusEnum
 
-from apps.transcribe import subtitle_export, subtitle_routes
+from apps.transcribe import subtitle_export, subtitle_routes, subtitles
 from apps.transcribe.subtitle_export import SubtitleExportError
 from apps.transcribe.subtitles import (
     SubtitleCue,
@@ -343,3 +343,41 @@ class TestRoute:
             )
 
         assert response.status_code == status
+
+
+@pytest.mark.unit
+class TestLocalEngineTiming:
+    """Free-tier (Shenava) results have word times or segments, not Soniox tokens."""
+
+    def test_timed_words_become_cues(self) -> None:
+        words = [
+            {"word": "سلام", "start": 0.0, "end": 0.4},
+            {"word": "دوستان", "start": 0.5, "end": 1.0},
+            {"word": "امروز", "start": 3.0, "end": 3.5},
+        ]
+
+        assert subtitles.cues_from_words(words) == [
+            SubtitleCue(0, 1000, "سلام دوستان"),
+            SubtitleCue(3000, 3500, "امروز"),
+        ]
+
+    def test_a_task_with_only_segments_has_readable_cues(self) -> None:
+        text = " ".join(["کلمه"] * 36)  # 179 characters over 19 seconds
+        segment = {"start": 10.0, "end": 29.0, "speaker": 1, "text": text}
+
+        cues = subtitle_export.task_cues(_task(segments=[segment]))
+
+        assert " ".join(cue.text for cue in cues) == text
+        assert cues[0].start_ms == 10_000
+        assert cues[-1].end_ms == 29_000
+        assert all(len(cue.text) <= 84 for cue in cues)
+        assert all(cue.end_ms - cue.start_ms <= 6000 for cue in cues)
+
+    def test_stored_cues_win_over_segments(self) -> None:
+        segment = {"start": 0.0, "end": 1.0, "speaker": 1, "text": "other"}
+
+        assert subtitle_export.task_cues(_task(CUES, segments=[segment])) == CUES
+
+    def test_broken_word_times_never_fail_the_task(self) -> None:
+        assert subtitles.cues_from_words([None]) == []
+        assert subtitles.cues_from_words([{"word": "a", "start": float("nan")}]) == []

@@ -30,6 +30,7 @@ from utils.tracing import trace_scope
 
 from . import batch_price
 from .models import TranscribeTask
+from .subtitles import cues_from_words
 
 logger = logging.getLogger(__name__)
 SHENAVA = "shenava"
@@ -191,6 +192,7 @@ async def _race(task: TranscribeTask) -> None:
         text,
         float(usage.amount) if usage else cost,
         usage.uid if usage else None,
+        cues=cues_from_words(words),
         speaker_info=services.sidecar_speaker_info(
             words, None, audio_seconds=duration, engine=SHENAVA
         ),

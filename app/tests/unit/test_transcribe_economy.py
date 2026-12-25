@@ -111,7 +111,9 @@ class TestProcessEconomy:
         assert cost == pytest.approx(2 * 0.1 * 1.2)
         assert meter.await_args.kwargs["workspace_id"] == "ws-1"
         assert meter.await_args.kwargs["meta_data"]["provider"] == "shenava"
-        save.assert_awaited_once_with(task, "سلام", 0.24, "usage-1", speaker_info=None)
+        save.assert_awaited_once_with(
+            task, "سلام", 0.24, "usage-1", cues=[], speaker_info=None
+        )
         assert task.audio_duration_seconds == pytest.approx(120)
         assert task.model == "shenava-koochik-v1.0"
 
