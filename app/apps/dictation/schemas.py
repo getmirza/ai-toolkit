@@ -361,6 +361,10 @@ MAX_CLIP_PIN_CHARS = 5000
 MAX_EMOJI_PINS = 24
 MAX_EMOJI_CHARS = 32
 MAX_VOICE_PRINT_BYTES = 8192
+# Passwords and details the keyboard encrypted on the phone with a recovery
+# phrase only the person has; the first bytes name the format.
+MAX_VAULT_CHARS = 40_000
+VAULT_MAGIC = b"MV1"
 # The whole PUT body; larger requests get 413 before anything is stored.
 MAX_KEYBOARD_SYNC_BYTES = 64 * 1024
 MAX_SETTINGS = 64
@@ -409,6 +413,7 @@ class KeyboardSyncFields(BaseModel):
     settings: dict[str, SettingValue] | None = Field(
         default=None, max_length=MAX_SETTINGS
     )
+    vault: str | None = Field(default=None, max_length=MAX_VAULT_CHARS)
 
     @field_validator("settings")
     @classmethod
@@ -428,6 +433,22 @@ class KeyboardSyncFields(BaseModel):
     @classmethod
     def _emoji_pins(cls, value: list[str]) -> list[str]:
         return _unique_pins(value, MAX_EMOJI_CHARS)
+
+    @field_validator("vault")
+    @classmethod
+    def _vault(cls, value: str | None) -> str | None:
+        """Accept only the keyboard's sealed blob: the server cannot open it."""
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            msg = "vault must be base64"
+            raise ValueError(msg) from exc
+        if not raw.startswith(VAULT_MAGIC):
+            msg = "vault must be an encrypted keyboard vault"
+            raise ValueError(msg)
+        return value
 
     @field_validator("voice_print")
     @classmethod
@@ -483,6 +504,7 @@ class KeyboardSyncSchema(TenantUserEntitySchema):
     voice_print: str | None = None
     voice_model: str | None = None
     settings: dict[str, bool | int | str | list[str]] | None = None
+    vault: str | None = None
     version: int = 0
 
 

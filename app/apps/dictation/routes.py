@@ -547,6 +547,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
         voice_print=doc.voice_print,
         voice_model=doc.voice_model,
         settings=getattr(doc, "settings", None),
+        vault=getattr(doc, "vault", None),
         version=doc.version,
         updated_at=doc.updated_at,
     )
