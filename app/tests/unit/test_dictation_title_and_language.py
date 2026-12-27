@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import BackgroundTasks
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from pydantic import ValidationError
 
@@ -85,7 +86,7 @@ async def _process(data: MeetingProcessRequest) -> dict:
         patch.object(routes, "process_promptic", AsyncMock(return_value=_completed())),
         patch.object(routes, "_earlier_result", AsyncMock(return_value=None)),
     ):
-        await routes.process_meeting(data, user=_user())
+        await routes.process_meeting(data, BackgroundTasks(), user=_user())
     return create.await_args.args[0]
 
 
@@ -193,7 +194,7 @@ class TestTranslateAndNotes:
             patch.object(routes, "process_promptic", AsyncMock()) as run,
         ):
             out = await routes.process_meeting(
-                MeetingProcessRequest(text=PERSIAN), user=_user()
+                MeetingProcessRequest(text=PERSIAN), BackgroundTasks(), user=_user()
             )
         assert out.result == "## Old minutes"
         assert out.uid == "old1"
@@ -227,12 +228,12 @@ class TestEarlierResult:
             assert await routes._earlier_result("k", "t1", "u1") is None
 
     async def test_a_finished_one_is_reused(self) -> None:
-        done = MagicMock(result="## Minutes")
+        done = MagicMock(result="## Minutes", task_status=TaskStatusEnum.completed)
         with self._patch_find(done, None):
             assert await routes._earlier_result("k", "t1", "u1") is done
 
     async def test_a_running_one_is_waited_for(self) -> None:
-        running = MagicMock(id="r1")
+        running = MagicMock(id="r1", task_status=TaskStatusEnum.processing)
         finished = MagicMock(task_status=TaskStatusEnum.completed, result="## Done")
         with (
             self._patch_find(None, running),
@@ -242,7 +243,7 @@ class TestEarlierResult:
             assert await routes._earlier_result("k", "t1", "u1") is finished
 
     async def test_a_running_one_that_fails_means_run_again(self) -> None:
-        running = MagicMock(id="r1")
+        running = MagicMock(id="r1", task_status=TaskStatusEnum.processing)
         failed = MagicMock(task_status=TaskStatusEnum.error, result=None)
         with (
             self._patch_find(None, running),
@@ -252,7 +253,7 @@ class TestEarlierResult:
             assert await routes._earlier_result("k", "t1", "u1") is None
 
     async def test_still_running_after_the_wait_is_503(self) -> None:
-        running = MagicMock(id="r1")
+        running = MagicMock(id="r1", task_status=TaskStatusEnum.processing)
         busy = MagicMock(task_status=TaskStatusEnum.processing, result=None)
         with (
             self._patch_find(None, running),
@@ -406,6 +407,7 @@ class TestMakeAgainAndFailures:
         ):
             await routes.process_meeting(
                 MeetingProcessRequest(text=PERSIAN, not_before_ms=1_790_000_000_000),
+                BackgroundTasks(),
                 user=_user(),
             )
         assert lookup.await_args.args[3] == datetime.fromtimestamp(1_790_000_000, UTC)
@@ -435,6 +437,6 @@ class TestMakeAgainAndFailures:
             pytest.raises(routes.BaseHTTPException) as caught,
         ):
             await routes.process_meeting(
-                MeetingProcessRequest(text=PERSIAN), user=_user()
+                MeetingProcessRequest(text=PERSIAN), BackgroundTasks(), user=_user()
             )
         assert caught.value.status_code == 422

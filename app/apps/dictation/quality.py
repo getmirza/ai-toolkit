@@ -114,6 +114,29 @@ class TypingSummary(_Summary):
     del_after_other: Count = 0
     quick_fixes: Count = 0
     suggest_picked: Count = 0
+    # What replaced an erased word: how it had got in, and what the new word was to
+    # it (the written word, the person's own, the first or second other offer...).
+    redo_swipe_same: Count = 0
+    redo_swipe_own: Count = 0
+    redo_swipe_first: Count = 0
+    redo_swipe_second: Count = 0
+    redo_swipe_later: Count = 0
+    redo_swipe_affix: Count = 0
+    redo_swipe_none: Count = 0
+    redo_auto_same: Count = 0
+    redo_auto_own: Count = 0
+    redo_auto_first: Count = 0
+    redo_auto_second: Count = 0
+    redo_auto_later: Count = 0
+    redo_auto_affix: Count = 0
+    redo_auto_none: Count = 0
+    redo_typed_same: Count = 0
+    redo_typed_own: Count = 0
+    redo_typed_first: Count = 0
+    redo_typed_second: Count = 0
+    redo_typed_later: Count = 0
+    redo_typed_affix: Count = 0
+    redo_typed_none: Count = 0
 
 
 class VoiceSummary(_Summary):
@@ -362,6 +385,7 @@ UI_ACTIONS = (
     "settings_open", "settings_change", "settings_leave",
     "voice_start", "voice_cancel", "voice_result", "voice_insert",
     "rewrite_apply", "rewrite_undo",
+    "autofill_shown", "autofill_pick", "autofill_close",
     "clip_open", "clip_paste", "clip_close",
     "hide_tap",
 )  # fmt: skip
@@ -865,6 +889,15 @@ def voice_after_outcomes(events: list[str]) -> list[str]:
 
 AnySummary = TypingSummary | VoiceSummary | TraceSummary | KeyTraceSummary
 
+REDO_ORIGINS = ("swipe", "auto", "typed")
+REDO_OUTCOMES = ("same", "own", "first", "second", "later", "affix", "none")
+REDO_TOTAL = _counter(
+    "mirza_toolkit_keyboard_redo_total",
+    "Erased words by how they got in and what replaced them.",
+    origin=REDO_ORIGINS,
+    outcome=REDO_OUTCOMES,
+)
+
 
 def _record_typing(item: TypingSummary, labels: dict[str, str]) -> None:
     TYPED_CHARS.inc(item.typed_chars, **labels)
@@ -881,6 +914,10 @@ def _record_typing(item: TypingSummary, labels: dict[str, str]) -> None:
         DELETE_CAUSE_TOTAL.inc(
             getattr(item, f"del_after_{cause}"), cause=cause, **labels
         )
+    for origin in REDO_ORIGINS:
+        for outcome in REDO_OUTCOMES:
+            count = getattr(item, f"redo_{origin}_{outcome}")
+            REDO_TOTAL.inc(count, origin=origin, outcome=outcome, **labels)
 
 
 def record_metrics(items: list[AnySummary]) -> None:

@@ -31,6 +31,11 @@ CONTRACT_TYPING_KEYS = {
     "del_after_letter", "del_after_space", "del_after_swipe", "del_after_suggest",
     "del_after_voice", "del_after_paste", "del_after_other", "quick_fixes", "suggest_picked",
 }  # fmt: skip
+CONTRACT_TYPING_KEYS |= {
+    f"redo_{origin}_{outcome}"
+    for origin in ("swipe", "auto", "typed")
+    for outcome in ("same", "own", "first", "second", "later", "affix", "none")
+}
 CONTRACT_VOICE_KEYS = {
     "schema", "id", "kind", "platform", "keyboard", "app_version", "window_ms",
     "turn", "stages", "change_pct_bucket", "result_ms",
@@ -1108,6 +1113,14 @@ def test_delete_cause_counts_are_optional_and_read_as_zero_from_older_apps():
         typing_item(del_after_swipe=2, quick_fixes=1, suggest_picked=3)
     )
     assert (item.del_after_swipe, item.quick_fixes, item.suggest_picked) == (2, 1, 3)
+
+
+def test_redo_counts_are_optional_and_accepted():
+    assert TypingSummary.model_validate(typing_item()).redo_swipe_first == 0
+    item = TypingSummary.model_validate(
+        typing_item(redo_swipe_first=2, redo_auto_own=1, redo_typed_none=3)
+    )
+    assert (item.redo_swipe_first, item.redo_auto_own, item.redo_typed_none) == (2, 1, 3)
 
 
 def test_suggestion_event_class_is_accepted_in_a_trace():

@@ -25,7 +25,13 @@ MAX_CLEANUP_CHARS = 8000
 # Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, proofread
 # (owner, 20 Dec 2026: replaces bullets in the app; bullets stays for older apps).
 REWRITE_STYLES = (
-    "formal", "friendly", "shorter", "register", "english", "bullets", "proofread"
+    "formal",
+    "friendly",
+    "shorter",
+    "register",
+    "english",
+    "bullets",
+    "proofread",
 )
 # «مثل خودم» (spec ص۹, «لحن‌یاد»): the one style that needs ``tone_profile``,
 # so it is not in REWRITE_STYLES (the styles that stand alone).
@@ -300,6 +306,14 @@ class MeetingProcessRequest(BaseModel):
             "Asking again with the same value reuses that new one."
         ),
     )
+    wait: bool = Field(
+        default=True,
+        description=(
+            "False: answer at once with the task's uid and status; the result "
+            "comes from GET /dictation/meeting/process/{uid}. True (the "
+            "default, older apps): the answer waits for the result."
+        ),
+    )
 
     @field_validator("template")
     @classmethod
@@ -336,11 +350,15 @@ class TitleResponse(BaseModel):
 
 
 class MeetingProcessResponse(BaseModel):
-    """Structured markdown result."""
+    """Where the task stands; ``result`` (markdown) once it is completed."""
 
     uid: str
     template: str
-    result: str
+    task_status: Literal["processing", "completed", "error"] = "completed"
+    result: str | None = None
+    # Why it failed: ``insufficient_quota``, ``interrupted_by_restart``,
+    # ``lost`` or ``processing_failed``.
+    error: str | None = None
 
 
 class FeedbackRequest(BaseModel):
@@ -361,6 +379,10 @@ MAX_CLIP_PIN_CHARS = 5000
 MAX_EMOJI_PINS = 24
 MAX_EMOJI_CHARS = 32
 MAX_VOICE_PRINT_BYTES = 8192
+# Passwords and details the keyboard encrypted on the phone with a recovery
+# phrase only the person has; the first bytes name the format.
+MAX_VAULT_CHARS = 40_000
+VAULT_MAGIC = b"MV1"
 # The whole PUT body; larger requests get 413 before anything is stored.
 MAX_KEYBOARD_SYNC_BYTES = 64 * 1024
 MAX_SETTINGS = 64
@@ -409,6 +431,7 @@ class KeyboardSyncFields(BaseModel):
     settings: dict[str, SettingValue] | None = Field(
         default=None, max_length=MAX_SETTINGS
     )
+    vault: str | None = Field(default=None, max_length=MAX_VAULT_CHARS)
 
     @field_validator("settings")
     @classmethod
@@ -428,6 +451,22 @@ class KeyboardSyncFields(BaseModel):
     @classmethod
     def _emoji_pins(cls, value: list[str]) -> list[str]:
         return _unique_pins(value, MAX_EMOJI_CHARS)
+
+    @field_validator("vault")
+    @classmethod
+    def _vault(cls, value: str | None) -> str | None:
+        """Accept only the keyboard's sealed blob: the server cannot open it."""
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            msg = "vault must be base64"
+            raise ValueError(msg) from exc
+        if not raw.startswith(VAULT_MAGIC):
+            msg = "vault must be an encrypted keyboard vault"
+            raise ValueError(msg)
+        return value
 
     @field_validator("voice_print")
     @classmethod
@@ -483,4 +522,38 @@ class KeyboardSyncSchema(TenantUserEntitySchema):
     voice_print: str | None = None
     voice_model: str | None = None
     settings: dict[str, bool | int | str | list[str]] | None = None
+    vault: str | None = None
     version: int = 0
+
+
+MAX_DEVICE_INSTALLS = 20
+MAX_DEVICE_VERSIONS = 30
+
+
+class DeviceReport(BaseModel):
+    """
+    The phone and app a signed-in keyboard runs on (owner, 25 Dec 2026).
+
+    No hardware number: Android gives apps no IMEI, so ``install_id`` is a
+    random id of this installation.
+    """
+
+    install_id: str = Field(..., pattern=r"^[A-Za-z0-9-]{8,64}$")
+    app_id: str = Field(..., max_length=100)
+    version: str = Field(..., max_length=40)
+    version_code: int = Field(default=0, ge=0)
+    installer: str = Field(default="", max_length=100)
+    manufacturer: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=60)
+    android: str = Field(default="", max_length=20)
+    sdk: int = Field(default=0, ge=0)
+    locale: str = Field(default="", max_length=35)
+    screen: str = Field(default="", max_length=30)
+    ram_mb: int = Field(default=0, ge=0)
+    abi: str = Field(default="", max_length=30)
+
+
+class KeyboardDeviceSchema(DeviceReport, TenantUserEntitySchema):
+    """One document per installation; ``versions`` is when each was first seen."""
+
+    versions: list[dict[str, str]] = Field(default_factory=list)

@@ -27,11 +27,14 @@ from apps.transcribe import dictation_sub
 from utils.billing import finance
 
 from . import fast_cleanup, quotes
-from .models import DictationKeyboardSync, DictationVocabulary
+from .models import DictationKeyboardSync, DictationVocabulary, KeyboardDevice
 from .schemas import (
+    MAX_DEVICE_INSTALLS,
+    MAX_DEVICE_VERSIONS,
     MAX_TITLE_INPUT_CHARS,
     TARGET_LANGUAGES,
     WRITE_KINDS,
+    DeviceReport,
     normalize_terms,
 )
 
@@ -1524,6 +1527,29 @@ async def delete_keyboard_sync(*, tenant_id: str, user_id: str) -> None:
             "updated_at": datetime.now(UTC),
         }
     })
+
+
+async def save_keyboard_device(
+    *, tenant_id: str, user_id: str, report: DeviceReport
+) -> None:
+    """Keep the latest report of this installation and when each version came."""
+    owner = {"tenant_id": tenant_id, "user_id": user_id}
+    now = datetime.now(UTC)
+    seen = {"version": report.version, "at": now.isoformat(timespec="seconds")}
+    doc = await KeyboardDevice.find_one({**owner, "install_id": report.install_id})
+    if doc is None:
+        installs = await KeyboardDevice.find(owner).sort("+updated_at").to_list()
+        for old in installs[: max(0, len(installs) - MAX_DEVICE_INSTALLS + 1)]:
+            await old.delete()
+        with contextlib.suppress(DuplicateKeyError):
+            await KeyboardDevice(
+                **owner, **report.model_dump(), versions=[seen]
+            ).insert()
+        return
+    versions = doc.versions
+    if doc.version != report.version:
+        versions = [*versions, seen][-MAX_DEVICE_VERSIONS:]
+    await doc.set({**report.model_dump(), "versions": versions, "updated_at": now})
 
 
 def merge_context_terms(context: object, terms: list[str]) -> object:

@@ -81,6 +81,16 @@ class TestKeyboardSyncUpdate:
             exclude_unset=True
         )
 
+    def test_the_vault_is_only_a_sealed_blob(self) -> None:
+        sealed = base64.b64encode(b"MV1" + bytes(60)).decode()
+        assert KeyboardSyncUpdate(vault=sealed).vault == sealed
+        assert KeyboardSyncUpdate(vault=None).model_dump(exclude_unset=True) == {
+            "vault": None
+        }
+        for bad in ("not base64!", base64.b64encode(b'{"password":"x"}').decode()):
+            with pytest.raises(ValidationError):
+                KeyboardSyncUpdate(vault=bad)
+
     def test_only_the_fields_sent_are_changes(self) -> None:
         data = KeyboardSyncUpdate(emoji_pins=["😀"])
         assert data.model_dump(exclude_unset=True) == {"emoji_pins": ["😀"]}

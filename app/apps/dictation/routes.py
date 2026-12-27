@@ -9,7 +9,14 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+)
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
@@ -19,6 +26,7 @@ from apps.language.promptic.models import PrompticTask
 from apps.language.promptic.services import process_promptic
 from server.config import Settings
 from utils.auth import require_tenant_id, require_user_id
+from utils.interrupted import REPORT as INTERRUPTED
 from utils.usso import get_usso
 
 from . import actions, metrics, quality, quality_store, release, services, words
@@ -27,6 +35,7 @@ from .schemas import (
     MAX_KEYBOARD_SYNC_BYTES,
     CleanupRequest,
     CleanupResponse,
+    DeviceReport,
     FeedbackRequest,
     KeyboardSyncState,
     KeyboardSyncUpdate,
@@ -62,14 +71,19 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-async def _earlier_result(
+RUNNING_STATUSES = (
+    TaskStatusEnum.draft,
+    TaskStatusEnum.init,
+    TaskStatusEnum.processing,
+)
+
+
+async def _earlier_task(
     key: str, tenant_id: str, user_id: str, not_before: datetime | None = None
 ) -> PrompticTask | None:
     """
-    Return the finished task of the same request, waiting for one still running.
+    Return the same request's finished task, else its running one, else None.
 
-    None means nothing to reuse: a new task should run. If the same request
-    is still running after the wait, the caller gets 503 and asks again later.
     ``not_before`` («make again»): only a result made after it counts.
     """
     now = datetime.now(UTC)
@@ -96,21 +110,29 @@ async def _earlier_result(
         return done
     running_query = {
         **base,
-        "task_status": {
-            "$in": [
-                TaskStatusEnum.draft,
-                TaskStatusEnum.init,
-                TaskStatusEnum.processing,
-            ]
-        },
+        "task_status": {"$in": list(RUNNING_STATUSES)},
         "$or": [
             {"updated_at": {"$gte": now - RUNNING_QUIET}},
             {"created_at": {"$gte": now - RUNNING_MAX_AGE}},
         ],
     }
-    running = await PrompticTask.find(running_query).sort("-created_at").first_or_none()
-    if running is None:
-        return None
+    if not_before is not None:
+        running_query["created_at"] = {"$gte": not_before}
+    return await PrompticTask.find(running_query).sort("-created_at").first_or_none()
+
+
+async def _earlier_result(
+    key: str, tenant_id: str, user_id: str, not_before: datetime | None = None
+) -> PrompticTask | None:
+    """
+    Return the finished task of the same request, waiting for one still running.
+
+    None means nothing to reuse: a new task should run. If the same request
+    is still running after the wait, the caller gets 503 and asks again later.
+    """
+    running = await _earlier_task(key, tenant_id, user_id, not_before)
+    if running is None or running.task_status not in RUNNING_STATUSES:
+        return running
     for _ in range(RUNNING_WAIT_SECONDS // RUNNING_POLL_SECONDS):
         await asyncio.sleep(RUNNING_POLL_SECONDS)
         fresh = await PrompticTask.get(running.id)
@@ -118,11 +140,7 @@ async def _earlier_result(
             return None
         if fresh.task_status == TaskStatusEnum.completed and fresh.result:
             return fresh
-        if fresh.task_status not in (
-            TaskStatusEnum.draft,
-            TaskStatusEnum.init,
-            TaskStatusEnum.processing,
-        ):
+        if fresh.task_status not in RUNNING_STATUSES:
             return None
     raise BaseHTTPException(
         status_code=503,
@@ -130,6 +148,41 @@ async def _earlier_result(
         detail="The same request is still being processed",
         message={"en": "Still working on it", "fa": "هنوز در حال آماده شدن است"},
     )
+
+
+def _process_state(task: PrompticTask) -> MeetingProcessResponse:
+    """Where a meeting task stands, for the app that asks by its uid."""
+    status, error = "processing", None
+    if task.task_status == TaskStatusEnum.completed and task.result:
+        status = "completed"
+    elif task.task_status not in RUNNING_STATUSES:
+        status = "error"
+        if task.error == "insufficient_quota":
+            error = task.error
+        elif task.task_report == INTERRUPTED:
+            error = INTERRUPTED
+        else:
+            error = "processing_failed"
+    else:
+        now = datetime.now(UTC)
+        # No life for long: the app may ask for it again.
+        if (
+            _aware(task.updated_at) < now - RUNNING_QUIET
+            and _aware(task.created_at) < now - RUNNING_MAX_AGE
+        ):
+            status, error = "error", "lost"
+    return MeetingProcessResponse(
+        uid=str(task.uid),
+        template=(task.meta_data or {}).get("template", ""),
+        task_status=status,
+        result=task.result if status == "completed" else None,
+        error=error,
+    )
+
+
+def _aware(moment: datetime) -> datetime:
+    """Mongo hands back UTC times without a zone."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _workspace_id(user: UserData) -> str | None:
@@ -412,6 +465,17 @@ async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
     return {"developer": require_user_id(user) in {i.strip() for i in ids if i.strip()}}
 
 
+@router.put("/device", status_code=204)
+async def put_device(data: DeviceReport, user: UserData = Depends(auth)) -> Response:
+    """Keep which phone and app version this signed-in installation runs on."""
+    await services.save_keyboard_device(
+        tenant_id=require_tenant_id(user),
+        user_id=require_user_id(user),
+        report=data,
+    )
+    return Response(status_code=204)
+
+
 @router.get("/config")
 async def get_app_config() -> dict[str, Any]:
     """Provide dynamic app configuration, latest version and monitoring endpoints."""
@@ -535,6 +599,7 @@ def _keyboard_sync_state(doc: object | None) -> KeyboardSyncState:
         voice_print=doc.voice_print,
         voice_model=doc.voice_model,
         settings=getattr(doc, "settings", None),
+        vault=getattr(doc, "vault", None),
         version=doc.version,
         updated_at=doc.updated_at,
     )
@@ -590,9 +655,16 @@ async def delete_keyboard_sync(user: UserData = Depends(auth)) -> Response:
 
 @router.post("/meeting/process", response_model=MeetingProcessResponse)
 async def process_meeting(
-    data: MeetingProcessRequest, user: UserData = Depends(auth)
+    data: MeetingProcessRequest,
+    background_tasks: BackgroundTasks,
+    user: UserData = Depends(auth),
 ) -> MeetingProcessResponse:
-    """Structure meeting or lecture notes into minutes, pamphlet, or summary."""
+    """
+    Structure meeting or lecture notes into minutes, pamphlet, or summary.
+
+    With ``wait: false`` the answer is only the task and where it stands; the
+    work goes on here and the app asks for it by ``uid``.
+    """
     tenant_id = require_tenant_id(user)
     user_id = require_user_id(user)
     workspace_id = _workspace_id(user)
@@ -624,12 +696,15 @@ async def process_meeting(
         if data.not_before_ms
         else None
     )
-    earlier = await _earlier_result(idempotency_key, tenant_id, user_id, not_before)
+    find_earlier = _earlier_result if data.wait else _earlier_task
+    earlier = await find_earlier(idempotency_key, tenant_id, user_id, not_before)
     if earlier is not None:
         logger.info(
             "meeting_process_reused",
             extra={"template": data.template, "task_uid": str(earlier.uid)},
         )
+        if not data.wait:
+            return _process_state(earlier)
         return MeetingProcessResponse(
             uid=str(earlier.uid), template=data.template, result=earlier.result
         )
@@ -651,6 +726,12 @@ async def process_meeting(
         # would be replayed by _earlier_result after a top-up.
         "fallback_denied": True,
     })
+    if not data.wait:
+        # Saved as running first: a restart then ends it with a reason
+        # (utils/interrupted.py) instead of leaving it without an end.
+        await task.mark_processing()
+        background_tasks.add_task(process_promptic, task)
+        return _process_state(task)
     completed = await process_promptic(task)
     if completed.task_status != TaskStatusEnum.completed or not completed.result:
         insufficient = completed.error == "insufficient_quota"
@@ -670,6 +751,28 @@ async def process_meeting(
     return MeetingProcessResponse(
         uid=str(completed.uid), template=data.template, result=completed.result
     )
+
+
+@router.get("/meeting/process/{uid}", response_model=MeetingProcessResponse)
+async def meeting_process_state(
+    uid: str, user: UserData = Depends(auth)
+) -> MeetingProcessResponse:
+    """Where a task started with ``wait: false`` stands, with its result."""
+    task = await PrompticTask.find({
+        "uid": uid,
+        "tenant_id": require_tenant_id(user),
+        "user_id": require_user_id(user),
+        "is_deleted": False,
+        "meta_data.source": "meeting_app",
+    }).first_or_none()
+    if task is None:
+        raise BaseHTTPException(
+            status_code=404,
+            error_code="not_found",
+            detail="No such meeting task",
+            message={"en": "Not found", "fa": "پیدا نشد"},
+        )
+    return _process_state(task)
 
 
 @router.post("/title", response_model=TitleResponse)
