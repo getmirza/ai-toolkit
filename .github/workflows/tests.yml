@@ -36,6 +36,12 @@ jobs:
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
+      # Same typst release as app/Dockerfile; the PDF tests compile with it.
+      - name: Install typst
+        run: |
+          curl -fsSL https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz \
+            | sudo tar -xJ --strip-components=1 -C /usr/local/bin typst-x86_64-unknown-linux-musl/typst
+
       - name: Install uv
         run: pip install uv
 
