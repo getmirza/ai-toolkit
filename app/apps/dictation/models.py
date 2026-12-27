@@ -5,7 +5,7 @@ from typing import ClassVar
 from fastapi_mongo_base.models import TenantUserEntity
 from pymongo import ASCENDING, IndexModel
 
-from .schemas import KeyboardSyncSchema, VocabularySchema
+from .schemas import KeyboardDeviceSchema, KeyboardSyncSchema, VocabularySchema
 
 
 class DictationVocabulary(VocabularySchema, TenantUserEntity):
@@ -35,6 +35,26 @@ class DictationKeyboardSync(KeyboardSyncSchema, TenantUserEntity):
             *TenantUserEntity.Settings.indexes,
             IndexModel(
                 [("tenant_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+            ),
+        ]
+
+
+class KeyboardDevice(KeyboardDeviceSchema, TenantUserEntity):
+    """Phone and app of each installation of an account, for support."""
+
+    class Settings:
+        """One document per tenant/user/installation."""
+
+        name = "dictation_keyboard_device"
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("install_id", ASCENDING),
+                ],
                 unique=True,
             ),
         ]
