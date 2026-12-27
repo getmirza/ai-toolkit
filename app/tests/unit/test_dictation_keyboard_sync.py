@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
@@ -313,10 +314,20 @@ class TestKeyboardSyncHttp:
         assert kwargs["changes"] == {"clip_pins": ["a"]}
 
     def test_every_route_needs_a_signed_in_user(self) -> None:
-        for route in routes.router.routes:
-            if route.path.endswith("/keyboard-sync"):
-                calls = [dep.call for dep in route.dependant.dependencies]
-                assert routes.auth in calls, route.methods
+        # Included sub-routers sit in router.routes too and have no path.
+        synced = [
+            route
+            for route in routes.router.routes
+            if isinstance(route, APIRoute) and route.path.endswith("/keyboard-sync")
+        ]
+        assert sorted(m for route in synced for m in route.methods) == [
+            "DELETE",
+            "GET",
+            "PUT",
+        ]
+        for route in synced:
+            calls = [dep.call for dep in route.dependant.dependencies]
+            assert routes.auth in calls, route.methods
 
     def test_bad_json_is_refused_and_nothing_is_saved(self) -> None:
         with patch.object(routes.services, "set_keyboard_sync", AsyncMock()) as save:
