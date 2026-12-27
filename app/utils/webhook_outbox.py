@@ -11,6 +11,9 @@ Now: when the POST for a *finished* task fails, the same body is stored in the
 Rules:
 - Only customer webhooks. Mirza's own bot (``/api/bot/`` URLs) is skipped: it
   has its own recovery, and a late repeat could send a user the result twice.
+- Local addresses (localhost, 127.x, ::1, 0.0.0.0) are skipped: from our
+  server they point at our own container, never at the customer, so a retry
+  can only fail (2026-11-12: 35 tasks, 24 h of 404s, one alert per task).
 - Only tasks with exactly one webhook URL, because the library does not say
   which of several URLs failed.
 - Every retry carries ``X-Mirza-Event-Id`` (``<task uid>:<status>``), the same
@@ -22,6 +25,7 @@ Rules:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -83,6 +87,18 @@ def is_bot_url(url: str) -> bool:
     return urlsplit(url).path.startswith(BOT_PATH_PREFIX)
 
 
+def is_local_url(url: str) -> bool:
+    """Tell whether the URL points at this machine (unreachable for customers)."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False  # a normal host name
+    return ip.is_loopback or ip.is_unspecified
+
+
 def build_body(task: object, extra: dict[str, object]) -> str:
     """Rebuild the JSON body exactly as fastapi_mongo_base.emit_signals does."""
     model = cast("Any", task)
@@ -124,7 +140,9 @@ async def after_final_emit(
     uid = getattr(task, "uid", "?")
     try:
         urls = webhook_urls(task)
-        customer = [url for url in urls if not is_bot_url(url)]
+        customer = [
+            url for url in urls if not is_bot_url(url) and not is_local_url(url)
+        ]
         if not customer:
             return
         outbox = _collection(type(task))
@@ -207,6 +225,20 @@ async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
         "X-Mirza-Event-Id": row["event_id"],
         "X-Mirza-Delivery-Attempt": str(attempt),
     }
+    if is_local_url(row["url"]):
+        # Rows queued before local addresses were skipped: close them quietly.
+        await outbox.update_one(
+            {"_id": row["_id"]},
+            {
+                "$set": {
+                    "status": "failed",
+                    "last_error": "local address",
+                    "updated_at": now,
+                }
+            },
+        )
+        logger.warning("webhook_outbox.skip task=%s reason=local_url", row["task_uid"])
+        return "failed"
     error: str | None = None
     try:
         status = await post(row["url"], headers, row["body"])

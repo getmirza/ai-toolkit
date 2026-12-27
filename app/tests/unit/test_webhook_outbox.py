@@ -236,3 +236,36 @@ async def test_real_post_sends_body_and_headers(httpx_mock):
     request = httpx_mock.get_request()
     assert request.content == b'{"a": 1}'
     assert request.headers["X-Mirza-Event-Id"] == "t:completed"
+
+
+# A customer once registered "http://127.0.0.1:8000/..." (their own machine).
+# From our server that address is our own container, so every retry got 404
+# for 24 h and then raised one error alert per task (AI-TOOLKIT-26..2A).
+LOCAL = "http://127.0.0.1:8000/bchat/mirza/stt-webhook/secret"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [LOCAL, "http://localhost:8000/x", "http://[::1]/x", "http://0.0.0.0:80/x"],
+)
+async def test_local_address_webhooks_are_not_retried(db, url):
+    task = await finished_task(url=url)
+    await webhook_outbox.after_final_emit(task, failed=True, extra={})
+    assert await rows(task) == []
+
+
+async def test_old_local_address_row_is_closed_without_sending(db, sent, caplog):
+    calls, _codes = sent
+    task = await finished_task(url=LOCAL)
+    await outbox().insert_one({
+        "task_uid": task.uid, "url": LOCAL, "status": "pending", "body": "{}",
+        "headers": {}, "event_id": f"{task.uid}:completed", "attempts": 3,
+        "created_at": T0, "next_attempt_at": T0,
+    })  # fmt: skip
+    with caplog.at_level("WARNING", logger="utils.webhook_outbox"):
+        await webhook_outbox.deliver_due(TranscribeTask, now=T0)
+    assert calls == []
+    [row] = await rows(task)
+    assert row["status"] == "failed"
+    assert row["last_error"] == "local address"
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
