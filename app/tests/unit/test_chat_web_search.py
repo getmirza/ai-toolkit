@@ -2,7 +2,7 @@
 Chat answers know today's date and can search the web (owner, 2026-11-01).
 
 The model decides when to search. Searches go through the model router's
-search API: Exa first, Brave when Exa fails. Search is not charged to the
+search API: Brave first, Exa once when Brave fails. Search is not charged to the
 user for now; its cost is only logged.
 """
 
@@ -73,6 +73,10 @@ async def _chat(posts: list[MagicMock], search: AsyncMock, **kwargs: object):
         patch("apps.openai_compat.services.finance.meter_cost", meter),
         patch("apps.openai_compat.web_search.run_search", search),
         patch("apps.openai_compat.web_search.tehran_now", return_value=NOW),
+        patch(
+            "apps.openai_compat.search_budget.has_room",
+            AsyncMock(return_value=True),
+        ),
     ):
         result = await openai_services.handle_non_stream_chat(
             {
@@ -144,7 +148,7 @@ async def test_model_searches_then_answers_with_results() -> None:
     data, post, meter = await _chat(posts, search, web_search=True)
 
     assert data["choices"][0]["message"]["content"].startswith("۲۷۲٬۹۰۰")
-    search.assert_awaited_once_with("قیمت دلار ۱۰ آبان ۱۴۰۵")
+    search.assert_awaited_once_with("قیمت دلار ۱۰ آبان ۱۴۰۵", user_id="u1")
     second = post.await_args_list[1].args[0]["messages"]
     assert second[-2]["tool_calls"][0]["id"] == "call_0"
     assert second[-1]["role"] == "tool"
@@ -204,11 +208,23 @@ def _search_resp(status: int, body: dict) -> httpx.Response:
     )
 
 
-async def test_exa_first_then_brave_when_exa_fails() -> None:
+@pytest.fixture
+def budget():
+    """Room under the daily cap (the cap itself: test_web_search_budget.py)."""
+    with (
+        patch.object(
+            web_search.search_budget, "reserve", AsyncMock(return_value="day")
+        ),
+        patch.object(web_search.search_budget, "settle", AsyncMock()) as settle,
+    ):
+        yield settle
+
+
+async def test_brave_first_then_exa_when_brave_fails(budget) -> None:
     ok = {
-        "provider": "brave-search",
+        "provider": "exa-search",
         "results": [{"title": "T", "url": "https://u", "snippet": "s" * 2000}],
-        "usage": {"search_cost_usd": 0.005},
+        "usage": {"search_cost_usd": 0.007},
     }
     post = AsyncMock(
         side_effect=[_search_resp(502, {"error": "down"}), _search_resp(200, ok)]
@@ -223,18 +239,19 @@ async def test_exa_first_then_brave_when_exa_fails() -> None:
         record = await web_search.run_search("python release")
 
     assert [c.kwargs["json"]["provider"] for c in post.await_args_list] == [
-        "exa-search",
         "brave-search",
+        "exa-search",
     ]
-    assert record.provider == "brave-search"
+    assert record.provider == "exa-search"
     assert record.error is None
     assert len(record.results[0]["snippet"]) == web_search.SNIPPET_CHARS
     log.warning.assert_called_once()
-    assert log.info.call_args.args[0].startswith("web_search ok")
-    assert "brave-search" in log.info.call_args.args
+    assert log.info.call_args.args[0].startswith("web_search outcome=")
+    assert "exa-search" in log.info.call_args.args
+    budget.assert_awaited_once_with("day", 0.007)
 
 
-async def test_all_providers_failing_is_an_error_log() -> None:
+async def test_all_providers_failing_is_a_warning_and_costs_nothing(budget) -> None:
     post = AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
     client = MagicMock(post=post)
     client.__aenter__ = AsyncMock(return_value=client)
@@ -248,7 +265,8 @@ async def test_all_providers_failing_is_an_error_log() -> None:
     assert record.error is not None
     assert record.results == []
     assert post.await_count == len(web_search.SEARCH_PROVIDERS)
-    assert log.error.call_args.args[0].startswith("web_search failed")
+    assert "failed" in log.warning.call_args.args
+    budget.assert_awaited_once_with("day", 0.0)
 
 
 # --- the public route turns search on --------------------------------------------
