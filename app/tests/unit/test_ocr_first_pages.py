@@ -82,3 +82,33 @@ async def test_a_balance_equal_to_the_price_is_enough() -> None:
     balance = AsyncMock(return_value=Decimal("8.4"))
     with patch.object(services.finance, "check_quota", balance):
         assert await services._short_of_coins(task, 7, "pipeline") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_too_few_coins_is_not_reported_as_a_code_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Regression (AI-TOOLKIT-3M): one user sent several files with 31.4 coins
+    left. Each refusal was logged at ERROR, which filed one Sentry issue per
+    file, although the user was told the price and the balance correctly.
+    """
+    import logging
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from apps.ocr import services
+
+    task = SimpleNamespace(uid="t", user_id="u", workspace_id=None)
+    balance = AsyncMock(return_value=Decimal("31.4018040000000001188"))
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(services.finance, "check_quota", balance),
+    ):
+        report = await services._short_of_coins(task, 43, "pipeline")
+
+    assert report == "insufficient_quota:31.4018040000000001188:51.6"
+    refusals = [r for r in caplog.records if "Insufficient quota" in r.getMessage()]
+    assert [r.levelno for r in refusals] == [logging.WARNING]
