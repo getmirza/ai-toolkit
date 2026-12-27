@@ -56,6 +56,7 @@ async def ask(body: dict) -> tuple[dict, AsyncMock, AsyncMock]:
 async def test_own_tools_reach_the_model_and_calls_come_back_charged() -> None:
     messages = [{"role": "user", "content": "hi"}]
     body, post, meter = await ask({
+        "user_id": "u1",
         "model": "m",
         "messages": messages,
         "tools": TOOLS,
@@ -71,3 +72,19 @@ async def test_own_tools_reach_the_model_and_calls_come_back_charged() -> None:
     assert choice["finish_reason"] == "tool_calls"
     assert body["usage"]["prompt_tokens_details"] == {"cached_tokens": 5}
     assert meter.await_args.args[0] == "u1"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_other_callers_tools_stay_out_as_before() -> None:
+    messages = [{"role": "user", "content": "hi"}]
+    with patch.object(services, "handle_non_stream_chat", AsyncMock()) as handle:
+        await routes.chat_completions(
+            SimpleNamespace(
+                headers={},
+                json=AsyncMock(return_value={"messages": messages, "tools": TOOLS}),
+            ),
+            SimpleNamespace(uid="u1", tenant_id="t", workspace_id="w"),
+        )
+    assert "tools" not in handle.await_args.args[0]
+    assert handle.await_args.kwargs["web_search"] is True

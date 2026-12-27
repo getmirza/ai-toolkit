@@ -156,12 +156,13 @@ async def list_models(
 
 def _own_tools(body: dict) -> dict:
     """
-    Return the caller's own tool fields (an agent), empty without tools.
+    Return the own tools of Mirza's agent, which names the user it acts for.
 
-    The calls go back to the caller, so Mirza's date note, web search and the
-    free tier (it has no tools) stay out of such a request.
+    Other callers keep what they had: their tools are left out. The calls go
+    back to the agent, so Mirza's date note, web search and the free tier (it
+    has no tools) stay out of such a request.
     """
-    if not body.get("tools"):
+    if not (body.get("tools") and body.get("user_id")):
         return {}
     names = ("tools", "tool_choice", "parallel_tool_calls")
     return {name: body[name] for name in names if body.get(name) is not None}
