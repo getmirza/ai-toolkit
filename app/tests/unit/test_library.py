@@ -337,6 +337,19 @@ class TestDeleteAndEvents:
         types = [e.type for e in await services.list_events(*who, source.uid)]
         assert types == ["created", "deleted"]
 
+    async def test_rename_keeps_a_story_and_refuses_a_removed_one(
+        self, db: None, who: tuple[str, str]
+    ):
+        source, _ = await services.upsert_by_ref(*who, ref(9), SourceUpsert())
+        renamed = await services.rename_source(*who, source.uid, "نام تازه")
+        assert renamed.title == "نام تازه"
+        types = [e.type for e in await services.list_events(*who, source.uid)]
+        assert types == ["created", "edited"]
+        await services.delete_source(*who, source.uid)
+        with pytest.raises(BaseHTTPException) as caught:
+            await services.rename_source(*who, source.uid, "دیگر")
+        assert caught.value.status_code == 404
+
     async def test_the_app_still_having_it_brings_it_back(
         self, db: None, who: tuple[str, str]
     ):

@@ -357,7 +357,17 @@ async def handle_non_stream_chat(
     }
     if web_search:
         content["web_searches"] = [r.summary() for r in records]
+    elif body.get("tools"):
+        _add_tool_calls(content, choice.get("message") or {}, usage)
     return JSONResponse(content=content)
+
+
+def _add_tool_calls(content: dict, message: dict, usage: dict) -> None:
+    """Pass the model's calls of the caller's own tools, and the cached tokens."""
+    if message.get("tool_calls"):
+        content["choices"][0]["message"]["tool_calls"] = message["tool_calls"]
+    if usage.get("prompt_tokens_details"):
+        content["usage"]["prompt_tokens_details"] = usage["prompt_tokens_details"]
 
 
 def _sse_data_payload(line: str) -> str | None:

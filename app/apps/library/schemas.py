@@ -133,6 +133,14 @@ class SourceUpsert(BaseModel):
         return value
 
 
+class SourceRename(BaseModel):
+    """A source's new title."""
+
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+    ]
+
+
 class SourceView(BaseModel):
     """One row of the library, with addresses (never the content itself)."""
 

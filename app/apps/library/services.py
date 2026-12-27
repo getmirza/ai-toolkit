@@ -336,6 +336,20 @@ async def get_source(tenant_id: str, user_id: str, uid: str) -> Source:
     return source
 
 
+async def rename_source(
+    tenant_id: str, user_id: str, uid: str, title: str, *, trace_id: str | None = None
+) -> Source:
+    """Give a source another title; one taken out of the library is a 404."""
+    source = await get_source(tenant_id, user_id, uid)
+    if source.is_deleted:
+        raise _error(404, "source_not_found", "Source not found")
+    if source.title != title:
+        source.title = title
+        await source.save()
+        await record_event(source, "edited", trace_id=trace_id)
+    return source
+
+
 async def delete_source(
     tenant_id: str, user_id: str, uid: str, *, trace_id: str | None = None
 ) -> None:

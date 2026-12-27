@@ -27,6 +27,7 @@ from .schemas import (
     MessagesPage,
     MessageUpsert,
     MessageView,
+    SourceRename,
     SourceText,
     SourceUpsert,
     SourceView,
@@ -141,11 +142,52 @@ async def read_source_text(
     )
 
 
+def _owner(request: Request, user: UserData, on_behalf_of: str | None) -> str:
+    """Return the caller, or the user an AI-admin service key (the bot) names."""
+    owner, _ = resolve_on_behalf_ids(
+        request,
+        require_user_id(user),
+        None,
+        user=user,
+        override_user_id=on_behalf_of,
+        override_workspace_id=None,
+    )
+    return owner
+
+
+@router.patch("/sources/{source_id}", response_model=SourceView)
+async def rename_source(
+    source_id: str,
+    data: SourceRename,
+    request: Request,
+    user_id: Annotated[str | None, Query(max_length=64)] = None,
+    user: UserData = Depends(auth),
+) -> SourceView:
+    """Give a source another title."""
+    source = await services.rename_source(
+        require_tenant_id(user),
+        _owner(request, user, user_id),
+        source_id,
+        data.title,
+        trace_id=get_trace_id(),
+    )
+    return services.source_view(source)
+
+
 @router.delete("/sources/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_source(source_id: str, user: UserData = Depends(auth)) -> Response:
+async def delete_source(
+    source_id: str,
+    request: Request,
+    user_id: Annotated[str | None, Query(max_length=64)] = None,
+    user: UserData = Depends(auth),
+) -> Response:
     """Take a source out of the library. No file is deleted."""
-    tenant_id, user_id = _who(user)
-    await services.delete_source(tenant_id, user_id, source_id, trace_id=get_trace_id())
+    await services.delete_source(
+        require_tenant_id(user),
+        _owner(request, user, user_id),
+        source_id,
+        trace_id=get_trace_id(),
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

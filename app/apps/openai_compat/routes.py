@@ -154,6 +154,19 @@ async def list_models(
     )
 
 
+def _own_tools(body: dict) -> dict:
+    """
+    Return the caller's own tool fields (an agent), empty without tools.
+
+    The calls go back to the caller, so Mirza's date note, web search and the
+    free tier (it has no tools) stay out of such a request.
+    """
+    if not body.get("tools"):
+        return {}
+    names = ("tools", "tool_choice", "parallel_tool_calls")
+    return {name: body[name] for name in names if body.get(name) is not None}
+
+
 @router.post("/chat/completions")
 async def chat_completions(
     request: Request,
@@ -197,6 +210,8 @@ async def chat_completions(
     effort = body.get("reasoning_effort")
     if effort in ("none", "minimal", "low", "medium", "high"):
         or_body["reasoning_effort"] = effort
+    tools = {} if stream else _own_tools(body)
+    or_body.update(tools)
 
     user_id = require_user_id(user)
     workspace_raw = getattr(user, "workspace_id", None)
@@ -228,8 +243,8 @@ async def chat_completions(
         user_id=user_id,
         model=model,
         workspace_id=workspace_id,
-        allow_free_fallback=allow_fallback,
-        web_search=True,
+        allow_free_fallback=allow_fallback and not tools,
+        web_search=not tools,
         ask_before_free=body.get("ask_before_free_fallback") is True,
     )
 
