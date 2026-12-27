@@ -137,3 +137,18 @@ class TestState:
         ):
             await routes.meeting_process_state("p1", user=_user())
         assert caught.value.status_code == 404
+
+
+@pytest.mark.unit
+async def test_make_again_does_not_get_the_older_one_still_running() -> None:
+    seen = []
+
+    def find(query):
+        seen.append(query)
+        chain = MagicMock(first_or_none=AsyncMock(return_value=None))
+        return MagicMock(sort=MagicMock(return_value=chain))
+
+    cutoff = datetime.now(UTC) - timedelta(minutes=1)
+    with patch.object(routes.PrompticTask, "find", MagicMock(side_effect=find)):
+        assert await routes._earlier_task("k", "t1", "u1", cutoff) is None
+    assert seen[1]["created_at"] == {"$gte": cutoff}

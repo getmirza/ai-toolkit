@@ -116,6 +116,8 @@ async def _earlier_task(
             {"created_at": {"$gte": now - RUNNING_MAX_AGE}},
         ],
     }
+    if not_before is not None:
+        running_query["created_at"] = {"$gte": not_before}
     return await PrompticTask.find(running_query).sort("-created_at").first_or_none()
 
 
