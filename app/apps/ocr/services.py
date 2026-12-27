@@ -147,7 +147,9 @@ async def _short_of_coins(task: OcrTask, pages: int, engine: str) -> str | None:
     )
     if quota >= cost:
         return None
-    logging.error("Insufficient quota for task %s", task.uid)
+    # An expected refusal the user is told about, not a fault: at ERROR every
+    # refused file would file its own Sentry issue.
+    logging.warning("Insufficient quota for task %s", task.uid)
     return f"insufficient_quota:{quota}:{cost}"
 
 
