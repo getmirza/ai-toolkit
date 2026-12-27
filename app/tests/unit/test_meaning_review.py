@@ -234,9 +234,56 @@ async def test_a_reply_that_is_not_json_keeps_the_translation() -> None:
     assert task.result == LITERAL
 
 
+BOOK = (SOURCE + "\n\n") * 4000  # > max_chars (60000): reviewed part by part
+
+
 @pytest.mark.unit
-async def test_source_over_max_chars_is_not_reviewed() -> None:
-    long = (SOURCE + "\n\n") * 4000  # > 60000 chars: chunked, no notes pass
-    task, calls = await _run(long)
-    assert "notes" not in calls and "review" not in calls
-    assert "meaning_review" not in task.provider_meta
+async def test_a_book_is_reviewed_part_by_part_and_billed() -> None:
+    task, calls = await _run(BOOK)
+    parts = task.provider_meta["chunk_count"]
+    assert parts > 1
+    assert calls.count("notes") == parts
+    assert calls.count("review") == parts
+    assert task.result.split("\n\n") == [FIXED] * parts
+    review = task.provider_meta["meaning_review"]
+    assert (review["depth"], review["parts"], review["applied"]) == (
+        "per_part",
+        parts,
+        parts,
+    )
+    # the context pass, then per part: translation, notes and review
+    assert task.usage_amount == pytest.approx(1 + 3 * parts)
+
+
+@pytest.mark.unit
+async def test_a_plain_book_gets_no_review_call() -> None:
+    task, calls = await _run(BOOK, notes="NONE")
+    parts = task.provider_meta["chunk_count"]
+    assert "review" not in calls
+    assert task.result.split("\n\n") == [LITERAL] * parts
+    assert task.provider_meta["meaning_review"]["plain"] == parts
+
+
+@pytest.mark.unit
+async def test_a_failed_part_review_keeps_the_book() -> None:
+    task, _ = await _run(BOOK, review=RuntimeError("all models failed"))
+    parts = task.provider_meta["chunk_count"]
+    assert task.task_status == TaskStatusEnum.completed
+    assert task.result.split("\n\n") == [LITERAL] * parts
+    assert task.provider_meta["meaning_review"]["failed"] == parts
+
+
+@pytest.mark.unit
+def test_the_quota_check_counts_the_review_calls() -> None:
+    from apps.language.promptic.services import _estimate_preflight_cost
+
+    variables = {"content": BOOK}
+    with patch(
+        "apps.language.promptic.services.finance.estimate_text_cost",
+        side_effect=lambda model, usage: usage["total_tokens"],
+    ):
+        plain = _estimate_preflight_cost({"model": "m"}, variables)
+        reviewed = _estimate_preflight_cost(
+            {"model": "m", "meaning_review": {"max_chars": 60000}}, variables
+        )
+    assert reviewed == pytest.approx(plain * 2.5, rel=0.01)

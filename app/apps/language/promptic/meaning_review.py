@@ -6,7 +6,8 @@ word ("the long march through the institutions" -> «راهپیمایی طولا
 نهادها»), which a reader of the target language cannot follow. Two extra
 calls fix that without retranslating the text:
 
-1. notes: one pass over the whole source lists the expressions whose literal
+1. notes: one pass over the whole source (a long document: over each part,
+   with the document's briefing) lists the expressions whose literal
    translation would mislead, each with one rendering of its meaning. It
    answers NONE for plain text, which then costs nothing more. It runs while
    the translation itself runs.
@@ -58,7 +59,14 @@ NOTES_PROMPT = (
     "script, with the meaning added once in parentheses where it first "
     "appears.\n"
     "If the text has none of these, reply exactly NONE.\n"
-    "Be brief.\n\n<text>\n{content}\n</text>"
+    "Be brief.\n\n{context}<text>\n{content}\n</text>"
+)
+# A part of a long document: what the whole is about, so a word that only the
+# topic explains (a garbled term) is still caught; list items from <text> only.
+NOTES_CONTEXT = (
+    "The text is one part of a longer document. About the whole document "
+    "(for reference; list expressions from <text> only):\n<document>\n"
+    "{context}\n</document>\n\n"
 )
 
 REVIEW_PROMPT = (
@@ -191,12 +199,23 @@ def apply_patches(
 
 
 async def meaning_notes(
-    call: Call, content: str, *, language: str, chain: ModelChain | None
+    call: Call,
+    content: str,
+    *,
+    language: str,
+    chain: ModelChain | None,
+    context: str = "",
 ) -> tuple[str, dict[str, object]]:
-    """Run the notes pass; ``call`` is services.call_openrouter."""
+    """
+    Run the notes pass; ``call`` is services.call_openrouter.
+
+    ``context`` (the briefing and glossary of a long document) is given when
+    ``content`` is one part of it.
+    """
+    about = NOTES_CONTEXT.format(context=context.strip()) if context.strip() else ""
     return await call(
         "",
-        NOTES_PROMPT.format(language=language, content=content),
+        NOTES_PROMPT.format(language=language, content=content, context=about),
         temperature=0.2,
         max_tokens=16000,
         fallback_models=chain,
