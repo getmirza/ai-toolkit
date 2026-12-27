@@ -11,6 +11,10 @@ Now: when the POST for a *finished* task fails, the same body is stored in the
 Rules:
 - Only customer webhooks. Mirza's own bot (``/api/bot/`` URLs) is skipped: it
   has its own recovery, and a late repeat could send a user the result twice.
+- Never a URL whose host is localhost or a literal private/loopback IP
+  (e.g. ``http://127.0.0.1:8000/...``). Seen from our container that is our
+  own network, never the customer's server: it cannot succeed, and retrying
+  it for 24 h only pokes internal services (AI-TOOLKIT-2A).
 - Only tasks with exactly one webhook URL, because the library does not say
   which of several URLs failed.
 - Every retry carries ``X-Mirza-Event-Id`` (``<task uid>:<status>``), the same
@@ -22,6 +26,7 @@ Rules:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -83,6 +88,23 @@ def is_bot_url(url: str) -> bool:
     return urlsplit(url).path.startswith(BOT_PATH_PREFIX)
 
 
+def is_internal_url(url: str) -> bool:
+    """
+    Tell whether the URL points at localhost or a literal private IP.
+
+    Only the written host is checked (no DNS lookup), so this stays fast and
+    never blocks; internal Docker names are not covered on purpose.
+    """
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
 def build_body(task: object, extra: dict[str, object]) -> str:
     """Rebuild the JSON body exactly as fastapi_mongo_base.emit_signals does."""
     model = cast("Any", task)
@@ -139,6 +161,9 @@ async def after_final_emit(
                 "webhook_outbox.skip task=%s reason=several_urls count=%s",
                 uid, len(urls),
             )  # fmt: skip
+            return
+        if is_internal_url(customer[0]):
+            logger.warning("webhook_outbox.skip task=%s reason=internal_address", uid)
             return
         await _remember(outbox, task, customer[0], build_body(task, extra))
     except Exception:
@@ -199,7 +224,17 @@ def _customer_side(error: str | None) -> bool:
 
 
 async def deliver(outbox: Outbox, row: dict[str, Any], now: datetime) -> str:
-    """Try one row once; return delivered / pending / failed."""
+    """Try one row once; return delivered / pending / failed / unreachable."""
+    if is_internal_url(row["url"]):
+        # Rows queued before internal addresses were skipped: drop, don't send.
+        await outbox.update_one(
+            {"_id": row["_id"]},
+            {"$set": {"status": "unreachable", "updated_at": now}},
+        )
+        logger.warning(
+            "webhook_outbox.skip task=%s reason=internal_address", row["task_uid"]
+        )
+        return "unreachable"
     attempt = int(row.get("attempts", 1)) + 1
     headers = {
         "Content-Type": "application/json",

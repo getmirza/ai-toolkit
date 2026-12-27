@@ -236,3 +236,34 @@ async def test_real_post_sends_body_and_headers(httpx_mock):
     request = httpx_mock.get_request()
     assert request.content == b'{"a": 1}'
     assert request.headers["X-Mirza-Event-Id"] == "t:completed"
+
+
+# AI-TOOLKIT-2A: an API customer sent webhook_url=http://127.0.0.1:8000/...
+# From our container that is our own address, so every retry got 404 for 24 h
+# and then raised webhook_outbox.gave_up as an error.
+LOOPBACK = "http://127.0.0.1:8000/bchat/mirza/stt-webhook/secret"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [LOOPBACK, "http://localhost:9000/hook", "http://10.0.0.5/hook", "http://[::1]/h"],
+)
+async def test_internal_address_is_not_queued_for_retry(db, url):
+    task = await finished_task(url=url)
+    await webhook_outbox.after_final_emit(task, failed=True, extra={})
+    assert await rows(task) == []
+
+
+async def test_already_queued_internal_address_is_dropped_without_sending(db, sent):
+    calls, _codes = sent
+    task = await finished_task(url=LOOPBACK)
+    now = webhook_outbox._now()
+    await outbox().insert_one({
+        "task_uid": task.uid, "url": LOOPBACK, "status": "pending", "body": "{}",
+        "headers": {}, "event_id": f"{task.uid}:completed", "attempts": 3,
+        "created_at": now, "next_attempt_at": now,
+    })  # fmt: skip
+    await webhook_outbox.deliver_due(TranscribeTask, now=now)
+    [row] = await rows(task)
+    assert row["status"] == "unreachable"
+    assert calls == []
