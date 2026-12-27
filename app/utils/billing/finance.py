@@ -329,6 +329,9 @@ def estimate_image_cost(*, count: int = 1, model: str | None = None) -> float:
     return max(0, count) * per_image * _as_float(pricing.get("markup"), 1.0)
 
 
+_SAAS_TIMEOUT_SECONDS = 15
+
+
 @asynccontextmanager
 async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
     """
@@ -340,6 +343,9 @@ async def get_ufaas_client() -> AsyncGenerator[httpx.AsyncClient]:
     async with httpx.AsyncClient(
         base_url=Settings.finance_base_url or "https://getmirza.ir/api/saas/v1/",
         headers={"x-api-key": Settings.finance_api_key or ""},
+        # A burst of chats queues on saas past httpx's 5 s default, which
+        # failed the request although saas answered shortly after.
+        timeout=_SAAS_TIMEOUT_SECONDS,
     ) as client:
         yield client
 

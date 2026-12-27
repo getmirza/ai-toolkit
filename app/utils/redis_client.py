@@ -6,6 +6,11 @@ from redis.asyncio import Redis
 
 from server.config import get_settings
 
+# The host often runs at several times its CPU count, and connecting includes a
+# DNS lookup on the default thread pool that OCR renders on. 1 s expired with a
+# healthy redis (hundreds of "Timeout connecting to server"); 5 s does not.
+_TIMEOUT_SECONDS = 5
+
 
 def _build_redis_client(redis_uri: str | None) -> Redis | None:
     """
@@ -20,8 +25,8 @@ def _build_redis_client(redis_uri: str | None) -> Redis | None:
         return None
     return Redis.from_url(
         redis_uri,
-        socket_connect_timeout=1,
-        socket_timeout=1,
+        socket_connect_timeout=_TIMEOUT_SECONDS,
+        socket_timeout=_TIMEOUT_SECONDS,
         decode_responses=True,
     )
 
