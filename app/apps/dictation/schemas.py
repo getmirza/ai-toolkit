@@ -25,7 +25,13 @@ MAX_CLEANUP_CHARS = 8000
 # Keyboard «میرزا» row (spec ص۵, ص۶, م۶): tone, register swap, English, proofread
 # (owner, 20 Dec 2026: replaces bullets in the app; bullets stays for older apps).
 REWRITE_STYLES = (
-    "formal", "friendly", "shorter", "register", "english", "bullets", "proofread"
+    "formal",
+    "friendly",
+    "shorter",
+    "register",
+    "english",
+    "bullets",
+    "proofread",
 )
 # «مثل خودم» (spec ص۹, «لحن‌یاد»): the one style that needs ``tone_profile``,
 # so it is not in REWRITE_STYLES (the styles that stand alone).
@@ -300,6 +306,14 @@ class MeetingProcessRequest(BaseModel):
             "Asking again with the same value reuses that new one."
         ),
     )
+    wait: bool = Field(
+        default=True,
+        description=(
+            "False: answer at once with the task's uid and status; the result "
+            "comes from GET /dictation/meeting/process/{uid}. True (the "
+            "default, older apps): the answer waits for the result."
+        ),
+    )
 
     @field_validator("template")
     @classmethod
@@ -336,11 +350,15 @@ class TitleResponse(BaseModel):
 
 
 class MeetingProcessResponse(BaseModel):
-    """Structured markdown result."""
+    """Where the task stands; ``result`` (markdown) once it is completed."""
 
     uid: str
     template: str
-    result: str
+    task_status: Literal["processing", "completed", "error"] = "completed"
+    result: str | None = None
+    # Why it failed: ``insufficient_quota``, ``interrupted_by_restart``,
+    # ``lost`` or ``processing_failed``.
+    error: str | None = None
 
 
 class FeedbackRequest(BaseModel):
