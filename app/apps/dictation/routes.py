@@ -457,12 +457,22 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
 @router.get("/developer")
 async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
     """
-    Whether this account has the developer switch (the keyboard's developer report).
+    Return this account's switches: the keyboard's developer report, and alphas.
 
-    The accounts are the user ids in ``DICTATION_DEVELOPER_USERS``, comma separated.
+    The accounts are user ids, comma separated: ``DICTATION_DEVELOPER_USERS`` for the
+    report, ``DICTATION_ALPHA_USERS`` for the offer of alpha versions of the keyboard.
     """
-    ids = os.getenv("DICTATION_DEVELOPER_USERS", "").split(",")
-    return {"developer": require_user_id(user) in {i.strip() for i in ids if i.strip()}}
+    user_id = require_user_id(user)
+
+    def listed(name: str) -> bool:
+        return user_id in {
+            i.strip() for i in os.getenv(name, "").split(",") if i.strip()
+        }
+
+    return {
+        "developer": listed("DICTATION_DEVELOPER_USERS"),
+        "alpha_updates": listed("DICTATION_ALPHA_USERS"),
+    }
 
 
 @router.put("/device", status_code=204)

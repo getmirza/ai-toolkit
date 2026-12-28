@@ -358,6 +358,18 @@ class TestKeyboardSyncHttp:
 @pytest.mark.unit
 def test_developer_switch_is_on_only_for_listed_accounts(monkeypatch) -> None:
     client = _client()
-    assert client.get("/dictation/developer").json() == {"developer": False}
+    assert client.get("/dictation/developer").json() == {
+        "developer": False,
+        "alpha_updates": False,
+    }
     monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other, u1")
-    assert client.get("/dictation/developer").json() == {"developer": True}
+    assert client.get("/dictation/developer").json() == {
+        "developer": True,
+        "alpha_updates": False,
+    }
+    monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other")
+    monkeypatch.setenv("DICTATION_ALPHA_USERS", "u1,other")
+    assert client.get("/dictation/developer").json() == {
+        "developer": False,
+        "alpha_updates": True,
+    }
