@@ -186,3 +186,26 @@ async def test_interrupted_tasks_end_with_error_webhook(db: None) -> None:
     assert rows[lost.uid].task_report == interrupted.REPORT
     assert rows[done.uid].task_status == TaskStatusEnum.completed
     assert rows[grace.uid].task_status == TaskStatusEnum.processing
+
+
+def test_startup_sets_up_every_task_model():
+    """
+    The server registers discovered models only; the test database registers all.
+
+    PrompticTask was skipped (it inherited the base's abstract flag). Beanie 2.4
+    refuses such a model, so ``fail_interrupted_tasks`` stopped the whole server.
+    """
+    from fastapi_mongo_base.db.mongo import discover_beanie_document_models
+
+    from utils import interrupted
+
+    discovered = discover_beanie_document_models()
+
+    assert [m for m in interrupted._models() if m not in discovered] == []
+
+
+def test_prompt_tasks_stay_in_the_collection_that_holds_them():
+    """Production rows are in TenantUserEntity; another name would hide them."""
+    from apps.language.promptic.models import PrompticTask
+
+    assert PrompticTask.Settings.name == "TenantUserEntity"
