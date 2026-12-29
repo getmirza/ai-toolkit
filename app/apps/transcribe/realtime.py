@@ -2322,8 +2322,18 @@ async def _finish_session(
     if failed:
         # One ERROR per failed session; an internal error already logged its
         # traceback at ERROR, so its summary line is a warning.
+        level = logging.WARNING if internal_error else logging.ERROR
+        if (
+            failure is not None
+            and failure.request_fault
+            and session.client_gone
+            and session.received_bytes == 0
+        ):
+            # The client left before it sent any audio, and the provider
+            # refused the empty stream ("No audio received."): nothing broke.
+            level = logging.INFO
         logger.log(
-            logging.WARNING if internal_error else logging.ERROR,
+            level,
             "Realtime session failed session=%s provider=%s reason=%s detail=%s "
             "providers=%s task_uid=%s trace_id=%s",
             session.session_id,

@@ -859,6 +859,42 @@ class TestRoutingAndClientEdges:
         assert errors_logged(caplog) == []
         bridge.meter.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        ("error_code", "level"), [(400, logging.INFO), (503, logging.ERROR)]
+    )
+    @pytest.mark.asyncio
+    async def test_client_that_left_before_any_audio_is_not_an_error(
+        self, bridge, caplog, error_code, level
+    ) -> None:
+        """
+        AI-TOOLKIT-3U: the app closed 2 s after the start without any audio and
+        Soniox answered the end of stream with 400 "No audio received.".
+        A real provider fault (503) in the same place is still an error.
+        """
+
+        def script(ws: FakeProviderWs, data: object) -> None:
+            if data == "":
+                ws.reply({
+                    "error_code": error_code,
+                    "error_message": "No audio received.",
+                })
+                ws.close(1000)
+
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(script))
+        client = FakeClient().config(**PCM_CONFIG).disconnect()
+
+        with caplog.at_level(logging.INFO):
+            await run(client)
+
+        summary = [
+            r for r in caplog.records if "Realtime session failed" in r.getMessage()
+        ]
+        assert [r.levelno for r in summary] == [level]
+        # Still recorded as failed, so the user is never charged for it.
+        failure_reason = bridge.persist.await_args.kwargs["failure_reason"]
+        assert failure_reason == f"error_{error_code}"
+        bridge.meter.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_silent_client_keeps_soniox_alive_until_it_leaves(
         self, bridge, monkeypatch, caplog
