@@ -427,6 +427,53 @@ def _same_in_other_script(source: list[str], output: list[str]) -> bool:
     return value is not None and digits.isdigit() and int(digits) == value
 
 
+# Letters of both scripts by how they sound; vowels are not written alike.
+_SOUNDS = str.maketrans({
+    **dict.fromkeys("سصثزذظضz", "s"),
+    **dict.fromkeys("گقغکcqg", "k"),
+    **dict.fromkeys("طت", "t"),
+    **dict(zip("بپجدرفلمنهحشخ", "bpjdrflmnhh$@", strict=True)),
+    "x": "ks",
+    **dict.fromkeys("اآیوعئءؤأaeiouyw", ""),
+})
+_LATIN = re.compile(r"[a-z]")
+_SPLIT_MIN_SOUNDS = 5
+
+
+def _split_foreign_word_joined(source: list[str], output: list[str]) -> bool:
+    """
+    Return True when ``output`` is ``source`` as one foreign word, whole again.
+
+    The recogniser cuts a rare foreign word across scripts («exist. آنسیالیست»);
+    «اگزیستانسیالیست» or "existentialist" loses nothing. Every piece must be
+    heard in the answer, so a real word beside it («exist نه») is still a drop.
+    """
+    if len(output) != 1 or len(source) < 2:
+        return False
+    if not any(_LATIN.search(w) for w in source) or not any(
+        _PERSIAN_LETTER.search(w) for w in source
+    ):
+        return False
+    pieces = [w.translate(_SOUNDS) for w in source]
+    whole, heard = "".join(pieces), output[0].translate(_SOUNDS)
+    # A one-sound word («دو», «از») would pass for a suffix: "download دو" → "downloaded".
+    if min(map(len, pieces)) < 2 or min(len(whole), len(heard)) < _SPLIT_MIN_SOUNDS:
+        return False
+    if any(w in _NUMBER_WORDS or w in _SCALES for w in source):
+        return False
+    matcher = difflib.SequenceMatcher(None, whole, heard, autojunk=False)
+    if matcher.ratio() < 0.85:
+        return False
+    found = {i for a, _, size in matcher.get_matching_blocks() for i in range(a, a + size)}
+    start = 0
+    for piece in pieces:
+        end = start + len(piece)
+        if len(found.intersection(range(start, end))) < 0.75 * len(piece):
+            return False
+        start = end
+    return True
+
+
 # A dropped stretch is a self-correction only next to one of these, or when
 # the same slot is said again right after it (review 2026-12-01).
 _CUES = frozenset({"ببخشید", "منظورم", "اشتباه", "sorry", "mean", "scratch"})
@@ -1010,6 +1057,7 @@ def _analyze_cleanup_diff(
             # Spelled letters or a spoken number written as the prompt asks is
             # no drop: «ای پی آی» → «API», «بیست و پنج» → «۲۵» (same value).
             and not _same_in_other_script(source[i1:i2], output[j1:j2])
+            and not _split_foreign_word_joined(source[i1:i2], output[j1:j2])
         ):
             # More words went than came: count the stretch as dropped.
             span = list(range(i1, i2))

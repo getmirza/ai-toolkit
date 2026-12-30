@@ -364,6 +364,8 @@ async def clean_part(part: str, terms: list[str], config: KeyboardConfig) -> Par
                     answer.seconds = time.monotonic() - started
                     return answer
                 reasons.append(reason)
+                # Told now: when the budget ends first the part only says "late".
+                logger.info("dictation.part refused reason=%s chars=%d", reason, len(part))
             if following and (not done or not waiting):
                 start_next()
                 next_at = time.monotonic() + config.hedge_s
