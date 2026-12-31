@@ -361,15 +361,20 @@ def test_developer_switch_is_on_only_for_listed_accounts(monkeypatch) -> None:
     assert client.get("/dictation/developer").json() == {
         "developer": False,
         "alpha_updates": False,
+        "spell_marks": False,
     }
     monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other, u1")
     assert client.get("/dictation/developer").json() == {
         "developer": True,
         "alpha_updates": False,
+        "spell_marks": False,
     }
     monkeypatch.setenv("DICTATION_DEVELOPER_USERS", "other")
     monkeypatch.setenv("DICTATION_ALPHA_USERS", "u1,other")
     assert client.get("/dictation/developer").json() == {
         "developer": False,
         "alpha_updates": True,
+        "spell_marks": False,
     }
+    monkeypatch.setenv("DICTATION_SPELL_USERS", "u1")
+    assert client.get("/dictation/developer").json()["spell_marks"] is True

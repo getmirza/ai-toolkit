@@ -457,10 +457,11 @@ async def get_wallet(user: UserData = Depends(auth)) -> dict[str, Any]:
 @router.get("/developer")
 async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
     """
-    Return this account's switches: the keyboard's developer report, and alphas.
+    Return this account's switches: developer report, alphas, spelling marks.
 
     The accounts are user ids, comma separated: ``DICTATION_DEVELOPER_USERS`` for the
-    report, ``DICTATION_ALPHA_USERS`` for the offer of alpha versions of the keyboard.
+    report, ``DICTATION_ALPHA_USERS`` for the offer of alpha versions of the keyboard,
+    ``DICTATION_SPELL_USERS`` for the red line under a misspelled word.
     """
     user_id = require_user_id(user)
 
@@ -472,6 +473,7 @@ async def get_developer(user: UserData = Depends(auth)) -> dict[str, bool]:
     return {
         "developer": listed("DICTATION_DEVELOPER_USERS"),
         "alpha_updates": listed("DICTATION_ALPHA_USERS"),
+        "spell_marks": listed("DICTATION_SPELL_USERS"),
     }
 
 
