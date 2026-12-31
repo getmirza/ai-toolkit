@@ -39,7 +39,6 @@ def signal(seconds: float, event: str = "dictation_timing", **data: Any) -> dict
     return {
         "user_id": "u",
         "event": event,
-        "event_id": None,
         "at": at(seconds),
         "received_at": at(seconds),
         "version": "1.2.8",
@@ -196,6 +195,71 @@ class TestDictations:
         )
         assert (ok["kind"], ok["outcome"]) == ("dictation", "server_done")
         assert (failed["outcome"], failed["reason"]) == ("failed", "boom")
+
+    @pytest.mark.parametrize(
+        ("early", "outcome"),
+        [("failed", "partial"), ("abandoned", "ok"), ("none", "ok")],
+    )
+    def test_live_words_in_the_field_are_never_called_no_text(
+        self, early: str, outcome: str
+    ) -> None:
+        items = journey.build(
+            [
+                signal(0, path="live", status="failed", failure_reason="no_speech"),
+                signal(0.1, live_text_final=early),
+            ],
+            [task(0, status="error")],
+            [report(1, "dictation_failed.connection")],
+        )
+        assert [i["outcome"] for i in items if i["kind"] == "dictation"] == [outcome]
+
+    def test_links_of_one_recording_are_one_dictation(self) -> None:
+        items = journey.build(
+            [signal(60, path="live", status="ok", audio_s=60)],
+            [
+                task(20, attempt_id="a", status="error"),
+                task(59, attempt_id="a"),
+                task(300, attempt_id="b", status="error"),
+                task(320, attempt_id="b"),
+            ],
+            [],
+        )
+        assert [i["outcome"] for i in items] == ["ok", "server_done"]
+
+    def test_a_task_still_running_is_not_a_failure(self) -> None:
+        [item] = journey.build([], [task(0, status="processing")], [])
+        assert (item["outcome"], item["trouble"]) == ("unknown", False)
+
+    def test_a_failure_before_a_good_dictation_stays_on_its_own(self) -> None:
+        items = journey.build(
+            [signal(8, path="live", status="ok", audio_s=5)],
+            [],
+            [report(0, "dictation_failed.connection")],
+        )
+        assert kinds(items) == ["problem", "dictation"]
+        assert items[1]["outcome"] == "ok"
+
+    def test_a_cancel_taken_back_belongs_to_the_text_that_follows(self) -> None:
+        [item] = journey.build(
+            [
+                signal(0, cancel_undone=True, cancelled_during="finishing"),
+                signal(8, release_to_text_ms=9000),
+            ],
+            [],
+            [],
+        )
+        assert (item["outcome"], item["undone"]) == ("ok", True)
+
+    def test_a_quick_retry_does_not_hide_the_failure(self) -> None:
+        items = journey.build(
+            [
+                signal(0, path="live", status="failed", failure_reason="no_speech"),
+                signal(3.5, accepted_by_enter=True, text_length=4),
+            ],
+            [],
+            [],
+        )
+        assert [i["outcome"] for i in items] == ["no_speech", "ok"]
 
     def test_the_tidy_shows_only_when_it_failed(self) -> None:
         tidy = {"type": "promptic", "prompt": "cleanup"}

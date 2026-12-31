@@ -9,6 +9,8 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pymongo.errors import DuplicateKeyError
+
 from utils.prom import REGISTRY, Counter
 
 from .sources import collection
@@ -100,10 +102,12 @@ def shape(
     fields = FIELDS.get(event) if isinstance(event, str) else None
     if fields is None:
         return None
+    event_id = _safe(data.get("event_id"))
     return {
         "user_id": user_id,
         "event": event,
-        "event_id": _safe(data.get("event_id")),
+        # Absent, not null: the unique index is sparse.
+        **({"event_id": event_id} if isinstance(event_id, str) else {}),
         "at": _moment(data.get("timestamp"), received),
         "received_at": received,
         "version": _safe(data.get("app_version")),
@@ -122,7 +126,7 @@ async def save(user_id: str, data: dict[str, Any]) -> None:
         return
     try:
         async with asyncio.timeout(SAVE_LIMIT_S):
-            if row["event_id"]:  # the phone repeats a report it is not sure of
+            if "event_id" in row:  # the phone repeats a report it is not sure of
                 await collection(EVENTS).update_one(
                     {"user_id": user_id, "event_id": row["event_id"]},
                     {"$setOnInsert": row},
@@ -130,6 +134,8 @@ async def save(user_id: str, data: dict[str, Any]) -> None:
                 )
             else:
                 await collection(EVENTS).insert_one(row)
+    except DuplicateKeyError:  # the same report arrived twice in one moment
+        pass
     except Exception as exc:
         SAVED.inc(outcome="failed")
         logger.warning("backoffice.journey not stored error=%s", type(exc).__name__)

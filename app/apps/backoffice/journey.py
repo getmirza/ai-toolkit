@@ -28,6 +28,8 @@ MAX_ROWS = 20_000
 SAME_DICTATION = timedelta(seconds=4)
 TASK_NEAR = timedelta(seconds=10)
 PROBLEM_NEAR = timedelta(seconds=8)
+UNDONE_WAIT = timedelta(seconds=60)
+TIED = timedelta(seconds=1)
 NEXT_KEY = timedelta(seconds=120)
 MAX_STEP_REPORTS = 40
 STEP_READERS = 6
@@ -62,18 +64,18 @@ def _outcome(data: Row) -> str:
     # Words were already in the field: what the link did later was not felt.
     if data.get("accepted_by_enter") or data.get("taken_by_app"):
         return "ok"
-    if data.get("failure_reason") == "no_speech":
+    if early := data.get("live_text_final"):
+        # The live words were written; only the better text can have failed.
+        return "partial" if early == "failed" else "ok"
+    reason = data.get("failure_reason")
+    if reason == "no_speech":
         return "no_speech"
     if data.get("status") == "failed":
         return "failed"
     if "release_to_text_ms" in data or data.get("status") in ("ok", "degraded"):
         return "ok"
-    if data.get("live_text_final") == "failed":
-        return "partial"  # the live words stayed, the better text did not come
-    if data.get("live_text_final") in ("same", "replaced", "dropped"):
-        return "ok"
     if data.get("status") == "abandoned":
-        return "cancelled"
+        return "ok" if reason == "taken_by_app" else "cancelled"
     return "unknown"
 
 
@@ -90,25 +92,30 @@ def _dictation(row: Row) -> Row:
     }
 
 
+def _joins(current: Row, row: Row, part: str) -> bool:
+    """Tell whether a record belongs to the dictation before it."""
+    gap = row["at"] - current["last"]
+    if current["parts"] == {"undone"}:  # a cancel taken back: the text comes later
+        return part != "undone" and gap <= UNDONE_WAIT
+    if part in current["parts"] or gap > SAME_DICTATION:
+        return False
+    # Enter is recorded before the link's end, never after it.
+    return not (part == "accepted" and "link" in current["parts"] and gap > TIED)
+
+
 def group_dictations(rows: list[Row]) -> list[Row]:
     """Join the records of each dictation; ``rows`` are oldest first."""
     groups: list[Row] = []
     for row in rows:
-        data = row["data"]
-        part = _part(data)
+        part = _part(row["data"])
         if part is None:
             continue
-        current = groups[-1] if groups else None
-        if (
-            current is None
-            or row["at"] - current["last"] > SAME_DICTATION
-            or part in current["parts"]
-        ):
-            current = _dictation(row)
-            groups.append(current)
+        if not groups or not _joins(groups[-1], row, part):
+            groups.append(_dictation(row))
+        current = groups[-1]
         current["parts"].add(part)
         current["last"] = row["at"]
-        current["data"].update(data)
+        current["data"].update(row["data"])
     return [g for g in groups if g["parts"] - {"restart", "handed_on"}]
 
 
@@ -122,6 +129,21 @@ def _is_dictation(task_type: str, doc: Row) -> bool:
     )
 
 
+def _attempts(tasks: list[Row]) -> list[list[Row]]:
+    """Server tasks per recording: a link that broke leaves a task of its own."""
+    grouped: dict[str, list[Row]] = defaultdict(list)
+    for task in sorted(tasks, key=lambda t: t["at"]):
+        grouped[task.get("attempt_id") or task["uid"]].append(task)
+    return list(grouped.values())
+
+
+def _best(tasks: list[Row]) -> Row:
+    """Pick the task that decides: the newest that worked, else the newest."""
+    done = [t for t in tasks if t["status"] == "completed"]
+    best = (done or tasks)[-1]
+    return {**best, "seconds": max(t["seconds"] or 0 for t in tasks) or None}
+
+
 def attach_tasks(dictations: list[Row], tasks: list[Row]) -> list[Row]:
     """
     Give each dictation its server task; return the tasks that are left.
@@ -130,27 +152,30 @@ def attach_tasks(dictations: list[Row], tasks: list[Row]) -> list[Row]:
     person switched usage reports off) becomes a dictation of its own.
     """
     by_uid = {uid: d for d in dictations if (uid := d["data"].get("task_uid"))}
-    left: list[Row] = []
+    # The tidy after a dictation: only its failure matters.
+    left = [
+        t
+        for t in tasks
+        if not t["dictation"]
+        or (t["type"] != "transcribe" and t["status"] in ("error", UNFUNDED))
+    ]
     alone: list[Row] = []
-    for task in tasks:
-        if not task["dictation"]:
-            left.append(task)
-            continue
-        if task["type"] != "transcribe":  # the tidy after it: only its failure matters
-            if task["status"] in ("error", UNFUNDED):
-                left.append(task)
-            continue
-        found = by_uid.get(task["uid"]) or min(
-            (
+    for attempt in _attempts([
+        t for t in tasks if t["dictation"] and t["type"] == "transcribe"
+    ]):
+        task = _best(attempt)
+        found = next((by_uid[t["uid"]] for t in attempt if t["uid"] in by_uid), None)
+        if found is None:
+            near = [
                 d
                 for d in dictations
                 if d["task"] is None
                 and "task_uid" not in d["data"]
-                and abs(d["at"] - task["at"]) <= TASK_NEAR
-            ),
-            key=lambda d: abs(d["at"] - task["at"]),
-            default=None,
-        )
+                and d["at"] - timedelta(seconds=_seconds(d) or 0) - TASK_NEAR
+                <= task["at"]
+                <= d["last"] + TASK_NEAR
+            ]
+            found = min(near, key=lambda d: abs(d["at"] - task["at"]), default=None)
         if found is None:
             found = _dictation(task)
             alone.append(found)
@@ -159,22 +184,33 @@ def attach_tasks(dictations: list[Row], tasks: list[Row]) -> list[Row]:
     return left
 
 
+def _may_explain(report: Row, dictation: Row) -> bool:
+    """Tell whether a report can be about this dictation."""
+    kind = report["kind"]
+    # Old audio sent again: not the dictation that happens to be near.
+    if not kind.startswith("dictation_") or kind.startswith((
+        "dictation_recovery",
+        "dictation_recording_lost",
+    )):
+        return False
+    end = dictation["last"] + PROBLEM_NEAR
+    if kind.startswith("dictation_failed") and kind != "dictation_failed.raw_text":
+        # "No text" next to a dictation that worked is about another one.
+        return (
+            _result(dictation) in ("unknown", "failed", "no_speech")
+            and dictation["at"] - PROBLEM_NEAR <= report["at"] <= end
+        )
+    start = dictation["at"] - timedelta(seconds=_seconds(dictation) or 0)
+    return start - PROBLEM_NEAR <= report["at"] <= end
+
+
 def attach_problems(dictations: list[Row], reports: list[Row]) -> list[Row]:
     """Put each dictation report on its dictation; return the ones left alone."""
     left = []
     for report in reports:
-        near = [
-            d
-            for d in dictations
-            if report["kind"].startswith("dictation_")
-            # Old audio sent again: not the dictation that happens to be near.
-            and not report["kind"].startswith("dictation_recovery")
-            and d["at"] - timedelta(seconds=_seconds(d) or 0) - PROBLEM_NEAR
-            <= report["at"]
-            <= d["last"] + PROBLEM_NEAR
-        ]
+        near = [d for d in dictations if _may_explain(report, d)]
         if near:
-            min(near, key=lambda d: abs(d["at"] - report["at"]))["problems"].append(
+            min(near, key=lambda d: abs(d["last"] - report["at"]))["problems"].append(
                 report
             )
         else:
@@ -190,19 +226,29 @@ def _seconds(dictation: Row) -> float | None:
     return None
 
 
+def _result(dictation: Row) -> str:
+    """Outcome from the app's records, or from the server when there are none."""
+    outcome = _outcome(dictation["data"])
+    task = dictation["task"]
+    if outcome != "unknown" or task is None:
+        return outcome
+    if task["status"] == "completed":
+        # The server finished; nothing says the words reached the field.
+        return "server_done"
+    return "failed" if task["status"] in ("error", UNFUNDED) else "unknown"
+
+
 def _dictation_view(dictation: Row) -> Row:
     data, task = dictation["data"], dictation["task"]
-    outcome = _outcome(data)
-    if outcome == "unknown" and task is not None:
-        # The server finished; nothing says the words reached the field.
-        outcome = "server_done" if task["status"] == "completed" else "failed"
-    if any(p["kind"].startswith("dictation_failed") for p in dictation["problems"]):
-        # The person saw an error message.
-        told = {p["kind"].partition(".")[2] for p in dictation["problems"]}
-        if "no_speech" in told:
-            outcome = "no_speech"
-        else:
-            outcome = "partial" if "raw_text" in told else "failed"
+    outcome = _result(dictation)
+    # What the person was told on the screen.
+    told = {p["kind"] for p in dictation["problems"]}
+    if "dictation_failed.raw_text" in told and outcome in ("ok", "server_done"):
+        outcome = "partial"
+    elif "dictation_failed.no_speech" in told:
+        outcome = "no_speech"
+    elif outcome == "unknown" and any(k.startswith("dictation_failed") for k in told):
+        outcome = "failed"
     stopped = None
     if data.get("accepted_by_enter"):
         stopped = "enter"
@@ -246,7 +292,11 @@ def _task_view(task: Row) -> Row:
     return {
         "kind": "task",
         "trouble": task["status"] in ("error", UNFUNDED),
-        **{k: v for k, v in task.items() if k not in ("dictation", "version")},
+        **{
+            k: v
+            for k, v in task.items()
+            if k not in ("dictation", "version", "attempt_id")
+        },
     }
 
 
@@ -333,6 +383,7 @@ async def _tasks(source: Source, user_id: str, since: datetime) -> list[Row]:
                 "meta_data.client": 1,
                 "meta_data.source": 1,
                 "meta_data.realtime": 1,
+                "meta_data.attempt_id": 1,
                 "meta_data.app_version": 1,
             },
         )
@@ -360,6 +411,7 @@ async def _tasks(source: Source, user_id: str, since: datetime) -> list[Row]:
             if failed
             else None,
             "version": meta.get("app_version"),
+            "attempt_id": meta.get("attempt_id"),
             "dictation": _is_dictation(source.type, doc),
         })
     return rows
