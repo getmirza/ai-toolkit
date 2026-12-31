@@ -1,9 +1,9 @@
-"""Back-office audit trail and admin notes (the only data this API writes)."""
+"""What the back-office itself stores: audit, notes, ratings, problem reports."""
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from fastapi_mongo_base.models import BaseEntity
 from pydantic import Field
@@ -77,4 +77,50 @@ class BackofficeListeningRating(BaseEntity):
                 ],
                 unique=True,
             ),
+        ]
+
+
+class BackofficeProblemEvent(BaseEntity):
+    """
+    One error report of the error tracker, reduced to what the list needs.
+
+    Rows are written and read through the raw collection (problem_source.sync);
+    this class declares the indexes. The steps before the error stay in the
+    tracker and are read from there on demand.
+    """
+
+    event_id: str
+    received_at: datetime
+
+    class Settings:
+        """One row per tracker event; rows leave after 90 days."""
+
+        name = "backoffice_problem_events"
+        indexes: ClassVar[list[IndexModel]] = [
+            IndexModel([("event_id", ASCENDING)], unique=True),
+            IndexModel([("key", ASCENDING), ("at", DESCENDING)]),
+            IndexModel([("at", DESCENDING)]),
+            IndexModel([("received_at", ASCENDING)], expireAfterSeconds=90 * 86_400),
+        ]
+
+
+class BackofficeProblemDecision(BaseEntity):
+    """What the team decided about one problem. The audit trail has the history."""
+
+    key: str
+    state: Literal["fix", "later", "ignore", "fixed"]
+    note: str | None = None
+    admin_user_id: str
+    decided_at: datetime
+    # Newest build of each app when it was decided; a "fixed" problem has come
+    # back when a newer build shows it.
+    builds: dict[str, int] = Field(default_factory=dict)
+
+    class Settings:
+        """One current decision per problem."""
+
+        name = "backoffice_problem_decisions"
+        indexes: ClassVar[list[IndexModel]] = [
+            *BaseEntity.Settings.indexes,
+            IndexModel([("key", ASCENDING)], unique=True),
         ]
