@@ -127,6 +127,12 @@ _AUDIO_EXTENSIONS = {
 # health: they fail over but are not counted by the breaker. Soniox 401/402/
 # 429/5xx and Speechmatics not_authorised/quota/job errors still count.
 _SONIOX_REQUEST_ERROR_CODES = frozenset({400, 408})
+# The user opened a dictation and left, or let go, before any sound arrived
+# (2026-12-31: closed after 2 s, 0 bytes). Nobody is at fault, so this reason
+# is not an error in the log and no other provider is tried.
+NO_AUDIO = "no_audio"
+READER_ERROR = "client_reader_error"
+_SONIOX_NO_AUDIO_MESSAGE = "no audio received"
 _SPEECHMATICS_REQUEST_ERROR_TYPES = frozenset({
     "invalid_message",
     "invalid_model",
@@ -149,7 +155,7 @@ SESSIONS_TOTAL = REGISTRY.register(
     Counter(
         "mirza_toolkit_stt_realtime_sessions_total",
         "Realtime STT sessions by the provider that served them and outcome.",
-        {"provider": PROVIDERS, "outcome": ("completed", "failed")},
+        {"provider": PROVIDERS, "outcome": ("completed", "failed", NO_AUDIO)},
     )
 )
 FAILOVER_TOTAL = REGISTRY.register(
@@ -1379,7 +1385,7 @@ async def _guarded_read_client(
         # A reader bug must not leave the provider waiting for audio forever.
         logger.exception("Realtime client reader failed session=%s", session.session_id)
         session.client_gone = True
-        session.end_reason = "client_reader_error"
+        session.end_reason = READER_ERROR
         queue.put_nowait(("disconnect", b""))
 
 
@@ -1445,10 +1451,16 @@ class _SonioxStream:
         error_code = payload.get("error_code")
         if error_code is not None:
             # Soniox sends one error and then closes the socket.
+            detail = str(payload.get("error_message") or "")
+            # Only when nothing arrived: with sound in hand the answer is wrong
+            # and the next provider must get that sound.
+            no_audio = not self.session.received_bytes and detail.lower().startswith(
+                _SONIOX_NO_AUDIO_MESSAGE
+            )
             raise RealtimeProviderError(
                 self.name,
-                f"error_{error_code}",
-                str(payload.get("error_message") or ""),
+                NO_AUDIO if no_audio else f"error_{error_code}",
+                detail,
                 request_fault=_as_int(error_code) in _SONIOX_REQUEST_ERROR_CODES,
             )
         session = self.session
@@ -1725,6 +1737,14 @@ async def _feed_provider(
         if kind == "audio":
             await stream.send_audio(ws, data)
         elif kind in {"end", "disconnect"}:
+            if not session.received_bytes and session.end_reason != READER_ERROR:
+                # Ending an empty stream only makes the provider answer 400.
+                raise RealtimeProviderError(
+                    stream.name,
+                    NO_AUDIO,
+                    "the client sent no audio",
+                    request_fault=True,
+                )
             await stream.send_end(ws)
             return
         else:
@@ -1976,6 +1996,8 @@ async def _stream_with_failover(session: _Session) -> RealtimeProviderError | No
                 await _run_attempt(session, stream, queue, replay)
             except RealtimeProviderError as failure:
                 last_failure = failure
+                if failure.reason == NO_AUDIO:
+                    break
                 if not failure.request_fault:
                     stt_circuit_breaker.record_error(failure.provider, failure.reason)
                 logger.warning(
@@ -2315,11 +2337,13 @@ async def _finish_session(
         # The cleanup request names this task: only it takes the parts path.
         session.precleaner.finished(str(task.uid))
     timing["record_ms"] = _ms_since(record_started)
-    if provider in PROVIDERS:
-        outcome = "failed" if failed else "completed"
-        SESSIONS_TOTAL.inc(provider=provider, outcome=outcome)
-    _log_session_end(session, "failed" if failed else "completed", reason)
+    outcome = "completed"
     if failed:
+        outcome = NO_AUDIO if reason == NO_AUDIO else "failed"
+    if provider in PROVIDERS:
+        SESSIONS_TOTAL.inc(provider=provider, outcome=outcome)
+    _log_session_end(session, outcome, reason)
+    if failed and reason != NO_AUDIO:
         # One ERROR per failed session; an internal error already logged its
         # traceback at ERROR, so its summary line is a warning.
         logger.log(
