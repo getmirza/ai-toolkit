@@ -329,7 +329,9 @@ def estimate_image_cost(*, count: int = 1, model: str | None = None) -> float:
     return max(0, count) * per_image * _as_float(pricing.get("markup"), 1.0)
 
 
-_SAAS_TIMEOUT_SECONDS = 15
+# Longer than saas waits for a busy account (USAGE_LOCK_WAIT_SECONDS, 20 s), so
+# the answer is always recorded or refused, never unknown.
+_SAAS_TIMEOUT_SECONDS = 25
 
 
 @asynccontextmanager
@@ -560,7 +562,13 @@ async def meter_cost(
         return None
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
-    idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
+    # Without a task (a chat reply) the key is made here: saas may still record a
+    # usage whose answer timed out, and only a key makes the retry safe.
+    idempotency_key = (
+        idempotency_key
+        or _task_idempotency_key(meta_data)
+        or f"ai-toolkit:usage:{uuid4()}"
+    )
     # One attempt is charged once (owner, 2026-11-12): by saas when it keeps
     # the dictation as an operation, else by this service's attempt ledger.
     operation = await _saas_operation(user_id, workspace_id, meta_data, idempotency_key)
@@ -581,7 +589,7 @@ async def meter_cost(
     }
     usage_schema = _usage_request(failure_context, operation)
     async with get_ufaas_client() as ufaas_client:
-        attempts = 3 if idempotency_key else 1
+        attempts = 3
         for attempt in range(attempts):
             try:
                 usage_response = await ufaas_client.post(

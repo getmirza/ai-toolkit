@@ -133,6 +133,38 @@ async def test_a_retry_that_succeeds_is_not_a_failure(
     assert _meter_warnings(caplog) == []
 
 
+@pytest.mark.unit
+async def test_a_chat_reply_that_timed_out_is_retried_with_the_same_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """GlitchTip 693 (2026-12-31): a usage without a task was sent only once."""
+    ok = httpx.Response(
+        201,
+        json={
+            "uid": "u1",
+            "tenant_id": "t1",
+            "user_id": "user-1",
+            "asset": "coin",
+            "amount": "5",
+            "consumptions": [],
+        },
+        request=httpx.Request("POST", "https://saas.example/usages"),
+    )
+    post = AsyncMock(side_effect=[httpx.ReadTimeout("slow"), ok, ok])
+
+    with saas(post=post), patch("utils.billing.refunds.remember_charge", AsyncMock()):
+        await finance.meter_cost("user-1", 5.0, meta_data={"service": "openai_compat"})
+        await finance.meter_cost("user-1", 5.0, meta_data={"service": "openai_compat"})
+
+    first, retry, next_reply = (
+        call.kwargs["json"]["idempotency_key"] for call in post.call_args_list
+    )
+    assert first
+    assert retry == first
+    assert next_reply != first
+    assert _meter_warnings(caplog) == []
+
+
 # Pre-check ----------------------------------------------------------------
 
 
