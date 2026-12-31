@@ -329,7 +329,9 @@ def estimate_image_cost(*, count: int = 1, model: str | None = None) -> float:
     return max(0, count) * per_image * _as_float(pricing.get("markup"), 1.0)
 
 
-_SAAS_TIMEOUT_SECONDS = 15
+# Longer than saas waits for a busy account (USAGE_LOCK_WAIT_SECONDS, 20 s), so
+# the answer is always recorded or refused, never unknown.
+_SAAS_TIMEOUT_SECONDS = 25
 
 
 @asynccontextmanager
@@ -572,6 +574,10 @@ async def meter_cost(
         # An earlier part of the attempt already paid for this one: nothing is
         # charged, and the caller records 0 (not the full price) on its task.
         return _covered_usage(user_id, workspace_id)
+    # Without a task (a chat reply) the key is made here: saas may still record a
+    # usage whose answer timed out, and only a key makes the retry safe. It is
+    # made after the ledger is chosen, which depends on the caller's own key.
+    idempotency_key = idempotency_key or f"ai-toolkit:usage:{uuid4()}"
     failure_context = {
         "user_id": user_id,
         "workspace_id": workspace_id,
@@ -581,7 +587,7 @@ async def meter_cost(
     }
     usage_schema = _usage_request(failure_context, operation)
     async with get_ufaas_client() as ufaas_client:
-        attempts = 3 if idempotency_key else 1
+        attempts = 3
         for attempt in range(attempts):
             try:
                 usage_response = await ufaas_client.post(
