@@ -243,6 +243,7 @@ class TestSurfaces:
             (typist, live),
             (stranger, live),
             (new_user(), {"realtime": True}),  # a meeting
+            (typist, {**live, "attempt_mode": "segments"}),  # Qalam's recorder
             (typist, {"platform": "telegram", "client": "bot"}),
             (bot_user, {"platform": "bale", "client": "bot"}),
         ):
@@ -256,7 +257,7 @@ class TestSurfaces:
         lines = {i["surface"]: i for i in data["items"] if i["key"] == key}
         assert {s: i["people"] for s, i in lines.items()} == {
             "keyboard": 1,
-            "other": 2,  # the meeting, and a person not known to have the keyboard
+            "other": 3,  # meeting, recorder, a person not known to have the keyboard
             "bot": 2,
         }
         assert lines["keyboard"]["apps"] == ["keyboard"]

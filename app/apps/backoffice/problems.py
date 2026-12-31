@@ -10,6 +10,8 @@ from typing import Any
 
 from pymongo.errors import DuplicateKeyError
 
+from utils.billing.attempts import SEGMENTS
+
 from . import problem_source
 from .models import BackofficeProblemDecision
 from .sources import (
@@ -64,7 +66,8 @@ def _task_app(task_type: str, doc: Row, keyboard_users: set[str]) -> str | None:
     Only the keyboard has the "keyboard_..." actions (rewrite, tidy). A plain
     dictation does not store which app sent it (keyboard and Qalam share the
     path), so it counts for the keyboard when the person is known to have it.
-    A live link without an attempt id is a web page or a meeting, not a phone.
+    A live link without an attempt id is a web page or a meeting, not a phone;
+    one in "segments" mode is a meeting or Qalam's recorder.
     """
     meta = doc.get("meta_data") or {}
     channel = channel_of(meta)
@@ -76,6 +79,7 @@ def _task_app(task_type: str, doc: Row, keyboard_users: set[str]) -> str | None:
         or (
             is_dictation(task_type, doc)
             and (task_type != "transcribe" or meta.get("attempt_id"))
+            and meta.get("attempt_mode") != SEGMENTS
             and doc.get("user_id") in keyboard_users
         )
     ):
@@ -129,6 +133,7 @@ async def _task_rows(
                 "meta_data.source": 1,
                 "meta_data.realtime": 1,
                 "meta_data.attempt_id": 1,
+                "meta_data.attempt_mode": 1,
                 "prompt_name": 1,
             },
         )
