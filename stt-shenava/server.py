@@ -87,7 +87,9 @@ EN_RECHECK_WORDS_PER_MINUTE = 30.0
 # German 4, French 7, Russian 9, Urdu 15, Azerbaijani 8, Kurdish 21 (Uzbek 38).
 TINY_DIR = Path(os.getenv("STT_TINY_DIR", "/models/tinyasr"))
 TINY_BIN = os.getenv("STT_TINY_BIN", "/usr/local/bin/tiny-worker")
-TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "900"))
+# Under the 900 s ai-toolkit waits for a job, so it hears why the job stopped.
+TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "840"))
+TINY_LID_TIMEOUT_SECONDS = 45.0
 # On 113 clips the check was never wrong at 0.5 or more (Hindi/Urdu apart, one
 # spoken language); its two errors on Persian were at 0.40 and 0.30. A less
 # sure answer goes to the Whisper check.
@@ -246,7 +248,7 @@ def tiny_packs() -> dict[str, Path]:
     return packs
 
 
-def run_tiny(args: list[str], clips: list[np.ndarray]) -> list[dict]:
+def run_tiny(args: list[str], clips: list[np.ndarray], timeout: float = TINY_TIMEOUT_SECONDS) -> list[dict]:
     """
     Run one tiny-worker over ``clips`` and return its JSON replies.
 
@@ -265,13 +267,13 @@ def run_tiny(args: list[str], clips: list[np.ndarray]) -> list[dict]:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=TINY_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=True,
         )
     replies = [json.loads(line) for line in done.stdout.splitlines()[1:]]  # after "ready"
-    for reply in replies:
-        if "error" in reply:
-            raise RuntimeError(reply["error"])
+    errors = [reply["error"] for reply in replies if "error" in reply]
+    if errors or len(replies) != len(clips):
+        raise RuntimeError(f"tiny-worker: {len(replies)} of {len(clips)} replies, errors={errors}")
     return replies
 
 
@@ -288,14 +290,21 @@ def tiny_language(audio: np.ndarray) -> str | None:
     """
     The language Telegram's check is sure of; None when it is not.
 
-    Any window heard as Persian decides for Persian, as in ``choose_language``.
+    A window surely heard as Persian decides for Persian, as in
+    ``choose_language``; one that may be Persian leaves it to Whisper.
     """
     if len(audio) < LID_MIN_SAMPLES:
         return None
     args = ["lid", str(TINY_DIR / "tinylid.bin"), str(TINY_DIR / "silero_vad.onnx"), str(THREADS)]
-    tops = [reply["top"][0] for reply in run_tiny(args, lid_windows(audio)) if reply["top"]]
-    if any(code == "fa" for code, _ in tops):
-        return "fa"
+    try:
+        replies = run_tiny(args, lid_windows(audio), TINY_LID_TIMEOUT_SECONDS)
+    except Exception:  # Persian and English must not depend on this check
+        logger.exception("language check failed, asking Whisper")
+        return None
+    tops = [reply["top"][0] for reply in replies if reply["top"]]
+    persian = max((p for code, p in tops if code == "fa"), default=None)
+    if persian is not None:
+        return "fa" if persian >= TINY_LID_MIN else None
     sure = [code for code, p in tops if p >= TINY_LID_MIN and code != "other"]
     if not sure:
         return None
@@ -551,6 +560,7 @@ async def transcriptions(
     file: UploadFile = File(...),
     model: str = Form(MODEL_NAME),  # noqa: ARG001 - accepted for API compatibility
     language: str = Form("fa"),
+    any_language: bool = Form(False),  # a server without this field reads language alone
     timestamp_granularities: list[str] | None = Form(
         None, alias="timestamp_granularities[]"
     ),
@@ -569,7 +579,7 @@ async def transcriptions(
         started = time.perf_counter()
         try:
             text, seconds, words, chosen = await asyncio.to_thread(
-                transcribe_bytes, data, language
+                transcribe_bytes, data, "any" if any_language else language
             )
         except UnsupportedLanguageError as exc:
             logger.info("unsupported language=%s audio_seconds=%.1f", exc.language, exc.seconds)

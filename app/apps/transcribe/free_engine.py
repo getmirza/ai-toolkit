@@ -260,7 +260,9 @@ class SidecarAsrEngine:
                 f"{url}/audio/transcriptions",
                 data={
                     "model": self.model,
-                    "language": "any" if any_language else "auto",
+                    "language": "auto",
+                    # An older sidecar ignores this and stays with "auto".
+                    "any_language": "true" if any_language else "false",
                     "timestamp_granularities[]": "word",
                 },
                 files={"file": (filename, audio)},

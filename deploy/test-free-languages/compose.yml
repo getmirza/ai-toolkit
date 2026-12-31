@@ -11,7 +11,7 @@ services:
   stt:
     <<: *common
     image: mirza-stt-shenava:tgstt-1
-    build: ../../stt-shenava
+    # built with stt.Dockerfile, see there
     container_name: stt-languages-test
     init: true
     environment: { STT_WORKERS: "1", STT_THREADS: "2" }

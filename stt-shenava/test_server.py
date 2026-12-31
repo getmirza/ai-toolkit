@@ -310,6 +310,8 @@ def test_persian_sliver_is_not_sent_to_the_worker(monkeypatch: pytest.MonkeyPatc
 
 # --- language=any: Telegram TinyASR packs ---
 
+REAL_RUN_TINY = server.run_tiny
+
 
 @pytest.fixture
 def packs(models: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
@@ -319,14 +321,14 @@ def packs(models: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict
     monkeypatch.setattr(server, "TINY_DIR", tmp_path)
     models["lid"] = [["ar", 0.99]]
     monkeypatch.setattr(
-        server, "run_tiny", lambda args, clips: [{"speech": 9.0, "top": [top]} for top in models["lid"]]
+        server, "run_tiny", lambda args, clips, timeout=0: [{"speech": 9.0, "top": [top]} for top in models["lid"]]
     )
     return models
 
 
 def _post_any() -> object:
     with TestClient(server.app) as client:
-        return client.post("/audio/transcriptions", data={"language": "any"}, files={"file": ("a.ogg", b"OggS")})
+        return client.post("/audio/transcriptions", data={"language": "auto", "any_language": "true"}, files={"file": ("a.ogg", b"OggS")})
 
 
 def test_any_writes_arabic_that_auto_refuses(packs: dict) -> None:
@@ -341,7 +343,8 @@ def test_any_writes_arabic_that_auto_refuses(packs: dict) -> None:
 @pytest.mark.parametrize(
     ("lid", "whisper", "expected"),
     [
-        ([["fa", 0.3], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "fa"),  # one Persian window decides
+        ([["fa", 0.7], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "fa"),  # one Persian window decides
+        ([["fa", 0.3], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "ar"),  # perhaps Persian: Whisper decides
         ([["hu", 0.4]], ["fa"], "fa"),  # not sure: the Whisper check decides
         ([["other", 0.9]] * 3, ["ar"] * 3, "ar"),  # Whisper names a language with a pack
         ([["en", 0.95]] * 3, ["fa"], "en"),  # English keeps its own model
@@ -353,6 +356,32 @@ def test_any_chooses_the_language(packs: dict, lid: list, whisper: list[str], ex
     resp = _post_any()
     assert resp.json()["language"] == expected
     assert packs["model"] == [expected]
+
+
+def test_a_broken_language_check_leaves_persian_and_english_working(
+    packs: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    worker = tmp_path / "worker"
+    worker.write_text("#!/bin/sh\necho ready\necho not-json\n")
+    worker.chmod(0o755)
+    monkeypatch.setattr(server, "TINY_BIN", str(worker))
+    monkeypatch.setattr(server, "run_tiny", REAL_RUN_TINY)
+    packs["votes"] = ["en"] * 3
+    assert _post_any().json()["language"] == "en"
+
+
+def test_worker_replies_are_read_in_order_and_a_missing_one_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    worker = tmp_path / "worker"
+    worker.write_text("#!/bin/sh\necho ready\nwhile read -r f; do echo \"{\\\"text\\\": \\\"$(basename $f)\\\"}\"; done\n")
+    worker.chmod(0o755)
+    monkeypatch.setattr(server, "TINY_BIN", str(worker))
+    clip = np.zeros(10, dtype=np.float32)
+    assert [r["text"] for r in server.run_tiny([], [clip, clip])] == ["0.s16", "1.s16"]
+    worker.write_text("#!/bin/sh\ncat >/dev/null\necho ready\n")
+    with pytest.raises(RuntimeError, match="0 of 1 replies"):
+        server.run_tiny([], [clip])
 
 
 def test_any_refuses_a_language_without_a_pack(packs: dict) -> None:

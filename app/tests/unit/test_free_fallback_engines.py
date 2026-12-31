@@ -129,7 +129,11 @@ class TestSttEngine:
         result = await engine.transcribe_result(b"RIFF", any_language=True)
 
         assert result.language == "ar"
-        assert b"any" in httpx_mock.get_request().content
+        # An older sidecar reads only "language": it must still check the
+        # language, not write everything as Persian.
+        content = httpx_mock.get_request().content
+        assert b'name="language"\r\n\r\nauto\r\n' in content
+        assert b'name="any_language"\r\n\r\ntrue\r\n' in content
 
     @pytest.mark.parametrize("social", [False, True])
     async def test_run_free_task_saves_result(self, social: bool) -> None:
