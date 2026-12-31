@@ -87,8 +87,8 @@ EN_RECHECK_WORDS_PER_MINUTE = 30.0
 # German 4, French 7, Russian 9, Urdu 15, Azerbaijani 8, Kurdish 21 (Uzbek 38).
 TINY_DIR = Path(os.getenv("STT_TINY_DIR", "/models/tinyasr"))
 TINY_BIN = os.getenv("STT_TINY_BIN", "/usr/local/bin/tiny-worker")
-# Under the 900 s ai-toolkit waits for a job, so it hears why the job stopped.
-TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "840"))
+# With the language check still under the 900 s ai-toolkit waits for a job.
+TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "780"))
 TINY_LID_TIMEOUT_SECONDS = 45.0
 # On 113 clips the check was never wrong at 0.5 or more (Hindi/Urdu apart, one
 # spoken language); its two errors on Persian were at 0.40 and 0.30. A less
@@ -270,7 +270,10 @@ def run_tiny(args: list[str], clips: list[np.ndarray], timeout: float = TINY_TIM
             timeout=timeout,
             check=True,
         )
-    replies = [json.loads(line) for line in done.stdout.splitlines()[1:]]  # after "ready"
+    try:
+        replies = [json.loads(line) for line in done.stdout.splitlines()[1:]]  # after "ready"
+    except ValueError as exc:  # our fault: a ValueError would be reported as a bad file
+        raise RuntimeError("tiny-worker: reply is not JSON") from exc
     errors = [reply["error"] for reply in replies if "error" in reply]
     if errors or len(replies) != len(clips):
         raise RuntimeError(f"tiny-worker: {len(replies)} of {len(clips)} replies, errors={errors}")
@@ -284,6 +287,10 @@ def transcribe_tiny(audio: np.ndarray, language: str) -> tuple[str, list[dict[st
     reply = run_tiny(args, [audio])[0]
     words = [{"word": w.strip(), "start": start, "end": end} for w, start, end in reply["words"]]
     return str(reply["text"]).strip(), close_word_gaps([w for w in words if w["word"]])
+
+
+# Failed language checks since the start, shown by /health.
+_tiny_lid = {"failed": 0}
 
 
 def tiny_language(audio: np.ndarray) -> str | None:
@@ -300,6 +307,7 @@ def tiny_language(audio: np.ndarray) -> str | None:
         replies = run_tiny(args, lid_windows(audio), TINY_LID_TIMEOUT_SECONDS)
     except Exception:  # Persian and English must not depend on this check
         logger.exception("language check failed, asking Whisper")
+        _tiny_lid["failed"] += 1
         return None
     tops = [reply["top"][0] for reply in replies if reply["top"]]
     persian = max((p for code, p in tops if code == "fa"), default=None)
@@ -549,6 +557,7 @@ def health() -> dict[str, object]:
         "english_model": EN_MODEL_NAME if english_available() else None,
         "language_check": detector_available(),
         "other_languages": len(tiny_packs()),
+        "language_check_failures": _tiny_lid["failed"],
         "workers": WORKERS,
         "threads": THREADS,
     }

@@ -7,8 +7,10 @@ x-common: &common
   restart: unless-stopped
   labels: { traefik.enable: "false" }
   logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+# Service names are also DNS names on the shared networks. Never name one like a live service: a service called
+# "ai-toolkit" here took live requests for 13 minutes on 2026-12-31.
 services:
-  stt:
+  stt-languages-test:
     <<: *common
     image: mirza-stt-shenava:tgstt-1
     # built with stt.Dockerfile, see there
@@ -20,7 +22,7 @@ services:
     volumes:
       - /home/mahdi/models/shenava/shenava-rizeh-v1.6.tzf:/models/shenava-rizeh/model.tzf:ro
     networks: [traefik-net]
-  saas-zero:
+  saas-zero-credit-test:
     <<: *common
     image: mirza-ai-toolkit:tgstt-1
     container_name: saas-zero-credit-test
@@ -31,8 +33,6 @@ services:
       ZERO_CREDIT_USERS: ${ZERO_CREDIT_USERS:?}
     volumes: [./quota_proxy.py:/proxy/quota_proxy.py:ro]
     networks: [traefik-net]
-  # Not "ai-toolkit": Compose publishes the service key as a DNS name on the shared networks,
-  # so production's bot would reach this copy (MIRZA-BOT-2N).
   ai-toolkit-languages-test:
     <<: *common
     image: mirza-ai-toolkit:tgstt-1
@@ -41,6 +41,7 @@ services:
     env_file: /home/mahdi/Projects/mirza/ai-toolkit/.env
     environment:
       PROJECT_NAME: ai-toolkit-languages-test # the database name
+      USSO_SERVICE: ai-toolkit # the name in the permissions
       REDIS_URI: redis://redis:6379/6
       FINANCE_BASE_URL: http://saas-zero-credit-test:8000/api/saas/v1/
       MEDIA_BASE_URL: http://media:8000/api/media/v1/
