@@ -99,8 +99,33 @@ class BackofficeProblemEvent(BaseEntity):
         indexes: ClassVar[list[IndexModel]] = [
             IndexModel([("event_id", ASCENDING)], unique=True),
             IndexModel([("key", ASCENDING), ("at", DESCENDING)]),
+            IndexModel([("user_id", ASCENDING), ("at", DESCENDING)]),
             IndexModel([("at", DESCENDING)]),
             IndexModel([("received_at", ASCENDING)], expireAfterSeconds=90 * 86_400),
+        ]
+
+
+class BackofficeJourneyEvent(BaseEntity):
+    """
+    One app report of one person: counts, times and fixed words, never text.
+
+    Rows are written and read through the raw collection (journey_store.save);
+    this class declares the indexes.
+    """
+
+    user_id: str
+    at: datetime
+    received_at: datetime
+
+    class Settings:
+        """One person by time; rows leave after 30 days."""
+
+        name = "backoffice_journey_events"
+        indexes: ClassVar[list[IndexModel]] = [
+            IndexModel([("user_id", ASCENDING), ("at", DESCENDING)]),
+            # Only reports that carry an id have the field.
+            IndexModel([("event_id", ASCENDING)], unique=True, sparse=True),
+            IndexModel([("received_at", ASCENDING)], expireAfterSeconds=30 * 86_400),
         ]
 
 

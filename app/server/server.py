@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.artifacts.routes import router as artifacts_router
+from apps.backoffice.journey_routes import router as backoffice_journey_router
 from apps.backoffice.problem_routes import router as backoffice_problems_router
 from apps.backoffice.routes import router as backoffice_router
 from apps.billing.routes import router as billing_router
@@ -135,6 +136,7 @@ for router in [
     artifacts_router,
     backoffice_router,
     backoffice_problems_router,
+    backoffice_journey_router,
     artifact_convert_router,
     billing_router,
     conversions_router,

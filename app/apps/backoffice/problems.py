@@ -81,7 +81,8 @@ async def _task_rows(source: Source, since: datetime) -> list[Row]:
     return [task_problem(source.type, doc) for doc in docs]
 
 
-async def _event_rows(query: Row) -> list[Row]:
+async def event_rows(query: Row) -> list[Row]:
+    """Return stored error reports that match a query, newest first."""
     rows = (
         await collection(problem_source.EVENTS)
         .find(query, _EVENT_FIELDS)
@@ -94,7 +95,7 @@ async def _event_rows(query: Row) -> list[Row]:
 async def load_rows(since: datetime) -> list[Row]:
     """All reports and failed tasks since a moment, in one shape."""
     found = await asyncio.gather(
-        _event_rows({"at": {"$gte": since}}),
+        event_rows({"at": {"$gte": since}}),
         *(_task_rows(source, since) for source in SOURCES),
     )
     return [row for rows in found for row in rows]
@@ -313,7 +314,7 @@ async def rows_of(key: str, since: datetime) -> list[Row]:
     """Return the reports or failed tasks of one problem, newest first."""
     source, _, name = key.partition(":")
     if source != "task":
-        return await _event_rows({"key": key, "at": {"$gte": since}})
+        return await event_rows({"key": key, "at": {"$gte": since}})
     task_type = name.split(".", 1)[0]
     if task_type not in TASK_TYPES:
         return []
