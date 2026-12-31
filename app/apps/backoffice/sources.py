@@ -132,6 +132,16 @@ def channel_of(meta: dict[str, Any] | None) -> str | None:
     return None
 
 
+def is_dictation(task_type: str, doc: dict[str, Any]) -> bool:
+    """Tell whether a task is a dictation or its tidy, not work of its own."""
+    meta = doc.get("meta_data") or {}
+    if task_type == "transcribe":
+        return bool(meta.get("realtime")) or meta.get("source") == "mirza-keyboard"
+    return meta.get("source") == "dictation" and str(doc.get("prompt_name")).startswith(
+        "cleanup"
+    )
+
+
 def channel_query(channel: str) -> dict[str, Any]:
     """Mongo filter on ``meta_data`` that matches exactly ``channel_of``."""
     if channel in MESSENGERS:

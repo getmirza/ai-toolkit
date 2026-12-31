@@ -229,6 +229,56 @@ class TestList:
         assert response.json()["people"][0]["user_id"] == user
 
 
+class TestSurfaces:
+    """Keyboard problems and bot problems never share a line or a number."""
+
+    @pytest.mark.usefixtures("cleanup")
+    async def test_one_failure_on_both_is_two_lines_with_their_own_people(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        typist, stranger, bot_user = new_user(), new_user(), new_user()
+        await store(event(user=typist))
+        live = {"realtime": True}
+        for user, meta in (
+            (typist, live),
+            (stranger, live),
+            (typist, {"platform": "telegram", "client": "bot"}),
+            (bot_user, {"platform": "bale", "client": "bot"}),
+        ):
+            await seed_task(
+                "TranscribeTask", user, status="error", error="Zq9: x", meta_data=meta
+            )
+        key = "task:transcribe.Zq9"
+        with as_caller(human(READ_SCOPE)):
+            data = (await client.get("/backoffice/problems")).json()
+            bot = await client.get(f"/backoffice/problems/{key}/people?surface=bot")
+        lines = {i["surface"]: i for i in data["items"] if i["key"] == key}
+        assert {s: i["people"] for s, i in lines.items()} == {
+            "keyboard": 1,
+            "other": 1,  # nothing says this person has the keyboard
+            "bot": 2,
+        }
+        assert lines["keyboard"]["apps"] == ["keyboard"]
+        assert {p["user_id"] for p in bot.json()["people"]} == {typist, bot_user}
+
+    @pytest.mark.parametrize(
+        ("source", "app", "surface"),
+        [
+            ("app", "keyboard", "keyboard"),
+            ("app", "qalam", "other"),
+            ("app", "unknown", "other"),
+            ("server", "mirza-bot", "bot"),
+            ("server", "saas", "server"),
+            ("task", "telegram", "bot"),
+            ("task", "web", "other"),
+        ],
+    )
+    def test_every_source_has_one_surface(
+        self, source: str, app: str, surface: str
+    ) -> None:
+        assert problems.surface_of({"source": source, "app": app}) == surface
+
+
 class TestDecision:
     async def decide(
         self, client: httpx.AsyncClient, state: str | None, key: str

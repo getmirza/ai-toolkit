@@ -13,12 +13,14 @@ from pymongo.errors import DuplicateKeyError
 from . import problem_source
 from .models import BackofficeProblemDecision
 from .sources import (
+    MESSENGERS,
     SOURCES,
     TASK_TYPES,
     Source,
     aggregate,
     channel_of,
     collection,
+    is_dictation,
     short_error,
     status_query,
     utc,
@@ -29,12 +31,53 @@ MAX_ROWS = 50_000  # per read; the answer says when it was reached
 MAX_REASONS = 6
 MAX_PEOPLE = 100
 MAX_RECENT = 30
+# Where the person met the problem. "server" = shared servers, nobody knows where.
+SURFACES = ("keyboard", "bot", "other", "server")
 _EVENT_FIELDS = {"_id": 0, "project": 0, "received_at": 0}
 
 Row = dict[str, Any]
 
 
-def task_problem(task_type: str, doc: Row) -> Row:
+def surface_of(row: Row) -> str:
+    """Tell the keyboard, the bot, the rest and the shared servers apart."""
+    app = row["app"]
+    if app in MESSENGERS or app == "mirza-bot":
+        return "bot"
+    if row["source"] == "server":
+        return "server"
+    return "keyboard" if app == "keyboard" else "other"
+
+
+async def _keyboard_users() -> set[str]:
+    """People whose keyboard has ever reported to us."""
+    found = await asyncio.gather(
+        collection("dictation_keyboard_device").distinct("user_id"),
+        collection(problem_source.EVENTS).distinct("user_id", {"app": "keyboard"}),
+    )
+    return {user for users in found for user in users if user}
+
+
+def _task_app(task_type: str, doc: Row, keyboard_users: set[str]) -> str | None:
+    """
+    App of a failed task: its channel, or "keyboard" for a keyboard dictation.
+
+    A dictation does not store which app sent it (keyboard and Qalam share the
+    path), so it counts for the keyboard when the person is known to have it.
+    """
+    meta = doc.get("meta_data") or {}
+    channel = channel_of(meta)
+    if channel in MESSENGERS:
+        return channel
+    if meta.get("source") == "mirza-keyboard" or (
+        is_dictation(task_type, doc) and doc.get("user_id") in keyboard_users
+    ):
+        return "keyboard"
+    return channel
+
+
+def task_problem(
+    task_type: str, doc: Row, keyboard_users: frozenset[str] | set[str] = frozenset()
+) -> Row:
     """Shape a failed task like an error report."""
     text = doc.get("error") or doc.get("task_report")
     reason = problem_source.normal_title(text) or "unknown"
@@ -42,7 +85,7 @@ def task_problem(task_type: str, doc: Row) -> Row:
     code = re.sub(r"[^\w.-]+", "_", reason.split(":", 1)[0].strip())[:60]
     return {
         "source": "task",
-        "app": channel_of(doc.get("meta_data")) or "unknown",
+        "app": _task_app(task_type, doc, keyboard_users) or "unknown",
         "kind": f"task.{code}",
         "key": f"task:{task_type}.{code}",
         "title": reason,
@@ -54,7 +97,9 @@ def task_problem(task_type: str, doc: Row) -> Row:
     }
 
 
-async def _task_rows(source: Source, since: datetime) -> list[Row]:
+async def _task_rows(
+    source: Source, since: datetime, keyboard_users: set[str]
+) -> list[Row]:
     docs = (
         await collection(source.collection)
         .find(
@@ -73,12 +118,15 @@ async def _task_rows(source: Source, since: datetime) -> list[Row]:
                 "created_at": 1,
                 "meta_data.platform": 1,
                 "meta_data.client": 1,
+                "meta_data.source": 1,
+                "meta_data.realtime": 1,
+                "prompt_name": 1,
             },
         )
         .sort("created_at", -1)
         .to_list(length=MAX_ROWS)
     )
-    return [task_problem(source.type, doc) for doc in docs]
+    return [task_problem(source.type, doc, keyboard_users) for doc in docs]
 
 
 async def event_rows(query: Row) -> list[Row]:
@@ -94,9 +142,10 @@ async def event_rows(query: Row) -> list[Row]:
 
 async def load_rows(since: datetime) -> list[Row]:
     """All reports and failed tasks since a moment, in one shape."""
+    users = await _keyboard_users()
     found = await asyncio.gather(
         event_rows({"at": {"$gte": since}}),
-        *(_task_rows(source, since) for source in SOURCES),
+        *(_task_rows(source, since, users) for source in SOURCES),
     )
     return [row for rows in found for row in rows]
 
@@ -206,7 +255,7 @@ def summarize(
     decision: BackofficeProblemDecision | None,
 ) -> Row:
     """
-    One line of the list.
+    One line of the list: one problem on one surface.
 
     ``previous`` is None when the period before is not fully stored: no trend
     is better than a wrong one. ``in_newest`` is None for anything but an app.
@@ -215,6 +264,7 @@ def summarize(
     reasons = Counter(problem_source.normal_title(row.get("detail")) for row in rows)
     return {
         "key": key,
+        "surface": surface_of(latest),
         "source": latest["source"],
         "kind": latest["kind"],
         "title": latest["title"],
@@ -269,10 +319,16 @@ async def list_problems(days: int, now: datetime) -> Row:
         BackofficeProblemDecision.find({}).to_list(),
     )
     decided = {d.key: d for d in decisions}
-    current: dict[str, list[Row]] = defaultdict(list)
-    previous: dict[str, list[Row]] = defaultdict(list)
+    # The same failed task can hit the bot and the keyboard: a line and numbers
+    # for each. The decision is about the problem, so they share it.
+    current: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    previous: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    people: dict[str, set[str]] = {surface: set() for surface in SURFACES}
     for row in rows:
-        (current if row["at"] >= start else previous)[row["key"]].append(row)
+        place = surface_of(row)
+        (current if row["at"] >= start else previous)[row["key"], place].append(row)
+        if row["at"] >= start and row.get("user_id"):
+            people[place].add(row["user_id"])
 
     def complete(row: Row, since: datetime) -> bool:
         # Tasks are kept forever; reports only since the first copy.
@@ -288,20 +344,19 @@ async def list_problems(days: int, now: datetime) -> Row:
         summarize(
             key,
             group,
-            previous.get(key, []) if complete(group[0], before) else None,
+            previous.get((key, place), []) if complete(group[0], before) else None,
             days=labels,
             newest=newest,
             first_seen=first_seen.get(key) if complete(group[0], start) else None,
             decision=decided.get(key),
         )
-        for key, group in current.items()
+        for (key, place), group in current.items()
     ]
     items.sort(key=lambda i: (i["people"], i["count"]), reverse=True)
-    users = [row for group in current.values() for row in group]
     return {
         "items": items,
         "days": days,
-        "people": _people(users),
+        "people": {surface: len(users) for surface, users in people.items()},
         "sync": sync,
         "generated_at": now,
         # An hour of slack: the first copy starts a moment after ``now``.
@@ -318,16 +373,23 @@ async def rows_of(key: str, since: datetime) -> list[Row]:
     task_type = name.split(".", 1)[0]
     if task_type not in TASK_TYPES:
         return []
+    users = await _keyboard_users()
     found = await asyncio.gather(
-        *(_task_rows(s, since) for s in SOURCES if s.type == task_type)
+        *(_task_rows(s, since, users) for s in SOURCES if s.type == task_type)
     )
     rows = [row for group in found for row in group if row["key"] == key]
     return sorted(rows, key=lambda row: row["at"], reverse=True)
 
 
-async def problem_people(key: str, days: int, now: datetime) -> Row:
-    """Who met one problem, and its newest occurrences."""
-    rows = await rows_of(key, now - timedelta(days=days))
+async def problem_people(
+    key: str, days: int, now: datetime, surface: str | None = None
+) -> Row:
+    """Who met one problem on one surface (or anywhere), and its newest occurrences."""
+    rows = [
+        row
+        for row in await rows_of(key, now - timedelta(days=days))
+        if surface is None or surface_of(row) == surface
+    ]
     grouped: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
         if row.get("user_id"):
