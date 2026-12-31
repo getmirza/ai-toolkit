@@ -1,5 +1,5 @@
 """
-Local CPU speech-to-text: Persian (Shenava Koochik) and English (Parakeet).
+Local CPU speech-to-text: Persian (Shenava Rizeh v1.5) and English (Parakeet).
 
 ai-toolkit's economy tier, free tier and transcription hedge
 (apps/transcribe/free_engine.py) post the whole file to
@@ -14,18 +14,24 @@ decoding (ffmpeg, any container), long-audio chunking and, with
   language is answered with HTTP 422 ``unsupported_language`` (nothing is
   transcribed), so the caller can use a model that knows it.
 
-Benchmarks: Persian (benchmarks/persian-asr-2026-09-21, 20 samples) WER 0.28,
-RTF 0.047 with 4 threads on the i5-13500. English: a 171 s X video in 17 s on
+Persian runs in ``rizeh-worker`` processes (tinyasr engine, GPL-3.0-or-later; it
+cuts the audio at pauses itself, so Persian is not chunked here).
+
+Benchmarks: Persian (benchmarks/persian-asr-2026-09-21, 20 samples) WER 0.252
+(Koochik v1.0 had 0.281), RTF 0.022 with 4 threads on the i5-13500 (2026-12-03). English: a 171 s X video in 17 s on
 2 threads (lab, 2026-10-31). Language check: see ``choose_language``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import queue
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -37,8 +43,9 @@ import sherpa_onnx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 SAMPLE_RATE = 16000
-MODEL_DIR = Path(os.getenv("STT_MODEL_DIR", "/models/shenava-koochik"))
-MODEL_NAME = os.getenv("STT_MODEL_NAME", "shenava-koochik-v1.0")
+MODEL_DIR = Path(os.getenv("STT_MODEL_DIR", "/models/shenava-rizeh"))
+MODEL_NAME = os.getenv("STT_MODEL_NAME", "shenava-rizeh-v1.5")
+WORKER_BIN = os.getenv("STT_WORKER_BIN", "/usr/local/bin/rizeh-worker")
 EN_MODEL_DIR = Path(os.getenv("STT_EN_MODEL_DIR", "/models/parakeet-tdt-0.6b-v2"))
 EN_MODEL_NAME = os.getenv("STT_EN_MODEL_NAME", "parakeet-tdt-0.6b-v2")
 LID_MODEL_DIR = Path(os.getenv("STT_LID_MODEL_DIR", "/models/whisper-small"))
@@ -76,8 +83,8 @@ EN_RECHECK_WORDS_PER_MINUTE = 30.0
 logger = logging.getLogger("stt-shenava")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 
-_recognizer: sherpa_onnx.OfflineRecognizer | None = None
-_en_recognizer: sherpa_onnx.OfflineRecognizer | None = None
+_recognizer: "RizehPool | None" = None
+_en_recognizer: "RizehPool | None" = None
 _detector: sherpa_onnx.SpokenLanguageIdentification | None = None
 _slots = asyncio.Semaphore(WORKERS)
 
@@ -109,18 +116,65 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="stt-shenava", lifespan=lifespan)
 
 
-def recognizer() -> sherpa_onnx.OfflineRecognizer:
-    """Load the Persian model once; sessions are shared across worker threads."""
+class RizehPool:
+    """
+    ``WORKERS`` rizeh-worker processes (tinyasr), one job at a time each.
+
+    A worker reads a raw 16 kHz mono s16le file path on stdin and answers one
+    JSON line. A worker that died or answered badly is replaced.
+    """
+
+    def __init__(self, size: int) -> None:
+        self._idle: queue.Queue[subprocess.Popen[str]] = queue.Queue()
+        self._lock = threading.Lock()
+        for _ in range(size):
+            self._idle.put(self._start())
+
+    @staticmethod
+    def _start() -> subprocess.Popen[str]:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv
+            [WORKER_BIN, str(MODEL_DIR / "model.tzf"), str(MODEL_DIR / "silero_vad.onnx"), str(THREADS)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        if (proc.stdout.readline().strip() if proc.stdout else "") != "ready":
+            proc.kill()
+            raise RuntimeError("rizeh-worker did not start")
+        return proc
+
+    def transcribe(self, audio: np.ndarray) -> tuple[str, list[dict[str, object]]]:
+        """Persian text and words (with times) for the whole audio."""
+        pcm = np.clip(audio * 32768.0, -32768, 32767).astype("<i2")
+        proc = self._idle.get()
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".s16") as raw:
+                raw.write(pcm.tobytes())
+                raw.flush()
+                assert proc.stdin is not None and proc.stdout is not None  # noqa: S101
+                proc.stdin.write(raw.name + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            reply = json.loads(line)
+            if "error" in reply:
+                raise RuntimeError(reply["error"])
+        except Exception:
+            proc.kill()
+            with self._lock:
+                proc = self._start()
+            raise
+        finally:
+            self._idle.put(proc)
+        words = [{"word": w, "start": start, "end": end} for w, start, end in reply["words"]]
+        return str(reply["text"]).strip(), words
+
+
+def recognizer() -> RizehPool:
+    """Start the Persian workers once."""
     global _recognizer
     if _recognizer is None:
-        _recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
-            model=str(MODEL_DIR / "model.onnx"),
-            tokens=str(MODEL_DIR / "tokens.txt"),
-            num_threads=THREADS,
-            sample_rate=SAMPLE_RATE,
-            feature_dim=80,
-            decoding_method="greedy_search",
-        )
+        _recognizer = RizehPool(WORKERS)
     return _recognizer
 
 
@@ -281,8 +335,14 @@ def split_points(audio: np.ndarray) -> list[tuple[int, int]]:
 def transcribe_samples(
     audio: np.ndarray, language: str = "fa"
 ) -> tuple[str, list[dict[str, object]]]:
-    """Transcribe every chunk in order; return the joined text and its words."""
-    model = english_recognizer() if language == "en" else recognizer()
+    """Transcribe in order; return the joined text and its words."""
+    if language != "en":
+        pcm = audio if len(audio) >= MIN_CHUNK_SAMPLES else np.zeros(0, dtype=np.float32)
+        if not len(pcm):
+            return "", []
+        text, words = recognizer().transcribe(pcm)
+        return text, close_word_gaps(words)  # tinyasr word ends are short, like the old token times
+    model = english_recognizer()
     parts = []
     words: list[dict[str, object]] = []
     for start, end in split_points(audio):

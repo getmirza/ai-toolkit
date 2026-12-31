@@ -52,7 +52,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 def test_transcriptions_returns_openai_shape(client: TestClient) -> None:
     resp = client.post(
         "/audio/transcriptions",
-        data={"model": "shenava-koochik-v1.0", "language": "fa"},
+        data={"model": "shenava-rizeh-v1.5", "language": "fa"},
         files={"file": ("a.ogg", b"OggS")},
     )
     assert resp.status_code == 200
@@ -255,9 +255,9 @@ def test_a_few_milliseconds_at_the_end_are_not_decoded(monkeypatch: pytest.Monke
             seen.append(len(samples))
 
     model = type("M", (), {"create_stream": lambda self: Stream(), "decode_stream": lambda self, s: None})()
-    monkeypatch.setattr(server, "recognizer", lambda: model)
+    monkeypatch.setattr(server, "english_recognizer", lambda: model)
     monkeypatch.setattr(server, "split_points", lambda audio: [(0, 30 * SR), (30 * SR, 30 * SR + 100)])
-    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32))
+    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32), "en")
     assert seen == [30 * SR]
 
 
@@ -286,3 +286,23 @@ def test_input_that_decodes_to_nothing_is_an_error(
 
     with pytest.raises(ValueError, match="no audio"):
         server.decode_audio(b"not really audio")
+
+
+def test_persian_goes_whole_to_the_worker_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tinyasr cuts at pauses itself: Persian audio is not chunked here."""
+    seen: list[int] = []
+
+    class Pool:
+        def transcribe(self, audio: np.ndarray) -> tuple[str, list]:
+            seen.append(len(audio))
+            return "سلام", [{"word": "سلام", "start": 0.0, "end": 0.5}]
+
+    monkeypatch.setattr(server, "recognizer", lambda: Pool())
+    text, words = server.transcribe_samples(np.zeros(100 * SR, dtype=np.float32))
+    assert (text, seen, words[0]["word"]) == ("سلام", [100 * SR], "سلام")
+    assert words[0]["end"] == 0.5
+
+
+def test_persian_sliver_is_not_sent_to_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "recognizer", lambda: pytest.fail("worker must not run"))
+    assert server.transcribe_samples(np.zeros(100, dtype=np.float32)) == ("", [])
