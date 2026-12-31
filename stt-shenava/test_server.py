@@ -367,7 +367,9 @@ def test_a_broken_language_check_leaves_persian_and_english_working(
     monkeypatch.setattr(server, "TINY_BIN", str(worker))
     monkeypatch.setattr(server, "run_tiny", REAL_RUN_TINY)
     packs["votes"] = ["en"] * 3
+    failed = server.health()["language_check_failures"]
     assert _post_any().json()["language"] == "en"
+    assert server.health()["language_check_failures"] == failed + 1
 
 
 def test_worker_replies_are_read_in_order_and_a_missing_one_is_an_error(
