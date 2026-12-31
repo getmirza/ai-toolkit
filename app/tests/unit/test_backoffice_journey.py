@@ -211,7 +211,31 @@ class TestDictations:
             [task(0, status="error")],
             [report(1, "dictation_failed.connection")],
         )
-        assert [i["outcome"] for i in items if i["kind"] == "dictation"] == [outcome]
+        assert items[0]["outcome"] == outcome
+        # One dictation is told once: its report is on it, not beside it.
+        assert len(items) == (1 if outcome == "partial" else 2)
+
+    @pytest.mark.parametrize(
+        ("status", "kind", "outcome"),
+        [
+            ("error", "dictation_failed.raw_text", "partial"),
+            ("completed", "dictation_failed.no_speech", "no_speech"),
+            ("completed", "dictation_failed.connection", "failed"),
+        ],
+    )
+    def test_what_the_person_was_told_beats_the_server(
+        self, status: str, kind: str, outcome: str
+    ) -> None:
+        items = journey.build([], [task(0, status=status)], [report(0.5, kind)])
+        assert [i.get("outcome") for i in items] == [outcome]
+
+    def test_a_failed_task_does_not_take_the_place_of_the_right_one(self) -> None:
+        items = journey.build(
+            [signal(40, path="live", status="ok", audio_s=35)],
+            [task(0, status="error"), task(39.5)],
+            [],
+        )
+        assert [i["outcome"] for i in items] == ["failed", "ok"]
 
     def test_links_of_one_recording_are_one_dictation(self) -> None:
         items = journey.build(
@@ -243,7 +267,8 @@ class TestDictations:
         [item] = journey.build(
             [
                 signal(0, cancel_undone=True, cancelled_during="finishing"),
-                signal(8, release_to_text_ms=9000),
+                signal(2, handed_on="file"),
+                signal(10, release_to_text_ms=9000),
             ],
             [],
             [],

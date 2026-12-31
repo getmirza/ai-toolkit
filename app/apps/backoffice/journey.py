@@ -30,6 +30,7 @@ TASK_NEAR = timedelta(seconds=10)
 PROBLEM_NEAR = timedelta(seconds=8)
 UNDONE_WAIT = timedelta(seconds=60)
 TIED = timedelta(seconds=1)
+SAME_MOMENT = timedelta(seconds=2)
 NEXT_KEY = timedelta(seconds=120)
 MAX_STEP_REPORTS = 40
 STEP_READERS = 6
@@ -51,6 +52,10 @@ _PARTS = (
     ("handed_on", "handed_on"),
     ("restart", "restart_after_silence_end_ms"),
 )
+
+
+# Parts that say nothing about how a dictation ended.
+_NO_END = frozenset({"handed_on", "restart"})
 
 
 def _part(data: Row) -> str | None:
@@ -95,7 +100,9 @@ def _dictation(row: Row) -> Row:
 def _joins(current: Row, row: Row, part: str) -> bool:
     """Tell whether a record belongs to the dictation before it."""
     gap = row["at"] - current["last"]
-    if current["parts"] == {"undone"}:  # a cancel taken back: the text comes later
+    if "undone" in current["parts"] and current["parts"] <= _NO_END | {
+        "undone"
+    }:  # a cancel taken back: the text comes later
         return part != "undone" and gap <= UNDONE_WAIT
     if part in current["parts"] or gap > SAME_DICTATION:
         return False
@@ -116,7 +123,7 @@ def group_dictations(rows: list[Row]) -> list[Row]:
         current["parts"].add(part)
         current["last"] = row["at"]
         current["data"].update(row["data"])
-    return [g for g in groups if g["parts"] - {"restart", "handed_on"}]
+    return [g for g in groups if g["parts"] - _NO_END]
 
 
 def _is_dictation(task_type: str, doc: Row) -> bool:
@@ -159,27 +166,41 @@ def attach_tasks(dictations: list[Row], tasks: list[Row]) -> list[Row]:
         if not t["dictation"]
         or (t["type"] != "transcribe" and t["status"] in ("error", UNFUNDED))
     ]
-    alone: list[Row] = []
-    for attempt in _attempts([
+    attempts = _attempts([
         t for t in tasks if t["dictation"] and t["type"] == "transcribe"
-    ]):
+    ])
+    waiting: list[Row] = []
+    for attempt in attempts:
         task = _best(attempt)
-        found = next((by_uid[t["uid"]] for t in attempt if t["uid"] in by_uid), None)
-        if found is None:
-            near = [
-                d
-                for d in dictations
-                if d["task"] is None
-                and "task_uid" not in d["data"]
-                and d["at"] - timedelta(seconds=_seconds(d) or 0) - TASK_NEAR
-                <= task["at"]
-                <= d["last"] + TASK_NEAR
-            ]
-            found = min(near, key=lambda d: abs(d["at"] - task["at"]), default=None)
-        if found is None:
-            found = _dictation(task)
-            alone.append(found)
-        found["task"] = task
+        named = next((by_uid[t["uid"]] for t in attempt if t["uid"] in by_uid), None)
+        if named is None:
+            waiting.append(task)
+        else:
+            named["task"] = task
+    # Closest first, so a failed task never takes the place of the right one.
+    pairs = sorted(
+        (
+            (abs(d["last"] - task["at"]), n, d)
+            for n, task in enumerate(waiting)
+            for d in dictations
+            if d["task"] is None
+            and "task_uid" not in d["data"]
+            and d["at"] - timedelta(seconds=_seconds(d) or 0) - TASK_NEAR
+            <= task["at"]
+            <= d["last"] + TASK_NEAR
+        ),
+        key=lambda pair: pair[:2],
+    )
+    placed: set[int] = set()
+    for _, n, dictation in pairs:
+        if n not in placed and dictation["task"] is None:
+            dictation["task"] = waiting[n]
+            placed.add(n)
+    alone = [
+        {**_dictation(task), "task": task}
+        for n, task in enumerate(waiting)
+        if n not in placed
+    ]
     dictations.extend(alone)
     return left
 
@@ -196,8 +217,11 @@ def _may_explain(report: Row, dictation: Row) -> bool:
     end = dictation["last"] + PROBLEM_NEAR
     if kind.startswith("dictation_failed") and kind != "dictation_failed.raw_text":
         # "No text" next to a dictation that worked is about another one.
+        result = _result(dictation)
+        if result == "server_done":  # the server worked, the phone got no text
+            return abs(report["at"] - dictation["last"]) <= SAME_MOMENT
         return (
-            _result(dictation) in ("unknown", "failed", "no_speech")
+            result in ("unknown", "failed", "no_speech", "partial")
             and dictation["at"] - PROBLEM_NEAR <= report["at"] <= end
         )
     start = dictation["at"] - timedelta(seconds=_seconds(dictation) or 0)
@@ -243,12 +267,13 @@ def _dictation_view(dictation: Row) -> Row:
     outcome = _result(dictation)
     # What the person was told on the screen.
     told = {p["kind"] for p in dictation["problems"]}
-    if "dictation_failed.raw_text" in told and outcome in ("ok", "server_done"):
+    if "dictation_failed.raw_text" in told and outcome != "cancelled":
         outcome = "partial"
-    elif "dictation_failed.no_speech" in told:
-        outcome = "no_speech"
-    elif outcome == "unknown" and any(k.startswith("dictation_failed") for k in told):
-        outcome = "failed"
+    elif outcome in ("unknown", "server_done", "failed"):
+        if "dictation_failed.no_speech" in told:
+            outcome = "no_speech"
+        elif any(kind.startswith("dictation_failed") for kind in told):
+            outcome = "failed"
     stopped = None
     if data.get("accepted_by_enter"):
         stopped = "enter"
