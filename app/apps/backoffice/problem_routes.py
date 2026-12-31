@@ -19,6 +19,7 @@ READ = require_backoffice("read")
 # Who met a problem and what they did before it: a signed-in person only.
 READ_PEOPLE = require_backoffice("read", human_only=True)
 DECIDE = require_backoffice("update", human_only=True)
+Surface = Literal["keyboard", "bot", "other", "server"]
 Days = Annotated[int, Query(ge=1, le=30)]
 Key = Annotated[
     str, Path(max_length=140, pattern=r"^(app|server|task):[^/\x00-\x1f]{1,130}$")
@@ -67,12 +68,15 @@ async def problem_steps(
 
 @router.get("/{key}/people")
 async def problem_people(
-    key: Key, admin: Admin = Depends(READ_PEOPLE), days: Days = 7
+    key: Key,
+    admin: Admin = Depends(READ_PEOPLE),
+    days: Days = 7,
+    surface: Surface | None = None,
 ) -> dict[str, Any]:
     """Who met one problem, on which phone, and the newest occurrences."""
     with access_log("problems.people", admin) as log:
         await record(admin, "view_problem", f"problem:{key}")
-        data = await problems.problem_people(key, days, datetime.now(UTC))
+        data = await problems.problem_people(key, days, datetime.now(UTC), surface)
         log["rows"] = len(data["recent"])
     return data
 

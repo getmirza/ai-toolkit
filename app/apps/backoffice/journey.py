@@ -15,6 +15,7 @@ from .sources import (
     Source,
     channel_of,
     collection,
+    is_dictation,
     short_error,
     shown_status,
     utc,
@@ -124,16 +125,6 @@ def group_dictations(rows: list[Row]) -> list[Row]:
         current["last"] = row["at"]
         current["data"].update(row["data"])
     return [g for g in groups if g["parts"] - _NO_END]
-
-
-def _is_dictation(task_type: str, doc: Row) -> bool:
-    """Tell whether a task is a dictation or its tidy, not work of its own."""
-    meta = doc.get("meta_data") or {}
-    if task_type == "transcribe":
-        return bool(meta.get("realtime")) or meta.get("source") == "mirza-keyboard"
-    return meta.get("source") == "dictation" and str(doc.get("prompt_name")).startswith(
-        "cleanup"
-    )
 
 
 def _attempts(tasks: list[Row]) -> list[list[Row]]:
@@ -437,7 +428,7 @@ async def _tasks(source: Source, user_id: str, since: datetime) -> list[Row]:
             else None,
             "version": meta.get("app_version"),
             "attempt_id": meta.get("attempt_id"),
-            "dictation": _is_dictation(source.type, doc),
+            "dictation": is_dictation(source.type, doc),
         })
     return rows
 
