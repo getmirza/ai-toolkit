@@ -14,6 +14,7 @@ processor. ``before_send`` then, in order:
 * tags the event with the app trace ID (``app_trace_id``), the UUID7 that
   logs and Loki use;
 * removes credentials (presigned URLs, bot tokens, Authorization values);
+* groups log lines that differ only in an id as one issue;
 * strips local variables when an event would be too large for GlitchTip
   (it rejects envelopes over 2.5 MB with HTTP 413).
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 
 from sentry_sdk.types import Breadcrumb, BreadcrumbHint, Event, Hint
 
@@ -287,6 +289,31 @@ def tag_app_trace_id(event: Event) -> None:
         _set_tag(event, APP_TRACE_TAG, trace_id)
 
 
+# ------------------------------------------------------------- grouping
+
+# UUIDs and long hex ids: they differ in every line about the same problem.
+_ID = re.compile(
+    r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(?=[a-f]*\d)[0-9a-f]{12,}\b",
+    re.IGNORECASE,
+)
+
+
+def group_without_ids(event: Event) -> None:
+    """
+    Group a log line by its words, not by the ids in it.
+
+    GlitchTip groups by the finished message, so a session or task id made
+    every occurrence a new error and a new message to the owner. Reasons and
+    codes stay, so a different failure is still a new error.
+    """
+    logentry = event.get("logentry")
+    if event.get("exception") or not isinstance(logentry, dict):
+        return
+    line = logentry.get("formatted") or logentry.get("message")
+    if isinstance(line, str) and _ID.search(line):
+        event["fingerprint"] = [str(event.get("logger") or ""), _ID.sub("<id>", line)]
+
+
 # ------------------------------------------------------------ size guard
 
 
@@ -340,6 +367,7 @@ def _process_event(event: Event, hint: Hint) -> Event | None:
     tag_app_trace_id(event)
     strip_quality_body(event)
     scrub_data(event)
+    group_without_ids(event)
     shrink_oversized_event(event)
     return event
 

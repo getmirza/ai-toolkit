@@ -522,6 +522,69 @@ class TestProviderFailover:
         assert failed[0].exc_info is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_stays", [True, False])
+    async def test_a_session_without_audio_is_not_sent_and_not_an_error(
+        self, bridge, caplog, client_stays: bool
+    ) -> None:
+        """2026-12-31: closed 2 s after the start, 0 bytes; it paged the owner."""
+        soniox = FakeProviderWs(soniox_script())
+        bridge.providers[SONIOX_URL].append(soniox)
+        client = FakeClient().config(**PCM_CONFIG)
+        client = client.end() if client_stays else client.disconnect()
+        outcomes = realtime.SESSIONS_TOTAL
+        before = outcomes.value(provider="soniox", outcome="no_audio")
+
+        with caplog.at_level(logging.INFO):
+            await run(client)
+
+        assert "" not in soniox.sent  # no end of stream for an empty stream
+        assert bridge.connects == [SONIOX_URL]  # no second provider
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert "outcome=no_audio" in caplog.text
+        assert outcomes.value(provider="soniox", outcome="no_audio") == before + 1
+        assert bridge.breaker.providers["soniox"].consecutive_errors == 0
+        bridge.meter.assert_not_awaited()
+        # A client that is still there may hold the sound itself: it is told
+        # to try again, as before.
+        errors = client.of_type("error")
+        assert [e["reason"] for e in errors] == (["no_audio"] if client_stays else [])
+        assert all(e["retryable"] for e in errors)
+
+    @pytest.mark.asyncio
+    async def test_no_audio_answer_of_soniox_is_not_an_error(
+        self, bridge, caplog
+    ) -> None:
+        def script(ws: FakeProviderWs, data: object) -> None:
+            ws.reply({"error_code": 400, "error_message": "No audio received."})
+            ws.close(1000)
+
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(script))
+
+        with caplog.at_level(logging.INFO):
+            await run(FakeClient().config(**PCM_CONFIG))
+
+        assert bridge.connects == [SONIOX_URL]
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    @pytest.mark.asyncio
+    async def test_no_audio_answer_after_real_audio_goes_to_the_next_provider(
+        self, bridge
+    ) -> None:
+        def script(ws: FakeProviderWs, data: object) -> None:
+            if data == "":
+                ws.reply({"error_code": 400, "error_message": "No audio received."})
+                ws.close(1000)
+
+        sm = FakeProviderWs(speechmatics_script(final_text="salam"))
+        bridge.providers[SONIOX_URL].append(FakeProviderWs(script))
+        bridge.providers[SPEECHMATICS_RT_URL].append(sm)
+
+        await run(FakeClient().config(**PCM_CONFIG).audio(frame(1), frame(2)).end())
+
+        assert sm.audio() == frame(1) + frame(2)
+        assert bridge.persist.await_args.kwargs["transcript"] == "salam"
+
+    @pytest.mark.asyncio
     async def test_soniox_mid_session_error_replays_only_unfinalized_audio(
         self, bridge
     ) -> None:
