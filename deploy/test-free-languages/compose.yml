@@ -1,0 +1,65 @@
+# TEST copy for the test bot (@mdfier_bot): the speech server with Telegram's language packs, an
+# ai-toolkit with its own database and Redis number, and SaaS with a zero balance for the tester.
+# Production (stt-shenava*, ai-toolkit-app-1, mirza-bot-app-1) is not part of this file.
+#   ZERO_CREDIT_USERS=<user id> docker compose -f deploy/test-free-languages/compose.yml up -d
+name: mirza-free-languages-test
+x-common: &common
+  restart: unless-stopped
+  labels: { traefik.enable: "false" }
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+# Service names are also DNS names on the shared networks. Never name one like a live service: a service called
+# "ai-toolkit" here took live requests for 13 minutes on 2026-12-31.
+services:
+  stt-languages-test:
+    <<: *common
+    image: mirza-stt-shenava:tgstt-1
+    # built with stt.Dockerfile, see there
+    container_name: stt-languages-test
+    init: true
+    environment: { STT_WORKERS: "1", STT_THREADS: "2" }
+    cpus: 3
+    mem_limit: 4g
+    volumes:
+      - /home/mahdi/models/shenava/shenava-rizeh-v1.6.tzf:/models/shenava-rizeh/model.tzf:ro
+    networks: [traefik-net]
+  saas-zero-credit-test:
+    <<: *common
+    image: mirza-ai-toolkit:tgstt-1
+    container_name: saas-zero-credit-test
+    command: [python, -m, uvicorn, quota_proxy:app, --app-dir, /proxy, --host, 0.0.0.0, --port, "8000"]
+    healthcheck: { disable: true }
+    environment:
+      SAAS_ORIGIN: http://saas:8000
+      ZERO_CREDIT_USERS: ${ZERO_CREDIT_USERS:?}
+    volumes: [./quota_proxy.py:/proxy/quota_proxy.py:ro]
+    networks: [traefik-net]
+  ai-toolkit-languages-test:
+    <<: *common
+    image: mirza-ai-toolkit:tgstt-1
+    build: ../../app
+    container_name: ai-toolkit-languages-test
+    env_file: /home/mahdi/Projects/mirza/ai-toolkit/.env
+    environment:
+      PROJECT_NAME: ai-toolkit-languages-test # the database name
+      USSO_SERVICE: ai-toolkit # the name in the permissions
+      REDIS_URI: redis://redis:6379/6
+      FINANCE_BASE_URL: http://saas-zero-credit-test:8000/api/saas/v1/
+      MEDIA_BASE_URL: http://media:8000/api/media/v1/
+      COBALT_API_URL: http://cobalt:9000/
+      OPENAI_BASE_URL: http://9router-omniroute-1:20128/v1
+      USSO_BASE_URL: http://usso-app-1:8000
+      ROOT_URL: mirza.uln.me
+      IRAN_PROXY_URL: socks5://iran-egress:1080
+      FREE_STT_BASE_URL: http://stt-languages-test:8000
+      FREE_STT_BASE_URLS: http://stt-languages-test:8000
+      LOCAL_STT_CAPACITY: "1"
+      LOCAL_STT_RESERVED_FAST: "0"
+      SENTRY_ENVIRONMENT: languages-test
+      MIRZA_EVENTS_API_KEY: ""
+      QUALITY_TELEMETRY_ENABLED: "false"
+      BACKOFFICE_TENANT_ID: ""
+    networks: [traefik-net, mongo-net, iran-egress-net]
+networks:
+  traefik-net: { external: true }
+  mongo-net: { external: true }
+  iran-egress-net: { external: true, name: mirza_iran-egress-net }
