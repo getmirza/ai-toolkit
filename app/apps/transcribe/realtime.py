@@ -1452,7 +1452,11 @@ class _SonioxStream:
         if error_code is not None:
             # Soniox sends one error and then closes the socket.
             detail = str(payload.get("error_message") or "")
-            no_audio = detail.lower().startswith(_SONIOX_NO_AUDIO_MESSAGE)
+            # Only when nothing arrived: with sound in hand the answer is wrong
+            # and the next provider must get that sound.
+            no_audio = not self.session.received_bytes and detail.lower().startswith(
+                _SONIOX_NO_AUDIO_MESSAGE
+            )
             raise RealtimeProviderError(
                 self.name,
                 NO_AUDIO if no_audio else f"error_{error_code}",
