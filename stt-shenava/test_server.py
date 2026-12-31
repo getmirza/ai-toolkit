@@ -52,7 +52,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 def test_transcriptions_returns_openai_shape(client: TestClient) -> None:
     resp = client.post(
         "/audio/transcriptions",
-        data={"model": "shenava-koochik-v1.0", "language": "fa"},
+        data={"model": "shenava-rizeh-v1.5", "language": "fa"},
         files={"file": ("a.ogg", b"OggS")},
     )
     assert resp.status_code == 200
@@ -255,9 +255,9 @@ def test_a_few_milliseconds_at_the_end_are_not_decoded(monkeypatch: pytest.Monke
             seen.append(len(samples))
 
     model = type("M", (), {"create_stream": lambda self: Stream(), "decode_stream": lambda self, s: None})()
-    monkeypatch.setattr(server, "recognizer", lambda: model)
+    monkeypatch.setattr(server, "english_recognizer", lambda: model)
     monkeypatch.setattr(server, "split_points", lambda audio: [(0, 30 * SR), (30 * SR, 30 * SR + 100)])
-    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32))
+    server.transcribe_samples(np.zeros(30 * SR + 100, dtype=np.float32), "en")
     assert seen == [30 * SR]
 
 
@@ -286,3 +286,132 @@ def test_input_that_decodes_to_nothing_is_an_error(
 
     with pytest.raises(ValueError, match="no audio"):
         server.decode_audio(b"not really audio")
+
+
+def test_persian_goes_whole_to_the_worker_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tinyasr cuts at pauses itself: Persian audio is not chunked here."""
+    seen: list[int] = []
+
+    class Pool:
+        def transcribe(self, audio: np.ndarray) -> tuple[str, list]:
+            seen.append(len(audio))
+            return "سلام", [{"word": "سلام", "start": 0.0, "end": 0.5}]
+
+    monkeypatch.setattr(server, "recognizer", lambda: Pool())
+    text, words = server.transcribe_samples(np.zeros(100 * SR, dtype=np.float32))
+    assert (text, seen, words[0]["word"]) == ("سلام", [100 * SR], "سلام")
+    assert words[0]["end"] == 0.5
+
+
+def test_persian_sliver_is_not_sent_to_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "recognizer", lambda: pytest.fail("worker must not run"))
+    assert server.transcribe_samples(np.zeros(100, dtype=np.float32)) == ("", [])
+
+
+# --- language=any: Telegram TinyASR packs ---
+
+REAL_RUN_TINY = server.run_tiny
+
+
+@pytest.fixture
+def packs(models: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
+    """Two packs on disk, and a language check that answers ``models["lid"]``."""
+    for name in ("ar", "nl-sv-no-da-is-af", "en-ru-uk", "ku"):
+        (tmp_path / f"{name}.tzf").touch()
+    monkeypatch.setattr(server, "TINY_DIR", tmp_path)
+    models["lid"] = [["ar", 0.99]]
+    monkeypatch.setattr(
+        server, "run_tiny", lambda args, clips, timeout=0: [{"speech": 9.0, "top": [top]} for top in models["lid"]]
+    )
+    return models
+
+
+def _post_any() -> object:
+    with TestClient(server.app) as client:
+        return client.post("/audio/transcriptions", data={"language": "auto", "any_language": "true"}, files={"file": ("a.ogg", b"OggS")})
+
+
+@pytest.mark.parametrize(("speech", "sure", "expected"), [(1.4, 0.94, None), (8.6, 0.67, None), (8.6, 0.8, "az")])
+def test_a_short_or_doubtful_clip_is_left_to_whisper(
+    monkeypatch: pytest.MonkeyPatch, speech: float, sure: float, expected: str | None
+) -> None:
+    """2026-12-31: 1.4 s of Persian was heard as Azerbaijani at 0.94, Kurdish as Amharic at 0.67."""
+    monkeypatch.setattr(server, "run_tiny", lambda *_: [{"speech": speech, "top": [["az", sure]]}])
+    assert server.tiny_language(np.zeros(server.SAMPLE_RATE * 5, dtype=np.float32)) == expected
+
+
+def test_any_writes_arabic_that_auto_refuses(packs: dict) -> None:
+    """2026-12-31: a 99 s Arabic video was refused after the bot had promised its text."""
+    packs["lid"] = [["ar", 0.99], ["ar", 0.95], ["ar", 0.97]]
+    resp = _post_any()
+    assert resp.status_code == 200
+    assert (resp.json()["language"], resp.json()["model"]) == ("ar", "telegram-tinyasr-ar")
+    assert packs["model"] == ["ar"]
+
+
+@pytest.mark.parametrize(
+    ("lid", "whisper", "expected"),
+    [
+        ([["fa", 0.7], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "fa"),  # one Persian window decides
+        ([["fa", 0.3], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "ar"),  # perhaps Persian: Whisper decides
+        ([["hu", 0.4]], ["fa"], "fa"),  # not sure: the Whisper check decides
+        ([["other", 0.9]] * 3, ["ar"] * 3, "ar"),  # Whisper names a language with a pack
+        ([["en", 0.95]] * 3, ["fa"], "en"),  # English keeps its own model
+        ([["ar", 0.9], ["ru", 0.9], ["ku-Sorani", 0.9]], ["fa"], "fa"),  # no agreement
+    ],
+)
+def test_any_chooses_the_language(packs: dict, lid: list, whisper: list[str], expected: str) -> None:
+    packs["lid"], packs["votes"] = lid, whisper
+    resp = _post_any()
+    assert resp.json()["language"] == expected
+    assert packs["model"] == [expected]
+
+
+def test_a_broken_language_check_leaves_persian_and_english_working(
+    packs: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    worker = tmp_path / "worker"
+    worker.write_text("#!/bin/sh\necho ready\necho not-json\n")
+    worker.chmod(0o755)
+    monkeypatch.setattr(server, "TINY_BIN", str(worker))
+    monkeypatch.setattr(server, "run_tiny", REAL_RUN_TINY)
+    packs["votes"] = ["en"] * 3
+    failed = server.health()["language_check_failures"]
+    assert _post_any().json()["language"] == "en"
+    assert server.health()["language_check_failures"] == failed + 1
+
+
+def test_worker_replies_are_read_in_order_and_a_missing_one_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    worker = tmp_path / "worker"
+    worker.write_text("#!/bin/sh\necho ready\nwhile read -r f; do echo \"{\\\"text\\\": \\\"$(basename $f)\\\"}\"; done\n")
+    worker.chmod(0o755)
+    monkeypatch.setattr(server, "TINY_BIN", str(worker))
+    clip = np.zeros(10, dtype=np.float32)
+    assert [r["text"] for r in server.run_tiny([], [clip, clip])] == ["0.s16", "1.s16"]
+    worker.write_text("#!/bin/sh\ncat >/dev/null\necho ready\n")
+    with pytest.raises(RuntimeError, match="0 of 1 replies"):
+        server.run_tiny([], [clip])
+
+
+def test_any_refuses_a_language_without_a_pack(packs: dict) -> None:
+    packs["lid"], packs["votes"] = [["sw", 0.9]] * 3, ["sw"] * 3
+    resp = _post_any()
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["language"] == "sw"
+
+
+def test_auto_still_refuses_a_language_that_has_a_pack(packs: dict) -> None:
+    """The paid economy tier relies on it to move the file to the standard model."""
+    packs["votes"] = ["ar"] * 3
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 422
+
+
+def test_pack_languages_come_from_the_file_names(packs: dict) -> None:
+    found = server.tiny_packs()
+    assert found["sv"].stem == found["nn"].stem == "nl-sv-no-da-is-af"
+    assert {"ar", "ru", "uk", "ku-Sorani", "ku-Kurmanji"} <= set(found)
+    assert "ku" not in found

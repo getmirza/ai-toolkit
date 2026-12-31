@@ -10,7 +10,8 @@ The sidecar checks the language first. Persian and English stay here; any
 other language goes to Soniox at the Soniox price (the owner's decision,
 2026-10-31: the economy models cannot write it at all), and the task's
 ``meta_data["economy_language"]`` tells the bot to say why. Without enough
-credit for Soniox the task fails with ``unsupported_language`` instead.
+credit for Soniox the sidecar writes it with its model for that language, at
+the economy price; ``unsupported_language`` is left for languages with none.
 """
 
 import asyncio
@@ -24,6 +25,8 @@ from utils.billing.attempts import attempt_meta
 from . import batch_price, diarizer, services
 from .free_engine import (
     NoClearSpeechError,
+    SidecarAsrEngine,
+    SidecarResult,
     UnsupportedLanguageError,
     get_engine,
 )
@@ -54,12 +57,16 @@ async def process_economy(
         async with asyncio.timeout(Settings.free_fallback_job_timeout_seconds):
             audio = (await task.file_content()).getvalue()
             diarizer.start(task, audio)  # runs while the sidecar transcribes
-            result = await engine.transcribe_result(audio)
+            result = await _transcribe(task, engine, audio)
     except UnsupportedLanguageError as exc:
-        if exc.seconds > 0:
-            # The credit check for Soniox needs the real length, not a guess.
-            task.audio_duration_seconds = exc.seconds
-        return await _move_to_standard(task, exc.language, sync=sync)
+        return await services.save_error(
+            task,
+            "unsupported_language",
+            failure_stage="economy_transcription",
+            error_message=(
+                f"no local model for {exc.language}; not enough credit for standard"
+            ),
+        )
     except NoClearSpeechError as exc:
         logger.warning("economy.no_clear_speech task=%s %s", task.uid, exc)
         return await services.save_error(
@@ -75,6 +82,9 @@ async def process_economy(
             f"economy_transcription_failed: {type(exc).__name__}",
             failure_stage="economy_transcription",
         )
+
+    if isinstance(result, str):
+        return await _move_to_standard(task, result, sync=sync)
 
     text, duration, words = result.text, result.duration, result.words
     task.model = result.model
@@ -126,24 +136,30 @@ async def process_economy(
     return saved
 
 
+async def _transcribe(
+    task: TranscribeTask, engine: SidecarAsrEngine, audio: bytes
+) -> SidecarResult | str:
+    """Transcribe locally, or return the language the standard model must write."""
+    try:
+        return await engine.transcribe_result(audio)
+    except UnsupportedLanguageError as exc:
+        if exc.seconds > 0:
+            # The credit check for Soniox needs the real length, not a guess.
+            task.audio_duration_seconds = exc.seconds
+        if await services._check_and_deduct_quota(task, STANDARD_PROVIDER):
+            return exc.language
+    return await engine.transcribe_result(audio, any_language=True)
+
+
 async def _move_to_standard(
     task: TranscribeTask, language: str, *, sync: bool
 ) -> TranscribeTask:
-    """Send a task in another language to Soniox, if the user can pay for it."""
+    """Send a task in another language to Soniox; the caller checked the credit."""
     logger.warning(
         "economy.other_language task=%s language=%s -> %s",
         task.uid, language, STANDARD_PROVIDER,
     )  # fmt: skip
     task.meta_data = {**(task.meta_data or {}), "economy_language": language}
-    if not await services._check_and_deduct_quota(task, STANDARD_PROVIDER):
-        return await services.save_error(
-            task,
-            "unsupported_language",
-            failure_stage="economy_transcription",
-            error_message=(
-                f"economy cannot write {language}; not enough credit for standard"
-            ),
-        )
     task.provider = STANDARD_PROVIDER
     task_metrics.mark_started(task, provider=STANDARD_PROVIDER)
     return await services.run_on_soniox(task, sync=sync)

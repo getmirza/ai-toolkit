@@ -378,6 +378,37 @@ class TestEconomyLanguages:
         assert save_error.await_args.args[1] == "unsupported_language"
         assert task.provider == "shenava"
 
+    async def test_other_language_without_credit_is_written_locally(self) -> None:
+        task = _task(meta_data={})
+        engine = _engine("مرحبا بالعالم", 60, language="ar", model="telegram-tinyasr-ar")
+        engine.transcribe_result = AsyncMock(
+            side_effect=[
+                stt_engine.UnsupportedLanguageError("ar", 60.0),
+                engine.transcribe_result.return_value,
+            ]
+        )
+        usage = MagicMock(amount=0.12, uid="usage-1")
+        with (
+            patch.object(economy.Settings, "free_stt_base_url", "http://stt"),
+            patch.object(economy, "get_engine", return_value=engine),
+            patch(
+                "apps.transcribe.services.finance.check_quota",
+                new_callable=AsyncMock,
+                return_value=0,
+            ),
+            patch.object(economy.finance, "meter_cost", AsyncMock(return_value=usage)) as meter,
+            patch.object(economy.services, "run_on_soniox", AsyncMock()) as soniox,
+            patch.object(economy.services, "save_result", AsyncMock(return_value=task)) as save,
+            patch.object(economy.conditions, "get_conditions") as get_conditions,
+        ):
+            get_conditions.return_value.release_condition = AsyncMock()
+            await economy.process_economy(task)
+
+        soniox.assert_not_awaited()
+        assert engine.transcribe_result.await_args.kwargs == {"any_language": True}
+        assert save.await_args.args[1] == "مرحبا بالعالم"
+        assert meter.await_args.kwargs["meta_data"]["provider"] == "shenava"
+
     async def test_no_clear_speech_is_an_error_and_is_not_billed(self) -> None:
         task = _task(meta_data={})
         engine = _engine()

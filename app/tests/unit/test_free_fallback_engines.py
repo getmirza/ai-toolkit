@@ -118,6 +118,34 @@ class TestSttEngine:
         assert b'name="model"' in request.content
         assert b"nemo" in request.content
         assert b'name="file"' in request.content
+        assert b"auto" in request.content
+
+    async def test_any_language_is_asked_from_the_sidecar(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(json={"text": "مرحبا", "language": "ar"})
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="nemo")
+
+        result = await engine.transcribe_result(b"RIFF", any_language=True)
+
+        assert result.language == "ar"
+        # An older sidecar reads only "language": it must still check the
+        # language, not write everything as Persian.
+        content = httpx_mock.get_request().content
+        assert b'name="language"\r\n\r\nauto\r\n' in content
+        assert b'name="any_language"\r\n\r\ntrue\r\n' in content
+
+    async def test_a_language_without_spaces_is_not_taken_for_silence(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        """Chinese comes back as one unbroken text; its timed pieces are counted."""
+        pieces = [{"word": c, "start": i, "end": i + 1} for i, c in enumerate("你好" * 30)]
+        httpx_mock.add_response(
+            json={"text": "你好" * 30, "duration": 60.0, "language": "zh", "words": pieces}
+        )
+        engine = stt_engine.SidecarAsrEngine("http://shenava", model="shenava")
+        result = await engine.transcribe_result(b"RIFF", any_language=True)
+        assert result.text == "你好" * 30
 
     @pytest.mark.parametrize("social", [False, True])
     async def test_run_free_task_saves_result(self, social: bool) -> None:
@@ -142,6 +170,8 @@ class TestSttEngine:
             await stt_engine.run_free_task("task-1")
 
         assert prepare.await_count == int(social)
+        # Nobody pays, so a language is never refused while a local model knows it.
+        assert engine.transcribe_result.await_args.kwargs == {"any_language": True}
         save_result.assert_awaited_once()
         assert save_result.await_args.args == (task, "متن")
         assert save_result.await_args.kwargs["usage_amount"] == pytest.approx(0)
