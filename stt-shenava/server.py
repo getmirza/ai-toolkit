@@ -90,10 +90,12 @@ TINY_BIN = os.getenv("STT_TINY_BIN", "/usr/local/bin/tiny-worker")
 # With the language check still under the 900 s ai-toolkit waits for a job.
 TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "780"))
 TINY_LID_TIMEOUT_SECONDS = 45.0
-# On 113 clips the check was never wrong at 0.5 or more (Hindi/Urdu apart, one
-# spoken language); its two errors on Persian were at 0.40 and 0.30. A less
-# sure answer goes to the Whisper check.
-TINY_LID_MIN = 0.6
+# 2026-12-31, 230 Persian clips (half cut to 4 s) and 207 FLEURS clips of 18 other languages: at 0.7 the check
+# heard no Persian clip with two seconds of speech as another language; at 0.6 it also gave two of 12 Central
+# Kurdish clips to Bosnian and Amharic. It rarely knows Central Kurdish or Pashto. A less sure answer goes to
+# the Whisper check.
+TINY_LID_MIN = 0.7
+TINY_LID_MIN_SPEECH_SECONDS = 2.0
 # Codes whose name in the pack is not the plain code of the language check.
 TINY_CODES = {"uz": "uz-Latn", "zh": "zh-Hans", "no": "no-Bokm\u00e5l", "nn": "no-Nynorsk"}
 
@@ -313,6 +315,8 @@ def tiny_language(audio: np.ndarray) -> str | None:
     persian = max((p for code, p in tops if code == "fa"), default=None)
     if persian is not None:
         return "fa" if persian >= TINY_LID_MIN else None
+    if sum(reply["speech"] for reply in replies) < TINY_LID_MIN_SPEECH_SECONDS:
+        return None
     sure = [code for code, p in tops if p >= TINY_LID_MIN and code != "other"]
     if not sure:
         return None

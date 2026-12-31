@@ -331,6 +331,15 @@ def _post_any() -> object:
         return client.post("/audio/transcriptions", data={"language": "auto", "any_language": "true"}, files={"file": ("a.ogg", b"OggS")})
 
 
+@pytest.mark.parametrize(("speech", "sure", "expected"), [(1.4, 0.94, None), (8.6, 0.67, None), (8.6, 0.8, "az")])
+def test_a_short_or_doubtful_clip_is_left_to_whisper(
+    monkeypatch: pytest.MonkeyPatch, speech: float, sure: float, expected: str | None
+) -> None:
+    """2026-12-31: 1.4 s of Persian was heard as Azerbaijani at 0.94, Kurdish as Amharic at 0.67."""
+    monkeypatch.setattr(server, "run_tiny", lambda *_: [{"speech": speech, "top": [["az", sure]]}])
+    assert server.tiny_language(np.zeros(server.SAMPLE_RATE * 5, dtype=np.float32)) == expected
+
+
 def test_any_writes_arabic_that_auto_refuses(packs: dict) -> None:
     """2026-12-31: a 99 s Arabic video was refused after the bot had promised its text."""
     packs["lid"] = [["ar", 0.99], ["ar", 0.95], ["ar", 0.97]]

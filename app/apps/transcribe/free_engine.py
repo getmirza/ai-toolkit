@@ -143,11 +143,16 @@ class SidecarResult:
     model: str
 
 
-def check_enough_speech(text: str, duration: float) -> None:
-    """Raise NoClearSpeechError when ``text`` is implausibly short for ``duration``."""
+def check_enough_speech(text: str, duration: float, pieces: int = 0) -> None:
+    """
+    Raise NoClearSpeechError when ``text`` is implausibly short for ``duration``.
+
+    ``pieces`` is the number of timed words: Chinese or Khmer has no spaces, so
+    its whole text counts as one word.
+    """
     if duration < MIN_SECONDS_FOR_SPEECH_CHECK:
         return
-    words = len(text.split())
+    words = max(len(text.split()), pieces)
     if words / (duration / 60) < MIN_WORDS_PER_MINUTE:
         raise NoClearSpeechError(words, duration)
 
@@ -279,12 +284,13 @@ class SidecarAsrEngine:
             duration = 0.0
         duration = max(0.0, duration)
         text = str(body.get("text") or "")
-        check_enough_speech(text, duration)
         words = body.get("words")
+        words = words if isinstance(words, list) else []
+        check_enough_speech(text, duration, len(words))
         return SidecarResult(
             text=text,
             duration=duration,
-            words=words if isinstance(words, list) else [],
+            words=words,
             # An older sidecar sends neither: it was Persian-only.
             language=str(body.get("language") or "fa"),
             model=str(body.get("model") or self.model),

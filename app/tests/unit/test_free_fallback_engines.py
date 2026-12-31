@@ -135,6 +135,18 @@ class TestSttEngine:
         assert b'name="language"\r\n\r\nauto\r\n' in content
         assert b'name="any_language"\r\n\r\ntrue\r\n' in content
 
+    async def test_a_language_without_spaces_is_not_taken_for_silence(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        """Chinese comes back as one unbroken text; its timed pieces are counted."""
+        pieces = [{"word": c, "start": i, "end": i + 1} for i, c in enumerate("你好" * 30)]
+        httpx_mock.add_response(
+            json={"text": "你好" * 30, "duration": 60.0, "language": "zh", "words": pieces}
+        )
+        engine = stt_engine.SidecarAsrEngine("http://shenava", model="shenava")
+        result = await engine.transcribe_result(b"RIFF", any_language=True)
+        assert result.text == "你好" * 30
+
     @pytest.mark.parametrize("social", [False, True])
     async def test_run_free_task_saves_result(self, social: bool) -> None:
         task = _queued_task(file_url="https://x.com/a/status/1")
