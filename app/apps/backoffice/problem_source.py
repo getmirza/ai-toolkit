@@ -7,7 +7,7 @@ import hashlib
 import logging
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -15,7 +15,7 @@ from pymongo.errors import BulkWriteError
 
 from server.config import Settings
 
-from .sources import collection, short_error, utc
+from .sources import aggregate, collection, short_error, utc
 
 logger = logging.getLogger(__name__)
 EVENTS = "backoffice_problem_events"
@@ -34,6 +34,8 @@ SERVER_PROJECTS = (
 PAGE = 100
 MAX_PAGES = 40
 SYNC_EVERY_S = 120.0
+SYNC_LIMIT_S = 25.0  # one project; the page shows what is stored after that
+TRACKER_KEEPS = timedelta(days=30)
 TITLE_LIMIT = 90
 DUPLICATE = 11000  # MongoDB's code for a row that is already there
 
@@ -53,6 +55,7 @@ _DICTATION_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _lock = asyncio.Lock()
 _last_sync: float | None = None
+_last_failed: list[str] = []
 
 
 def normal_title(text: object) -> str:
@@ -179,6 +182,8 @@ async def _sync_project(client: httpx.AsyncClient, project: str) -> int:
     url: str | None = f"{base}/events/?limit={PAGE}"
     rows: list[dict[str, Any]] = []
     newest = seen_until
+    oldest: datetime | None = None
+    started = datetime.now(UTC)
     for _ in range(MAX_PAGES):
         response = await client.get(url)
         response.raise_for_status()
@@ -192,23 +197,52 @@ async def _sync_project(client: httpx.AsyncClient, project: str) -> int:
         ]
         for event in fresh:
             received = utc(event.get("dateReceived"))
-            if received and (newest is None or received > newest):
-                newest = received
+            if received:
+                newest = max(newest or received, received)
+                oldest = min(oldest or received, received)
             if row := parse_event(project, event):
                 rows.append(row)
         following = _NEXT.search(response.headers.get("Link", ""))
         if len(fresh) < len(events) or not following:
+            complete_since = utc(state.get("complete_since")) or started - TRACKER_KEEPS
             break
         url = following[1]
     else:
+        # What is older than this walk is missing: the counts must say so.
+        complete_since = oldest
         logger.warning("backoffice.problems sync hit the page cap project=%s", project)
     await _store(rows)
     await collection(SYNC).update_one(
         {"_id": project},
-        {"$set": {"received_at": newest, "synced_at": datetime.now(UTC)}},
+        {
+            "$set": {
+                "received_at": newest,
+                "synced_at": datetime.now(UTC),
+                "complete_since": complete_since,
+            }
+        },
         upsert=True,
     )
     return len(rows)
+
+
+async def complete_since() -> dict[str, datetime]:
+    """Moment of each project after which no report is missing."""
+    states = await collection(SYNC).find({}).to_list(length=50)
+    return {s["_id"]: t for s in states if (t := utc(s.get("complete_since")))}
+
+
+async def newest_builds() -> dict[str, int]:
+    """Newest build of each app that has sent any report."""
+    rows = await aggregate(
+        collection(EVENTS),
+        [
+            {"$match": {"source": "app", "build": {"$ne": None}}},
+            {"$group": {"_id": "$app", "build": {"$max": "$build"}}},
+        ],
+        50,
+    )
+    return {row["_id"]: row["build"] for row in rows}
 
 
 async def sync() -> dict[str, Any]:
@@ -218,16 +252,19 @@ async def sync() -> dict[str, Any]:
     A tracker that is down never hides what is already stored: the answer says
     which projects failed and how old the oldest copy is.
     """
-    global _last_sync
+    global _last_sync, _last_failed
     if not configured():
         return {"configured": False, "synced_at": None, "failed": []}
     async with _lock:
         projects = (APP_PROJECT, *SERVER_PROJECTS)
-        failed: list[str] = []
         if _last_sync is None or time.monotonic() - _last_sync > SYNC_EVERY_S:
+            failed: list[str] = []
             async with _client() as client:
                 results = await asyncio.gather(
-                    *(_sync_project(client, p) for p in projects),
+                    *(
+                        asyncio.wait_for(_sync_project(client, p), SYNC_LIMIT_S)
+                        for p in projects
+                    ),
                     return_exceptions=True,
                 )
             for project, result in zip(projects, results, strict=True):
@@ -238,8 +275,8 @@ async def sync() -> dict[str, Any]:
                         project,
                         type(result).__name__,
                     )
-            if not failed:
-                _last_sync = time.monotonic()
+            # A failure waits its turn too: a dead tracker must not slow every read.
+            _last_sync, _last_failed = time.monotonic(), failed
             logger.info(
                 "backoffice.problems synced rows=%d failed=%d",
                 sum(r for r in results if isinstance(r, int)),
@@ -250,7 +287,7 @@ async def sync() -> dict[str, Any]:
     return {
         "configured": True,
         "synced_at": min(times) if times else None,
-        "failed": failed,
+        "failed": _last_failed,
     }
 
 

@@ -85,6 +85,14 @@ async def store(*events: dict[str, Any]) -> None:
     await db()[problem_source.EVENTS].insert_many([r for r in rows if r])
 
 
+async def complete_since(hours: float) -> None:
+    await db()[problem_source.SYNC].update_one(
+        {"_id": "mirza-qalam"},
+        {"$set": {"complete_since": hours_ago(hours)}},
+        upsert=True,
+    )
+
+
 async def listed(client: httpx.AsyncClient, **params: object) -> dict[str, Any]:
     with as_caller(human(READ_SCOPE)):
         response = await client.get("/backoffice/problems", params=params)
@@ -179,16 +187,28 @@ class TestList:
             if tag["key"] == "release":
                 tag["value"] = f"{KEYBOARD}@1.2.15-alpha2+282"
         await store(event(build=280), tester)
-        assert (await listed(client))["app:dictation_slow"]["in_newest"] is True
+        items = await listed(client)
+        assert items["app:dictation_slow"]["in_newest"] is True
+        assert items["app:x"]["in_newest"] is False  # on the test version only
+
+    async def test_reports_without_a_person_are_counted_apart(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        nobody = event()
+        nobody["tags"] = [t for t in nobody["tags"] if t["key"] != "user.id"]
+        await store(event(), nobody)
+        item = (await listed(client))["app:dictation_slow"]
+        assert (item["people"], item["count"], item["unknown_count"]) == (1, 2, 1)
 
     async def test_trend_needs_a_full_period_before(
         self, client: httpx.AsyncClient
     ) -> None:
         await store(event(hours=2), event(hours=30))
+        await complete_since(hours=30)
         assert (await listed(client, days=1))["app:dictation_slow"][
             "previous_count"
         ] is None
-        await store(event(hours=80))
+        await complete_since(hours=80)
         assert (await listed(client, days=1))["app:dictation_slow"][
             "previous_count"
         ] == 1
@@ -236,9 +256,10 @@ class TestDecision:
         self, client: httpx.AsyncClient
     ) -> None:
         key = "app:dictation_slow"
-        await store(event(build=273))
+        # 275 is out when it is decided, though this problem was not seen on it.
+        await store(event(build=273), event("x: y", problem="x", build=275))
         await self.decide(client, "fixed", key)
-        later = event(build=273)
+        later = event(build=275)
         later["dateCreated"] = later["dateReceived"] = datetime.now(UTC).isoformat()
         await store(later)
         assert (await listed(client))[key]["came_back"] is False
@@ -289,6 +310,8 @@ class TestSync:
         await problem_source.sync()
         assert len(httpx_mock.get_requests()) == 3
         assert await db()[problem_source.EVENTS].count_documents({}) == 3
+        since = (await problem_source.complete_since())["mirza-qalam"]
+        assert since < hours_ago(24 * 29)
 
     async def test_tracker_down_still_shows_what_is_stored(
         self, client: httpx.AsyncClient, httpx_mock: HTTPXMock
@@ -297,8 +320,27 @@ class TestSync:
         httpx_mock.add_exception(httpx.ConnectError("down"))
         with as_caller(human(READ_SCOPE)):
             data = (await client.get("/backoffice/problems")).json()
-        assert data["sync"]["failed"] == ["mirza-qalam"]
+            again = (await client.get("/backoffice/problems")).json()
+        assert data["sync"]["failed"] == again["sync"]["failed"] == ["mirza-qalam"]
         assert len(data["items"]) == 1
+        assert len(httpx_mock.get_requests()) == 1  # a dead tracker is not asked again
+
+    async def test_a_history_too_long_to_read_is_said(
+        self,
+        client: httpx.AsyncClient,
+        httpx_mock: HTTPXMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(problem_source, "MAX_PAGES", 1)
+        httpx_mock.add_response(
+            json=[event(hours=1), event(hours=5)],
+            headers={"Link": '<https://tracker.test/2>; rel="next"; results="true"'},
+        )
+        with as_caller(human(READ_SCOPE)):
+            data = (await client.get("/backoffice/problems")).json()
+        assert data["truncated"] is True
+        assert data["items"][0]["first_seen"] is None
+        assert data["items"][0]["previous_count"] is None
 
     async def test_steps_of_a_stored_report(
         self, client: httpx.AsyncClient, httpx_mock: HTTPXMock

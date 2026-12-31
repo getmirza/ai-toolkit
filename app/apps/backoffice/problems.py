@@ -29,7 +29,6 @@ MAX_ROWS = 50_000  # per read; the answer says when it was reached
 MAX_REASONS = 6
 MAX_PEOPLE = 100
 MAX_RECENT = 30
-KEPT = timedelta(days=90)  # how long reports are stored (see the model)
 _EVENT_FIELDS = {"_id": 0, "project": 0, "received_at": 0}
 
 Row = dict[str, Any]
@@ -121,9 +120,16 @@ def newest_public(rows: list[Row]) -> dict[str, int]:
     A test version (1.2.15-alpha2) is on a few phones only; against it every
     problem would look like an old one.
     """
-    return _builds(rows) | _builds([
-        row for row in rows if "-" not in (row.get("version") or "-")
-    ])
+    return _builds([row for row in rows if "-" not in (row.get("version") or "-")])
+
+
+def in_newest(rows: list[Row], newest: dict[str, int]) -> bool | None:
+    """Tell whether the newest public version has it; None when unknown."""
+    apps = [app for app in _builds(rows) if app in newest]
+    if not apps:
+        return None
+    public = newest_public(rows)
+    return any(public.get(app, 0) >= newest[app] for app in apps)
 
 
 def came_back(decision: BackofficeProblemDecision | None, rows: list[Row]) -> bool:
@@ -131,7 +137,7 @@ def came_back(decision: BackofficeProblemDecision | None, rows: list[Row]) -> bo
     Tell whether a problem marked fixed was seen again.
 
     Phones with an old version keep reporting a fixed problem, so for the apps
-    only a build newer than the ones that had it counts.
+    only a build newer than all that existed at the decision counts.
     """
     if decision is None or decision.state != "fixed":
         return False
@@ -203,7 +209,6 @@ def summarize(
     is better than a wrong one. ``in_newest`` is None for anything but an app.
     """
     latest = max(rows, key=lambda row: row["at"])
-    builds = _builds(rows)
     reasons = Counter(problem_source.normal_title(row.get("detail")) for row in rows)
     return {
         "key": key,
@@ -214,17 +219,14 @@ def summarize(
         "apps": sorted({row["app"] for row in rows}),
         "count": len(rows),
         "people": _people(rows),
+        "unknown_count": sum(not row.get("user_id") for row in rows),
         "previous_count": None if previous is None else len(previous),
         "previous_people": None if previous is None else _people(previous),
         "first_seen": first_seen,
         "last_seen": latest["at"],
         "daily": _daily(rows, days),
         "versions": _versions(rows),
-        "in_newest": (
-            any(build >= newest[app] for app, build in builds.items())
-            if builds
-            else None
-        ),
+        "in_newest": in_newest(rows, newest),
         "reasons": [
             {"text": text, "count": count}
             for text, count in reasons.most_common(MAX_REASONS)
@@ -243,13 +245,6 @@ def day_labels(start: datetime, now: datetime) -> list[str]:
     ]
 
 
-async def _stored_since() -> datetime | None:
-    row = await collection(problem_source.EVENTS).find_one(
-        {}, {"received_at": 1}, sort=[("received_at", 1)]
-    )
-    return utc(row["received_at"]) if row else None
-
-
 async def _first_seen() -> dict[str, datetime | None]:
     rows = await aggregate(
         collection(problem_source.EVENTS),
@@ -264,9 +259,9 @@ async def list_problems(days: int, now: datetime) -> Row:
     sync = await problem_source.sync()
     start = now - timedelta(days=days)
     before = start - timedelta(days=days)
-    rows, stored_since, first_seen, decisions = await asyncio.gather(
+    rows, complete_since, first_seen, decisions = await asyncio.gather(
         load_rows(before),
-        _stored_since(),
+        problem_source.complete_since(),
         _first_seen(),
         BackofficeProblemDecision.find({}).to_list(),
     )
@@ -275,20 +270,25 @@ async def list_problems(days: int, now: datetime) -> Row:
     previous: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
         (current if row["at"] >= start else previous)[row["key"]].append(row)
-    # Tasks are kept forever; reports only since the first copy.
-    reports_complete = stored_since is not None and stored_since <= before
+
+    def complete(row: Row, since: datetime) -> bool:
+        # Tasks are kept forever; reports only since the first copy.
+        if row["source"] == "task":
+            return True
+        project = problem_source.APP_PROJECT if row["source"] == "app" else row["app"]
+        known = complete_since.get(project)
+        return known is not None and known <= since
+
     labels = day_labels(start, now)
     newest = newest_public(rows)
     items = [
         summarize(
             key,
             group,
-            previous.get(key, [])
-            if reports_complete or group[0]["source"] == "task"
-            else None,
+            previous.get(key, []) if complete(group[0], before) else None,
             days=labels,
             newest=newest,
-            first_seen=first_seen.get(key),
+            first_seen=first_seen.get(key) if complete(group[0], start) else None,
             decision=decided.get(key),
         )
         for key, group in current.items()
@@ -301,7 +301,9 @@ async def list_problems(days: int, now: datetime) -> Row:
         "people": _people(users),
         "sync": sync,
         "generated_at": now,
-        "truncated": len(rows) >= MAX_ROWS,
+        # An hour of slack: the first copy starts a moment after ``now``.
+        "truncated": len(rows) >= MAX_ROWS
+        or any(t > start + timedelta(hours=1) for t in complete_since.values()),
     }
 
 
@@ -361,7 +363,7 @@ async def decide(
         "note": note or None,
         "admin_user_id": admin_user_id,
         "decided_at": now,
-        "builds": _builds(await rows_of(key, now - KEPT)),
+        "builds": await problem_source.newest_builds(),
     }
     if current is None:
         try:

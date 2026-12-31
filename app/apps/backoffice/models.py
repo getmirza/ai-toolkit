@@ -112,8 +112,8 @@ class BackofficeProblemDecision(BaseEntity):
     note: str | None = None
     admin_user_id: str
     decided_at: datetime
-    # Newest build of each app that had shown this problem when it was decided;
-    # a "fixed" problem has come back when a newer build shows it.
+    # Newest build of each app when it was decided; a "fixed" problem has come
+    # back when a newer build shows it.
     builds: dict[str, int] = Field(default_factory=dict)
 
     class Settings:
