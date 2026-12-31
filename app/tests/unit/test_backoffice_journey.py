@@ -194,7 +194,7 @@ class TestDictations:
         [ok, failed] = journey.build(
             [], [task(0), task(60, status="error", error="boom")], []
         )
-        assert (ok["kind"], ok["outcome"]) == ("dictation", "ok")
+        assert (ok["kind"], ok["outcome"]) == ("dictation", "server_done")
         assert (failed["outcome"], failed["reason"]) == ("failed", "boom")
 
     def test_the_tidy_shows_only_when_it_failed(self) -> None:

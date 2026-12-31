@@ -194,7 +194,8 @@ def _dictation_view(dictation: Row) -> Row:
     data, task = dictation["data"], dictation["task"]
     outcome = _outcome(data)
     if outcome == "unknown" and task is not None:
-        outcome = "ok" if task["status"] == "completed" else "failed"
+        # The server finished; nothing says the words reached the field.
+        outcome = "server_done" if task["status"] == "completed" else "failed"
     if any(p["kind"].startswith("dictation_failed") for p in dictation["problems"]):
         # The person saw an error message.
         told = {p["kind"].partition(".")[2] for p in dictation["problems"]}
