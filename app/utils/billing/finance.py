@@ -562,13 +562,7 @@ async def meter_cost(
         return None
     if amount == 0:
         return None  # free model or grace tier: nothing to bill
-    # Without a task (a chat reply) the key is made here: saas may still record a
-    # usage whose answer timed out, and only a key makes the retry safe.
-    idempotency_key = (
-        idempotency_key
-        or _task_idempotency_key(meta_data)
-        or f"ai-toolkit:usage:{uuid4()}"
-    )
+    idempotency_key = idempotency_key or _task_idempotency_key(meta_data)
     # One attempt is charged once (owner, 2026-11-12): by saas when it keeps
     # the dictation as an operation, else by this service's attempt ledger.
     operation = await _saas_operation(user_id, workspace_id, meta_data, idempotency_key)
@@ -580,6 +574,10 @@ async def meter_cost(
         # An earlier part of the attempt already paid for this one: nothing is
         # charged, and the caller records 0 (not the full price) on its task.
         return _covered_usage(user_id, workspace_id)
+    # Without a task (a chat reply) the key is made here: saas may still record a
+    # usage whose answer timed out, and only a key makes the retry safe. It is
+    # made after the ledger is chosen, which depends on the caller's own key.
+    idempotency_key = idempotency_key or f"ai-toolkit:usage:{uuid4()}"
     failure_context = {
         "user_id": user_id,
         "workspace_id": workspace_id,
