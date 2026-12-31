@@ -129,6 +129,8 @@ def in_newest(rows: list[Row], newest: dict[str, int]) -> bool | None:
     if not apps:
         return None
     public = newest_public(rows)
+    if not public:  # on test versions only: neither an old problem nor a public one
+        return None
     return any(public.get(app, 0) >= newest[app] for app in apps)
 
 

@@ -189,7 +189,7 @@ class TestList:
         await store(event(build=280), tester)
         items = await listed(client)
         assert items["app:dictation_slow"]["in_newest"] is True
-        assert items["app:x"]["in_newest"] is False  # on the test version only
+        assert items["app:x"]["in_newest"] is None  # on the test version only
 
     async def test_reports_without_a_person_are_counted_apart(
         self, client: httpx.AsyncClient
@@ -325,13 +325,18 @@ class TestSync:
         assert len(data["items"]) == 1
         assert len(httpx_mock.get_requests()) == 1  # a dead tracker is not asked again
 
-    async def test_a_history_too_long_to_read_is_said(
+    @pytest.mark.parametrize(
+        ("limit", "value"), [("MAX_PAGES", 1), ("READ_LIMIT_S", -1.0)]
+    )
+    async def test_a_history_too_long_to_read_is_kept_and_said(
         self,
+        limit: str,
+        value: float,
         client: httpx.AsyncClient,
         httpx_mock: HTTPXMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(problem_source, "MAX_PAGES", 1)
+        monkeypatch.setattr(problem_source, limit, value)
         httpx_mock.add_response(
             json=[event(hours=1), event(hours=5)],
             headers={"Link": '<https://tracker.test/2>; rel="next"; results="true"'},

@@ -34,7 +34,8 @@ SERVER_PROJECTS = (
 PAGE = 100
 MAX_PAGES = 40
 SYNC_EVERY_S = 120.0
-SYNC_LIMIT_S = 25.0  # one project; the page shows what is stored after that
+READ_LIMIT_S = 15.0  # one project: then keep what was read, and say it is partial
+SYNC_LIMIT_S = 40.0  # backstop for a tracker that hangs
 TRACKER_KEEPS = timedelta(days=30)
 TITLE_LIMIT = 90
 DUPLICATE = 11000  # MongoDB's code for a row that is already there
@@ -184,6 +185,8 @@ async def _sync_project(client: httpx.AsyncClient, project: str) -> int:
     newest = seen_until
     oldest: datetime | None = None
     started = datetime.now(UTC)
+    deadline = time.monotonic() + READ_LIMIT_S
+    complete_since: datetime | None = None
     for _ in range(MAX_PAGES):
         response = await client.get(url)
         response.raise_for_status()
@@ -207,10 +210,14 @@ async def _sync_project(client: httpx.AsyncClient, project: str) -> int:
             complete_since = utc(state.get("complete_since")) or started - TRACKER_KEEPS
             break
         url = following[1]
-    else:
+        if time.monotonic() > deadline:
+            break
+    if complete_since is None:
         # What is older than this walk is missing: the counts must say so.
         complete_since = oldest
-        logger.warning("backoffice.problems sync hit the page cap project=%s", project)
+        logger.warning(
+            "backoffice.problems sync stopped before the end project=%s", project
+        )
     await _store(rows)
     await collection(SYNC).update_one(
         {"_id": project},
