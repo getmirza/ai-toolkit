@@ -14,6 +14,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 COPY rizeh-worker /build/rizeh-worker
 RUN cd /build/rizeh-worker && cargo build --release && cp target/release/rizeh-worker /rizeh-worker
 
+# Stage 2: tiny-worker, Telegram's TinyASR (Apache-2.0) with its language packs and language check, for every
+# language other than Persian and English. Its own pinned commit, so the Persian engine above stays as measured.
+FROM rust:1-slim-bookworm AS tiny
+ARG TINY_COMMIT=c2e03f2
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone -q https://github.com/dkaraush/tinyasr /build/tinyasr \
+    && git -C /build/tinyasr checkout -q "${TINY_COMMIT}"
+COPY tiny-worker /build/tiny-worker
+RUN cd /build/tiny-worker && cargo build --release && cp target/release/tiny-worker /tiny-worker
+RUN mkdir /packs && cd /build/tinyasr/models && rm -f fa.tzf.gz en-fa.tzf.gz tinypar.tpar.gz \
+    && for f in *.gz; do gunzip -c "$f" > "/packs/${f%.gz}"; done && cp ../LICENSE /packs/
+
 FROM python:3.12-slim
 
 RUN apt-get update \
@@ -33,6 +46,8 @@ RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(
        "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31  silero_vad.onnx" \
        | sha256sum -c -
 COPY --from=worker /rizeh-worker /usr/local/bin/rizeh-worker
+COPY --from=tiny /tiny-worker /usr/local/bin/tiny-worker
+COPY --from=tiny /packs /models/tinyasr
 
 # English model (NVIDIA Parakeet TDT 0.6B v2, int8) and the Whisper small
 # language check (int8), both from the sherpa-onnx model releases. Only the

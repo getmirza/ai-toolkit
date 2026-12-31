@@ -188,13 +188,15 @@ class SidecarAsrEngine:
         return result.text, result.duration, result.words
 
     async def transcribe_result(
-        self, audio: bytes, *, filename: str = "audio"
+        self, audio: bytes, *, filename: str = "audio", any_language: bool = False
     ) -> SidecarResult:
         """
-        Transcribe with the sidecar's language check (Persian or English).
+        Transcribe with the sidecar's language check.
 
-        Raises UnsupportedLanguageError when the audio is in another
-        language, and NoClearSpeechError when the text is far too short.
+        Persian and English only, or with ``any_language`` every language the
+        sidecar has a model for. Raises UnsupportedLanguageError when the
+        audio is in a language outside those, and NoClearSpeechError when the
+        text is far too short.
         The job goes to the least busy instance; if that instance is gone,
         it is retried once on another one.
         """
@@ -205,7 +207,7 @@ class SidecarAsrEngine:
             url = _choose(self.base_urls, tried) or self.base_urls[0]
             tried.append(url)
             try:
-                return await self._run_on(url, audio, filename)
+                return await self._run_on(url, audio, filename, any_language)
             except _INSTANCE_DOWN as exc:
                 mark_unavailable(url)
                 retry = len(tried) < 2 and _choose(self.base_urls, tried) is not None
@@ -217,14 +219,16 @@ class SidecarAsrEngine:
                 if not retry:
                     raise
 
-    async def _run_on(self, url: str, audio: bytes, filename: str) -> SidecarResult:
+    async def _run_on(
+        self, url: str, audio: bytes, filename: str, any_language: bool
+    ) -> SidecarResult:
         """Transcribe on one instance, counting the job while it runs."""
         _in_flight[url] = _in_flight.get(url, 0) + 1
         started = time.monotonic()
         outcome = "error"
         audio_seconds = 0.0
         try:
-            result = await self._post(url, audio, filename)
+            result = await self._post(url, audio, filename, any_language)
         except UnsupportedLanguageError as exc:
             outcome, audio_seconds = "unsupported_language", exc.seconds
             raise
@@ -245,7 +249,9 @@ class SidecarAsrEngine:
                 _loads(self.base_urls),
             )  # fmt: skip
 
-    async def _post(self, url: str, audio: bytes, filename: str) -> SidecarResult:
+    async def _post(
+        self, url: str, audio: bytes, filename: str, any_language: bool
+    ) -> SidecarResult:
         timeout = httpx.Timeout(
             Settings.free_fallback_job_timeout_seconds, connect=CONNECT_TIMEOUT_SECONDS
         )
@@ -254,7 +260,7 @@ class SidecarAsrEngine:
                 f"{url}/audio/transcriptions",
                 data={
                     "model": self.model,
-                    "language": "auto",
+                    "language": "any" if any_language else "auto",
                     "timestamp_granularities[]": "word",
                 },
                 files={"file": (filename, audio)},
@@ -334,7 +340,9 @@ async def run_free_task(uid: str) -> None:
                 await services._prepare_x_video(task)
             audio = (await task.file_content()).getvalue()
             diarizer.start(task, audio)  # runs while Shenava transcribes
-            result = await engine.transcribe_result(audio)
+            # Nobody pays here, so there is no standard model to move to: write
+            # every language there is a local model for (owner, 2026-12-31).
+            result = await engine.transcribe_result(audio, any_language=True)
     except Exception as exc:
         if failure_code(exc) is None:
             logger.exception("free_fallback.stt_failed task=%s", uid)
@@ -348,6 +356,7 @@ async def run_free_task(uid: str) -> None:
     text, duration, words = result.text, result.duration, result.words
     task.provider = PROVIDER
     task.model = result.model
+    task.meta_data = {**(task.meta_data or {}), "stt_language": result.language}
     task.fallback_state = "completed"
     if duration > 0 and not task.audio_duration_seconds:
         task.audio_duration_seconds = duration

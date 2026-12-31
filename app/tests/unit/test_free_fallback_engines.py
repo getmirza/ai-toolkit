@@ -118,6 +118,18 @@ class TestSttEngine:
         assert b'name="model"' in request.content
         assert b"nemo" in request.content
         assert b'name="file"' in request.content
+        assert b"auto" in request.content
+
+    async def test_any_language_is_asked_from_the_sidecar(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(json={"text": "مرحبا", "language": "ar"})
+        engine = stt_engine.SidecarAsrEngine("http://stt", model="nemo")
+
+        result = await engine.transcribe_result(b"RIFF", any_language=True)
+
+        assert result.language == "ar"
+        assert b"any" in httpx_mock.get_request().content
 
     @pytest.mark.parametrize("social", [False, True])
     async def test_run_free_task_saves_result(self, social: bool) -> None:
@@ -142,6 +154,8 @@ class TestSttEngine:
             await stt_engine.run_free_task("task-1")
 
         assert prepare.await_count == int(social)
+        # Nobody pays, so a language is never refused while a local model knows it.
+        assert engine.transcribe_result.await_args.kwargs == {"any_language": True}
         save_result.assert_awaited_once()
         assert save_result.await_args.args == (task, "متن")
         assert save_result.await_args.kwargs["usage_amount"] == pytest.approx(0)

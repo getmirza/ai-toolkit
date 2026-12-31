@@ -13,6 +13,8 @@ decoding (ffmpeg, any container), long-audio chunking and, with
 - ``auto``: a Whisper language check picks Persian or English; any other
   language is answered with HTTP 422 ``unsupported_language`` (nothing is
   transcribed), so the caller can use a model that knows it.
+- ``any``: like ``auto``, but any language with a Telegram TinyASR pack is
+  written too (see ``tiny_packs``); 422 is left for languages without one.
 
 Persian runs in ``rizeh-worker`` processes (tinyasr engine, GPL-3.0-or-later; it
 cuts the audio at pauses itself, so Persian is not chunked here).
@@ -79,6 +81,19 @@ SUPPORTED = ("fa", "en")
 # so such a file is written again by the Persian model. Real English speech
 # is over 100 words a minute.
 EN_RECHECK_WORDS_PER_MINUTE = 30.0
+
+# Every other language (language=any): Telegram TinyASR packs and its language
+# check. 2026-12-31, FLEURS dev, 12 clips each: Arabic WER 5, Turkish 12,
+# German 4, French 7, Russian 9, Urdu 15, Azerbaijani 8, Kurdish 21 (Uzbek 38).
+TINY_DIR = Path(os.getenv("STT_TINY_DIR", "/models/tinyasr"))
+TINY_BIN = os.getenv("STT_TINY_BIN", "/usr/local/bin/tiny-worker")
+TINY_TIMEOUT_SECONDS = float(os.getenv("STT_TINY_TIMEOUT_SECONDS", "900"))
+# On 113 clips the check was never wrong at 0.5 or more (Hindi/Urdu apart, one
+# spoken language); its two errors on Persian were at 0.40 and 0.30. A less
+# sure answer goes to the Whisper check.
+TINY_LID_MIN = 0.6
+# Codes whose name in the pack is not the plain code of the language check.
+TINY_CODES = {"uz": "uz-Latn", "zh": "zh-Hans", "no": "no-Bokm\u00e5l", "nn": "no-Nynorsk"}
 
 logger = logging.getLogger("stt-shenava")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -219,6 +234,75 @@ def language_detector() -> sherpa_onnx.SpokenLanguageIdentification:
     return _detector
 
 
+def tiny_packs() -> dict[str, Path]:
+    """Language code to pack file; the file name lists the pack's languages."""
+    packs: dict[str, Path] = {}
+    for path in sorted(TINY_DIR.glob("*.tzf")):
+        # "ku" holds both Kurdish variants, which the language check names apart.
+        codes = ["ku-Kurmanji", "ku-Sorani"] if path.stem == "ku" else path.stem.split("-")
+        packs.update(dict.fromkeys(codes, path))
+    if "no" in packs:
+        packs["nn"] = packs["no"]
+    return packs
+
+
+def run_tiny(args: list[str], clips: list[np.ndarray]) -> list[dict]:
+    """
+    Run one tiny-worker over ``clips`` and return its JSON replies.
+
+    A process per job: a pack loads in about half a second, so none of the 36
+    packs has to stay in memory. ``_slots`` limits how many run at once.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        paths = []
+        for index, clip in enumerate(clips):
+            path = Path(folder) / f"{index}.s16"
+            path.write_bytes(np.clip(clip * 32768.0, -32768, 32767).astype("<i2").tobytes())
+            paths.append(str(path))
+        done = subprocess.run(  # noqa: S603 - fixed argv
+            [TINY_BIN, *args],
+            input="\n".join(paths) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=TINY_TIMEOUT_SECONDS,
+            check=True,
+        )
+    replies = [json.loads(line) for line in done.stdout.splitlines()[1:]]  # after "ready"
+    for reply in replies:
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+    return replies
+
+
+def transcribe_tiny(audio: np.ndarray, language: str) -> tuple[str, list[dict[str, object]]]:
+    """Text and words of audio in a language with a TinyASR pack."""
+    pack = tiny_packs()[language]
+    args = [str(pack), str(TINY_DIR / "silero_vad.onnx"), str(THREADS), TINY_CODES.get(language, language)]
+    reply = run_tiny(args, [audio])[0]
+    words = [{"word": w.strip(), "start": start, "end": end} for w, start, end in reply["words"]]
+    return str(reply["text"]).strip(), close_word_gaps([w for w in words if w["word"]])
+
+
+def tiny_language(audio: np.ndarray) -> str | None:
+    """
+    The language Telegram's check is sure of; None when it is not.
+
+    Any window heard as Persian decides for Persian, as in ``choose_language``.
+    """
+    if len(audio) < LID_MIN_SAMPLES:
+        return None
+    args = ["lid", str(TINY_DIR / "tinylid.bin"), str(TINY_DIR / "silero_vad.onnx"), str(THREADS)]
+    tops = [reply["top"][0] for reply in run_tiny(args, lid_windows(audio)) if reply["top"]]
+    if any(code == "fa" for code, _ in tops):
+        return "fa"
+    sure = [code for code, p in tops if p >= TINY_LID_MIN and code != "other"]
+    if not sure:
+        return None
+    top, count = Counter(sure).most_common(1)[0]
+    return top if count * 2 > len(tops) else None
+
+
 def decode_audio(data: bytes) -> np.ndarray:
     """
     Decode any ffmpeg-readable input to 16 kHz mono float32.
@@ -336,6 +420,8 @@ def transcribe_samples(
     audio: np.ndarray, language: str = "fa"
 ) -> tuple[str, list[dict[str, object]]]:
     """Transcribe in order; return the joined text and its words."""
+    if language not in SUPPORTED:
+        return transcribe_tiny(audio, language)
     if language != "en":
         pcm = audio if len(audio) >= MIN_CHUNK_SAMPLES else np.zeros(0, dtype=np.float32)
         if not len(pcm):
@@ -397,9 +483,17 @@ def resolve_language(audio: np.ndarray, requested: str) -> tuple[str, list[str]]
     """
     Turn the requested language into the model language, with the votes.
 
-    Raises UnsupportedLanguageError when ``auto`` hears another language.
+    Raises UnsupportedLanguageError when ``auto`` hears another language, or
+    ``any`` one without a TinyASR pack.
     """
     requested = (requested or "fa").strip().lower()
+    packs: dict[str, Path] = {}
+    if requested == "any":
+        packs = tiny_packs()
+        sure = tiny_language(audio) if packs else None
+        if sure in packs or sure in SUPPORTED:
+            return ("fa" if sure == "en" and not english_available() else sure), [sure]
+        requested = "auto"
     if requested == "en" and english_available():
         return "en", []
     if requested != "auto" or not detector_available():
@@ -408,7 +502,7 @@ def resolve_language(audio: np.ndarray, requested: str) -> tuple[str, list[str]]
     language = choose_language(votes)
     if language == "en" and not english_available():
         language = "fa"
-    if language not in SUPPORTED:
+    if language not in SUPPORTED and language not in packs:
         raise UnsupportedLanguageError(language, len(audio) / SAMPLE_RATE)
     return language, votes
 
@@ -432,6 +526,8 @@ def transcribe_bytes(
 
 def model_name(language: str) -> str:
     """The model id reported for a model language."""
+    if language not in SUPPORTED:
+        return f"telegram-tinyasr-{language}"
     return EN_MODEL_NAME if language == "en" else MODEL_NAME
 
 
@@ -443,6 +539,7 @@ def health() -> dict[str, object]:
         "model": MODEL_NAME,
         "english_model": EN_MODEL_NAME if english_available() else None,
         "language_check": detector_available(),
+        "other_languages": len(tiny_packs()),
         "workers": WORKERS,
         "threads": THREADS,
     }

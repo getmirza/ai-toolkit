@@ -306,3 +306,72 @@ def test_persian_goes_whole_to_the_worker_pool(monkeypatch: pytest.MonkeyPatch) 
 def test_persian_sliver_is_not_sent_to_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "recognizer", lambda: pytest.fail("worker must not run"))
     assert server.transcribe_samples(np.zeros(100, dtype=np.float32)) == ("", [])
+
+
+# --- language=any: Telegram TinyASR packs ---
+
+
+@pytest.fixture
+def packs(models: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
+    """Two packs on disk, and a language check that answers ``models["lid"]``."""
+    for name in ("ar", "nl-sv-no-da-is-af", "en-ru-uk", "ku"):
+        (tmp_path / f"{name}.tzf").touch()
+    monkeypatch.setattr(server, "TINY_DIR", tmp_path)
+    models["lid"] = [["ar", 0.99]]
+    monkeypatch.setattr(
+        server, "run_tiny", lambda args, clips: [{"speech": 9.0, "top": [top]} for top in models["lid"]]
+    )
+    return models
+
+
+def _post_any() -> object:
+    with TestClient(server.app) as client:
+        return client.post("/audio/transcriptions", data={"language": "any"}, files={"file": ("a.ogg", b"OggS")})
+
+
+def test_any_writes_arabic_that_auto_refuses(packs: dict) -> None:
+    """2026-12-31: a 99 s Arabic video was refused after the bot had promised its text."""
+    packs["lid"] = [["ar", 0.99], ["ar", 0.95], ["ar", 0.97]]
+    resp = _post_any()
+    assert resp.status_code == 200
+    assert (resp.json()["language"], resp.json()["model"]) == ("ar", "telegram-tinyasr-ar")
+    assert packs["model"] == ["ar"]
+
+
+@pytest.mark.parametrize(
+    ("lid", "whisper", "expected"),
+    [
+        ([["fa", 0.3], ["ar", 0.9], ["ar", 0.9]], ["ar"] * 3, "fa"),  # one Persian window decides
+        ([["hu", 0.4]], ["fa"], "fa"),  # not sure: the Whisper check decides
+        ([["other", 0.9]] * 3, ["ar"] * 3, "ar"),  # Whisper names a language with a pack
+        ([["en", 0.95]] * 3, ["fa"], "en"),  # English keeps its own model
+        ([["ar", 0.9], ["ru", 0.9], ["ku-Sorani", 0.9]], ["fa"], "fa"),  # no agreement
+    ],
+)
+def test_any_chooses_the_language(packs: dict, lid: list, whisper: list[str], expected: str) -> None:
+    packs["lid"], packs["votes"] = lid, whisper
+    resp = _post_any()
+    assert resp.json()["language"] == expected
+    assert packs["model"] == [expected]
+
+
+def test_any_refuses_a_language_without_a_pack(packs: dict) -> None:
+    packs["lid"], packs["votes"] = [["sw", 0.9]] * 3, ["sw"] * 3
+    resp = _post_any()
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["language"] == "sw"
+
+
+def test_auto_still_refuses_a_language_that_has_a_pack(packs: dict) -> None:
+    """The paid economy tier relies on it to move the file to the standard model."""
+    packs["votes"] = ["ar"] * 3
+    with TestClient(server.app) as client:
+        resp = client.post("/audio/transcriptions", data={"language": "auto"}, files={"file": ("a.ogg", b"OggS")})
+    assert resp.status_code == 422
+
+
+def test_pack_languages_come_from_the_file_names(packs: dict) -> None:
+    found = server.tiny_packs()
+    assert found["sv"].stem == found["nn"].stem == "nl-sv-no-da-is-af"
+    assert {"ar", "ru", "uk", "ku-Sorani", "ku-Kurmanji"} <= set(found)
+    assert "ku" not in found
