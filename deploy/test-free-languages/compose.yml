@@ -31,7 +31,9 @@ services:
       ZERO_CREDIT_USERS: ${ZERO_CREDIT_USERS:?}
     volumes: [./quota_proxy.py:/proxy/quota_proxy.py:ro]
     networks: [traefik-net]
-  ai-toolkit:
+  # Not "ai-toolkit": Compose publishes the service key as a DNS name on the shared networks,
+  # so production's bot would reach this copy (MIRZA-BOT-2N).
+  ai-toolkit-languages-test:
     <<: *common
     image: mirza-ai-toolkit:tgstt-1
     build: ../../app
