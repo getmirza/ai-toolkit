@@ -104,6 +104,29 @@ class BackofficeProblemEvent(BaseEntity):
         ]
 
 
+class BackofficeJourneyEvent(BaseEntity):
+    """
+    One app report of one person: counts, times and fixed words, never text.
+
+    Rows are written and read through the raw collection (journey_store.save);
+    this class declares the indexes.
+    """
+
+    user_id: str
+    at: datetime
+    received_at: datetime
+
+    class Settings:
+        """One person by time; rows leave after 30 days."""
+
+        name = "backoffice_journey_events"
+        indexes: ClassVar[list[IndexModel]] = [
+            IndexModel([("user_id", ASCENDING), ("at", DESCENDING)]),
+            IndexModel([("user_id", ASCENDING), ("event_id", ASCENDING)]),
+            IndexModel([("received_at", ASCENDING)], expireAfterSeconds=30 * 86_400),
+        ]
+
+
 class BackofficeProblemDecision(BaseEntity):
     """What the team decided about one problem. The audit trail has the history."""
 
