@@ -21,6 +21,7 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.tasks import TaskStatusEnum
 from usso import UserData
 
+from apps.backoffice import journey_store
 from apps.language.promptic.engine.output_language import normalize_language
 from apps.language.promptic.models import PrompticTask
 from apps.language.promptic.services import process_promptic
@@ -526,6 +527,8 @@ async def report_telemetry(
         json.dumps(data, ensure_ascii=False),
     )
     metrics.observe_client_timing(data)
+    if user:
+        await journey_store.save(user_id, data)
 
 
 async def submit_keyboard_quality(
