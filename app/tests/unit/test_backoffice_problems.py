@@ -238,28 +238,56 @@ class TestSurfaces:
     ) -> None:
         typist, stranger, bot_user = new_user(), new_user(), new_user()
         await store(event(user=typist))
-        live = {"realtime": True}
+        live = {"realtime": True, "attempt_id": "a"}
         for user, meta in (
             (typist, live),
             (stranger, live),
+            (new_user(), {"realtime": True}),  # a meeting
             (typist, {"platform": "telegram", "client": "bot"}),
             (bot_user, {"platform": "bale", "client": "bot"}),
         ):
             await seed_task(
-                "TranscribeTask", user, status="error", error="Zq9: x", meta_data=meta
+                "TranscribeTask", user, status="error", error="Zqx: 1", meta_data=meta
             )
-        key = "task:transcribe.Zq9"
+        key = "task:transcribe.Zqx"
         with as_caller(human(READ_SCOPE)):
             data = (await client.get("/backoffice/problems")).json()
             bot = await client.get(f"/backoffice/problems/{key}/people?surface=bot")
         lines = {i["surface"]: i for i in data["items"] if i["key"] == key}
         assert {s: i["people"] for s, i in lines.items()} == {
             "keyboard": 1,
-            "other": 1,  # nothing says this person has the keyboard
+            "other": 2,  # the meeting, and a person not known to have the keyboard
             "bot": 2,
         }
         assert lines["keyboard"]["apps"] == ["keyboard"]
         assert {p["user_id"] for p in bot.json()["people"]} == {typist, bot_user}
+
+    @pytest.mark.usefixtures("cleanup")
+    async def test_a_failed_rewrite_is_a_keyboard_problem(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        await seed_task(
+            "promptic",
+            new_user(),
+            status="error",
+            error="zq_rewrite",
+            prompt_name="keyboard_rewrite",
+            meta_data={"client": "qalam", "source": "dictation"},
+        )
+        item = (await listed(client))["task:promptic.zq_rewrite"]
+        assert item["surface"] == "keyboard"
+
+    async def test_new_on_the_keyboard_though_old_in_qalam(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        old = event(hours=20)
+        old["tags"][1]["value"] = "app.getmirza.qalam@1.0.1+10"
+        await store(old, event(hours=1))
+        await complete_since(hours=24 * 29)
+        with as_caller(human(READ_SCOPE)):
+            items = (await client.get("/backoffice/problems")).json()["items"]
+        first = {i["surface"]: datetime.fromisoformat(i["first_seen"]) for i in items}
+        assert first["keyboard"] - first["other"] > timedelta(hours=18)
 
     @pytest.mark.parametrize(
         ("source", "app", "surface"),

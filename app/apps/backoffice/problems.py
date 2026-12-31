@@ -61,15 +61,23 @@ def _task_app(task_type: str, doc: Row, keyboard_users: set[str]) -> str | None:
     """
     App of a failed task: its channel, or "keyboard" for a keyboard dictation.
 
-    A dictation does not store which app sent it (keyboard and Qalam share the
+    Only the keyboard has the "keyboard_..." actions (rewrite, tidy). A plain
+    dictation does not store which app sent it (keyboard and Qalam share the
     path), so it counts for the keyboard when the person is known to have it.
+    A live link without an attempt id is a web page or a meeting, not a phone.
     """
     meta = doc.get("meta_data") or {}
     channel = channel_of(meta)
     if channel in MESSENGERS:
         return channel
-    if meta.get("source") == "mirza-keyboard" or (
-        is_dictation(task_type, doc) and doc.get("user_id") in keyboard_users
+    if (
+        meta.get("source") == "mirza-keyboard"
+        or str(doc.get("prompt_name")).startswith("keyboard_")
+        or (
+            is_dictation(task_type, doc)
+            and (task_type != "transcribe" or meta.get("attempt_id"))
+            and doc.get("user_id") in keyboard_users
+        )
     ):
         return "keyboard"
     return channel
@@ -120,6 +128,7 @@ async def _task_rows(
                 "meta_data.client": 1,
                 "meta_data.source": 1,
                 "meta_data.realtime": 1,
+                "meta_data.attempt_id": 1,
                 "prompt_name": 1,
             },
         )
@@ -298,13 +307,26 @@ def day_labels(start: datetime, now: datetime) -> list[str]:
     ]
 
 
-async def _first_seen() -> dict[str, datetime | None]:
+async def _first_seen() -> dict[tuple[str, str], datetime]:
+    """First report of each problem on each surface."""
     rows = await aggregate(
         collection(problem_source.EVENTS),
-        [{"$group": {"_id": "$key", "first": {"$min": "$at"}}}],
+        [
+            {
+                "$group": {
+                    "_id": {"key": "$key", "source": "$source", "app": "$app"},
+                    "first": {"$min": "$at"},
+                }
+            }
+        ],
         MAX_ROWS,
     )
-    return {row["_id"]: utc(row["first"]) for row in rows}
+    first: dict[tuple[str, str], datetime] = {}
+    for row in rows:
+        if at := utc(row["first"]):
+            place = row["_id"]["key"], surface_of(row["_id"])
+            first[place] = min(at, first.get(place, at))
+    return first
 
 
 async def list_problems(days: int, now: datetime) -> Row:
@@ -347,7 +369,9 @@ async def list_problems(days: int, now: datetime) -> Row:
             previous.get((key, place), []) if complete(group[0], before) else None,
             days=labels,
             newest=newest,
-            first_seen=first_seen.get(key) if complete(group[0], start) else None,
+            first_seen=first_seen.get((key, place))
+            if complete(group[0], start)
+            else None,
             decision=decided.get(key),
         )
         for (key, place), group in current.items()
