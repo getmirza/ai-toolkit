@@ -68,6 +68,13 @@ class Settings(config.Settings):
     backoffice_listening_dir: str | None = os.getenv("BACKOFFICE_LISTENING_DIR")
     # The one tenant the back-office may read. Unset = fail closed (no access).
     backoffice_tenant_id: str | None = os.getenv("BACKOFFICE_TENANT_ID")
+    # Error tracker (GlitchTip) read by the back-office problems page. The page
+    # shows only failed tasks while the token is unset.
+    glitchtip_api_url: str = os.getenv(
+        "GLITCHTIP_API_URL", "https://sentry.uln.me/api/0"
+    )
+    glitchtip_api_token: str | None = os.getenv("GLITCHTIP_API_TOKEN")
+    glitchtip_org: str = os.getenv("GLITCHTIP_ORG", "mahdi")
     media_api_key: str | None = os.getenv("MEDIA_API_KEY")
     media_base_url: str | None = os.getenv("MEDIA_BASE_URL")
     # Client-facing Media base; MEDIA_BASE_URL stays for server-to-server calls.
