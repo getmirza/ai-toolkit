@@ -24,7 +24,7 @@ services:
     <<: *common
     image: mirza-ai-toolkit:tgstt-1
     container_name: saas-zero-credit-test
-    command: [uvicorn, quota_proxy:app, --app-dir, /proxy, --host, 0.0.0.0, --port, "8000"]
+    command: [python, -m, uvicorn, quota_proxy:app, --app-dir, /proxy, --host, 0.0.0.0, --port, "8000"]
     healthcheck: { disable: true }
     environment:
       SAAS_ORIGIN: http://saas:8000
@@ -59,4 +59,4 @@ services:
 networks:
   traefik-net: { external: true }
   mongo-net: { external: true }
-  iran-egress-net: { external: true }
+  iran-egress-net: { external: true, name: mirza_iran-egress-net }
