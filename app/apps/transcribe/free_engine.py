@@ -27,6 +27,7 @@ from utils import conditions
 from utils.free_fallback.routing import begin_processing
 
 from . import diarizer, services
+from .model_names import MIRZA_STT_TINY
 from .models import TranscribeTask
 from .subtitles import cues_from_words
 
@@ -157,6 +158,14 @@ def check_enough_speech(text: str, duration: float, pieces: int = 0) -> None:
         raise NoClearSpeechError(words, duration)
 
 
+# What the sidecar calls the models of ``mirza-stt-tiny``.
+TINY_MODEL_PREFIX = "telegram-tinyasr-"
+
+
+class EngineTooOldError(RuntimeError):
+    """The sidecar answered with another model than the one that was asked for."""
+
+
 class SidecarAsrEngine:
     """HTTP client for the local OpenAI-compatible ASR sidecar."""
 
@@ -193,18 +202,31 @@ class SidecarAsrEngine:
         return result.text, result.duration, result.words
 
     async def transcribe_result(
-        self, audio: bytes, *, filename: str = "audio", any_language: bool = False
+        self,
+        audio: bytes,
+        *,
+        filename: str = "audio",
+        any_language: bool = False,
+        tiny: bool = False,
+        language: str | None = None,
     ) -> SidecarResult:
         """
         Transcribe with the sidecar's language check.
 
         Persian and English only, or with ``any_language`` every language the
-        sidecar has a model for. Raises UnsupportedLanguageError when the
-        audio is in a language outside those, and NoClearSpeechError when the
+        sidecar has a model for. ``tiny`` uses only Telegram's models, for
+        ``language`` or the one it hears (``mirza-stt-tiny``).
+        Raises UnsupportedLanguageError when the audio is in a language outside those, and NoClearSpeechError when the
         text is far too short.
         The job goes to the least busy instance; if that instance is gone,
         it is retried once on another one.
         """
+        form = {
+            "language": (language or "auto") if tiny else "auto",
+            # An older sidecar ignores these and stays with "auto".
+            "any_language": "true" if any_language else "false",
+            "engine": "telegram" if tiny else "",
+        }
         tried: list[str] = []
         while True:
             # Never None: base_urls is not empty and a retry is only made
@@ -212,7 +234,7 @@ class SidecarAsrEngine:
             url = _choose(self.base_urls, tried) or self.base_urls[0]
             tried.append(url)
             try:
-                return await self._run_on(url, audio, filename, any_language)
+                return await self._run_on(url, audio, filename, form)
             except _INSTANCE_DOWN as exc:
                 mark_unavailable(url)
                 retry = len(tried) < 2 and _choose(self.base_urls, tried) is not None
@@ -225,7 +247,7 @@ class SidecarAsrEngine:
                     raise
 
     async def _run_on(
-        self, url: str, audio: bytes, filename: str, any_language: bool
+        self, url: str, audio: bytes, filename: str, form: dict[str, str]
     ) -> SidecarResult:
         """Transcribe on one instance, counting the job while it runs."""
         _in_flight[url] = _in_flight.get(url, 0) + 1
@@ -233,7 +255,7 @@ class SidecarAsrEngine:
         outcome = "error"
         audio_seconds = 0.0
         try:
-            result = await self._post(url, audio, filename, any_language)
+            result = await self._post(url, audio, filename, form)
         except UnsupportedLanguageError as exc:
             outcome, audio_seconds = "unsupported_language", exc.seconds
             raise
@@ -255,7 +277,7 @@ class SidecarAsrEngine:
             )  # fmt: skip
 
     async def _post(
-        self, url: str, audio: bytes, filename: str, any_language: bool
+        self, url: str, audio: bytes, filename: str, form: dict[str, str]
     ) -> SidecarResult:
         timeout = httpx.Timeout(
             Settings.free_fallback_job_timeout_seconds, connect=CONNECT_TIMEOUT_SECONDS
@@ -265,9 +287,7 @@ class SidecarAsrEngine:
                 f"{url}/audio/transcriptions",
                 data={
                     "model": self.model,
-                    "language": "auto",
-                    # An older sidecar ignores this and stays with "auto".
-                    "any_language": "true" if any_language else "false",
+                    **form,
                     "timestamp_granularities[]": "word",
                 },
                 files={"file": (filename, audio)},
@@ -286,6 +306,10 @@ class SidecarAsrEngine:
         text = str(body.get("text") or "")
         words = body.get("words")
         words = words if isinstance(words, list) else []
+        if form["engine"] and not str(body.get("model")).startswith(TINY_MODEL_PREFIX):
+            # An older sidecar ignores "engine" and writes Persian: never
+            # return (or bill) that as the language the caller asked for.
+            raise EngineTooOldError(url)
         check_enough_speech(text, duration, len(words))
         return SidecarResult(
             text=text,
@@ -310,6 +334,13 @@ def _unsupported_language(resp: httpx.Response) -> tuple[str, float] | None:
     except (TypeError, ValueError):
         seconds = 0.0
     return str(detail.get("language") or "unknown"), seconds
+
+
+def chosen_models(task: TranscribeTask) -> dict[str, object]:
+    """``transcribe_result`` options of a task that named ``mirza-stt-tiny``, else none."""
+    if task.mirza_model != MIRZA_STT_TINY:
+        return {}
+    return {"tiny": True, "language": task.language}
 
 
 def get_engine() -> SidecarAsrEngine:
@@ -350,7 +381,8 @@ async def run_free_task(uid: str) -> None:
             diarizer.start(task, audio)  # runs while Shenava transcribes
             # Nobody pays here, so there is no standard model to move to: write
             # every language there is a local model for (owner, 2026-12-31).
-            result = await engine.transcribe_result(audio, any_language=True)
+            options = chosen_models(task) or {"any_language": True}
+            result = await engine.transcribe_result(audio, **options)
     except Exception as exc:
         if failure_code(exc) is None:
             logger.exception("free_fallback.stt_failed task=%s", uid)

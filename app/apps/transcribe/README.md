@@ -40,13 +40,20 @@ untrue. The name is independent of the queue lane below.
 |------|------|-----------|--------------------------|
 | `mirza-stt` | standard (today Soniox) | all | `transcribe.providers.soniox` × markup (1.2) |
 | `mirza-stt-economy` | economy (today Shenava) | Persian, English | `transcribe.providers.shenava` × markup (0.12) |
+| `mirza-stt-tiny` | Telegram's open TinyASR models on our servers | about 75, `supported_languages` in the model list | as economy |
+
+`mirza-stt-tiny` takes an optional `language` (`ar`, `tr`, `de`, …; left out, it is
+detected) and never moves to another tier: a language without a model is refused
+(400, or a task that fails with `unsupported_language`) and costs nothing. Each
+model is loaded for its job and leaves the memory with it. Engine and models
+are Apache-2.0 (github.com/dkaraush/tinyasr).
 
 `mirza-stt-economy` writes other languages on the standard tier at the standard
 price (`economy.py`); the task then carries `meta_data.economy_language`.
 
 Where the name is accepted: the `model` field of the task create routes and of
 `POST /v1/audio/transcriptions`, and `GET /v1/models?capability=transcription`
-lists both with their price. Task responses report the name in `mirza_model`
+lists them with their price. Task responses report the name in `mirza_model`
 (`provider` and `model` stay as internal details). The old values keep working:
 `provider=soniox`, `provider=shenava`, and provider-style ids such as
 `soniox/stt-async-v5`. A name combined with a different `provider` is a 422.

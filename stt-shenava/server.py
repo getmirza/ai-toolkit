@@ -16,6 +16,10 @@ decoding (ffmpeg, any container), long-audio chunking and, with
 - ``any``: like ``auto``, but any language with a Telegram TinyASR pack is
   written too (see ``tiny_packs``); 422 is left for languages without one.
 
+``engine=telegram`` uses only the Telegram packs, Persian and English too, for
+the named ``language`` or, with ``auto``, the one it hears. ``GET /languages``
+lists them. A pack is loaded for one job and leaves the memory with it.
+
 Persian runs in ``rizeh-worker`` processes (tinyasr engine, GPL-3.0-or-later; it
 cuts the audio at pauses itself, so Persian is not chunked here).
 
@@ -96,6 +100,10 @@ TINY_LID_TIMEOUT_SECONDS = 45.0
 # the Whisper check.
 TINY_LID_MIN = 0.7
 TINY_LID_MIN_SPEECH_SECONDS = 2.0
+# English is in four packs; this one is also the keyboard's, and has Persian beside it.
+TINY_ENGLISH_PACK = "en-fa"
+# Other names callers use for a pack's language.
+TINY_ALIASES = {"ku": "ku-Kurmanji", "kmr": "ku-Kurmanji", "ckb": "ku-Sorani", "nb": "no", "cmn": "zh"}
 # Codes whose name in the pack is not the plain code of the language check.
 TINY_CODES = {"uz": "uz-Latn", "zh": "zh-Hans", "no": "no-Bokm\u00e5l", "nn": "no-Nynorsk"}
 
@@ -245,6 +253,9 @@ def tiny_packs() -> dict[str, Path]:
         # "ku" holds both Kurdish variants, which the language check names apart.
         codes = ["ku-Kurmanji", "ku-Sorani"] if path.stem == "ku" else path.stem.split("-")
         packs.update(dict.fromkeys(codes, path))
+    english = TINY_DIR / f"{TINY_ENGLISH_PACK}.tzf"
+    if english.is_file():
+        packs["en"] = english
     if "no" in packs:
         packs["nn"] = packs["no"]
     return packs
@@ -289,6 +300,56 @@ def transcribe_tiny(audio: np.ndarray, language: str) -> tuple[str, list[dict[st
     reply = run_tiny(args, [audio])[0]
     words = [{"word": w.strip(), "start": start, "end": end} for w, start, end in reply["words"]]
     return str(reply["text"]).strip(), close_word_gaps([w for w in words if w["word"]])
+
+
+def tiny_code(requested: str, packs: dict[str, Path]) -> str | None:
+    """The pack language for what the caller wrote (``ar``, ``pt-BR``, ``ckb``); None without one."""
+    wanted = requested.strip().replace("_", "-").lower()
+    known = {code.lower(): code for code in packs} | {k: v for k, v in TINY_ALIASES.items() if v in packs}
+    return known.get(wanted) or known.get(wanted.split("-")[0])
+
+
+def tiny_likeliest(audio: np.ndarray) -> str | None:
+    """
+    The language Telegram's check finds likeliest over the whole file.
+
+    ``resolve_language`` takes Persian when in doubt, which suits Mirza's own
+    users; a caller of 75 languages wants the best guess (2027-01-01: a 6 s Romanian
+    clip came back as Persian). It may be a language without a pack (Catalan),
+    which the caller refuses; None when the check could not run.
+    """
+    if len(audio) < LID_MIN_SAMPLES:
+        return None
+    args = ["lid", str(TINY_DIR / "tinylid.bin"), str(TINY_DIR / "silero_vad.onnx"), str(THREADS)]
+    try:
+        replies = run_tiny(args, lid_windows(audio), TINY_LID_TIMEOUT_SECONDS)
+    except Exception:
+        logger.exception("language check failed, asking Whisper")
+        _tiny_lid["failed"] += 1
+        return None
+    likely: Counter[str] = Counter()
+    for reply in replies:
+        for code, p in reply["top"]:
+            likely[code] += p
+    return likely.most_common(1)[0][0] if likely else None
+
+
+def transcribe_telegram(data: bytes, language: str) -> tuple[str, float, list[dict[str, object]], str]:
+    """As ``transcribe_bytes``, on the Telegram packs only, whatever the language."""
+    packs = tiny_packs()
+    named = (language or "auto").strip().lower()
+    code = None if named in {"auto", "any"} else tiny_code(named, packs)
+    if named not in {"auto", "any"} and code is None:
+        raise UnsupportedLanguageError(named, 0.0)  # before the file is decoded
+    audio = decode_audio(data)
+    seconds = len(audio) / SAMPLE_RATE
+    code = code or tiny_likeliest(audio) or resolve_language(audio, "any")[0]
+    if code not in packs:
+        raise UnsupportedLanguageError(code, seconds)
+    if len(audio) < MIN_CHUNK_SAMPLES:
+        return "", seconds, [], code
+    text, words = transcribe_tiny(audio, code)
+    return text, seconds, words, code
 
 
 # Failed language checks since the start, shown by /health.
@@ -567,6 +628,19 @@ def health() -> dict[str, object]:
     }
 
 
+@app.get("/languages")
+@app.get("/v1/languages")
+def languages() -> dict[str, object]:
+    """The languages of ``engine=telegram`` and the pack each one loads, on demand."""
+    return {
+        "object": "list",
+        "data": [
+            {"id": code, "pack": path.stem, "megabytes": round(path.stat().st_size / 1e6)}
+            for code, path in sorted(tiny_packs().items())
+        ],
+    }
+
+
 @app.post("/audio/transcriptions")
 @app.post("/v1/audio/transcriptions")
 async def transcriptions(
@@ -574,6 +648,7 @@ async def transcriptions(
     model: str = Form(MODEL_NAME),  # noqa: ARG001 - accepted for API compatibility
     language: str = Form("fa"),
     any_language: bool = Form(False),  # a server without this field reads language alone
+    engine: str = Form(""),  # "telegram": only its packs
     timestamp_granularities: list[str] | None = Form(
         None, alias="timestamp_granularities[]"
     ),
@@ -591,9 +666,12 @@ async def transcriptions(
     async with _slots:
         started = time.perf_counter()
         try:
-            text, seconds, words, chosen = await asyncio.to_thread(
-                transcribe_bytes, data, "any" if any_language else language
-            )
+            if engine == "telegram":
+                text, seconds, words, chosen = await asyncio.to_thread(transcribe_telegram, data, language)
+            else:
+                text, seconds, words, chosen = await asyncio.to_thread(
+                    transcribe_bytes, data, "any" if any_language else language
+                )
         except UnsupportedLanguageError as exc:
             logger.info("unsupported language=%s audio_seconds=%.1f", exc.language, exc.seconds)
             raise HTTPException(
@@ -608,13 +686,13 @@ async def transcriptions(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elapsed = time.perf_counter() - started
     logger.info(
-        "transcribed language=%s audio_seconds=%.1f elapsed=%.1f rtf=%.3f chars=%d",
-        chosen, seconds, elapsed, elapsed / seconds if seconds else 0, len(text),
+        "transcribed language=%s engine=%s audio_seconds=%.1f elapsed=%.1f rtf=%.3f chars=%d",
+        chosen, engine or "default", seconds, elapsed, elapsed / seconds if seconds else 0, len(text),
     )
     body: dict[str, object] = {
         "text": text,
         "duration": round(seconds, 3),
-        "model": model_name(chosen),
+        "model": f"telegram-tinyasr-{chosen}" if engine == "telegram" else model_name(chosen),
         "language": chosen,
     }
     if "word" in (timestamp_granularities or []):

@@ -52,6 +52,13 @@ async def _compat_capabilities(user: UserData = Depends(auth)) -> dict[str, obje
     return {
         "object": "openai_compat_capabilities",
         "models": "/openai/v1/models",
+        # For agents: where a speech model for a language is found.
+        "speech_to_text": {
+            "models": "/openai/v1/models?capability=transcription&provider=mirza",
+            "languages_field": "supported_languages",
+            "sync": "POST /openai/v1/audio/transcriptions",
+            "tasks": "POST /api/ai/v1/transcribes",
+        },
         "rest": [
             "POST /openai/v1/audio/transcriptions",
             "POST /openai/v1/audio/speech",

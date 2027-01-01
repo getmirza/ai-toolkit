@@ -28,6 +28,7 @@ from .free_engine import (
     SidecarAsrEngine,
     SidecarResult,
     UnsupportedLanguageError,
+    chosen_models,
     get_engine,
 )
 from .models import TranscribeTask
@@ -64,7 +65,8 @@ async def process_economy(
             "unsupported_language",
             failure_stage="economy_transcription",
             error_message=(
-                f"no local model for {exc.language}; not enough credit for standard"
+                f"no local model for {exc.language}"
+                + ("" if chosen_models(task) else "; not enough credit for standard")
             ),
         )
     except NoClearSpeechError as exc:
@@ -140,6 +142,9 @@ async def _transcribe(
     task: TranscribeTask, engine: SidecarAsrEngine, audio: bytes
 ) -> SidecarResult | str:
     """Transcribe locally, or return the language the standard model must write."""
+    if options := chosen_models(task):
+        # These models were asked for by name: no other tier takes their place.
+        return await engine.transcribe_result(audio, **options)
     try:
         return await engine.transcribe_result(audio)
     except UnsupportedLanguageError as exc:

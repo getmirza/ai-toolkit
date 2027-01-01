@@ -9,6 +9,11 @@ so a provider name in a response could be untrue. Clients pick a stable name:
   the price; other languages move to the standard tier at the standard price
   (see ``economy.py``).
 
+* ``mirza-stt-tiny``: Telegram's open TinyASR models on our own servers, one
+  small model for each of about 75 languages, at the economy price. The caller may name the
+  ``language``; else it is heard. Nothing moves to another tier: a language
+  without a model is refused (``GET /openai/v1/models`` lists them).
+
 The old ``provider`` values and provider-style model ids keep working. The name
 is independent of the queue lane (``lane.py``).
 """
@@ -17,6 +22,7 @@ from typing import Final
 
 MIRZA_STT: Final = "mirza-stt"
 MIRZA_STT_ECONOMY: Final = "mirza-stt-economy"
+MIRZA_STT_TINY: Final = "mirza-stt-tiny"
 STANDARD_PROVIDER: Final = "soniox"
 ECONOMY_PROVIDER: Final = "shenava"
 
@@ -24,9 +30,12 @@ ECONOMY_PROVIDER: Final = "shenava"
 PROVIDER_OF_NAME: Final = {
     MIRZA_STT: STANDARD_PROVIDER,
     MIRZA_STT_ECONOMY: ECONOMY_PROVIDER,
+    MIRZA_STT_TINY: ECONOMY_PROVIDER,
 }
+# The name of a request that gives only a provider.
 NAME_OF_PROVIDER: Final = {
-    provider: name for name, provider in PROVIDER_OF_NAME.items()
+    STANDARD_PROVIDER: MIRZA_STT,
+    ECONOMY_PROVIDER: MIRZA_STT_ECONOMY,
 }
 
 

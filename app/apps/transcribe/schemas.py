@@ -28,6 +28,11 @@ from . import model_names
 from .speakers import Diarization, Segment, SpeakerSummary
 from .subtitles import StoredCue
 
+_LANGUAGE = (
+    "Spoken language as a code (ar, tr, de, ...), used with model mirza-stt-tiny only; "
+    "GET /openai/v1/models lists them. Left out: it is detected."
+)
+
 
 class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
     """Schema for creating a new transcription task."""
@@ -39,8 +44,9 @@ class TranscribeTaskSchemaCreate(TaskCreateFieldsMixin, WorkspaceScopedSchema):
         description="Known audio duration in seconds, if the client already has it.",
     )
     provider: str = "soniox"
-    # A provider-style id or a Mirza name (``mirza-stt``, ``mirza-stt-economy``).
+    # A provider-style id or a Mirza name (see model_names.py).
     model: str | None = None
+    language: str | None = Field(default=None, max_length=20, description=_LANGUAGE)
     # ``batch`` runs only while no fast task waits (see lane.py).
     lane: lanes.Lane = lanes.FAST
     # Opt-in (bot): an unfunded task waits for the user's choice instead of
@@ -123,6 +129,7 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
     audio_duration_seconds: float | None = Field(default=None, ge=0)
     provider: str = "soniox"
     model: str | None = None
+    language: str | None = Field(default=None, max_length=20, description=_LANGUAGE)
     lane: lanes.Lane = lanes.FAST
 
     @classmethod
@@ -131,6 +138,7 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
         audio_duration_seconds: float | None = Form(None),
         provider: str = Form("soniox"),
         model: str | None = Form(None),
+        language: str | None = Form(None, max_length=20, description=_LANGUAGE),
         lane: str = Form(lanes.FAST),
         user_id: str | None = Form(None),
         webhook_url: str | None = Form(None),
@@ -164,6 +172,7 @@ class TranscribeTaskUploadFormSchema(TaskCreateFieldsMixin):
             audio_duration_seconds=audio_duration_seconds,
             provider=provider,
             model=model,
+            language=language if isinstance(language, str) else None,
             lane=parsed_lane,
             user_id=user_id,
             webhook_url=webhook_url,
@@ -180,6 +189,7 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
     audio_duration_seconds: float | None = Field(default=None, ge=0)
     provider: str = "soniox"
     model: str | None = None
+    language: str | None = Field(default=None, max_length=20, description=_LANGUAGE)
     lane: lanes.Lane = lanes.FAST
 
     def to_create_schema(self) -> TranscribeTaskSchemaCreate:
@@ -195,6 +205,7 @@ class TranscribeTaskBase64Schema(TaskCreateFieldsMixin):
             audio_duration_seconds=self.audio_duration_seconds,
             provider=self.provider,
             model=self.model,
+            language=self.language,
             lane=self.lane,
             user_id=self.user_id,
             webhook_url=self.webhook_url,
@@ -222,6 +233,8 @@ class TranscribeTaskSchema(
     audio_duration_seconds: float | None = None
     provider: str = "soniox"
     model: str | None = None
+    # The language asked for with ``mirza-stt-tiny``; None: it is heard.
+    language: str | None = None
     # The stable public name of the tier ("mirza-stt" / "mirza-stt-economy"),
     # whichever provider ends up serving it; ``provider``/``model`` are internal.
     mirza_model: str | None = None

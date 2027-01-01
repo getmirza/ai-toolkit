@@ -15,7 +15,7 @@ COPY rizeh-worker /build/rizeh-worker
 RUN cd /build/rizeh-worker && cargo build --release && cp target/release/rizeh-worker /rizeh-worker
 
 # Stage 2: tiny-worker, Telegram's TinyASR (Apache-2.0) with its language packs and language check, for every
-# language other than Persian and English. Its own pinned commit, so the Persian engine above stays as measured.
+# language (Persian and English only when a caller asks for these models by name). Its own pinned commit, so the Persian engine above stays as measured.
 FROM rust:1-slim-bookworm AS tiny
 ARG TINY_COMMIT=c2e03f2
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && git -C /build/tinyasr checkout -q "${TINY_COMMIT}"
 COPY tiny-worker /build/tiny-worker
 RUN cd /build/tiny-worker && cargo build --release && cp target/release/tiny-worker /tiny-worker
-RUN mkdir /packs && cd /build/tinyasr/models && rm -f fa.tzf.gz en-fa.tzf.gz tinypar.tpar.gz \
+RUN mkdir /packs && cd /build/tinyasr/models && rm -f tinypar.tpar.gz \
     && for f in *.gz; do gunzip -c "$f" > "/packs/${f%.gz}"; done && cp ../LICENSE /packs/
 
 FROM python:3.12-slim
