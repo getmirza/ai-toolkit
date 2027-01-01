@@ -866,7 +866,7 @@ async def _transcribe_economy(
     return _transcription_response(
         result.text,
         response_format,
-        language or result.language,
+        language if language and language != "auto" else result.language,
         duration,
         mirza_name,
     )

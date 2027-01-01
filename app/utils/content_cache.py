@@ -25,6 +25,7 @@ from pymongo import ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
 
+from apps.transcribe.model_names import MIRZA_STT_TINY
 from server.config import Settings
 from utils.free_fallback.policy import PARKED_FALLBACK_STATES
 from utils.prom import REGISTRY, Counter
@@ -184,6 +185,9 @@ async def cache_key(task: ExtractionTask) -> str | None:
             # Persian-model text for English audio: never reuse them. Only
             # economy keys change; Soniox results keep their keys.
             options["economy_engine"] = 2
+        if getattr(task, "mirza_model", None) == MIRZA_STT_TINY:
+            # Same provider as economy, another model per language.
+            options["tiny_language"] = (task.language or "auto").strip().lower()
     if type(task).__name__ == "OcrTask":
         ocr = cast("OcrTask", task)
         if ocr.max_pages:

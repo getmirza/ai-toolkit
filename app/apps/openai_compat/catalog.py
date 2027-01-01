@@ -113,12 +113,13 @@ async def _get_rows(
     headers: dict[str, str],
     params: dict[str, str] | None = None,
     row_key: str = "data",
+    timeout: float = 20.0,
 ) -> list[dict[str, object]]:
     cached = _RAW_CACHE.get(key)
     if cached is not None and cached[0] > time.monotonic():
         return cached[1]
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.get(url, headers=headers, params=params)
         if response.status_code in (401, 403):
             return _auth_rejected(
@@ -256,7 +257,12 @@ async def _tiny_models() -> list[Model]:
     if not Settings.free_stt_base_url:
         return []
     url = f"{Settings.free_stt_base_url.rstrip('/')}/languages"
-    rows = await _get_rows("local-stt:languages", url, headers={})
+    key = "local-stt:languages"
+    rows = await _get_rows(key, url, headers={}, timeout=3.0)
+    if key not in _RAW_CACHE or _RAW_CACHE[key][0] <= time.monotonic():
+        # It failed: other models' callers read this list too, so a silent
+        # engine is not asked again on each of their requests.
+        _RAW_CACHE[key] = (time.monotonic() + 60.0, rows)
     languages = [row["id"] for row in rows if isinstance(row.get("id"), str)]
     if not languages:
         return []
@@ -788,6 +794,7 @@ async def list_models() -> dict[str, object]:
         _soniox_models(),
         _elevenlabs_models(),
         _xai_models(),
+        _tiny_models(),
     ]
     results = await asyncio.gather(*tasks)
     models: dict[str, Model] = {}
@@ -803,7 +810,7 @@ async def list_models() -> dict[str, object]:
                 model["supports_streaming"] = False
                 model["language_mode"] = "hint"
             models[str(model["id"])] = model
-    for model in [*_mirza_models(), *await _tiny_models()]:
+    for model in _mirza_models():
         models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
         models.setdefault(model_id, _chat_model(model_id))

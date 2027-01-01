@@ -158,6 +158,14 @@ def check_enough_speech(text: str, duration: float, pieces: int = 0) -> None:
         raise NoClearSpeechError(words, duration)
 
 
+# What the sidecar calls the models of ``mirza-stt-tiny``.
+TINY_MODEL_PREFIX = "telegram-tinyasr-"
+
+
+class EngineTooOldError(RuntimeError):
+    """The sidecar answered with another model than the one that was asked for."""
+
+
 class SidecarAsrEngine:
     """HTTP client for the local OpenAI-compatible ASR sidecar."""
 
@@ -298,6 +306,10 @@ class SidecarAsrEngine:
         text = str(body.get("text") or "")
         words = body.get("words")
         words = words if isinstance(words, list) else []
+        if form["engine"] and not str(body.get("model")).startswith(TINY_MODEL_PREFIX):
+            # An older sidecar ignores "engine" and writes Persian: never
+            # return (or bill) that as the language the caller asked for.
+            raise EngineTooOldError(url)
         check_enough_speech(text, duration, len(words))
         return SidecarResult(
             text=text,

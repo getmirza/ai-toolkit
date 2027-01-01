@@ -7,6 +7,7 @@ from apps.openai_compat import audio as openai_audio
 from apps.openai_compat import catalog
 from apps.transcribe import economy, free_engine, model_names
 from apps.transcribe.free_engine import SidecarAsrEngine, SidecarResult
+from apps.transcribe.models import TranscribeTask
 from apps.transcribe.schemas import (
     TranscribeTaskBase64Schema,
     TranscribeTaskSchemaCreate,
@@ -14,6 +15,7 @@ from apps.transcribe.schemas import (
 )
 from pytest_httpx import HTTPXMock
 from server.config import Settings
+from utils import content_cache
 from utils.billing import finance
 
 RESULT = SidecarResult("merhaba", 60.0, [], "tr", "telegram-tinyasr-tr")
@@ -65,13 +67,45 @@ class TestEngine:
     async def test_the_sidecar_gets_the_engine_and_the_language(
         self, httpx_mock: HTTPXMock
     ) -> None:
-        httpx_mock.add_response(json={"text": "merhaba", "duration": 2.0})
+        httpx_mock.add_response(
+            json={"text": "merhaba", "duration": 2.0, "model": "telegram-tinyasr-tr"}
+        )
         await SidecarAsrEngine("http://stt", model="m").transcribe_result(
             b"x", tiny=True, language="tr"
         )
         sent = httpx_mock.get_request().read()
         assert b'name="engine"\r\n\r\ntelegram' in sent
         assert b'name="language"\r\n\r\ntr' in sent
+
+    async def test_an_older_sidecar_is_an_error_not_persian_text(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(
+            json={"text": "a", "duration": 2.0, "language": "fa", "model": "rizeh"}
+        )
+        with pytest.raises(free_engine.EngineTooOldError):
+            await SidecarAsrEngine("http://stt", model="m").transcribe_result(
+                b"x", tiny=True, language="tr"
+            )
+
+    async def test_saved_results_are_per_model_and_language(self) -> None:
+        def task(model: str, language: str | None) -> TranscribeTask:
+            return TranscribeTask.model_construct(
+                user_id="u", workspace_id=None, file_url="https://x/a.mp3",
+                provider="shenava", model=None, mirza_model=model, language=language,
+            )  # fmt: skip
+
+        keys = [
+            await content_cache.cache_key(task(*options))
+            for options in (
+                ("mirza-stt-economy", None),
+                ("mirza-stt-tiny", "ar"),
+                ("mirza-stt-tiny", "tr"),
+                ("mirza-stt-tiny", None),
+            )
+        ]
+        assert None not in keys
+        assert len(set(keys)) == 4
 
     async def test_other_callers_still_send_auto(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(json={"text": "a", "duration": 2.0})
@@ -154,3 +188,5 @@ class TestDiscovery:
     async def test_an_older_engine_hides_the_name(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(url="http://stt/languages", status_code=404)
         assert await catalog._tiny_models() == []
+        assert await catalog._tiny_models() == []  # not asked again at once
+        assert len(httpx_mock.get_requests()) == 1
