@@ -26,8 +26,9 @@ MAX_ROWS = 200
 # kind -> the counters of falling short, and the counter of all tries.
 MEASURES: dict[str, tuple[list[str], str | None]] = {
     "restored": (["auto_reversed"], "auto_applied"),
-    "swipe": (["swipe_retry", "swipe_manual"], "swipe_attempts"),
-    # A turn that failed or was deleted at once, then the keys; each turn is a row.
+    "swipe": (["swipe_retry", "swipe_manual", "swipe_corrected"], "swipe_attempts"),
+    # A turn that failed, was cancelled or was deleted at once, then the keys within
+    # five seconds. Keys after a good dictation are not in it. Each turn is a row.
     "voice": (["voice_manual"], None),
 }
 WEEK_OF: Row = {
@@ -99,7 +100,11 @@ async def shortfalls(days: int, now: datetime) -> Row:
         _sums(since, None),
         _sums(since, "$app_version"),
         _sums(SATURDAY + first_week * WEEK, WEEK_OF),
-        coll.find_one({}, {"created_at": 1}, sort=[("created_at", 1)]),
+        coll.find_one(
+            {"app_version": {"$regex": RELEASED}},
+            {"created_at": 1},
+            sort=[("created_at", 1)],
+        ),
     )
     began = utc(oldest["created_at"]) if oldest else None
 

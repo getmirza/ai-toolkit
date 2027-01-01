@@ -38,6 +38,7 @@ def typing(session: str, at: datetime, version: str = "1.2.15", **counts: int) -
             "swipe_attempts",
             "swipe_retry",
             "swipe_manual",
+            "swipe_corrected",
             "voice_manual",
         ),
         0,
@@ -67,7 +68,14 @@ async def test_sums_carry_their_total_and_sessions(windows: Any) -> None:
     day = NOW - timedelta(days=1)
     await windows.insert_many([
         typing("s1", day, auto_applied=8, auto_reversed=2),
-        typing("s1", day, auto_applied=2, swipe_attempts=5, swipe_retry=1),
+        typing(
+            "s1",
+            day,
+            auto_applied=2,
+            swipe_attempts=5,
+            swipe_retry=1,
+            swipe_corrected=1,
+        ),
         typing("s2", day, "1.2.9", swipe_attempts=5, swipe_manual=2, voice_manual=1),
         voice("s2", day),
         voice("s3", day),
@@ -84,8 +92,12 @@ async def test_sums_carry_their_total_and_sessions(windows: Any) -> None:
         "models": 1,
     }
     swipe = kinds["swipe"]["total"]
-    assert (swipe["missed"], swipe["of"], swipe["sessions"]) == (3, 10, 2)
-    assert swipe["parts"] == {"swipe_retry": 1, "swipe_manual": 2}
+    assert (swipe["missed"], swipe["of"], swipe["sessions"]) == (4, 10, 2)
+    assert swipe["parts"] == {
+        "swipe_retry": 1,
+        "swipe_manual": 2,
+        "swipe_corrected": 1,
+    }
     spoken = kinds["voice"]["total"]
     assert (spoken["missed"], spoken["of"], spoken["sessions"]) == (1, 2, 2)
     assert [row["version"] for row in kinds["swipe"]["versions"]] == ["1.2.15", "1.2.9"]
@@ -95,6 +107,8 @@ async def test_sums_carry_their_total_and_sessions(windows: Any) -> None:
 async def test_weeks_begin_on_saturday_in_tehran(windows: Any) -> None:
     second = timedelta(seconds=1)
     await windows.insert_many([
+        # A trial version came first: counting began with the released one.
+        typing("t", WEEK_START - timedelta(days=17), "1.2.8-alpha1", auto_applied=9),
         typing("s0", WEEK_START - timedelta(days=10), auto_applied=1),
         typing("s1", WEEK_START - second, auto_applied=3),
         typing("s2", WEEK_START, auto_applied=4),
