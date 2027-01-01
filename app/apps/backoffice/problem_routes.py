@@ -9,7 +9,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel, StringConstraints
 
-from . import problem_source, problems
+from . import problem_source, problems, word_misses
 from .access import Admin, require_backoffice
 from .audit import access_log, record
 from .sources import collection
@@ -43,6 +43,18 @@ async def list_problems(admin: Admin = Depends(READ), days: Days = 7) -> dict[st
         await record(admin, "list_problems", "problems")
         data = await problems.list_problems(days, datetime.now(UTC))
         log["rows"] = len(data["items"])
+    return data
+
+
+@router.get("/words")
+async def list_word_misses(
+    admin: Admin = Depends(READ_PEOPLE), days: Days = 7
+) -> dict[str, Any]:
+    """Where people changed the keyboard's words or it did not help them."""
+    with access_log("problems.words", admin) as log:
+        await record(admin, "list_word_misses", "problems")
+        data = await word_misses.word_misses(days, datetime.now(UTC))
+        log["rows"] = sum(len(kind["items"]) for kind in data["kinds"].values())
     return data
 
 
