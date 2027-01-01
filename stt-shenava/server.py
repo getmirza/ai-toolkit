@@ -309,6 +309,25 @@ def tiny_code(requested: str, packs: dict[str, Path]) -> str | None:
     return known.get(wanted) or known.get(wanted.split("-")[0])
 
 
+def tiny_likeliest(audio: np.ndarray, packs: dict[str, Path]) -> str | None:
+    """
+    The pack language Telegram's check finds likeliest over the whole file.
+
+    ``resolve_language`` takes Persian when in doubt, which suits Mirza's own
+    users; a caller of 75 languages wants the best guess (2027-01-01: a 6 s Romanian
+    clip came back as Persian).
+    """
+    if len(audio) < LID_MIN_SAMPLES:
+        return None
+    args = ["lid", str(TINY_DIR / "tinylid.bin"), str(TINY_DIR / "silero_vad.onnx"), str(THREADS)]
+    likely: Counter[str] = Counter()
+    for reply in run_tiny(args, lid_windows(audio), TINY_LID_TIMEOUT_SECONDS):
+        for code, p in reply["top"]:
+            if code in packs:
+                likely[code] += p
+    return likely.most_common(1)[0][0] if likely else None
+
+
 def transcribe_telegram(data: bytes, language: str) -> tuple[str, float, list[dict[str, object]], str]:
     """As ``transcribe_bytes``, on the Telegram packs only, whatever the language."""
     packs = tiny_packs()
@@ -318,7 +337,7 @@ def transcribe_telegram(data: bytes, language: str) -> tuple[str, float, list[di
         raise UnsupportedLanguageError(named, 0.0)  # before the file is decoded
     audio = decode_audio(data)
     seconds = len(audio) / SAMPLE_RATE
-    code = code or resolve_language(audio, "any")[0]
+    code = code or tiny_likeliest(audio, packs) or resolve_language(audio, "any")[0]
     if code not in packs:
         raise UnsupportedLanguageError(code, seconds)
     if len(audio) < MIN_CHUNK_SAMPLES:

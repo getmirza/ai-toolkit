@@ -12,7 +12,7 @@ x-common: &common
 services:
   stt-languages-test:
     <<: *common
-    image: mirza-stt-shenava:tgstt-1
+    image: mirza-stt-shenava:tgstt-2
     # built with stt.Dockerfile, see there
     container_name: stt-languages-test
     init: true
@@ -35,7 +35,7 @@ services:
     networks: [traefik-net]
   ai-toolkit-languages-test:
     <<: *common
-    image: mirza-ai-toolkit:tgstt-1
+    image: mirza-ai-toolkit:tgstt-2
     build: ../../app
     container_name: ai-toolkit-languages-test
     env_file: /home/mahdi/Projects/mirza/ai-toolkit/.env

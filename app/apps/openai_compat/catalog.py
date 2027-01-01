@@ -265,7 +265,7 @@ async def _tiny_models() -> list[Model]:
     model["description"] = (
         f"Telegram's open TinyASR speech models on Mirza's own servers: {len(languages)} "
         "languages, one small model each, loaded on request. Send language (one of "
-        "supported_languages) or leave it out to have it detected. Returns word times in "
+        "supported_languages); left out, it is detected, which can miss on a short clip. Returns word times in "
         "the task API. Cheapest tier; no move to another tier."
     )
     model["supported_languages"] = languages

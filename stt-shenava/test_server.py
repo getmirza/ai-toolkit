@@ -440,6 +440,12 @@ def test_telegram_hears_the_language_when_none_is_named(packs: dict, monkeypatch
     assert _post_telegram(language="auto").json()["language"] == "ar"
 
 
+def test_telegram_takes_the_likeliest_language_not_persian(packs: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "transcribe_tiny", lambda audio, language: (language, []))
+    packs["lid"], packs["votes"] = [["ru", 0.4]], ["fa"]
+    assert _post_telegram(language="auto").json()["language"] == "ru"
+
+
 def test_telegram_refuses_a_language_without_a_pack(packs: dict) -> None:
     resp = _post_telegram(language="sw")
     assert (resp.status_code, resp.json()["detail"]["language"]) == (422, "sw")
