@@ -562,10 +562,56 @@ async def _route_unfunded(task: TranscribeTask) -> TranscribeTask:
     return await save_error(task, "insufficient_quota")
 
 
+DURATION_PROBE_TIMEOUT_S = 60
+
+PRECHECK_DURATION = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_transcribe_precheck_duration_total",
+        "Audio with no declared duration, measured before the coin check or not.",
+        {"result": ("measured", "unknown")},
+    )
+)
+
+
+async def _measure_duration(task: TranscribeTask) -> None:
+    """
+    Fill in the duration of a file on our Media, so the coin check prices it.
+
+    Bale sends none, and the check then priced a long file as one minute while
+    the charge after the transcription was refused (2027-01-02). Only our own
+    Media is read; on any failure the check goes on as before.
+    """
+    if task.audio_duration > 0 or not isinstance(task.file_url, str):
+        return
+    url = internal_media_url(task.file_url)
+    if not url:
+        return
+    try:
+        await wait_until_readable(
+            url, attempts=3, delay=SOURCE_READY_DELAY_S
+        )
+        duration_ms = await asyncio.wait_for(
+            asyncio.to_thread(chunker._get_audio_duration_ms, url),
+            DURATION_PROBE_TIMEOUT_S,
+        )
+    except Exception as exc:
+        # The type only: the message of a probe failure carries the file URL.
+        logging.warning(
+            "duration unknown before coin check task=%s error=%s",
+            task.uid,
+            type(exc).__name__,
+        )
+        PRECHECK_DURATION.inc(result="unknown")
+        return
+    task.audio_duration_seconds = duration_ms / 1000
+    PRECHECK_DURATION.inc(result="measured")
+
+
 async def _quota_for_transcription(
     task: TranscribeTask, provider: str
 ) -> tuple[Decimal | float, Decimal | float]:
     """Return ``(coins the user can spend, coins this transcription needs)``."""
+    await _measure_duration(task)
     estimated_minutes = task.audio_duration / 60
     if estimated_minutes <= 0:
         estimated_minutes = 1
