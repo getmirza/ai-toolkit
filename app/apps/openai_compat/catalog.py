@@ -246,6 +246,39 @@ _ECONOMY_DESCRIPTION: Final = (
 )
 
 
+async def _tiny_models() -> list[Model]:
+    """
+    ``mirza-stt-tiny`` with the languages the speech engine has a model for.
+
+    Asked of the engine itself, so the list is never more than it can do; an
+    engine without the list (or none) hides the name.
+    """
+    if not Settings.free_stt_base_url:
+        return []
+    url = f"{Settings.free_stt_base_url.rstrip('/')}/languages"
+    rows = await _get_rows("local-stt:languages", url, headers={})
+    languages = [row["id"] for row in rows if isinstance(row.get("id"), str)]
+    if not languages:
+        return []
+    model = _model("mirza", "stt", "transcription")
+    model["id"] = model["name"] = model_names.MIRZA_STT_TINY
+    model["description"] = (
+        f"Telegram's open TinyASR speech models on Mirza's own servers: {len(languages)} "
+        "languages, one small model each, loaded on request. Send language (one of "
+        "supported_languages) or leave it out to have it detected. Returns word times in "
+        "the task API. Cheapest tier; no move to another tier."
+    )
+    model["supported_languages"] = languages
+    model["pricing"] = {
+        "unit": "minute",
+        "per_minute": finance.estimate_transcribe_cost(
+            minutes=1, provider=model_names.ECONOMY_PROVIDER
+        ),
+        "currency": "coins",
+    }
+    return [model]
+
+
 def _mirza_models() -> list[Model]:
     """Mirza's own transcription names; the provider behind each can change."""
     tiers = (
@@ -770,7 +803,7 @@ async def list_models() -> dict[str, object]:
                 model["supports_streaming"] = False
                 model["language_mode"] = "hint"
             models[str(model["id"])] = model
-    for model in _mirza_models():
+    for model in [*_mirza_models(), *await _tiny_models()]:
         models[str(model["id"])] = model
     for model_id in _ids(Settings.openai_compat_models):
         models.setdefault(model_id, _chat_model(model_id))

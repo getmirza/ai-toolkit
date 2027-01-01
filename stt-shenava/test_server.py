@@ -415,3 +415,47 @@ def test_pack_languages_come_from_the_file_names(packs: dict) -> None:
     assert found["sv"].stem == found["nn"].stem == "nl-sv-no-da-is-af"
     assert {"ar", "ru", "uk", "ku-Sorani", "ku-Kurmanji"} <= set(found)
     assert "ku" not in found
+
+
+# --- engine=telegram: only the packs, asked for by name ---
+
+
+def _post_telegram(**data: str) -> object:
+    with TestClient(server.app) as client:
+        return client.post("/audio/transcriptions", data={"engine": "telegram", **data}, files={"file": ("a.ogg", b"OggS")})
+
+
+@pytest.mark.parametrize(
+    ("asked", "code"),
+    [("ar", "ar"), ("AR", "ar"), ("ru-RU", "ru"), ("ckb", "ku-Sorani"), ("ku", "ku-Kurmanji"), ("en", "en"), ("nb", "no")],
+)
+def test_telegram_writes_the_named_language(packs: dict, monkeypatch: pytest.MonkeyPatch, asked: str, code: str) -> None:
+    monkeypatch.setattr(server, "transcribe_tiny", lambda audio, language: (language, []))
+    body = _post_telegram(language=asked).json()
+    assert (body["text"], body["language"], body["model"]) == (code, code, f"telegram-tinyasr-{code}")
+
+
+def test_telegram_hears_the_language_when_none_is_named(packs: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "transcribe_tiny", lambda audio, language: (language, []))
+    assert _post_telegram(language="auto").json()["language"] == "ar"
+
+
+def test_telegram_refuses_a_language_without_a_pack(packs: dict) -> None:
+    resp = _post_telegram(language="sw")
+    assert (resp.status_code, resp.json()["detail"]["language"]) == (422, "sw")
+
+
+def test_languages_lists_every_pack_language(packs: dict, tmp_path: Path) -> None:
+    (tmp_path / "en-fa.tzf").touch()
+    with TestClient(server.app) as client:
+        rows = {row["id"]: row["pack"] for row in client.get("/languages").json()["data"]}
+    assert rows["ar"] == "ar"
+    assert rows["en"] == rows["fa"] == "en-fa"
+    assert set(rows) == set(server.tiny_packs())
+
+
+def test_the_persian_and_english_packs_change_nothing_for_the_other_callers(packs: dict, tmp_path: Path) -> None:
+    (tmp_path / "en-fa.tzf").touch()
+    packs["lid"] = [["fa", 0.95]] * 3
+    body = _post_any().json()
+    assert (body["language"], body["model"]) == ("fa", server.MODEL_NAME)
