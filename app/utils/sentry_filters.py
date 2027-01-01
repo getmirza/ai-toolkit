@@ -365,30 +365,41 @@ def _process_event(event: Event, hint: Hint) -> Event | None:
     if event_is_duplicate_handler_log(event, hint):
         return None
     tag_app_trace_id(event)
-    strip_quality_body(event)
+    strip_keyboard_body(event)
     scrub_data(event)
     group_without_ids(event)
     shrink_oversized_event(event)
     return event
 
 
-QUALITY_PATH = "/dictation/quality"
+KEYBOARD_PATH = re.compile(
+    r"/(dictation/(quality|words/[a-z]+)|backoffice/problems/words)/?$"
+)
 
 
-def strip_quality_body(event: Event) -> None:
-    """Remove the request body of keyboard quality errors (user typing data)."""
+def strip_keyboard_body(event: Event) -> None:
+    """
+    Remove what a person typed or said from errors of the keyboard's reports.
+
+    The words live in the request body and in the local variables of the frames.
+    """
     request = event.get("request")
     if not isinstance(request, dict):
         return
     url = request.get("url")
-    if isinstance(url, str) and url.split("?", 1)[0].rstrip("/").endswith(QUALITY_PATH):
-        request.pop("data", None)
+    if not isinstance(url, str) or not KEYBOARD_PATH.search(url.split("?", 1)[0]):
+        return
+    request.pop("data", None)
+    for part in ("exception", "threads"):
+        for value in (event.get(part) or {}).get("values") or []:
+            for frame in (value.get("stacktrace") or {}).get("frames") or []:
+                frame.pop("vars", None)
 
 
 def _scrubbed_only(event: Event, failure: str) -> Event | None:
     """Fallback after a hook failure: send the event, but only once scrubbed."""
     try:
-        strip_quality_body(event)
+        strip_keyboard_body(event)
         scrub_data(event)
     except Exception:
         logger.warning("Sentry event dropped: it could not be scrubbed", exc_info=True)
@@ -427,6 +438,7 @@ def before_send(event: Event, hint: Hint) -> Event | None:
 def before_send_transaction(event: Event, hint: Hint) -> Event | None:
     """Sentry ``before_send_transaction``: scrub span URLs and descriptions."""
     del hint
+    strip_keyboard_body(event)
     scrub_data(event)
     return event
 
