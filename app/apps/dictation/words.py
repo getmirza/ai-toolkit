@@ -30,6 +30,7 @@ from pydantic import (
 )
 from pymongo import ASCENDING, AsyncMongoClient
 from pymongo.asynchronous.collection import AsyncCollection
+from pymongo.errors import BulkWriteError
 
 from apps.dictation.quality import NoEchoRoute, RateLimiter
 from server.config import Settings
@@ -39,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 MAX_EVENTS = 20
 MAX_BODY_BYTES = 64 * 1024
+# A full batch of dictations: 20 x 2 texts of 1000 letters, two bytes a letter.
+MAX_MISS_BODY_BYTES = 128 * 1024
 MAX_WORD = 32
 RETENTION_DAYS = 365
 DATABASE = "keyboard_words"
@@ -51,20 +54,26 @@ _UUID = rf"^{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}$"
 _CONTACT = re.compile(r"@|://|www\.", re.IGNORECASE)
 _ALLOWED_PUNCT = {"'", "-", "\u200c"}
 
+_OUTCOMES = (
+    "accepted",
+    "refused",
+    "rate_limited",
+    "too_large",
+    "error",
+    "after_delete",
+)
 BATCHES = REGISTRY.register(
     Counter(
         "mirza_toolkit_keyboard_words_batches_total",
         "Keyboard word report batches by outcome.",
-        {
-            "outcome": (
-                "accepted",
-                "refused",
-                "rate_limited",
-                "too_large",
-                "error",
-                "after_delete",
-            )
-        },
+        {"outcome": _OUTCOMES},
+    )
+)
+MISS_BATCHES = REGISTRY.register(
+    Counter(
+        "mirza_toolkit_keyboard_misses_batches_total",
+        "Keyboard miss report batches by outcome.",
+        {"outcome": _OUTCOMES},
     )
 )
 DELETES = REGISTRY.register(
@@ -77,6 +86,9 @@ DELETES = REGISTRY.register(
 RATE_LIMITER = RateLimiter(limit=60, window=3600)
 # A client can rotate report ids, so the whole endpoint has its own ceiling too.
 GLOBAL_LIMITER = RateLimiter(limit=600, window=60)
+# Apart from the corrections, so a burst of misses never holds those back.
+MISS_RATE_LIMITER = RateLimiter(limit=60, window=3600)
+MISS_GLOBAL_LIMITER = RateLimiter(limit=600, window=60)
 TOMBSTONE_DAYS = 400
 
 
@@ -254,81 +266,106 @@ async def collection() -> AsyncCollection[dict]:
     return coll
 
 
-async def _read_body(request: Request) -> bytes | None:
-    """Return the body, or None when over MAX_BODY_BYTES (never buffers more)."""
+async def _read_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes | None:
+    """Return the body, or None when over the limit (never buffers more)."""
     declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+    if declared and declared.isdigit() and int(declared) > limit:
         return None
     chunks: list[bytes] = []
     size = 0
     async for chunk in request.stream():
         size += len(chunk)
-        if size > MAX_BODY_BYTES:
+        if size > limit:
             return None
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-async def _store[Batch: (WordBatch, MissBatch)](
+async def _is_deleted(report_id: str) -> bool:
+    found = await _client[DATABASE]["deleted_ids"].find_one({"_id": report_id})
+    return found is not None
+
+
+async def _store(
+    report_id: str, docs: list[dict], coll: AsyncCollection[dict]
+) -> Literal["accepted", "after_delete"]:
+    """Keep the rows; the same batch twice is harmless."""
+    # A batch retried after a delete request must not bring the words back.
+    if await _is_deleted(report_id):
+        return "after_delete"
+    now = datetime.now(UTC)
+    try:
+        await coll.insert_many(
+            [{"report_id": report_id, **doc, "created_at": now} for doc in docs],
+            ordered=False,
+        )
+    except BulkWriteError as exc:
+        # A duplicate key is a repeated batch: fine. Else the app tries again.
+        if any(err.get("code") != 11000 for err in exc.details.get("writeErrors", [])):
+            raise
+    # The delete may have run between the first look and the insert.
+    if await _is_deleted(report_id):
+        await coll.delete_many({"report_id": report_id})
+        return "after_delete"
+    return "accepted"
+
+
+async def _take(
     request: Request,
-    model: type[Batch],
-    shape: Callable[[Batch], list[dict]],
-    target: Callable[[], Awaitable],
+    model: type[WordBatch] | type[MissBatch],
+    target: Callable[[], Awaitable[AsyncCollection[dict]]],
+    *,
+    counter: Counter,
+    limiters: tuple[RateLimiter, RateLimiter],
+    max_bytes: int,
 ) -> None:
-    """Check a batch and keep it; the same batch twice is harmless."""
-    body = await _read_body(request)
+    """Check one batch, keep it and count the outcome."""
+    body = await _read_body(request, max_bytes)
     if body is None:
-        BATCHES.inc(outcome="too_large")
+        counter.inc(outcome="too_large")
         raise HTTPException(status_code=413, detail="too large")
     try:
         batch = model.model_validate_json(body)
     except ValueError:
-        BATCHES.inc(outcome="refused")
+        counter.inc(outcome="refused")
         raise HTTPException(status_code=422, detail="invalid word batch") from None
-    if not GLOBAL_LIMITER.allow("all") or not RATE_LIMITER.allow(batch.report_id):
-        BATCHES.inc(outcome="rate_limited")
+    everyone, one = limiters
+    if not everyone.allow("all") or not one.allow(batch.report_id):
+        counter.inc(outcome="rate_limited")
         raise HTTPException(status_code=429, detail="rate limited")
-    now = datetime.now(UTC)
-    docs = [
-        {"report_id": batch.report_id, **doc, "created_at": now} for doc in shape(batch)
-    ]
+    shared = batch.model_dump(mode="json", exclude={"report_id", "events"})
+    docs = [{**e.model_dump(mode="json"), **shared} for e in batch.events]
     try:
-        coll = await target()
-        # A batch retried after a delete request must not bring the words back.
-        if await _client[DATABASE]["deleted_ids"].find_one({"_id": batch.report_id}):
-            BATCHES.inc(outcome="after_delete")
-            return
-        await coll.insert_many(docs, ordered=False)
+        outcome = await _store(batch.report_id, docs, await target())
     except Exception as exc:
-        # A duplicate key is a repeated batch: fine. Else the app tries again.
-        if type(exc).__name__ != "BulkWriteError" or any(
-            err.get("code") != 11000
-            for err in getattr(exc, "details", {}).get("writeErrors", [])
-        ):
-            BATCHES.inc(outcome="error")
-            logger.warning("Keyboard word batch failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=503, detail="try later") from None
-    BATCHES.inc(outcome="accepted")
-    logger.info("Keyboard word batch: accepted=%d", len(docs))
+        counter.inc(outcome="error")
+        logger.warning("Keyboard word batch failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="try later") from None
+    counter.inc(outcome=outcome)
+    logger.info("Keyboard word batch: %s=%d", outcome, len(docs))
 
 
 async def submit_events(request: Request) -> None:
     """Keep a batch of correction events."""
-    await _store(
-        request, WordBatch, lambda b: [e.model_dump() for e in b.events], collection
+    await _take(
+        request,
+        WordBatch,
+        collection,
+        counter=BATCHES,
+        limiters=(GLOBAL_LIMITER, RATE_LIMITER),
+        max_bytes=MAX_BODY_BYTES,
     )
 
 
 async def submit_misses(request: Request) -> None:
     """Keep a batch of places where the keyboard did not serve the person."""
-    await _store(
+    await _take(
         request,
         MissBatch,
-        lambda b: [
-            {**e.model_dump(mode="json"), "app_version": b.app_version}
-            for e in b.events
-        ],
         misses,
+        counter=MISS_BATCHES,
+        limiters=(MISS_GLOBAL_LIMITER, MISS_RATE_LIMITER),
+        max_bytes=MAX_MISS_BODY_BYTES,
     )
 
 
@@ -348,7 +385,7 @@ async def delete_report(request: Request) -> None:
             {"$setOnInsert": {"created_at": datetime.now(UTC)}},
             upsert=True,
         )
-        # After the id is marked, so a batch on its way cannot slip in between.
+        # The id is marked first: a batch on its way looks again after its insert.
         result = await coll.delete_many({"report_id": body.report_id})
         gone = await kept.delete_many({"report_id": body.report_id})
     except Exception as exc:

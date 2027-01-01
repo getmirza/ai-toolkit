@@ -64,6 +64,9 @@ def coll(monkeypatch):
         words, "GLOBAL_LIMITER", words.RateLimiter(limit=1000, window=60)
     )
     monkeypatch.setattr(words, "RATE_LIMITER", words.RateLimiter(limit=3, window=60))
+    monkeypatch.setattr(
+        words, "MISS_RATE_LIMITER", words.RateLimiter(limit=3, window=60)
+    )
     return c
 
 
@@ -282,3 +285,43 @@ async def test_delete_takes_the_misses_too_and_a_late_batch_stays_out(client, co
     r = await client.post("/dictation/words/misses", json=_miss(SWIPE))
     assert r.status_code == 204
     assert coll.misses.docs == []
+
+
+async def test_a_delete_during_the_insert_leaves_nothing(client, coll, monkeypatch):
+    real = coll.misses.insert_many
+
+    async def deleted_meanwhile(docs, ordered=False):
+        coll.tomb.ids.add(RID)  # the delete ran after the first look
+        await real(docs, ordered)
+
+    monkeypatch.setattr(coll.misses, "insert_many", deleted_meanwhile)
+    r = await client.post("/dictation/words/misses", json=_miss(SWIPE))
+    assert r.status_code == 204
+    assert coll.misses.docs == []
+
+
+async def test_a_full_batch_of_long_dictations_is_taken(client, coll):
+    batch = _miss(VOICE)
+    batch["events"] = [
+        {
+            **batch["events"][0],
+            "id": str(uuid.uuid4()),
+            "before": "م" * 1000,
+            "after": "ن" * 1000,
+        }
+        for _ in range(words.MAX_EVENTS)
+    ]
+    body = json.dumps(batch, ensure_ascii=False).encode()
+    assert len(body) > words.MAX_BODY_BYTES
+    r = await client.post("/dictation/words/misses", content=body)
+    assert r.status_code == 204
+
+
+async def test_many_misses_never_hold_back_the_corrections(client, coll):
+    codes = [
+        (await client.post("/dictation/words/misses", json=_miss(SWIPE))).status_code
+        for _ in range(4)
+    ]
+    assert codes == [204, 204, 204, 429]
+    r = await client.post("/dictation/words/events", json=_batch())
+    assert r.status_code == 204

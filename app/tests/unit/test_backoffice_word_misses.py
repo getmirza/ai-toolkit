@@ -9,6 +9,7 @@ import httpx
 import pytest
 from mongomock_motor import AsyncMongoMockClient
 
+from apps.backoffice import word_misses
 from apps.dictation import words
 from tests.unit.backoffice_support import READ_SCOPE, api_key, as_caller, human
 
@@ -83,6 +84,8 @@ async def test_taken_back_corrections_rank_by_phones(client, store, cleanup) -> 
     assert data["corrections"] == {"count": 1, "installs": 1}
     assert data["recording"] is False
     assert "report_id" not in str(data)
+    # With its zone: without one a browser in Tehran reads it 3.5 hours off.
+    assert datetime.fromisoformat(restored["items"][0]["last_at"]).tzinfo
 
 
 async def test_words_split_at_five_letters_with_newest_list(
@@ -113,6 +116,8 @@ async def test_swipes_and_voice_come_one_by_one_newest_first(
     assert data["recording"] is True
     assert [i["chosen"] for i in data["kinds"]["swipe"]["items"]] == ["دوم", "اول"]
     assert data["kinds"]["voice"]["items"][0]["after"] == "سلام"
+    at = data["kinds"]["voice"]["items"][0]["created_at"]
+    assert datetime.fromisoformat(at).tzinfo
     assert "report_id" not in str(data)
 
 
@@ -121,3 +126,16 @@ async def test_only_a_signed_in_person_reads_words(client, store, cleanup) -> No
         assert (await client.get(URL)).status_code == 403
     with as_caller(human()):
         assert (await client.get(URL)).status_code == 403
+
+
+async def test_a_cut_list_says_so(client, store, cleanup, monkeypatch) -> None:
+    monkeypatch.setattr(word_misses, "MAX_SINGLES", 2)
+    await store["misses"].insert_many([
+        row("a", kind="voice_fix", id="secret-id", before="", after="x")
+        for _ in range(3)
+    ])
+    data = await read(client)
+    voice = data["kinds"]["voice"]
+    assert (voice["count"], len(voice["items"]), voice["truncated"]) == (3, 2, True)
+    assert data["kinds"]["swipe"]["truncated"] is False
+    assert "secret-id" not in str(data)

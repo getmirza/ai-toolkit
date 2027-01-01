@@ -15,7 +15,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 
 from apps.dictation import words
 
-from .sources import aggregate
+from .sources import aggregate, utc
 
 MAX_GROUPS = 200
 MAX_SINGLES = 100
@@ -52,20 +52,25 @@ async def _groups(
             {"$group": {"_id": fields, **_COUNTS, **extra}},
             {"$set": {"installs": {"$size": "$installs"}}},
             {"$sort": {"installs": -1, "count": -1, "last_at": -1}},
-            {"$limit": MAX_GROUPS},
+            {"$limit": MAX_GROUPS + 1},
         ],
-        MAX_GROUPS,
+        MAX_GROUPS + 1,
     )
-    return [{**row.pop("_id"), **row} for row in rows]
+    return [{**row.pop("_id"), **row, "last_at": utc(row["last_at"])} for row in rows]
 
 
 async def _singles(coll: Words, match: Row) -> list[Row]:
-    return (
+    rows = (
         await coll
-        .find(match, {"_id": 0, "report_id": 0, "at": 0})
+        .find(match, {"_id": 0, "report_id": 0, "id": 0, "at": 0})
         .sort("created_at", -1)
-        .to_list(length=MAX_SINGLES)
+        .to_list(length=MAX_SINGLES + 1)
     )
+    # Whole minutes: the exact time is the same for all of one phone's batch.
+    return [
+        {**row, "created_at": utc(row["created_at"]).replace(second=0, microsecond=0)}
+        for row in rows
+    ]
 
 
 async def word_misses(days: int, now: datetime) -> Row:
@@ -122,6 +127,10 @@ async def word_misses(days: int, now: datetime) -> Row:
         _singles(misses, {**since, "kind": "voice_fix"}),
     )
     none = {"count": 0, "installs": 0}
+
+    def answer(total: Row | None, rows: list[Row], most: int) -> Row:
+        return {**(total or none), "items": rows[:most], "truncated": len(rows) > most}
+
     return {
         "days": days,
         "corrections": corrections.get("auto_correct", none),
@@ -129,10 +138,10 @@ async def word_misses(days: int, now: datetime) -> Row:
         # "nothing recorded yet" is not "nothing went wrong".
         "recording": await misses.find_one({}, {"_id": 1}) is not None,
         "kinds": {
-            "restored": {**corrections.get("restore", none), "items": restored},
-            "never": {**totals.get("never", none), "items": never},
-            "swipe": {**totals.get("swipe_fix", none), "items": swipe},
-            "voice": {**totals.get("voice_fix", none), "items": voice},
-            "late": {**totals.get("late", none), "items": late_rows},
+            "restored": answer(corrections.get("restore"), restored, MAX_GROUPS),
+            "never": answer(totals.get("never"), never, MAX_GROUPS),
+            "swipe": answer(totals.get("swipe_fix"), swipe, MAX_SINGLES),
+            "voice": answer(totals.get("voice_fix"), voice, MAX_SINGLES),
+            "late": answer(totals.get("late"), late_rows, MAX_GROUPS),
         },
     }
