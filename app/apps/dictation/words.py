@@ -292,6 +292,8 @@ async def _store(
     """Keep the rows; the same batch twice is harmless."""
     # A batch retried after a delete request must not bring the words back.
     if await _is_deleted(report_id):
+        # Also what an earlier try left when the database failed half-way.
+        await coll.delete_many({"report_id": report_id})
         return "after_delete"
     now = datetime.now(UTC)
     try:

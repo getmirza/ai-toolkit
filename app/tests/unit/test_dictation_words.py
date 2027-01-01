@@ -325,3 +325,11 @@ async def test_many_misses_never_hold_back_the_corrections(client, coll):
     assert codes == [204, 204, 204, 429]
     r = await client.post("/dictation/words/events", json=_batch())
     assert r.status_code == 204
+
+
+async def test_a_retry_after_a_delete_clears_what_was_left(client, coll):
+    coll.tomb.ids.add(RID)
+    coll.misses.docs.append({"report_id": RID})
+    r = await client.post("/dictation/words/misses", json=_miss(SWIPE))
+    assert r.status_code == 204
+    assert coll.misses.docs == []

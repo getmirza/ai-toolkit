@@ -21,10 +21,18 @@ def test_other_request_bodies_are_kept() -> None:
     assert "data" in event["request"]
 
 
-@pytest.mark.parametrize("path", ["events", "misses", "delete"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "dictation/words/events",
+        "dictation/words/misses",
+        "dictation/words/delete",
+        "backoffice/problems/words",
+    ],
+)
 @pytest.mark.parametrize("hook", [before_send, before_send_transaction])
 def test_keyboard_words_never_reach_the_error_tracker(path, hook) -> None:
-    event = _event(f"https://x.test/api/ai/v1/dictation/words/{path}?a=1")
+    event = _event(f"https://x.test/api/ai/v1/{path}?a=1")
     frame = {"function": "_store", "vars": {"body": "private"}}
     event["exception"] = {"values": [{"stacktrace": {"frames": [frame]}}]}
     sent = hook(event, {})

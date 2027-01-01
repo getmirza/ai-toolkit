@@ -30,6 +30,11 @@ _COUNTS = {
 }
 
 
+def _minute(value: datetime) -> datetime:
+    """Drop the seconds: one phone's batch shares one exact time."""
+    return utc(value).replace(second=0, microsecond=0)
+
+
 async def _totals(coll: Words, match: Row, kind: str | Row = "$kind") -> dict[str, Row]:
     rows = await aggregate(
         coll, [{"$match": match}, {"$group": {"_id": kind, **_COUNTS}}], 20
@@ -56,7 +61,9 @@ async def _groups(
         ],
         MAX_GROUPS + 1,
     )
-    return [{**row.pop("_id"), **row, "last_at": utc(row["last_at"])} for row in rows]
+    return [
+        {**row.pop("_id"), **row, "last_at": _minute(row["last_at"])} for row in rows
+    ]
 
 
 async def _singles(coll: Words, match: Row) -> list[Row]:
@@ -66,11 +73,7 @@ async def _singles(coll: Words, match: Row) -> list[Row]:
         .sort("created_at", -1)
         .to_list(length=MAX_SINGLES + 1)
     )
-    # Whole minutes: the exact time is the same for all of one phone's batch.
-    return [
-        {**row, "created_at": utc(row["created_at"]).replace(second=0, microsecond=0)}
-        for row in rows
-    ]
+    return [{**row, "created_at": _minute(row["created_at"])} for row in rows]
 
 
 async def word_misses(days: int, now: datetime) -> Row:

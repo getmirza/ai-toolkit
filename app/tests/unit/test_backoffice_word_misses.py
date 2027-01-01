@@ -86,6 +86,8 @@ async def test_taken_back_corrections_rank_by_phones(client, store, cleanup) -> 
     assert "report_id" not in str(data)
     # With its zone: without one a browser in Tehran reads it 3.5 hours off.
     assert datetime.fromisoformat(restored["items"][0]["last_at"]).tzinfo
+    # Whole minutes, so two rows of one phone's batch cannot be matched.
+    assert datetime.fromisoformat(restored["items"][0]["last_at"]).microsecond == 0
 
 
 async def test_words_split_at_five_letters_with_newest_list(

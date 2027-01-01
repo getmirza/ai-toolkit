@@ -372,7 +372,9 @@ def _process_event(event: Event, hint: Hint) -> Event | None:
     return event
 
 
-KEYBOARD_PATH = re.compile(r"/dictation/(quality|words/[a-z]+)/?$")
+KEYBOARD_PATH = re.compile(
+    r"/(dictation/(quality|words/[a-z]+)|backoffice/problems/words)/?$"
+)
 
 
 def strip_keyboard_body(event: Event) -> None:
